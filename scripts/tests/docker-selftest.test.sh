@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Tooling test for scripts/docker-selftest (#817): with a stub in place of docker, every check that fails or does not run must fail the script, and only
+# the image that it built may be removed. No image is built and no container is started.
+# shellcheck disable=SC2016  # the stub's text is not expanded here
+set -uo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+fail=0
+ok()  { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+mkdir "$tmp/bin"
+# Answers like an image in which all is well. BREAK names one thing that is not.
+cat >"$tmp/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$STUB_LOG"
+[[ "$1 $2" == "image inspect" ]] && { [[ $BREAK == name-taken ]]; exit; }
+[[ "$1 $2" == "image rm" ]] && exit 0
+[[ $1 == build ]] && { [[ $BREAK != build ]]; exit; }
+[[ $1 == run ]] || exit 99
+[[ $BREAK == "run $(wc -l <"$STUB_LOG")" ]] && exit 125
+count() { echo $(($(grep -cE '^#\[(tokio::)?test' "crates/$1/tests/$2.rs") - ${3:-0})); }
+result() { # NAME COUNT
+  [[ $BREAK == "$1 skipped" ]] && echo "SKIPPED: something"
+  [[ $BREAK == "$1 fewer" ]] && set -- "$1" $(($2 - 1))
+  [[ $BREAK == "$1 none" ]] && set -- "$1" 0
+  [[ $BREAK == "$1 silent" ]] && return
+  if [[ $BREAK == "$1 ignored" ]]; then echo "test result: ok. $2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"
+  else echo "test result: ok. $2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"; fi
+}
+case "$*" in
+  *"/bin/ls "*) [[ $BREAK == no-fsutil ]] || echo fs-test ;;
+  *"/usr/bin/stat "*)
+    for d in /usr /usr/local /usr/local/libexec /usr/local/libexec/wardenlens; do echo "$d 0:0 755 directory"; done
+    if [[ $BREAK == writable ]]; then echo "/usr/local/libexec/wardenlens/ffmpeg 10001:10001 755 regular file"
+    else echo "/usr/local/libexec/wardenlens/ffmpeg 0:0 755 regular file"; fi ;;
+  *"/ffmpeg "*" -version") v=$STUB_VERSION; [[ $BREAK == version ]] && v=8.0.1; echo "ffmpeg version $v Copyright (c) the FFmpeg developers" ;;
+  *COPYING*)
+    [[ $BREAK == licence ]] || echo "                  GNU LESSER GENERAL PUBLIC LICENSE"
+    [[ $BREAK == address ]] || echo "https://ffmpeg.org/releases/ffmpeg-$STUB_VERSION.tar.xz" ;;
+  *"/selftest/decoder/real_decoder "*) result real_decoder "$(count wardenlens-decode real_decoder)" ;;
+  *"/selftest/decoder/decode_adversary_816 "*) result decode_adversary_816 "$(count wardenlens-decode decode_adversary_816)" ;;
+  *"/selftest/decoder/decode_adversary_816_r2 "*) result decode_adversary_816_r2 "$(count wardenlens-decode decode_adversary_816_r2)" ;;
+  *"/selftest/decoder/decode_child_816 "*) result decode_child_816 "$(count wardenlens-cli decode_child_816 1)" ;;
+  *"/selftest/decoder/decode_child_adversary_816 "*) result decode_child_adversary_816 "$(count wardenlens-cli decode_child_adversary_816)" ;;
+  *"/selftest/decoder/decoder_delay "*)
+    echo 'DELAY 5 fps: x'; echo 'DELAY 15 fps: x'; [[ $BREAK == delay ]] || echo 'DELAY 25 fps: x'
+    result decoder_delay 1 ;;
+  *"--user 0:0 "*" decode-child "*)
+    [[ $BREAK == root-runs ]] && exit 0
+    [[ $BREAK == root-other ]] && { echo "decode-child: sandbox unavailable: landlock abi 6 (linux 6.12) is required"; exit 120; }
+    echo "decode-child: sandbox unavailable: the task limit does not bind root; run the service as another user"
+    [[ $BREAK == root-code ]] && exit 1
+    exit 120 ;;
+  *"/selftest/fsutil/fs-test "*) ;;
+  *) echo "the stub does not know: $*"; exit 98 ;;
+esac
+STUB
+chmod +x "$tmp/bin/docker"
+version=$(sed -nE 's/^ENV FFMPEG_VERSION=([0-9.]+) .*/\1/p' "$root/docker/Dockerfile")
+run() { # BREAK -> exit status of the script; its output is in $tmp/out, the docker calls in $tmp/log
+  : >"$tmp/log"
+  (cd "$root" && PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_VERSION="$version" BREAK="$1" scripts/docker-selftest) >"$tmp/out" 2>&1
+}
+
+if run nothing && grep -qx 'selftest: PASS' "$tmp/out" && ! grep -q '^FAIL' "$tmp/out"; then ok "it passes when all is well"; else bad "it passes when all is well: $(cat "$tmp/out")"; fi
+built=$(sed -nE 's/^build .* -t ([^ ]+) .*/\1/p' "$tmp/log")
+runs=$(grep -c '^run ' "$tmp/log")
+if [[ -n $built && $(grep '^image rm' "$tmp/log") == "image rm $built" ]]; then ok "it removes the image that it built and no other"; else bad "it removes: $(grep '^image rm' "$tmp/log")"; fi
+if [[ $built != "$(run nothing; sed -nE 's/^build .* -t ([^ ]+) .*/\1/p' "$tmp/log")" ]]; then ok "each run has a name of its own"; else bad "two runs built $built"; fi
+# Every decoder run has the restrictions of compose.yaml.
+pids=$(sed -nE 's/^    pids_limit: ([0-9]+)$/\1/p' "$root/compose.yaml")
+tmpfs=$(sed -nE 's/^    tmpfs: \["([^"]+)"\]$/\1/p' "$root/compose.yaml")
+total=0
+while read -r call; do
+  total=$((total + 1))
+  for flag in --read-only '--cap-drop ALL' '--security-opt no-new-privileges:true' '--network none' "--pids-limit ${pids:-missing}" "--tmpfs ${tmpfs:-missing}" --rm; do
+    [[ $call == *" $flag "* ]] || bad "a decoder run lacks $flag: $call"
+  done
+  [[ $call == *" --gpus "* || $call == *" --privileged "* || $call == *" -v "* ]] && bad "a decoder run has more than compose.yaml gives: $call"
+  [[ $call == *" --user 10001:10001 "* || $call == *" --user 0:0 "*" decode-child "* ]] || bad "a decoder run is not the service uid: $call"
+done < <(grep '^run ' "$tmp/log" | grep -v fsutil)
+if [[ $total == 10 ]]; then ok "10 decoder runs, each checked for the restrictions of compose.yaml"; else bad "$total decoder runs, not 10"; fi
+
+breaks=(no-fsutil writable version licence address delay root-runs root-other root-code)
+for t in real_decoder decode_adversary_816 decode_adversary_816_r2 decode_child_816 decode_child_adversary_816 decoder_delay; do
+  for how in skipped fewer none silent ignored; do breaks+=("$t $how"); done
+done
+# Each container in turn does not start at all. The first two lines of the log are the look for the name and the build.
+for ((n = 3; n < 3 + runs; n++)); do breaks+=("run $n"); done
+for b in "${breaks[@]}"; do
+  if run "$b"; then bad "'$b' passes"
+  elif grep -q '^FAIL' "$tmp/out" && ! grep -q 'PASS' "$tmp/out" && [[ $(grep -c '^image rm' "$tmp/log") == 1 ]]; then ok "'$b' fails the script"
+  else bad "'$b': $(cat "$tmp/out")"; fi
+done
+for b in build name-taken; do
+  if run "$b"; then bad "'$b' passes"
+  elif grep -q '^FAIL' "$tmp/out" && ! grep -q '^image rm\|^run ' "$tmp/log"; then ok "'$b' fails the script and removes nothing"
+  else bad "'$b': $(cat "$tmp/out" "$tmp/log")"; fi
+done
+exit $fail

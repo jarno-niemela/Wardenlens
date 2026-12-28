@@ -412,8 +412,8 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 ## Consequences
 
 - Easier: Recent shows what matters without a click; the sub stream is decoded once for everything that comes later.
-- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in one place; `docker.test.sh`
-  checks the pin.
+- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in `docker/Dockerfile` and in
+  `docker.test.sh`, which checks the pin (steps: `docs/deploy.md`).
 - Cost for five cameras: about 17 % of one core, about 150 MiB in the children, one more permanent camera connection each. The sub hubs of ADR 0008 now always exist.
 
 ## Residual risks

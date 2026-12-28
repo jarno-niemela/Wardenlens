@@ -46,6 +46,36 @@ RUN rustup target add --toolchain 1.100.0 wasm32-unknown-unknown \
  && scripts/ui-build \
  && test -f target/ui/dist/manifest.json
 
+# The video decoder (#817, ADR 0017 section 2 and Owner action 1): one static ffmpeg with the H.264 decoder, the MP4 reader, scaling and the pipe
+# protocol, nothing else. LGPL-2.1-or-later. `make`, `nasm` and `xz-utils` stay in this stage. The archive is checked before it is unpacked. ENV and not
+# ARG, so no --build-arg can change the pin. To update it: docs/deploy.md, "Updating ffmpeg".
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS ffmpeg-build
+ENV FFMPEG_VERSION=8.1.4 \
+    FFMPEG_SHA256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+WORKDIR /ffmpeg
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends make nasm xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+ADD https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz ffmpeg.tar.xz
+RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum --check --strict - \
+ && mkdir src \
+ && tar -xJf ffmpeg.tar.xz -C src --strip-components=1
+# The configure line of ADR 0017 Appendix A, word for word (scripts/tests/docker.test.sh compares them).
+RUN cd src \
+ && ./configure --disable-everything --disable-autodetect --disable-network --disable-doc --disable-ffplay --disable-ffprobe --disable-avdevice \
+      --disable-swresample --disable-debug --enable-decoder=h264 --enable-parser=h264 --enable-demuxer=mov --enable-protocol=pipe \
+      --enable-filter=scale,fps,format --enable-encoder=rawvideo --enable-muxer=rawvideo --extra-cflags=-fstack-protector-strong --extra-ldexeflags=-static \
+ && make -j"$(nproc)" ffmpeg
+# What goes into the image: the program, the licence text, and where the source is and how it was built.
+RUN install -D -m 0755 src/ffmpeg /out/libexec/ffmpeg \
+ && install -D -m 0644 src/COPYING.LGPLv2.1 /out/licence/COPYING.LGPLv2.1 \
+ && { echo "ffmpeg ${FFMPEG_VERSION}, LGPL-2.1-or-later, not modified. Source:"; \
+      echo "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"; \
+      echo "sha256 ${FFMPEG_SHA256}"; \
+      /out/libexec/ffmpeg -version | grep '^configuration: '; } > /out/licence/SOURCE \
+ && grep -q '^configuration: ' /out/licence/SOURCE \
+ && chmod 0644 /out/licence/SOURCE
+
 # Test executables of the crate that uses openat2 / renameat2 (ADR 0005 section 11), built here and run by
 # `scripts/docker-selftest` in the runtime image, under the container runtime's seccomp profile.
 FROM builder AS fsutil-tests-build
@@ -55,7 +85,23 @@ RUN mkdir /out \
   | while read -r exe; do cp "$exe" /out/; done \
  && test -n "$(ls /out)"
 
-# Runtime base: the CUDA base image (ADR 0003), CA certificates only, a fixed non-root uid.
+# The decoder's tests (#817), also for `scripts/docker-selftest`: the test executables of the launcher and the supervisor under names without a hash, and
+# the static C programs that run in place of ffmpeg. The runtime image has no compiler and gets none of this.
+FROM builder AS decoder-tests-build
+RUN mkdir -p /out/tests /out/programs \
+ && cargo test --release --locked -p wardenlens-cli -p wardenlens-decode --no-run --test decode_child_816 --test decode_child_adversary_816 \
+      --test real_decoder --test decode_adversary_816 --test decode_adversary_816_r2 --test decoder_delay > /out/build.log 2>&1 \
+  || { cat /out/build.log; exit 1; }
+RUN sed -n 's/^ *Executable tests\/\([a-z0-9_]*\)\.rs (\(target\/[^)]*\))$/\1 \2/p' /out/build.log \
+  | while read -r name exe; do cp "$exe" "/out/tests/$name" || exit 1; done \
+ && for name in decode_child_816 decode_child_adversary_816 real_decoder decode_adversary_816 decode_adversary_816_r2 decoder_delay; do \
+      test -x "/out/tests/$name" || { echo "the test $name was not built"; cat /out/build.log; exit 1; }; done \
+ && echo 'int main(void) { return 0; }' > /out/empty.c \
+ && for source in /out/empty.c crates/wardenlens-cli/tests/decode_child/*.c; do \
+      gcc -static -O1 -pthread -o "/out/programs/$(basename "$source" .c)" "$source" || exit 1; done
+
+# Runtime base: the CUDA base image (ADR 0003), CA certificates, the decoder, a fixed non-root uid. The self-test image and the service image both
+# start here, so they have the same decoder file.
 # The recording volumes and /var/lib/wardenlens must be owned by this uid on the host (docs/deploy.md).
 FROM nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:29e5e3425e2e0f5a4e97c9fb4695ba4887cd78210a43cf94c3bcafc6ab01c5e6 AS base
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
@@ -64,11 +110,17 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 wardenlens \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin wardenlens
+# Owned by root, so the service uid cannot replace what it executes. Without a decoder every event is shown and the recording goes on (docs/deploy.md).
+COPY --from=ffmpeg-build --chown=0:0 /out/libexec/ /usr/local/libexec/wardenlens/
+COPY --from=ffmpeg-build --chown=0:0 /out/licence/ /usr/local/share/licenses/ffmpeg/
 
-# Self-test image (not the default target): the fsutil tests. The default user is the service uid; scripts/docker-selftest
-# overrides it with the host uid (--user) so the bind-mounted temporary directory is writable.
+# Self-test image (not the default target): the fsutil tests, and the decoder's with the service's own binary. The default user is the service uid;
+# scripts/docker-selftest overrides it for the fsutil tests with the host uid (--user) so the bind-mounted temporary directory is writable.
 FROM base AS selftest
-COPY --from=fsutil-tests-build /out/ /selftest/
+COPY --from=builder /src/target/release/wardenlens /usr/local/bin/wardenlens
+COPY --from=fsutil-tests-build /out/ /selftest/fsutil/
+COPY --from=decoder-tests-build /out/tests/ /selftest/decoder/
+COPY --from=decoder-tests-build /out/programs/ /selftest/programs/
 USER 10001:10001
 
 # The service image (the default target, last stage). The entrypoint checks the key file, then serves.

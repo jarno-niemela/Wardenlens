@@ -119,6 +119,75 @@ check_compose() {
   return 0
 }
 
+# stage_text DOCKERFILE STAGE: the instructions of one stage, FROM included: comments dropped, continuation lines joined, runs of spaces made one.
+stage_text() {
+  grep -vE '^[[:space:]]*#' "$1" | sed -e ':a' -e '/\\$/{N;s/\\\n//;ba}' | awk -v want="$2" '/^FROM /{s = ($NF == want)} s' | tr -s ' '
+}
+# check_decoder DOCKERFILE ADR (#817, ADR 0017 section 2): the pinned ffmpeg, checked before it is unpacked, built with the configure line of the ADR, at the
+# path of the ADR, of root, with its licence, in the stage that the service image and the self-test image start from. The lines are compared whole: another
+# way to write one is flagged and needs a look. A new version is entered here and in the Dockerfile (docs/deploy.md, "Updating ffmpeg").
+check_decoder() {
+  local f=$1 adr=$2 version=8.1.4 sha=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+  local stage line n check build digest flags want from
+  stage=$(stage_text "$f" ffmpeg-build)
+  [[ -n $stage ]] || { echo "there is no ffmpeg-build stage"; return 0; }
+  digest=$(sed -nE 's/^FROM (rust:[^ ]+) AS builder$/\1/p' "$f")
+  [[ -n $digest && $(head -n1 <<<"$stage") == "FROM $digest AS ffmpeg-build" ]] || echo "the ffmpeg-build stage does not start from the builder's image"
+  grep -qxF "ENV FFMPEG_VERSION=$version FFMPEG_SHA256=$sha" <<<"$stage" || echo "the ffmpeg version or sha256 is not the pinned one ($version, $sha)"
+  [[ $(ncount "$f" 'FFMPEG_VERSION=') == 1 && $(ncount "$f" 'FFMPEG_SHA256=') == 1 ]] || echo "the ffmpeg pin is not set exactly once"
+  grep -qE '^ARG |^ONBUILD |^SHELL |^COPY ' <<<"$stage" && echo "the ffmpeg-build stage has an ARG, ONBUILD, SHELL or COPY"
+  grep -qxF 'RUN apt-get update && apt-get install -y --no-install-recommends make nasm xz-utils && rm -rf /var/lib/apt/lists/*' <<<"$stage" \
+    || echo "the ffmpeg-build stage does not install exactly make, nasm and xz-utils (ADR 0017 Owner action 1)"
+  # The one download, then the check and the unpacking in one instruction, then the build.
+  # shellcheck disable=SC2016
+  { line='ADD https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz ffmpeg.tar.xz'
+    check='RUN echo "${FFMPEG_SHA256} ffmpeg.tar.xz" | sha256sum --check --strict - && mkdir src && tar -xJf ffmpeg.tar.xz -C src --strip-components=1'; }
+  [[ $(grep -c '^ADD ' <<<"$stage") == 1 ]] && grep -qxF -- "$line" <<<"$stage" || echo "the ffmpeg source is not downloaded exactly once from ffmpeg.org"
+  grep -qxF -- "$check" <<<"$stage" || echo "the ffmpeg source is not checked with sha256sum before it is unpacked"
+  [[ $(grep -cE '(^|[^a-z.])(tar|unxz|xz) ' <<<"$stage") == 1 ]] || echo "the ffmpeg source is unpacked in more than the one place that checks it"
+  flags=$(awk '/^\.\/configure /{c = 1} /^make ffmpeg$/{c = 0} c' "$adr" | sed 's/\\$//' | tr -s ' \n' ' ' | sed 's/ $//')
+  build=$(grep -E '^RUN cd src ' <<<"$stage")
+  # shellcheck disable=SC2016
+  [[ -n $flags && $build == "RUN cd src && $flags && make -j\"\$(nproc)\" ffmpeg" ]] || echo "the ffmpeg configure line is not that of ADR 0017 Appendix A"
+  [[ $(grep -c '\./configure\|make ' <<<"$stage") == 2 ]] || echo "ffmpeg is configured or built in more than one place"
+  grep -q '^RUN install -D -m 0755 src/ffmpeg /out/libexec/ffmpeg && install -D -m 0644 src/COPYING.LGPLv2.1 /out/licence/COPYING.LGPLv2.1 && ' <<<"$stage" \
+    || echo "the ffmpeg program (0755) or its licence text (0644) is not installed"
+  # shellcheck disable=SC2016
+  grep -qF 'echo "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"; echo "sha256 ${FFMPEG_SHA256}";' <<<"$stage" && grep -q '> /out/licence/SOURCE' <<<"$stage" \
+    || echo "the source address of ffmpeg is not written for the image"
+  # Into the image: exactly these, in the common base, and nothing touches the directories afterwards.
+  grep -qF '`/usr/local/libexec/wardenlens/ffmpeg`' "$adr" || echo "the path of the decoder is not that of ADR 0017"
+  want='COPY --from=ffmpeg-build --chown=0:0 /out/libexec/ /usr/local/libexec/wardenlens/
+COPY --from=ffmpeg-build --chown=0:0 /out/licence/ /usr/local/share/licenses/ffmpeg/'
+  [[ $(stage_text "$f" base | grep -E '^COPY ') == "$want" ]] || echo "the base stage does not copy the decoder and its licence, as root, to their paths"
+  [[ $(ncount "$f" '--from=ffmpeg-build') == 2 && $(ncount "$f" '/usr/local/(libexec|share/licenses)') == 2 ]] || echo "something else uses the decoder's files or directories"
+  for n in runtime selftest; do
+    [[ $(stage_text "$f" "$n" | head -n1) == "FROM base AS $n" ]] || echo "the $n stage does not start from base, which has the decoder"
+  done
+  # The test programs are in the self-test image only.
+  from=$(grep -vE '^[[:space:]]*#' "$f" | awk '/^FROM /{s = $NF} /--from=(decoder|fsutil)-tests-build/{print s}' | sort -u)
+  [[ $from == selftest ]] || echo "test programs are copied into: ${from:-no stage}"
+  return 0
+}
+# ncount FILE REGEX: how many lines that are no comment match.
+ncount() { grep -vE '^[[:space:]]*#' "$1" | grep -cE -- "$2"; }
+# check_pids COMPOSE LIMITS_RS SERVE_RS (#817): the service has one pids_limit, and it holds the service and 16 analysed cameras. The numbers are those of the comment
+# in compose.yaml; the two that the code decides are read there.
+check_pids() {
+  local f=$1 pids margin service=$((512 + 64 + 2)) other=16 cameras=16 each=70 room
+  pids=$(awk '/^  [^ ]/{s = $0} /^[^ #]/{s = ""} s == "  wardenlens:" && /^    pids_limit: [1-9][0-9]*$/{print $2}' "$f")
+  [[ $pids =~ ^[0-9]{1,7}$ && $(ncount "$f" 'pids') == 1 ]] || { echo "the service does not have exactly one pids_limit"; return 0; }
+  # tokio's own maximum of 512 blocking threads holds only while `serve` sets none.
+  contains "$3" 'Builder::new_multi_thread\(\)' && ! grep -qE 'max_blocking_threads|worker_threads' "$3" || echo "serve sets its number of threads: the pids_limit counts tokio's defaults"
+  margin=$(sed -nE 's/^const EXTRA_TASKS: u64 = ([0-9]+);$/\1/p' "$2")
+  [[ $margin =~ ^[0-9]{1,6}$ ]] || { echo "EXTRA_TASKS is not found in wardenlens-decode"; return 0; }
+  room=$((pids - service - other))
+  ((room >= cameras * each)) || echo "pids_limit $pids leaves $room tasks for the decoders, not $((cameras * each))"
+  # One decoder was taken over and holds its whole margin; the others have the 10 threads that ffmpeg needs.
+  ((room >= margin + cameras * 10)) || echo "pids_limit $pids leaves $room tasks for the decoders: one that was taken over ($margin) starves the others"
+  return 0
+}
+
 # compose_shape COMPOSE (#690): one message per line outside the one canonical form compose.yaml may take for secrets. Not a YAML
 # parser: anything it does not recognise is an error, never silence. Canonical form:
 #  - the top-level `secrets:` block holds exactly wardenlens_vault_key, wardenlens_tls_cert and wardenlens_tls_key, each as
@@ -259,6 +328,74 @@ expect_clean "compose.yaml carries every required setting" check_compose "$cf"
 cc=$root/docs/config.docker.toml ee=$root/docker/env.example dd=$root/docs/deploy.md
 expect_clean "env.example keeps the published port on loopback while the port serves plain HTTP" check_lan "$ee" "$cf"
 expect_clean "every /run/secrets path in the config and compose.yaml is a declared, mounted secret" check_secrets "$cc" "$cf"
+
+# The decoder (#817) and the task limit. mutant NAME PATTERN SED-EXPRESSION CHECK FILE ARGUMENT...: CHECK flags FILE after the edit.
+mutant() {
+  local name=$1 pat=$2 edit=$3 check=$4 file=$5; shift 5
+  sed -E "$edit" "$file" >"$tmp/mutant"
+  if cmp -s "$file" "$tmp/mutant"; then bad "$name (mutant not built)"; else expect_flagged "$name" "$pat" "$check" "$tmp/mutant" "$@"; fi
+}
+ad=$root/docs/adr/0017-video-analysis-and-false-alarm-filtering.md
+lr=$root/crates/wardenlens-decode/src/launcher/limits.rs sr=$root/crates/wardenlens-cli/src/commands/serve.rs
+expect_clean "the decoder is the pinned ffmpeg of ADR 0017, checked before it is unpacked" check_decoder "$df" "$ad"
+expect_clean "compose.yaml has a pids_limit for the service and 16 analysed cameras" check_pids "$cf" "$lr" "$sr"
+while IFS='|' read -r name pat edit; do
+  mutant "a Dockerfile with $name is flagged" "$pat" "$edit" check_decoder "$df" "$ad"
+done <<'ROWS'
+no ffmpeg stage|no ffmpeg-build stage|/^FROM .* AS ffmpeg-build$/,/^# Test executables/d
+another version|not the pinned one|s/FFMPEG_VERSION=8\.1\.4/FFMPEG_VERSION=8.1.3/
+no version|not the pinned one|s/^ENV FFMPEG_VERSION=8\.1\.4 /ENV /
+another sha256|not the pinned one|s/FFMPEG_SHA256=8155/FFMPEG_SHA256=8156/
+no sha256|not the pinned one|s/FFMPEG_SHA256=[0-9a-f]{64}/FFMPEG_SHA256=/
+a pin that is set again|not set exactly once|s/^WORKDIR \/ffmpeg$/&\nENV FFMPEG_SHA256=00/
+a build argument|has an ARG|s/^WORKDIR \/ffmpeg$/&\nARG FFMPEG_VERSION/
+another base for ffmpeg|builder's image|s/^FROM rust:(.*)@sha256:.* AS ffmpeg-build$/FROM rust:\1@sha256:0000000000000000000000000000000000000000000000000000000000000000 AS ffmpeg-build/
+one more package|exactly make, nasm|s/make nasm xz-utils/make nasm xz-utils pkg-config/
+another source|exactly once from ffmpeg.org|s#^ADD https://ffmpeg\.org/#ADD https://ffmpeg.example/#
+a second download|exactly once from ffmpeg.org|s#^ADD https://ffmpeg\.org/.*#&\nADD https://ffmpeg.example/x.patch x.patch#
+no check|not checked with sha256sum|/sha256sum --check/s/^RUN echo.*$/RUN true \\/
+a check whose result is ignored|not checked with sha256sum|s/sha256sum --check --strict - \\/sha256sum --check --strict - ; true \\/
+a check of nothing|not checked with sha256sum|s/ffmpeg\.tar\.xz" \|/other.tar.xz" \|/
+the unpacking before the check|more than the one place|s#^ADD https://ffmpeg\.org/.*#&\nRUN tar -xJf ffmpeg.tar.xz#
+one more decoder built in|configure line|s/--enable-decoder=h264/--enable-decoder=h264,hevc/
+network support|configure line|s/ --disable-network//
+no static link|configure line|s/ --extra-ldexeflags=-static//
+a program that others can write|0755|s/-m 0755 src\/ffmpeg/-m 0777 src\/ffmpeg/
+no licence text|licence text|s/src\/COPYING\.LGPLv2\.1/src\/README.md/
+no source address|source address|/^ +echo "https:\/\/ffmpeg\.org/d
+no decoder in the image|base stage does not copy|/^COPY --from=ffmpeg-build .*libexec/d
+no licence in the image|base stage does not copy|/^COPY --from=ffmpeg-build .*licence/d
+the decoder at another path|base stage does not copy|s#/usr/local/libexec/wardenlens/$#/usr/local/bin/#
+a decoder that the service uid owns|base stage does not copy|s/^(COPY --from=ffmpeg-build --chown=)0:0(.*libexec)/\110001:10001\2/
+an owner change later|something else uses|s#^EXPOSE 8080$#&\nRUN chown -R 10001 /usr/local/libexec#
+a service image without the decoder|runtime stage does not start from base|s#^FROM base AS runtime$#FROM nvidia/cuda:x AS runtime#
+a self-test without the decoder|selftest stage does not start from base|s#^FROM base AS selftest$#FROM nvidia/cuda:x AS selftest#
+test programs in the service image|copied into|s#^EXPOSE 8080$#&\nCOPY --from=decoder-tests-build /out/programs/ /x/#
+ROWS
+sed 's/--enable-demuxer=mov/--enable-demuxer=mov,avi/' "$ad" >"$tmp/ad"
+expect_flagged "an ADR with another configure line is flagged" "configure line" check_decoder "$df" "$tmp/ad"
+sed 's#`/usr/local/libexec/wardenlens/ffmpeg`#`/usr/bin/ffmpeg`#' "$ad" >"$tmp/ad"
+expect_flagged "an ADR with another path is flagged" "path of the decoder" check_decoder "$df" "$tmp/ad"
+while IFS='|' read -r name pat edit; do
+  mutant "a compose.yaml with $name is flagged" "$pat" "$edit" check_pids "$cf" "$lr" "$sr"
+done <<'ROWS'
+no pids_limit|exactly one pids_limit|/^    pids_limit:/d
+an unlimited pids_limit|exactly one pids_limit|s/^    pids_limit: .*/    pids_limit: -1/
+a pids_limit of zero|exactly one pids_limit|s/^    pids_limit: .*/    pids_limit: 0/
+two pids_limits|exactly one pids_limit|s/^    pids_limit: .*/&\n&/
+the pids_limit on another service|exactly one pids_limit|s/^    pids_limit: (.*)$//; s/^secrets:$/  other:\n    pids_limit: 2048\n&/
+a pids_limit one below the sum|leaves 1119 tasks|s/^    pids_limit: .*/    pids_limit: 1713/
+ROWS
+sed -E 's/^    pids_limit: .*/    pids_limit: 1714/' "$cf" >"$tmp/cf"
+expect_clean "a pids_limit of exactly the sum is accepted" check_pids "$tmp/cf" "$lr" "$sr"
+sed -E 's/^(const EXTRA_TASKS: u64 = )256;/\11294;/' "$lr" >"$tmp/lr"
+expect_clean "a task margin that just fits is accepted" check_pids "$cf" "$tmp/lr" "$sr"
+sed -E 's/^(const EXTRA_TASKS: u64 = )256;/\11295;/' "$lr" >"$tmp/lr"
+expect_flagged "a task margin that does not fit is flagged" "starves the others" check_pids "$cf" "$tmp/lr" "$sr"
+grep -v '^const EXTRA_TASKS' "$lr" >"$tmp/lr"
+expect_flagged "a task margin that is not found is flagged" "EXTRA_TASKS" check_pids "$cf" "$tmp/lr" "$sr"
+sed 's/Builder::new_multi_thread()/&.max_blocking_threads(4096)/' "$sr" >"$tmp/sr"
+expect_flagged "a serve with its own number of threads is flagged" "tokio's defaults" check_pids "$cf" "$lr" "$tmp/sr"
 
 # Mutants: each check must be able to fail.
 for e in '**/secrets/' '**/*.key' '**/*.secret*' '**/*.local.*' '**/.env' '**/.env.*'; do
