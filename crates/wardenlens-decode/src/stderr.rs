@@ -2,6 +2,9 @@
 
 use std::fmt::Write as _;
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
@@ -25,15 +28,50 @@ pub(crate) enum Drained {
 pub(crate) struct Stderr<R> {
     pipe: R,
     kept: Vec<u8>,
-    total: usize,
+    total: Arc<AtomicUsize>,
+}
+
+impl<R: AsFd> Stderr<R> {
+    /// Tells later whether the child wrote something.
+    pub(crate) fn listener(&self) -> io::Result<Listener> {
+        Ok(Listener {
+            pipe: self.pipe.as_fd().try_clone_to_owned()?,
+            total: Arc::clone(&self.total),
+            heard: 0,
+        })
+    }
+}
+
+/// Knows whether the child complained, also of what is still in the pipe.
+///
+/// ffmpeg writes its error before it writes a frame that shows the damaged picture. But stderr and stdout are two pipes, and the runtime may wake the
+/// reader of stdout first. So whoever has read a frame asks the kernel how much waits in the other pipe: everything written before the frame is seen. Text
+/// written after it may be seen too, which marks a frame too many and never one too few.
+pub(crate) struct Listener {
+    pipe: OwnedFd,
+    total: Arc<AtomicUsize>,
+    heard: usize,
+}
+
+impl Listener {
+    /// True if text came since the last call. Must run in the task that drains, not beside it.
+    pub(crate) fn heard_more(&mut self) -> bool {
+        let Ok(waiting) = rustix::io::ioctl_fionread(&self.pipe) else {
+            // Not known, so the frame cannot be trusted.
+            return true;
+        };
+        let waiting = usize::try_from(waiting).unwrap_or(usize::MAX);
+        let now = self.total.load(Ordering::Relaxed).saturating_add(waiting);
+        std::mem::replace(&mut self.heard, now) != now
+    }
 }
 
 impl<R: AsyncRead + Unpin> Stderr<R> {
-    pub(crate) const fn new(pipe: R) -> Self {
+    pub(crate) fn new(pipe: R) -> Self {
         Self {
             pipe,
             kept: Vec::new(),
-            total: 0,
+            total: Arc::default(),
         }
     }
 
@@ -48,8 +86,9 @@ impl<R: AsyncRead + Unpin> Stderr<R> {
             };
             let room = KEPT_BYTES.saturating_sub(self.kept.len());
             self.kept.extend(chunk.iter().take(room));
-            self.total = self.total.saturating_add(chunk.len());
-            if self.total > MAX_STDERR_BYTES {
+            // It cannot overflow: the limit is far below.
+            let before = self.total.fetch_add(chunk.len(), Ordering::Relaxed);
+            if before.saturating_add(chunk.len()) > MAX_STDERR_BYTES {
                 return Drained::Flood;
             }
         }
@@ -85,7 +124,35 @@ fn escape(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{PipeReader, Read as _, Write as _};
+    use std::os::fd::BorrowedFd;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::ReadBuf;
+
     use super::*;
+
+    /// A pipe that is read at once; the tests only read what is there.
+    struct Pipe(PipeReader);
+
+    impl AsFd for Pipe {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
+    impl AsyncRead for Pipe {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = self.0.read(buffer.initialize_unfilled())?;
+            buffer.advance(n);
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
     fn only_printable_ascii_passes() {
@@ -108,7 +175,23 @@ mod tests {
         let mut stderr = Stderr::new(text.as_slice());
         assert!(matches!(stderr.drain().await, Drained::Closed));
         assert_eq!(stderr.kept(), &text[..4096]);
-        assert_eq!(stderr.total, 20_000);
+        assert_eq!(stderr.total.load(Ordering::Relaxed), 20_000);
+    }
+
+    /// Without the bytes in the pipe the text before a frame would be missed whenever the runtime wakes the other reader first.
+    #[tokio::test]
+    async fn text_counts_once_whether_it_was_read_or_waits_in_the_pipe() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut stderr = Stderr::new(Pipe(reader));
+        let mut listener = stderr.listener().unwrap();
+        assert!(!listener.heard_more());
+        writer.write_all(b"one").unwrap();
+        assert!(listener.heard_more() && !listener.heard_more());
+        drop(writer);
+        // Now the same bytes are read.
+        assert!(matches!(stderr.drain().await, Drained::Closed));
+        assert_eq!(stderr.kept(), b"one");
+        assert!(!listener.heard_more());
     }
 
     #[tokio::test]

@@ -18,6 +18,9 @@ const GAP_TICKS: u64 = TICKS_PER_SECOND;
 const GAP_MS: u64 = 1000;
 /// How far a frame may be ahead of the end of the fed video: the decoder rounds to its five frames per second.
 const AHEAD_TICKS: u64 = TICKS_PER_SECOND;
+/// After the decoder complained, frames are damaged up to this long after the newest video fed by then. That covers the pictures the text is about, however
+/// late they come out, and bridges the damaged pictures between two complaints that it takes for good.
+const DAMAGED_TICKS: u64 = TICKS_PER_SECOND;
 /// Fragments that no frame has reached yet. A stream within the frame deadlines stays far below it; at the limit the oldest is forgotten, and a gap
 /// before it is remembered.
 const MAX_FRAGMENTS: usize = 4096;
@@ -35,6 +38,7 @@ pub(crate) struct Stamp {
     pub(crate) media: Duration,
     pub(crate) arrival: MonoMs,
     pub(crate) after_gap: bool,
+    pub(crate) damaged: bool,
 }
 
 /// The fragments fed to one child, and how many frames it gave.
@@ -51,6 +55,8 @@ pub(crate) struct Timeline {
     gap: bool,
     pace: Pace,
     delay: Delay,
+    /// Frames up to this media time are damaged.
+    damaged_to: Option<u64>,
 }
 
 impl Timeline {
@@ -77,8 +83,8 @@ impl Timeline {
         }
     }
 
-    /// The label of the next frame; `None` if no fragment has reached its media time.
-    pub(crate) fn next_frame(&mut self) -> Option<Stamp> {
+    /// The label of the next frame; `None` if no fragment has reached its media time. `complained`: the decoder wrote an error since the last frame.
+    pub(crate) fn next_frame(&mut self, complained: bool) -> Option<Stamp> {
         let at = self.frames.saturating_mul(TICKS_PER_FRAME);
         if at > self.end.saturating_add(AHEAD_TICKS) {
             return None;
@@ -96,13 +102,19 @@ impl Timeline {
         }
         let media_ms = at / (TICKS_PER_SECOND / 1000);
         let ahead = self.pace.is_ahead(media_ms, current.arrival);
-        let fed_ms = self.fed.back()?.start / (TICKS_PER_SECOND / 1000);
+        let newest = self.fed.back()?.start;
+        let fed_ms = newest / (TICKS_PER_SECOND / 1000);
         let late = self.delay.is_late(fed_ms.saturating_sub(media_ms));
+        if complained {
+            self.damaged_to = Some(newest.max(at).saturating_add(DAMAGED_TICKS));
+        }
+        let damaged = self.damaged_to.is_some_and(|to| at <= to);
         self.frames = self.frames.saturating_add(1);
         Some(Stamp {
             media: Duration::from_millis(media_ms),
             arrival: current.arrival,
-            after_gap: passed_gap || inside || ahead || late,
+            after_gap: passed_gap || inside || ahead || late || damaged,
+            damaged,
         })
     }
 
@@ -147,7 +159,7 @@ mod tests {
                     );
                     newest = Some(start);
                 }
-                let stamp = line.next_frame().unwrap();
+                let stamp = line.next_frame(false).unwrap();
                 assert_eq!(stamp.media, Duration::from_millis(at));
                 (stamp.arrival.as_millis(), stamp.after_gap)
             })
@@ -197,7 +209,7 @@ mod tests {
         line.feed(90_000, 90_001, MonoMs::from_millis(1000));
         line.feed(180_001, 0, MonoMs::from_millis(1500));
         let gaps: Vec<bool> = (0..12)
-            .map(|_| line.next_frame().unwrap().after_gap)
+            .map(|_| line.next_frame(false).unwrap().after_gap)
             .collect();
         let want: Vec<bool> = (0..12).map(|k| k > 5).collect();
         assert_eq!(gaps, want);
@@ -222,7 +234,7 @@ mod tests {
             let mut line = Timeline::default();
             line.feed(9000, 9000, MonoMs::from_millis(0));
             line.feed(0, 9000, MonoMs::from_millis(100));
-            line.next_frame().unwrap().after_gap
+            line.next_frame(false).unwrap().after_gap
         };
         assert!(before_zero);
         let arrival = [(0, 1000), (200, 900), (400, 1000)];
@@ -253,7 +265,7 @@ mod tests {
             }
             // The normal delay is six pictures.
             while marked.len() as u64 * 18_000 + 36_000 <= i * 6000 {
-                marked.push(line.next_frame().unwrap().after_gap);
+                marked.push(line.next_frame(false).unwrap().after_gap);
             }
         }
         // Frames up to 1.4 s were out before; up to 4.4 s the others come at once, and all but the last second or less say so.
@@ -274,12 +286,42 @@ mod tests {
             while let Some(ms) = starts.next_if(|&ms| ms <= k * 200 + ahead) {
                 line.feed(ms * 90, 18_000, MonoMs::from_millis(ms));
             }
-            if !line.next_frame().unwrap().after_gap {
+            if !line.next_frame(false).unwrap().after_gap {
                 calm.push(k);
             }
         }
         // Frame 5 shows 1.0 s and frame 15 is the first one after the gap.
         assert_eq!(calm, (0..5).chain(16..40).collect::<Vec<_>>());
+    }
+
+    /// The decoder complains while pictures up to 2.0 s are fed and frame 7 (1.4 s) comes out.
+    #[test]
+    fn frames_are_damaged_until_a_second_after_the_newest_video_at_the_complaint() {
+        let mut line = Timeline::default();
+        let mut damaged = Vec::new();
+        for k in 0..60_u64 {
+            line.feed(k * 18_000, 18_000, MonoMs::from_millis(k * 200));
+            if let Some(frame) = k.checked_sub(3) {
+                let stamp = line.next_frame([7, 9, 40].contains(&frame)).unwrap();
+                assert_eq!(stamp.after_gap, stamp.damaged);
+                if stamp.damaged {
+                    damaged.push(frame);
+                }
+            }
+        }
+        // Frame 9 comes with 2.4 s fed and frame 40 with 8.6 s: up to 3.4 s and 9.6 s.
+        assert_eq!(damaged, (7..=17).chain(40..=48).collect::<Vec<_>>());
+    }
+
+    /// One picture lasts 5 s and frames from the middle of it come out: the second counts from the frame then.
+    #[test]
+    fn a_complaint_in_a_long_fragment_lasts_a_second_too() {
+        let mut line = Timeline::default();
+        line.feed(0, 450_000, MonoMs::from_millis(0));
+        let damaged: Vec<_> = (0..25_u64)
+            .filter(|&k| line.next_frame(k == 10).unwrap().damaged)
+            .collect();
+        assert_eq!(damaged, (10..=15).collect::<Vec<_>>());
     }
 
     /// The delay measured with ffmpeg 8 at one picture per second: with the picture of second `n` come the frames up to second `n - 1`.
@@ -289,18 +331,23 @@ mod tests {
         for second in 0..20_u64 {
             line.feed(second * 90_000, 90_000, MonoMs::from_millis(second * 1000));
             for _ in 0..if second < 2 { second } else { 5 } {
-                assert!(!line.next_frame().unwrap().after_gap, "second {second}");
+                assert!(
+                    !line.next_frame(false).unwrap().after_gap,
+                    "second {second}"
+                );
             }
         }
     }
 
     #[test]
     fn a_frame_too_far_ahead_of_the_video_has_no_label() {
-        assert_eq!(Timeline::default().next_frame(), None);
+        assert_eq!(Timeline::default().next_frame(false), None);
         let mut line = Timeline::default();
         line.feed(0, 18_000, MonoMs::from_millis(0));
         // The video ends at 0.2 s; one second more is allowed.
-        let given = std::iter::from_fn(|| line.next_frame()).take(100).count();
+        let given = std::iter::from_fn(|| line.next_frame(false))
+            .take(100)
+            .count();
         assert_eq!(given, 7);
     }
 
@@ -313,7 +360,7 @@ mod tests {
             line.feed(200_001 + i, 1, MonoMs::from_millis(0));
             assert!(line.fed.len() <= MAX_FRAGMENTS);
         }
-        assert!(line.next_frame().unwrap().after_gap);
+        assert!(line.next_frame(false).unwrap().after_gap);
     }
 
     proptest! {

@@ -39,7 +39,8 @@ pub use supervisor::{Decoder, supervise};
 pub const DECODER_ARGS: [&str; 32] = [
     "-hide_banner",
     "-loglevel",
-    "error",
+    // Not only the first of equal messages: each one marks frames (`stderr.rs`).
+    "repeat+error",
     "-nostats",
     "-protocol_whitelist",
     "pipe",

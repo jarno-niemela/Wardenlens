@@ -35,8 +35,15 @@ pub struct Frame {
     ///   the same, but its new delay is normal after 25 frames;
     /// * every frame with a delay of over 3 s. With that no warm-up ends. ffmpeg's own delay is up to 1.0 s, at one picture per second 1.8 s.
     ///
-    /// A stretch of up to about a second that cannot be decoded, and the last few repeats of a longer one, stay unmarked.
+    /// * every frame that is [`damaged`](Self::damaged).
+    ///
+    /// Of video that is lost without a word of the decoder, up to about a second stays unmarked, and up to 7 repeats (1.4 s) at the end of a longer
+    /// stretch.
     pub after_gap: bool,
+    /// The decoder wrote an error since the frame before, or did so less than about a second of video ago. It conceals what it cannot decode with parts
+    /// of the last picture, on time, so nothing else shows it. A camera whose video always makes the decoder complain has only such frames: this tells
+    /// it from the other reasons.
+    pub damaged: bool,
 }
 
 impl Frame {
@@ -46,6 +53,7 @@ impl Frame {
             media: stamp.media,
             arrival: stamp.arrival,
             after_gap: stamp.after_gap,
+            damaged: stamp.damaged,
         }
     }
 
@@ -68,6 +76,7 @@ impl fmt::Debug for Frame {
             .field("media", &self.media)
             .field("arrival", &self.arrival)
             .field("after_gap", &self.after_gap)
+            .field("damaged", &self.damaged)
             .finish_non_exhaustive()
     }
 }

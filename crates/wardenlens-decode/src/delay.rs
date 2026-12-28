@@ -61,7 +61,7 @@ mod tests {
     fn copies_over_a_damaged_stretch_are_late() {
         let hole = (0..15).map(|k| 3400 - k * 200);
         let delays = [600; 10].into_iter().chain(hole).chain([600; 10]);
-        // Frame 10 is the first copy; the last two before the delay is normal again are not caught.
+        // Frame 10 is the first copy; those before the delay is normal again are not caught: two here, up to 7 with ffmpeg.
         assert_eq!(late(delays), (10..22).collect::<Vec<_>>());
     }
 

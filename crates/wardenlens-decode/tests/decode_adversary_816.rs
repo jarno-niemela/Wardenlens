@@ -1,9 +1,6 @@
 //! Attacks on the supervisor: retimed video through a real ffmpeg, join bursts, tiny writes and two decoders at once.
 
 #![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::indexing_slicing,
     clippy::print_stderr,
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -12,99 +9,27 @@
 )]
 
 mod common;
-
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod ffmpeg;
 
 use bytes::Bytes;
 use common::{Fake, FakeVideo, Step, next_frame, session, start, video};
+use ffmpeg::{Ticking, at, clip, ffmpeg, harm, play};
 use wardenlens_core::live::LiveEndReason;
-use wardenlens_core::time::{MonoMs, MonotonicClock};
-use wardenlens_decode::{DECODER_ARGS, DecodeEnd, DecoderEvent, Frame, supervise};
+use wardenlens_decode::{DecodeEnd, Frame, supervise};
 
-/// How long ffmpeg may be busy with a fragment before the next one comes.
-const IDLE: std::time::Duration = std::time::Duration::from_millis(50);
-
-const CLIP: &[u8] = include_bytes!("fixtures/moving.mp4");
-
-fn ffmpeg() -> Option<Fake> {
-    let found = Command::new("ffmpeg").arg("-version").output();
-    if !found.is_ok_and(|o| o.status.success()) {
-        assert!(
-            std::env::var_os("WARDENLENS_REQUIRE_DECODER").is_none_or(|v| v != "1"),
-            "WARDENLENS_REQUIRE_DECODER=1, but ffmpeg cannot be run"
-        );
-        eprintln!("SKIPPED: ffmpeg cannot be run");
-        return None;
-    }
-    let path = std::env::var("PATH").unwrap();
-    let args: Vec<_> = DECODER_ARGS.iter().map(|a| format!("'{a}'")).collect();
-    Some(Fake::new(&format!(
-        "PATH='{path}' exec ffmpeg {}",
-        args.join(" ")
-    )))
-}
-
-/// The init segment and the 30 fragments of the clip, one picture each.
-fn clip() -> (Bytes, Vec<Vec<u8>>) {
-    let first = CLIP.windows(4).position(|w| w == b"moof").unwrap() - 4;
-    let (init, mut rest) = CLIP.split_at(first);
-    let size = |b: &[u8]| usize::try_from(u32::from_be_bytes(b[..4].try_into().unwrap())).unwrap();
-    let mut fragments = Vec::new();
-    while rest.get(4..8) == Some(b"moof") {
-        let moof = size(rest);
-        let both = moof + size(&rest[moof..]);
-        fragments.push(rest[..both].to_vec());
-        rest = &rest[both..];
-    }
-    assert_eq!(fragments.len(), 30);
-    (Bytes::copy_from_slice(init), fragments)
-}
-
-/// Sets the 64-bit `tfdt` of a fragment.
-fn at(mut bytes: Vec<u8>, tfdt: u64) -> Bytes {
-    let i = bytes.windows(4).position(|w| w == b"tfdt").unwrap();
-    assert_eq!(bytes[i + 4], 1, "tfdt version");
-    bytes[i + 8..i + 16].copy_from_slice(&tfdt.to_be_bytes());
-    Bytes::from(bytes)
-}
-
-/// Milliseconds that go on by `step` at each look.
-struct Ticking {
-    now: AtomicU64,
-    step: u64,
-}
-
-impl MonotonicClock for Ticking {
-    fn now(&self) -> MonoMs {
-        MonoMs::from_millis(self.now.fetch_add(self.step, Ordering::SeqCst))
-    }
-}
-
-/// Decodes the clip with its pictures at `times` (ticks) at live pace: a fragment comes when the frames are out up to `held` pictures before it, or
-/// when ffmpeg gives none without more video. The service's clock goes on by `step` ms per fragment. The pictures in `damaged` hold nothing that can be
-/// decoded.
+/// Decodes the clip with its pictures at `times` (ticks) at live pace: a fragment comes when ffmpeg has nothing more to give without it. The service's
+/// clock goes on by `step` ms per fragment. The pictures in `damaged` hold nothing that can be decoded.
 async fn decode(
     fake: &Fake,
     times: &[u64],
     step: u64,
-    held: usize,
     damaged: std::ops::Range<usize>,
 ) -> (Vec<Frame>, DecodeEnd) {
     let (init, fragments) = clip();
-    let (count, seen) = tokio::sync::watch::channel(0);
     let mut steps = Vec::new();
     for (i, (bytes, &tfdt)) in fragments.into_iter().zip(times).enumerate() {
-        if i > held {
-            let mut last = i - held - 1;
-            if !damaged.is_empty() {
-                last = last.min(damaged.start - 1);
-            }
-            let due = (times[last] - times[0]) / 18_000;
-            steps.push(Step::AfterFrames(due as usize, IDLE, seen.clone()));
-        }
         let bytes = if damaged.contains(&i) {
-            spoil(bytes)
+            harm(&bytes, 0)
         } else {
             bytes
         };
@@ -113,50 +38,12 @@ async fn decode(
             duration: times.get(i + 1).map_or(3600, |n| (n - tfdt) as u32),
             bytes: at(bytes, tfdt),
         });
+        steps.push(fake.settled());
     }
     steps.push(Step::End(LiveEndReason::Shutdown));
-    play(fake, &init, steps, step, count).await
-}
-
-/// Runs one session with a clock that goes on by `step` ms per fragment, and tells `count` how many frames came.
-async fn play(
-    fake: &Fake,
-    init: &Bytes,
-    steps: Vec<Step>,
-    step: u64,
-    count: tokio::sync::watch::Sender<usize>,
-) -> (Vec<Frame>, DecodeEnd) {
-    let init = init.clone();
-    let clock = Ticking {
-        now: AtomicU64::new(1000),
-        step,
-    };
-    let (mut decoder, work) = supervise(fake.command(), clock, move || {
-        let video = FakeVideo::new(init.clone(), steps.clone());
-        async move { Ok(video) }
-    });
-    tokio::spawn(work);
-    let mut frames = Vec::new();
-    loop {
-        match common::next(&mut decoder).await {
-            DecoderEvent::Frame(frame) => frames.push(frame),
-            DecoderEvent::Ended(ended) => return (frames, ended.cause),
-            other => panic!("unknown event {other:?}"),
-        }
-        assert!(frames.len() < 200, "frames without end");
-        count.send_replace(frames.len());
-    }
-}
-
-/// Zeroes every NAL unit of a fragment, so that its boxes are right and its picture is lost.
-fn spoil(mut bytes: Vec<u8>) -> Vec<u8> {
-    let mut from = bytes.windows(4).position(|w| w == b"mdat").unwrap() + 4;
-    while from + 4 < bytes.len() {
-        let size = u32::from_be_bytes(bytes[from..from + 4].try_into().unwrap()) as usize;
-        bytes[from + 4..from + 4 + size].fill(0);
-        from += 4 + size;
-    }
-    bytes
+    let (count, _) = tokio::sync::watch::channel(0);
+    let (frames, ended) = play(fake, &init, steps, step, count).await;
+    (frames, ended.cause)
 }
 
 /// Uneven pictures at 8 to 25 per second, from a media time as after days of running: nothing is a gap and every frame is labelled.
@@ -169,7 +56,7 @@ async fn ordinary_streams_are_never_marked() {
             let times: Vec<_> = (0..30)
                 .map(|i| zero + i * gap + (i * 7919 % 5) * gap / 6)
                 .collect();
-            let (frames, end) = decode(&fake, &times, 1000 / fps, fps as usize, 0..0).await;
+            let (frames, end) = decode(&fake, &times, 1000 / fps, 0..0).await;
             assert!(matches!(end, DecodeEnd::InputEnded(_)), "{fps}: {end:?}");
             let want = (times[29] - zero) / 18_000;
             assert!(
@@ -187,7 +74,7 @@ async fn ordinary_streams_are_never_marked() {
 async fn one_picture_per_second_is_not_marked_for_ever() {
     let Some(fake) = ffmpeg() else { return };
     let times: Vec<_> = (0..30).map(|i| i * 90_000).collect();
-    let (frames, _) = decode(&fake, &times, 1000, 2, 0..0).await;
+    let (frames, _) = decode(&fake, &times, 1000, 0..0).await;
     assert!(frames.len() > 140, "{}", frames.len());
     let marked: Vec<_> = (0..frames.len()).filter(|&k| frames[k].after_gap).collect();
     // At the start ffmpeg waits for four pictures, which are 4 s here.
@@ -209,11 +96,11 @@ async fn frames_that_were_withheld_are_marked() {
             bytes: Bytes::from_static(b"x"),
         })
         .collect();
-    steps.insert(3, Step::AfterFrames(1, common::GUARD, seen));
+    steps.insert(3, Step::AfterFrames(1, seen));
     steps.push(Step::End(LiveEndReason::Shutdown));
     let init = Bytes::from_static(b"init");
     let (frames, end) = play(&fake, &init, steps, 200, count).await;
-    assert!(matches!(end, DecodeEnd::InputEnded(_)), "{end:?}");
+    assert!(matches!(end.cause, DecodeEnd::InputEnded(_)), "{end:?}");
     assert_eq!(frames.len(), 17);
     let marked: Vec<_> = (0..17).filter(|&k| frames[k].after_gap).collect();
     // Frame 0 had a delay of 0.4 s. The others start at 3.6 s, and at 0.8 s it is near enough.
@@ -228,7 +115,7 @@ async fn repeats_over_damaged_video_are_marked() {
     let times: Vec<_> = (0..30_u64)
         .map(|i| i * 18_000 + i.saturating_sub(10).min(10) * 9000)
         .collect();
-    let (frames, _) = decode(&fake, &times, 250, 4, 10..20).await;
+    let (frames, _) = decode(&fake, &times, 250, 10..20).await;
     assert!(frames.len() >= 30, "{}", frames.len());
     let repeat = |k: &usize| *k > 0 && frames[*k].luma() == frames[*k - 1].luma();
     let repeats: Vec<_> = (0..frames.len()).filter(repeat).collect();
@@ -254,7 +141,7 @@ async fn no_long_run_of_repeats_looks_calm_at_any_phase() {
             let times: Vec<_> = (0..30_u64)
                 .map(|i| i * 9000 + if i >= 9 { phase } else { 0 } + if i >= 10 { gap } else { 0 })
                 .collect();
-            let (frames, _) = decode(&fake, &times, 100, 10, 0..0).await;
+            let (frames, _) = decode(&fake, &times, 100, 0..0).await;
             let mut from = 0;
             for k in 1..=frames.len() {
                 if k < frames.len() && frames[k].luma() == frames[from].luma() {
@@ -310,10 +197,7 @@ async fn repeats_of_a_long_last_picture_are_marked_after_a_second() {
         (*duration, *bytes) = (450_000, Bytes::from(long));
     }
     steps.push(Step::End(LiveEndReason::SourceLost));
-    let clock = Ticking {
-        now: AtomicU64::new(1000),
-        step: 100,
-    };
+    let clock = Ticking::new(100);
     let (mut decoder, work) = supervise(fake.command(), clock, move || {
         let video = FakeVideo::new(init.clone(), steps.clone());
         async move { Ok(video) }
@@ -340,21 +224,18 @@ async fn a_join_burst_is_marked_with_a_clock_that_ticks() {
     ));
     let mut steps = video(count, 10);
     steps.push(Step::End(LiveEndReason::Shutdown));
-    let clock = Ticking {
-        now: AtomicU64::new(1000),
-        step: 1,
-    };
+    let clock = Ticking::new(1);
     let (mut decoder, work) = supervise(fake.command(), clock, move || {
         let video = FakeVideo::new("init", steps.clone());
         async move { Ok(video) }
     });
     tokio::spawn(work);
     let (frames, _) = session(&mut decoder).await;
-    let marked = frames.iter().filter(|f| f.after_gap).count();
-    assert!(
-        marked > 0,
-        "3 s of pictures taken within 40 ms look like live ones"
-    );
+    let marked: Vec<_> = (0..frames.len()).filter(|&k| frames[k].after_gap).collect();
+    // Frame 0 has 3.9 s of video after it, over the limit of 3 s, and so have the next 4. From frame 6 on the burst gained over 1 s. Frame 5 lies
+    // between the two rules.
+    assert_eq!(frames.len(), 15);
+    assert_eq!(marked, [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 }
 
 /// One decoder floods, crashes and restarts beside a good one, which loses nothing.

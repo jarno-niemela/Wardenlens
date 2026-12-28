@@ -62,6 +62,10 @@ impl Fake {
         self.dir.path().join("pid")
     }
 
+    pub fn settled(&self) -> Step {
+        Step::Settled(self.pid_file())
+    }
+
     pub fn command(&self) -> DecoderCommand {
         DecoderCommand::new(self.launcher(), "/fake/decoder").unwrap()
     }
@@ -101,8 +105,10 @@ pub enum Step {
     },
     /// The camera is silent for this long.
     Silence(Duration),
-    /// Live pace: the next fragment comes when the consumer has seen this many frames, or none for this long, since ffmpeg may need more video first.
-    AfterFrames(usize, Duration, tokio::sync::watch::Receiver<usize>),
+    /// The next fragment comes when the consumer has seen this many frames.
+    AfterFrames(usize, tokio::sync::watch::Receiver<usize>),
+    /// The next fragment comes when the child has nothing more to do: live pace that does not depend on the speed of the host.
+    Settled(PathBuf),
     End(LiveEndReason),
 }
 
@@ -152,12 +158,10 @@ impl LiveSubscription for FakeVideo {
                     return LiveItem::Fragment(LiveFragment::new(0, tfdt, duration, false, bytes));
                 }
                 Some(Step::Silence(time)) => tokio::time::sleep(time).await,
-                Some(Step::AfterFrames(count, idle, mut seen)) => {
-                    while *seen.borrow_and_update() < count
-                        && tokio::time::timeout(idle, seen.changed()).await.is_ok()
-                    {
-                    }
+                Some(Step::AfterFrames(count, mut seen)) => {
+                    seen.wait_for(|&n| n >= count).await.unwrap();
                 }
+                Some(Step::Settled(pid)) => settled(&pid).await,
                 Some(Step::End(reason)) => return LiveItem::End(reason),
                 None => std::future::pending().await,
             }
@@ -217,4 +221,44 @@ pub async fn session(decoder: &mut Decoder) -> (Vec<Frame>, Ended) {
             other => panic!("unknown event {other:?}"),
         }
     }
+}
+
+/// Waits until the child took all its input, all it wrote was read, and all its threads sleep. Two looks without a switch between them, so none of its
+/// threads woke another one in the meantime.
+async fn settled(pid: &Path) {
+    let mut before = None;
+    loop {
+        let now = asleep(pid);
+        if now.is_some() && now == before {
+            return;
+        }
+        before = now;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// How often each thread of the child was switched, or `None` if one runs, a pipe is not empty or the child is not there.
+fn asleep(pid: &Path) -> Option<Vec<String>> {
+    let pid = std::fs::read_to_string(pid).ok()?;
+    let process = Path::new("/proc").join(pid.strip_suffix('\n')?);
+    let input = std::fs::File::open(process.join("fd/0")).ok()?;
+    let output = std::fs::File::options()
+        .write(true)
+        .open(process.join("fd/1"))
+        .ok()?;
+    let mut switches = Vec::new();
+    for thread in std::fs::read_dir(process.join("task")).ok()? {
+        let status = std::fs::read_to_string(thread.ok()?.path().join("status")).ok()?;
+        if !status.contains("\nState:\tS") {
+            return None;
+        }
+        switches.extend(
+            status
+                .lines()
+                .filter(|l| l.contains("ctxt_switches") || l.starts_with("Pid:"))
+                .map(str::to_owned),
+        );
+    }
+    let empty = |pipe: &std::fs::File| rustix::io::ioctl_fionread(pipe).is_ok_and(|n| n == 0);
+    (empty(&input) && empty(&output)).then_some(switches)
 }

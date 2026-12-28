@@ -318,6 +318,28 @@ async fn repeats_over_a_media_jump_are_marked() {
     assert_eq!(marked, want);
 }
 
+/// The decoder writes its error into one pipe and then the frames into the other.
+#[tokio::test]
+async fn frames_after_an_error_of_the_decoder_are_damaged() {
+    // It takes the init segment and 30 fragments (3 s), and gives 4 frames before the error and 17 after it.
+    let fake = Fake::new(&format!(
+        "head -c 304 > /dev/null; head -c 460800 /dev/zero; echo broken >&2; head -c 1958400 /dev/zero; {SWALLOW}"
+    ));
+    let mut steps = video(30, 10);
+    steps.push(Step::End(LiveEndReason::Shutdown));
+    let (mut decoder, _work) = start(&fake, steps);
+    let (frames, ended) = session(&mut decoder).await;
+    assert_eq!(ended.stderr, "broken");
+    let damaged: Vec<bool> = frames.iter().map(|f| f.damaged).collect();
+    assert_eq!(damaged.len(), 21);
+    assert_eq!(damaged[..3], [false; 3]);
+    // Frame 3 may still be in its pipe when the error comes; then it counts as damaged too, which is safe.
+    assert_eq!(damaged[4..20], [true; 16]);
+    // The newest fragment starts at 2.9 s, so 3.9 s is the end.
+    assert!(!damaged[20]);
+    assert!(frames.iter().all(|f| f.after_gap || !f.damaged));
+}
+
 #[tokio::test]
 async fn dropping_the_handle_kills_and_reaps_the_child_at_once() {
     // One with a full pipe behind a full queue, one that waits for nothing.

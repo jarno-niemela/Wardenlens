@@ -78,6 +78,10 @@ where
         return failed("take the decoder's pipes", io::ErrorKind::BrokenPipe.into());
     };
     let mut stderr = Stderr::new(stderr);
+    let mut complaints = match stderr.listener() {
+        Ok(listener) => listener,
+        Err(e) => return failed("copy the descriptor of the decoder's messages", e),
+    };
     let shared = Shared(Mutex::new((
         Timeline::default(),
         Watchdog::new(Instant::now()),
@@ -87,7 +91,12 @@ where
     let stop = first([
         pin!(abandoned(events)),
         pin!(messages(&mut stderr)),
-        pin!(frames(&mut stdout, events, &shared)),
+        pin!(frames(
+            &mut stdout,
+            || complaints.heard_more(),
+            events,
+            &shared
+        )),
         pin!(input(stdin, subscription, clock, &shared)),
         pin!(deadlines(&shared)),
     ])
@@ -152,6 +161,7 @@ async fn messages(stderr: &mut Stderr<impl AsyncRead + Unpin>) -> Stop {
 /// Reads whole frames and queues them. While the queue is full nothing is read, so the child waits.
 async fn frames(
     stdout: &mut (impl AsyncRead + Unpin),
+    mut complained: impl FnMut() -> bool,
     events: &Sender<DecoderEvent>,
     shared: &Shared,
 ) -> Stop {
@@ -178,7 +188,7 @@ async fn frames(
         let stamp = {
             let mut guard = shared.lock();
             guard.1.frame_read();
-            guard.0.next_frame()
+            guard.0.next_frame(complained())
         };
         let Some(stamp) = stamp else {
             return Stop::Because(DecodeEnd::AheadOfInput);
@@ -306,7 +316,7 @@ mod tests {
     async fn read_two(first: usize, size: usize) -> (String, usize) {
         let (sender, mut events) = tokio::sync::mpsc::channel(2);
         let left = 2 * FRAME_BYTES;
-        let stop = frames(&mut Pieces { first, size, left }, &sender, &fed()).await;
+        let stop = frames(&mut Pieces { first, size, left }, || false, &sender, &fed()).await;
         let Stop::Because(cause) = stop else {
             panic!("it did not fail")
         };
