@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-29
 - Ticket: #273 (epic #17); amended by #390 (see "Review history", Amendment #390)
+- Amended by ADR 0017 (#813): sections 1, 4, 5, 8, 9 and 12 (a `motion` event carries a verdict; new engine inputs, columns, retention rule, socket and list fields; ADR 0017 sections 6 to 8).
 
 Examples use camera ids such as `cam-a` and no addresses (ARCH-7). Vendor channel names (Baichuan, ONVIF PullPoint,
 Dahua CGI) are protocol facts from ADR 0002, not site facts. Every measurement below used synthetic data on a scratch
@@ -90,6 +91,8 @@ broadcast" is kept, with the store decoupled from it by a write queue (section 6
 fine at 64 cameras and not at 1,024, the section says so.
 
 ### 1. What an event is
+
+> Amended by ADR 0017 (#813): an event also has `verdict` and `filter_reason` (ADR 0017 section 6).
 
 An **event** is one contiguous period during which one camera reported one **kind** of activity, from at least one
 **source** (channel).
@@ -309,6 +312,8 @@ not depend on each other).
 
 ### 4. The engine (pure state machine)
 
+> Amended by ADR 0017 (#813): two more inputs, `Analysis` and `Judged`, with their timers; without them nothing changes (ADR 0017 section 6).
+
 ```rust
 pub struct Engine { /* policy + per-(camera, kind) state; no clock, no I/O */ }
 pub enum EngineInput { Signal(RawSignal), Lost { camera, source, at }, Tick(Arrival), Shutdown(Arrival) }
@@ -489,6 +494,8 @@ the prototype's scenarios kill).
 
 ### 5. Crash and restart
 
+> Amended by ADR 0017 (#813): recovery also sets pending rows, open filtered rows and filtered rows that closed just before a crash to `none` (ADR 0017 section 6).
+
 The row exists from `Opened` (option 4 rejected). The writer (section 6) refreshes `updated_at` of the open events every
 **30 s** (`touch`, at most `cameras x 8` ids; it publishes nothing). At start-up, **before** any driver starts,
 `recover_open(now)` closes every row with `ended_at_ms IS NULL` as `ended_at = min(updated_at, started_at + 3,600,000)`,
@@ -639,6 +646,8 @@ feed or the database (SEC-2).
 
 ### 8. Storage: schema, retention, queries
 
+> Amended by ADR 0017 (#813): two columns, two partial indexes, a statement for a late verdict, and retention rule 0: the 20 latest filtered events per camera (ADR 0017 section 6).
+
 `events` table in `wardenlens-index`, following ADR 0005 section 5 conventions (`STRICT`, no foreign key so removing a
 camera does not delete history, no site-identifying column). **Migration number:** the migration list is gapless and
 append-only (`migrate.rs`), and `main` is at version 4 today, so this migration is **5 if it merges first**; epic #17's other
@@ -782,6 +791,8 @@ bound to the filter that issued it (as ADR 0005's segment cursor is bound to a c
 client error, not a 500.
 
 ### 9. The event WebSocket
+
+> Amended by ADR 0017 (#813): events carry `verdict` and `filter_reason`; an `updated` may concern a closed event (ADR 0017 section 8).
 
 **Scope.** This section is the **event socket only**: route `GET /api/v1/events/ws`, key `api.event_ws_max_connections`.
 **Every limit below applies to the event socket alone.** Live video (owner ruling: fMP4 over WebSocket for internet clients)
@@ -1192,6 +1203,8 @@ depends on the camera count or models. The constants in sections 4, 6, 8 and 9 (
 timeouts) are not configurable in v1.
 
 ### 12. REST (`wardenlens-api`; details belong to the API ticket)
+
+> Amended by ADR 0017 (#813): the list parameter `show`, and `POST /api/v1/events/{id}/verdict` (ADR 0017 section 8).
 
 `GET /api/v1/events` follows `/recordings` (`wardenlens-api/src/recordings.rs`): `camera` (optional), `kind` (optional, one
 value), `from`/`to` (RFC 3339, `from > to` is 400; selects events overlapping `[from, to)`; an open event overlaps everything

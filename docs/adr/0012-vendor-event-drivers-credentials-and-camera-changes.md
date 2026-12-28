@@ -32,6 +32,8 @@
 - **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
 - **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusals are kept in memory for now, and until another
   credential is accepted).
+- **Amended by #784:** sections 3.2 and 5.4 (the same for Dahua, where its port and channel come from, and one login guard per host) and section 5.1 (a denied
+  connection is tried again every 15 minutes, for both).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -179,6 +181,9 @@ pub trait ChangeJournal { /* async: insert_proposed, transition(id, from, to, ac
 **Amended by #783: one event session per camera.** An entry that lists more than one event channel gets one source: the vendor's
 own channel first, ONVIF as the fallback (ADR 0002, Decision), also when the vendor channel's protocol has no port in the entry.
 The decision is `event_channel` in `cli` until `plan_drivers` exists.
+**Amended by #784:** a vendor channel needs a port in the entry, for `dahua_cgi` too; of two vendor channels with a port Baichuan comes first.
+The Dahua channel is `channel=N` of the camera's main stream path, else of the entry's first RTSP path, minus 1 (an inference: driver doc,
+"In `serve`"); without one the camera gets no event source.
 
 **3.3 Catalogue tests (TEST-9, in core; they fail the gate):** (a) every `EventSource` of every entry has its protocol in the entry;
 (b) an entry has **at most one** vendor-native protocol; (c) every `configurable` feature is implemented by that protocol's driver
@@ -301,7 +306,9 @@ these rows to it in their PRs):
   is open, note Q8, and the session task #317 measures it on a camera the owner lends and may lengthen the interval); a failure emits `Lost` at once and reconnects
   with `Backoff::new(2 s, 30 s)` (core's `DEFAULT` is 2 s growing to 5 s, the ONVIF single-request contract for one-shot calls; this is
   a long-lived session with a different cap). Reconnect never stops except on a permanent error (credentials refused: no retry until the camera credential changes **as 5.4 detects it**
-  or an admin asks; the retry would otherwise lock the account).
+  or an admin asks; the retry would otherwise lock the account). **Amended by #784:** a denial of the connector ends the session but not the
+  source: `serve` tries a new session every 15 minutes, for Baichuan and Dahua, because one wrong answer of a resolver is enough for a denial.
+  The unconfirmed logins of the replaced sessions count on, so denials do not shorten the 15 minutes between such logins.
 - **Amended by #317: refusals and unconfirmed logins.** Any answer to the login other than a 24-byte header with status 200 is
   "credentials refused", judged from the header alone; so is a status other than 200 on a message 1 that does not echo the request,
   if no echoed 200 follows (its header is enough). A login whose write started and that got neither is **unconfirmed**. It does not
@@ -435,14 +442,81 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   bytes**; a changed credential gives exactly one new attempt; the retry route resets the budget and a second retry within 60 s is `429`; the
   refusal survives a restart (it is a row); deleting the camera removes its rows (cascade); a mutation that forces the comparison "equal" or
   "different" fails one of these; the index and every log are scanned for the seeded password and user name.
-- **Amended by #783 (Baichuan in `serve`).** The rule at each attempt is in force with this fingerprint, but the table, the vault key
+- **Amended by #783 (Baichuan in `serve`) and #784 (Dahua, the same).** The rule at each attempt is in force with this fingerprint, but the table, the vault key
   and the admin route do not exist yet (#324): the refused fingerprints and a random key live in memory. So a refusal does **not**
   survive a restart of the service: each start may send a refused credential **once**. The table and the key replace that (#792).
   **A row that differs is not deleted at the attempt** (this replaces that part of the rule above): a refused credential is not sent
   again until the camera has **accepted** another one, that is, answered its login and its subscription with 200. A credential that
   was stored but never reached the camera, or was refused too, frees no earlier one. At most **8** refused fingerprints are kept per
   camera, and the oldest goes first, so the table needs a row per refused fingerprint, not one per camera and driver. Without a key
-  (no random bytes) no Baichuan source is built; `serve` logs it and runs everything else.
+  (no random bytes) no Baichuan or Dahua source is built; `serve` logs it and runs everything else.
+- **Amended by #784: one login guard per host.** A camera or recorder locks a source address, whatever the channel, so the vendor sources of
+  one stored host (equal as core's `Host`) and port share their logins, in `serve`'s supervision and not in the driver crates:
+  - **One attempt at a time.** An attempt has the turn from before the credential is read until the source is connected or the attempt has
+    failed, so no source sends a credential while another one's is unanswered. A source that is stopped, dropped or panics gives its turn up
+    at once.
+  - **Who is next** is decided when the turn is free and the wait below is over, not by the order of asking alone. A source has **priority**
+    for its next 2 attempts after each connection; an attempt that does not connect uses one, a refused login ends it. A source with priority
+    goes first, but after 2 such attempts in a row one without it does, if one waits. Of each kind the one whose latest attempt was the longest
+    ago goes first, one that had none before all others, and of equal ones the first that asked. A source that waits does not hold the turn.
+    An attempt is a turn in which a credential was given to the driver, whatever became of it.
+  - **A turn without a credential** (none stored, unreadable, or held back as below) is no attempt: the source keeps its place and its
+    priority, so a camera that waits for its re-check does not lose them by looking for a change. But it goes behind all others that
+    wait until there was an attempt, because it would stay the oldest for good. Such a turn holds the host for as long as the lookup takes, at
+    most 4 s (`LOOKUP_WAIT`). While the vault is busy each source takes such turns, nothing is sent, and nobody loses a place; sources
+    without a credential delay a camera that has one by at most one lookup each before each attempt, 1 minute with 15 of them (the exception
+    is the slow vault under "Residuals").
+  - **A refused credential** is sent by no source of the host, with one exception, the **re-check**: a camera whose own latest login was
+    accepted with that same credential may send it once more, 15 minutes (the wait of the driver) after the refusal at the earliest. It is one
+    for the whole host, and one login, also where an attempt could send two. Accepted, the credential is free for the siblings, while the
+    camera that was refused still does not send it. Refused, it is final for every source. An attempt without either answer uses the re-check
+    up, also when it made no connection: the next one comes 15 minutes later at the earliest, and a camera whose login had no clear answer is
+    not one that may do it any more, so each connected camera has at most one such login. So a changed password of a recorder with any number
+    of connected channels costs at most **two** refused logins, 15 minutes apart. For each camera a refusal is over, as before, when the host has
+    accepted another login of **that** camera after it. A source with another credential may try it, once, in its turn. The 8 fingerprints
+    are kept per refused camera.
+  - **Failed logins** are counted for the host, with the limit and the wait of the driver (Baichuan 3, Dahua 2, 15 minutes): those without a
+    clear answer and the refused ones. The count outlives a driver that a denial replaced. An accepted login ends it once its source is
+    connected, and the others go on without a wait. The refusals of a camera, and what it had sent without an answer before them, do not
+    count for that camera itself: its changed credential does not wait for them. An attempt that was cut off counts as if it had sent its
+    credential.
+  - **What the siblings cost.** With N siblings on the host, besides the attempt under way:
+    - A camera **without priority** waits for at most **3N + 2** attempts (the exceptions are below): each sibling goes before it at most once
+      without priority, and at most 2 attempts with priority fit before, between and after those. Siblings that never connect have no
+      priority: **N** attempts. An attempt that hangs takes 10 s (the driver's reply timeout; the sum of the steps when each is answered just
+      in time), and from the limit on there is a wait of 15 minutes before each, and one more before the camera's own login. The table is the
+      time until that login:
+
+      | siblings | all dead, no wait | all dead, a wait before each | upper bound, no wait | upper bound, a wait before each |
+      |---|---|---|---|---|
+      | 4 | 40 s | 76 minutes | 2.3 minutes | 3.8 hours |
+      | 15 | 2.5 minutes | 4.0 hours | 7.8 minutes | 12.1 hours |
+
+      The last column is not reached: every login that connects ends the wait. After a start the first logins do not wait, so a camera
+      that is new with 4 dead siblings connects after 31 minutes (Baichuan) or 46 minutes (Dahua), with 15 after 3.3 or 3.5 hours.
+    - A camera **with priority** waits for at most **K + K/2 + 1** attempts (K/2 rounded down), K being the siblings with priority whose latest
+      attempt was before its own. So a camera that was connected, next to any number of siblings that never connect, waits for the attempt under
+      way and one wait of 15 minutes; and when its own first login gets no answer either, for one more wait.
+    - With priority it is more only: by one attempt and its wait when 2 attempts with priority have just gone before a sibling without; by
+      those of the K siblings; and when 2 attempts of the camera itself did not connect, which leaves it without priority.
+    - **Exceptions for every camera**, with priority or without:
+      - **A refused sibling whose stored credential was changed** may ask while the others are held by the wait of the host, because its own
+        refusals do not slow it. Its attempts during that wait are in neither bound: when they fail before the login they follow each other
+        after its retry delay only (37 in one wait were measured). Those send no login and do not make the wait longer. A login of it that is
+        refused or gets no answer starts the wait again; the unanswered ones stop at the limit of the driver, and each further
+        refusal needs another change of the credential.
+      - A turn of the camera itself without a credential costs it one attempt more, or more than that with a slow vault ("Residuals").
+      - Its credential was refused for a sibling (above).
+      - The driver's own wait after unanswered logins of the camera itself comes first: until it is over the camera does not stand in line.
+  - **Residuals.** A login that is accepted while its source does not connect (no subscription) does not end the
+    count of the siblings in every case. When every connected camera has used up its re-check without an answer, a credential that was refused
+    wrongly stays held back until it changes or the service restarts. The Digest nonce count stays one per source (#318). Two names of
+    one host are two hosts. The ONVIF and RTSP logins do not pass here.
+    **A slow vault and many siblings without a usable credential:** a camera without priority that was tried before and then had a turn
+    without a credential itself (one lookup over 4 s is enough) stands among those siblings until an attempt has ended, and they go first
+    there, because they never had one. If there are so many, and each lookup takes so long (10 or more siblings and 3 to 4 s, by a model),
+    that one of them always waits, the camera gets no turn for as long as the vault stays that slow. Nothing is sent meanwhile. Left to a
+    follow-up ticket of #784.
 - **Residual:** if the vault (and with it the key) is lost, every fingerprint differs and each refused camera gets **one** extra authentication
   once (open risk 16).
 

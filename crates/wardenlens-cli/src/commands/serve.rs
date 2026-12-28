@@ -13,7 +13,7 @@
 //! * A camera with a registered sub path also gets a sub-stream source (same host, login and Basic
 //!   opt-in as its main stream) for live view; it is never recorded (see `wiring`).
 //! * A camera whose catalogue model lists events of a supported kind gets one event source ([`sources`]). A
-//!   Baichuan source reads its login from the vault again at every connection attempt ([`credentials`]), so the
+//!   Baichuan or Dahua source reads its login from the vault again at every connection attempt ([`credentials`]), so the
 //!   key file and the vault must stay readable while the service runs.
 //! * A camera whose host is missing from the vault, or whose vault entries cannot be read, is
 //!   logged **by id** and skipped; the others run. Its login is decrypted here into the stream
@@ -282,7 +282,7 @@ pub(super) struct CameraSet {
 
 /// One stream source per registered camera that the vault can complete. The vault is opened only
 /// when there is a camera to read it for, and is dropped (with the key) before the service runs;
-/// a Baichuan source opens it again for each read.
+/// a Baichuan or Dahua source opens it again for each read.
 #[cfg(test)]
 pub(super) fn camera_inputs(
     config: &Config,
@@ -301,7 +301,7 @@ pub(super) fn camera_inputs(
 
 /// The camera inputs and the event sources. `mono` is the origin of the event clock: the engine's
 /// deadlines compare the arrivals of every source, so the sources and the engine share it.
-/// Without a `fingerprint_key` the Baichuan cameras have no event source, and nothing else changes.
+/// Without a `fingerprint_key` the Baichuan and Dahua cameras have no event source, and nothing else changes.
 pub(super) fn camera_set(
     config: &Config,
     index: &Index,
@@ -601,9 +601,9 @@ mod tests {
         }
     }
 
-    /// Acceptance (#315, #783): one event source per camera whose catalogue model lists ONVIF or
-    /// Baichuan events (ARCH-7: by the catalogue entry, never by camera id); a camera whose model
-    /// lists neither, or has no entry, gets none and is logged exactly once.
+    /// Acceptance (#315, #783, #784): one event source per camera whose catalogue model lists ONVIF,
+    /// Baichuan or CGI events (ARCH-7: by the catalogue entry, never by camera id); a camera whose model
+    /// lists none, or has no entry, gets none and is logged exactly once.
     #[test]
     fn a_camera_gets_the_event_source_its_model_lists_and_the_rest_log_once() {
         crate::test_support::consult_every_subscriber();
@@ -617,34 +617,25 @@ mod tests {
         let site = Site::new();
         let login = Some(("u", "p"));
         // The same camera id never decides: the ids below say nothing about their models.
-        site.add_model("tapo-1", ("tp-link", "tapo-c110"), true, true, login, None);
-        site.add_model("tapo-2", ("tp-link", "tapo-c110"), true, true, login, None);
-        site.add_model(
-            "dahua-1",
-            ("dahua", "ipc-hfw4431r-z"),
-            true,
-            true,
-            login,
-            None,
-        );
-        site.add_model(
-            "reolink-1",
-            ("reolink", "rlc-520a"),
-            true,
-            true,
-            login,
-            None,
-        );
-        site.add_model("tapo-like", ("acme", "c1"), true, true, login, None);
+        for (id, model) in [
+            ("tapo-1", ("tp-link", "tapo-c110")),
+            ("tapo-2", ("tp-link", "tapo-c110")),
+            ("dahua-1", ("dahua", "ipc-hfw4431r-z")),
+            ("reolink-1", ("reolink", "rlc-520a")),
+            ("rtt-1", ("rtt", "rtt-8700")),
+            ("tapo-like", ("acme", "c1")),
+        ] {
+            site.add_model(id, model, true, true, login, None);
+        }
         let set = site.camera_set(FingerprintKey::random());
-        assert_eq!(set.cameras.len(), 5, "every camera records");
+        assert_eq!(set.cameras.len(), 6, "every camera records");
         let sourced: Vec<&str> = set
             .events
             .sources
             .iter()
             .map(|e| e.camera.as_str())
             .collect();
-        assert_eq!(sourced, ["reolink-1", "tapo-1", "tapo-2"]);
+        assert_eq!(sourced, ["dahua-1", "reolink-1", "tapo-1", "tapo-2"]);
         // The camera the API shows carries the same decision (#780).
         let reported: Vec<(&str, Option<EventSource>)> = set
             .cameras
@@ -654,8 +645,9 @@ mod tests {
         assert_eq!(
             reported,
             [
-                ("dahua-1", None),
+                ("dahua-1", Some(EventSource::Cgi)),
                 ("reolink-1", Some(EventSource::Baichuan)),
+                ("rtt-1", None),
                 ("tapo-1", Some(EventSource::Onvif)),
                 ("tapo-2", Some(EventSource::Onvif)),
                 ("tapo-like", None),
@@ -665,18 +657,19 @@ mod tests {
             let built = match &e.source {
                 ServeSource::Onvif(_) => EventSource::Onvif,
                 ServeSource::Baichuan(_) => EventSource::Baichuan,
+                ServeSource::Dahua(_) => EventSource::Cgi,
             };
             assert_eq!(e.channel, built, "{}", e.camera);
         }
         let text = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
-        for none in ["dahua-1", "tapo-like"] {
+        for none in ["rtt-1", "tapo-like"] {
             let lines = text
                 .lines()
                 .filter(|l| l.contains("no event source") && l.contains(&format!("camera={none}")))
                 .count();
             assert_eq!(lines, 1, "{none}: {text}");
         }
-        for some in ["reolink-1", "tapo-1", "tapo-2"] {
+        for some in ["dahua-1", "reolink-1", "tapo-1", "tapo-2"] {
             let lines = text
                 .lines()
                 .filter(|l| l.contains("no event source") && l.contains(&format!("camera={some}")))
@@ -689,14 +682,16 @@ mod tests {
     }
 
     /// Without the key of the fingerprints the service still starts and every camera records; only
-    /// the Baichuan camera has no event source, and the API says so.
+    /// the Baichuan and Dahua cameras have no event source, and the API says so.
     #[test]
-    fn a_missing_fingerprint_key_costs_the_baichuan_sources_only() {
+    fn a_missing_fingerprint_key_costs_the_vendor_sources_only() {
         let log = crate::test_support::ThreadLog::start();
         let site = Site::new();
         let login = Some(("u", "p"));
         site.add_model("cam-a", ("reolink", "rlc-520a"), true, true, login, None);
         site.add_model("cam-b", ("tp-link", "tapo-c110"), true, true, login, None);
+        let dahua = ("dahua", "ipc-hfw4431r-z");
+        site.add_model("cam-c", dahua, true, true, login, None);
         let set = site.camera_set(Err(FingerprintKeyUnavailable));
         let reported: Vec<(&str, Option<EventSource>)> = set
             .cameras
@@ -705,7 +700,11 @@ mod tests {
             .collect();
         assert_eq!(
             reported,
-            [("cam-a", None), ("cam-b", Some(EventSource::Onvif))]
+            [
+                ("cam-a", None),
+                ("cam-b", Some(EventSource::Onvif)),
+                ("cam-c", None)
+            ]
         );
         let sourced: Vec<&str> = set
             .events
@@ -715,8 +714,10 @@ mod tests {
             .collect();
         assert_eq!(sourced, ["cam-b"]);
         assert_eq!(log.matching(&["ERROR", "no random key"]).len(), 1);
-        let none = log.matching(&["WARN", "no event source", "camera=cam-a"]);
-        assert_eq!(none.len(), 1, "{}", log.text());
+        for camera in ["camera=cam-a", "camera=cam-c"] {
+            let none = log.matching(&["WARN", "no event source", camera]);
+            assert_eq!(none.len(), 1, "{camera}: {}", log.text());
+        }
     }
 
     #[test]

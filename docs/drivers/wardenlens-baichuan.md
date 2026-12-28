@@ -124,7 +124,7 @@ a socket, so that belongs to the egress adapter (#787).
 | login answered with a status other than 200 (`LoginRefused`), judged from the first 20 header bytes: the body may be missing or over the cap | `Auth` | ends: `SourceError::CredentialsRefused` |
 | login answered without a status: a 20-byte header or an unknown class (`LoginNotAccepted`) | `Auth` | ends: `SourceError::CredentialsRefused` |
 | a status other than 200 on a message 1 that does not match the login, and then no matching 200 (`LoginRefused`) | `Auth` | ends: `SourceError::CredentialsRefused` |
-| the connector denies the request (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; no connection was made |
+| the connector denies the request (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; no connection was made. `serve` tries a new session 15 minutes later ("In `serve`") |
 | any other connector error, reset, close between frames | `Refused` | retry |
 | a timeout above | `Timeout` | retry |
 | a refused header (over the cap, bad magic, end of stream inside a frame), level, nonce or body; a non-200 reply to 31 or 93; a reply to the nonce request in the wrong form; a push that may have hidden a stop (`PushDropped`, `UnreadableEvent`) | `Protocol` | retry |
@@ -175,13 +175,28 @@ session to binary mode (note 4), and on a message 33 ends the session, which is 
 
 ### In `serve`
 
-`crates/wardenlens-cli/src/wiring/events/baichuan.rs` (`BaichuanEvents`) runs the session, on a task of its own (#783):
+`crates/wardenlens-cli/src/wiring/events/vendor.rs` (`BaichuanEvents`) runs the session, on a task of its own (#783):
 
 - **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "baichuan"` and a port in its `baichuan`
-  protocol. The port is the entry's; an entry without one gets ONVIF if it lists that, else no source and a warning. An
-  entry that lists both channels gets Baichuan only (one event session per camera). `channelId` is 0.
+  protocol. The port is the entry's; an entry without one gets the next channel it lists that is usable (Dahua CGI
+  with a port, then ONVIF), else no source and a warning. An entry that lists more than one gets Baichuan only (one event
+  session per camera). `channelId` is 0.
 - **Connector.** The egress adapter at the default mode, `privacy`, until #357 passes the effective mode. A camera at a
-  public address is therefore denied, and its source ends until the service restarts.
+  public address is therefore denied.
+- **Denied connection.** One wrong answer of the resolver (`0.0.0.0`, a public address) is enough for a denial, so a new session is tried
+  15 minutes later, and again for as long as it is denied. A name is looked up once per try, an address in the configuration never; what is
+  denied is not dialled. The log has one warning per change, not per try (the connector's own `egress` line is written for every request).
+  The unconfirmed logins of the replaced sessions still count ("Several cameras on one host"). A refused login stays refused.
+- **Several cameras on one host** (the channels of a recorder) and port share their logins, because a host may lock a source address: one
+  attempt at a time, from before the credential is read until the source is connected or has failed; a credential that was refused for one is
+  not sent for another (a warning says so), except once, 15 minutes later, by a camera whose latest login was accepted with it; and failed
+  logins (without an answer, or refused for another camera) are counted for the host, so from the third in a row on
+  (`MAX_QUICK_UNCONFIRMED_LOGINS`) the next one, of whichever camera, comes 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`). An accepted login whose
+  source connects ends the count.
+  **What the siblings cost:** a camera that was connected goes first with its next two attempts, so next to siblings that never answer it waits
+  for the attempt under way (`REPLY_TIMEOUT`, 10 s) and one wait of 15 minutes, and for one more wait when its own login gets no answer. The
+  order, the bounds for every camera and the exceptions are in ADR 0012 5.4 ("Who is next", "What the siblings cost"). The limit of
+  4 logins in 60 s stays one per session, so more cameras than that can log in at once when their logins are accepted (ADR 0012 5.4, amended by #784).
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
   file and the vault are opened for each read. Reads run on the blocking pool, **one at a time** in the process, and a read
   waits at most 4 s, its turn included (`LOOKUP_WAIT`). Then the vault counts as busy: a failure of kind `Other`, so the
@@ -196,8 +211,8 @@ session to binary mode (note 4), and on a message 33 ends the session, which is 
   together (#793).
 - **No fingerprint key.** If the system gives no random bytes for it at start-up, an error is logged, these cameras get no
   event source (a warning each), and everything else runs.
-- **Log**, by camera id: an error for a refused login; a warning for each unconfirmed login, which says so when the next one
-  waits 15 minutes; one warning when the credential is missing or unreadable; a debug line for each downgraded login.
+- **Log**, by camera id: an error for a refused login; a warning for each unconfirmed login, with the count of the host, which says so when the next
+  one waits 15 minutes; one warning when the credential is missing or unreadable; a debug line for each downgraded login.
 - **Stop.** `close` runs on a clean stop, for all cameras at once, inside the shutdown deadline.
 
 ## Security
@@ -246,7 +261,7 @@ credential. Each test names its note section in a comment.
 | `crates/wardenlens-baichuan/tests/adversary.rs` | verifier tests: status case, idle events, second root, `+80`, `Debug` of a login frame |
 | `crates/wardenlens-baichuan/tests/adversary_r2.rs` | verifier tests: non-XML spaces in numbers and outside the root, declaration after whitespace, whitespace cap boundary, CDATA beside children, child-lookup cost ratios (TEST-5(c): alternating samples, minimum of seven, 1 ms floor, bound 10x) |
 | `crates/wardenlens-baichuan/tests/source/` | the session against a scripted in-memory camera built from the codec, on a paused clock: `events.rs` (7.3, 7.2, 4, 10.1), `login.rs` (6.1, 6.2, 5.1, 9.1, 9.3, 3.3, 3.4, every ending of the source), `liveness.rs` (7.6, 7.7, timeouts, backoff, a dripping peer), `lockout.rs` (6.1 step 4, 3.2, 3.3: every reply that ends the source, and exact login times over a simulated day), `adversary_317.rs` (verifier tests), `hostile.rs` (3.6, 10.2, truncation at every byte, the frame rate, a flood, arbitrary input) |
-| `crates/wardenlens-cli/src/wiring/events/baichuan/tests.rs`, `crates/wardenlens-cli/src/commands/serve/sources/tests.rs`, `crates/wardenlens-cli/src/wiring/tests/baichuan_783.rs` | the session as `serve` runs it, against a fake camera built from the codec (6.1, 7.2, 7.3, 7.7), in memory and on loopback |
+| `crates/wardenlens-cli/src/wiring/events/vendor/tests.rs`, `crates/wardenlens-cli/src/commands/serve/sources/tests.rs`, `crates/wardenlens-cli/src/wiring/tests/baichuan_783.rs` | the session as `serve` runs it, against a fake camera built from the codec (6.1, 7.2, 7.3, 7.7), in memory and on loopback |
 
 The empty-password key vector was computed with `openssl enc -aes-128-cfb` from the key string of note 9.3, independent of
 the crate.

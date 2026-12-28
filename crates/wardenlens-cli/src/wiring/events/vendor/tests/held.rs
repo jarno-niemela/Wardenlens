@@ -1,4 +1,4 @@
-//! Baichuan cameras whose logins cannot be read, because the lookup is held.
+//! Vendor cameras whose logins cannot be read, because the lookup is held.
 
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -8,6 +8,7 @@ use wardenlens_core::storage::StorageSnapshot;
 use super::super::super::tests::{FakeStore, Scripted, T0, scripted, signal};
 use super::super::super::{CameraEvents, EventInput, EventInputs, Hub, Service, Tuning};
 use super::super::{BlockingLookup, OneAtATime};
+use super::both::Vendor;
 use super::*;
 use crate::test_support::held_lookup::{Held, held};
 
@@ -27,11 +28,16 @@ impl BlockingLookup for Login {
     }
 }
 
-type Mixed =
-    CameraEvents<Scripted, BaichuanEvents<Net, OneAtATime<Held<Login>>, Wall, InstantClock>>;
+type Logins = OneAtATime<Held<Login>>;
+
+type Mixed = CameraEvents<
+    Scripted,
+    BaichuanEvents<Net, Logins, Wall, InstantClock>,
+    DahuaEvents<Net, Logins, Wall, InstantClock>,
+>;
 
 /// The stop is clean, waits for no lookup and closes the open event of another camera, however many
-/// Baichuan cameras wait for a lookup that does not end.
+/// cameras of both vendors wait for a lookup that does not end.
 #[test]
 fn a_held_lookup_does_not_hold_the_stop() {
     for cameras in [1, 2, 3, 8] {
@@ -52,10 +58,18 @@ async fn stop_with(cameras: usize) {
     }];
     for i in 0..cameras {
         let id = format!("cam-{i}");
+        let (net, logins) = (net.clone(), credentials.clone());
+        let (channel, source) = if i % 2 == 0 {
+            let source = source(&id, baichuan(&id), net, logins);
+            (EventSource::Baichuan, Mixed::Baichuan(Box::new(source)))
+        } else {
+            let source = source(&id, dahua::target(&id), net, logins);
+            (EventSource::Cgi, Mixed::Dahua(Box::new(source)))
+        };
         sources.push(EventInput {
             camera: CameraId::new(&id).unwrap(),
-            channel: EventSource::Baichuan,
-            source: Mixed::Baichuan(Box::new(source(&id, net.clone(), credentials.clone()))),
+            channel,
+            source,
         });
     }
     let store = FakeStore::with(|_| {});
@@ -116,7 +130,7 @@ fn an_abandoned_lookup_resumes_nothing_after_the_runtime_has_ended() {
         .unwrap();
     let (lookup, mut holder) = held(Login);
     let (net, _theirs) = net(false);
-    let mut source = source("cam-a", net, OneAtATime::new(lookup));
+    let mut source = source("cam-a", baichuan("cam-a"), net, OneAtATime::new(lookup));
     let (alive, ended) = std::sync::mpsc::channel::<()>();
     runtime.spawn(async move {
         let _alive = alive;
@@ -136,29 +150,39 @@ fn an_abandoned_lookup_resumes_nothing_after_the_runtime_has_ended() {
 #[test]
 fn a_busy_lookup_is_retried_and_sends_nothing() {
     guarded(true, || async {
-        let log = ThreadLog::start();
-        let (lookup, mut holder) = held(Login);
-        let (net, mut theirs) = net(false);
-        let dials = Arc::clone(&net.dials);
-        let mut source = source("cam-a", net, OneAtATime::new(lookup));
-        let task = tokio::spawn(async move { source.next().await });
-        holder.begun.recv().await.unwrap();
-        for _ in 0..10 {
-            tokio::time::advance(Duration::from_secs(30)).await;
-            settle().await;
-        }
-        assert_eq!(dials.load(Ordering::SeqCst), 0);
-        assert_eq!(log.matching(&["WARN", "camera=cam-a", "busy"]).len(), 1);
-        assert!(!task.is_finished());
-        drop(holder);
-        let mut camera = Peer::new(theirs.recv().await.unwrap(), AES, PASSWORD);
-        let login = camera.login_of(USER, PASSWORD).await;
-        camera.accept(login).await;
-        assert!(matches!(
-            task.await.unwrap(),
-            Ok(SourceItem::Connected { .. })
-        ));
-        assert_eq!(dials.load(Ordering::SeqCst), 1);
-        assert!(log.matching(&["ERROR"]).is_empty(), "{}", log.text());
+        busy(Vendor::Baichuan, baichuan("cam-a")).await;
+        busy(Vendor::Dahua, dahua::target("cam-a")).await;
     });
+}
+
+async fn busy<T>(vendor: Vendor, target: T)
+where
+    T: Send + Sync + 'static,
+    RigRecipe<T, Logins>: Build,
+    <RigRecipe<T, Logins> as Build>::Driver: Sync + 'static,
+{
+    let log = ThreadLog::start();
+    let (lookup, mut holder) = held(Login);
+    let (net, mut theirs) = net(false);
+    let dials = Arc::clone(&net.dials);
+    let mut source = source("cam-a", target, net, OneAtATime::new(lookup));
+    let task = tokio::spawn(async move { source.next().await });
+    holder.begun.recv().await.unwrap();
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        settle().await;
+    }
+    assert_eq!(dials.load(Ordering::SeqCst), 0);
+    assert_eq!(log.matching(&["WARN", "camera=cam-a", "busy"]).len(), 1);
+    assert!(!task.is_finished());
+    drop(holder);
+    let wire = theirs.recv().await.unwrap();
+    let mut camera = vendor.first_login(wire, PASSWORD).await.unwrap();
+    camera.accept().await;
+    assert!(matches!(
+        task.await.unwrap(),
+        Ok(SourceItem::Connected { .. })
+    ));
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    assert!(log.matching(&["ERROR"]).is_empty(), "{}", log.text());
 }

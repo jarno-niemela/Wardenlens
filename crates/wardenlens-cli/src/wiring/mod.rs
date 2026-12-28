@@ -27,8 +27,8 @@
 //! (#304) will reuse the same settings. Live limits are the validated defaults; the TOML keys of the rest are
 //! #598's. Shutdown cancels the sub sessions with the main ones and waits for them inside the same deadline.
 //!
-//! **Events** (ADR 0007, #315, #783): one event source per camera whose catalogue model lists ONVIF or Baichuan
-//! events (built in `commands::serve` from the catalogue, never from a camera id), one engine task, a writer to the index, a
+//! **Events** (ADR 0007, #315, #783, #784): one event source per camera whose catalogue model lists ONVIF, Baichuan
+//! or Dahua CGI events (built in `commands::serve` from the catalogue, never from a camera id), one engine task, a writer to the index, a
 //! maintenance task (heartbeat, orphan sweep, retention on the storage tick) and the ports of
 //! `GET /api/v1/events`, the event socket and the recap: see [`events`] for the data flow, the failure isolation
 //! and the shutdown order. All of it runs in tasks of its own, so a source or the store failing never reaches a
@@ -96,8 +96,8 @@ use wardenlens_storage::{
 #[cfg(test)]
 pub(crate) use self::events::NoSource;
 pub(crate) use self::events::{
-    BaichuanEvents, BaichuanParts, BlockingLookup, CameraEvents, EventDriver, EventInput,
-    EventInputs, FingerprintKey, FingerprintKeyUnavailable, OneAtATime,
+    BaichuanEvents, BlockingLookup, CameraEvents, DahuaEvents, EventDriver, EventInput,
+    EventInputs, FingerprintKey, FingerprintKeyUnavailable, Hosts, OneAtATime, VendorParts,
 };
 pub(crate) use self::http::{Accept, ConnectionStats, HttpLimits};
 use self::index::{BackgroundIndex, SharedIndex};

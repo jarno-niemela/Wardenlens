@@ -138,10 +138,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         self.send(long(login, 401, 0), "").await;
     }
 
-    /// Accepts the login and the subscription.
-    pub(crate) async fn accept(&mut self, login: Request) {
+    pub(crate) async fn accept_login(&mut self, login: Request) {
         let body = xml("<DeviceInfo version=\"1.1\">\n</DeviceInfo>\n");
         self.send(long(login, 200, body.len()), &body).await;
+    }
+
+    /// Accepts the login and the subscription.
+    pub(crate) async fn accept(&mut self, login: Request) {
+        self.accept_login(login).await;
         let (subscribe, _) = self.expect(31).await;
         self.send(long(subscribe, 200, 0), "").await;
     }
