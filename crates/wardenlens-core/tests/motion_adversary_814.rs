@@ -216,7 +216,7 @@ impl Scene {
 
     fn next(&mut self) -> Vec<u8> {
         let d = &mut self.dice;
-        if d.roll(12) == 0 {
+        if d.roll(18) == 0 {
             // A lamp at one side: from a part of the picture to all of it.
             self.base = wall(90);
             let (edge, level) = (60 + d.roll(260), u8::try_from(d.roll(255)).unwrap());
@@ -226,8 +226,9 @@ impl Scene {
                 }
             }
         }
-        if d.roll(15) == 0 {
-            let sum = [0, 38_400, 38_401, 60_000, 76_799, 76_800, 300_000][d.roll(7)];
+        if d.roll(14) == 0 {
+            // Mostly on the limits of the two modes.
+            let sum = [38_400, 38_401, 76_799, 76_800, 38_400, 76_800, 300_000][d.roll(7)];
             for (k, v) in self.chroma.iter_mut().enumerate() {
                 let extra = u8::from(k < sum % 38_400);
                 let off = u8::try_from(sum / 38_400).unwrap() + extra;
@@ -303,9 +304,11 @@ fn check_tracks(blobs: &mut Vec<(u64, Cells)>, done: &mut BTreeSet<BTreeSet<usiz
 
 #[test]
 fn random_scenes_are_reported_as_by_a_naive_model_of_the_adr() {
-    let seen = compare(&[101], 42);
+    let seen = compare(&[230], 85);
     // The scenes reached every branch.
     assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+    let [valid, settling, ..] = seen;
+    assert!(valid - settling > 10, "steady frames: {seen:?}");
 }
 
 /// Compares the analyser with the model. Returns how often each branch was
@@ -326,7 +329,7 @@ fn compare(seeds: &[u64], frames: u64) -> [usize; 8] {
             match scene.dice.roll(350) {
                 0 => time.0 += 1001,
                 1 => time.1 += 1001,
-                2 => time = (time.0 + 1000, time.1 + 1000),
+                2 | 6..30 => time = (time.0 + 1000, time.1 + 1000),
                 3 => time.1 -= 1,
                 4 => {}
                 5 => {
@@ -424,6 +427,14 @@ fn compare(seeds: &[u64], frames: u64) -> [usize; 8] {
                 tracks += check_tracks(&mut blobs, &mut done);
             }
         }
+        // Ends the tracks that are still open, so that they are compared too.
+        analyser.restart();
+        let last = scene.next();
+        for end in analyser.push(frame(&last), at(0, 0)).ended {
+            done.insert(open.remove(&end.id).unwrap());
+        }
+        assert!(open.is_empty(), "seed {seed}");
+        tracks += check_tracks(&mut blobs, &mut done);
     }
     [valid, settling, warm, wide, steps, switches, joins, tracks]
 }
