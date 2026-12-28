@@ -390,3 +390,38 @@ fn a_slot_has_1500_frames_and_windows_of_50() {
         assert_eq!(slots(&player.mask), [expected, 0], "from frame {first}");
     }
 }
+
+#[test]
+fn nothing_of_the_old_slot_is_left_after_a_new_analyser() {
+    let gust = |first: usize| (first, vec![PLACE(); 5]);
+    let gusts = |firsts: &[usize]| play(1, &firsts.iter().map(|f| gust(*f)).collect::<Vec<_>>());
+    let walker = clip(40, |k| area(k / 2.0, 10.0, 2, 4));
+    let even = |cell: &Cell| (cell.column() | cell.row()).is_multiple_of(2);
+    let crowd = [0, 100].map(|skip| Cell::all().filter(even).skip(skip).take(100).collect());
+    for (name, before, after, expected) in [
+        ("a walker", walker, gusts(&[0, 100, 200, 300]), 1),
+        (
+            "3 windows",
+            gusts(&[0, 100, 200])[..300].to_vec(),
+            gusts(&[400]),
+            0,
+        ),
+        ("a crowd", crowd.to_vec(), gusts(&[0, 100, 200, 300]), 1),
+    ] {
+        let mut old = Player::new(MotionMask::new());
+        old.play(Mode::Day, &before);
+        let mut new = Player::new(old.mask);
+        assert_eq!(new.play(Mode::Day, &after).len(), 1, "{name}");
+        assert_eq!(slots(&new.mask), [expected, 0], "{name}");
+    }
+}
+
+#[test]
+fn a_mode_change_before_a_new_analyser_does_not_spoil_its_slot() {
+    let mut old = Player::new(MotionMask::new());
+    old.play(Mode::Day, &windy(5.0)[..10]);
+    old.play(Mode::Infrared, &windy(5.0)[..10]);
+    let mut new = Player::new(old.mask);
+    new.play(Mode::Infrared, &windy(5.0));
+    assert_eq!(slots(&new.mask), [0, 1]);
+}

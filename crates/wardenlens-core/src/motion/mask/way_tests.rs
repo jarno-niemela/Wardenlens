@@ -79,7 +79,7 @@ fn a_size_that_changes_3_times_passes() {
     assert!(passes(&grown(9, 6, 2, 0.0)), "somebody who goes away");
     assert!(!passes(&grown(8, 2, 6, 0.0)), "8 frames");
     assert!(!passes(&grown(9, 1, 5, 0.0)), "5 cells");
-    assert!(!passes(&grown(9, 3, 8, 0.0)), "2.7 times");
+    assert!(!passes(&grown(9, 7, 20, 0.0)), "2.9 times");
 }
 
 #[test]
@@ -111,6 +111,22 @@ fn a_long_way_keeps_its_extent_and_its_change_of_size() {
         assert!(!passes(&grown(frames, 2, 5, 0.0)), "{frames}");
         assert!(way(&grown(frames, 2, 2, 0.0)).frames() >= 21);
     }
+}
+
+#[test]
+fn a_joined_way_brings_its_extent_and_its_large_blob() {
+    let here = || way(&vec![block(10, 10, 2, 2); 200]);
+    let mut other = vec![block(10, 10, 2, 2); 200];
+    let mut joined = here();
+    joined.join(&way(&other), 0);
+    assert!(!joined.passes());
+    other[101] = block(14, 10, 2, 2);
+    let mut joined = here();
+    joined.join(&way(&other), 0);
+    assert!(joined.passes(), "from a frame without a sample");
+    let mut joined = here();
+    joined.join(&way(&[block(8, 8, 5, 5)]), 0);
+    assert!(joined.passes(), "a large blob");
 }
 
 #[test]

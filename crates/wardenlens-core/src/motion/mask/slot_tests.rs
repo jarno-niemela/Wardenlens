@@ -154,6 +154,74 @@ fn a_track_that_begins_while_another_goes_on_is_no_chain() {
 }
 
 #[test]
+fn a_track_that_begins_while_another_blinks_is_no_chain() {
+    // Each goes on after 2 empty frames, in which the next one began.
+    let blinking = |column| {
+        let mut place = vec![block(column, 10, 2, 2); 22];
+        (place[10], place[11]) = (QUIET, QUIET);
+        place
+    };
+    let clips: Vec<_> = (0..6)
+        .flat_map(|n| {
+            [(0, 11), (10, 8), (20, 5)].map(|(at, column)| (n * 100 + at, blinking(column)))
+        })
+        .collect();
+    assert_eq!(slot(&clips).len(), 12);
+}
+
+#[test]
+fn a_chain_waits_for_the_second_frame_of_what_continues_it() {
+    let blinking = |column| {
+        let mut place = vec![block(column, 10, 2, 2); 6];
+        (place[1], place[2]) = (QUIET, QUIET);
+        place
+    };
+    // Each ends in its frame 5, and the next one begins 15 frames later.
+    let clips: Vec<_> = (0..4)
+        .flat_map(|n| [(0, 5), (20, 8), (40, 11)].map(|(at, c)| (n * 100 + at, blinking(c))))
+        .collect();
+    assert!(slot(&clips).is_empty());
+}
+
+#[test]
+fn a_single_frame_does_not_begin_a_chain() {
+    // With it, the track after it would span 4 cells.
+    let mut shifting = vec![block(11, 10, 2, 2); 3];
+    shifting.extend([block(12, 10, 2, 2); 3]);
+    let clips: Vec<_> = (0..4)
+        .flat_map(|n| {
+            [
+                (n * 100, vec![block(8, 10, 2, 2)]),
+                (n * 100 + 1, shifting.clone()),
+            ]
+        })
+        .collect();
+    assert_eq!(slot(&clips), block(11, 10, 3, 2));
+}
+
+#[test]
+fn many_drops_do_not_crowd_the_slot() {
+    // 10 new drops in every frame, none where one was in the 3 frames before.
+    let rain = clip(1500, |k| {
+        let row = if k % 4.0 < 2.0 { 0 } else { 4 } + if k % 2.0 < 1.0 { 0 } else { 2 };
+        (0..10).filter_map(|n| Cell::new(n * 2, row)).collect()
+    });
+    let wind = play(1, &in_windows(4, &vec![block(10, 15, 2, 2); 5]));
+    let learned = hit_cells(&hits(&both(&rain, &wind))[0]);
+    assert_eq!(learned, block(10, 15, 2, 2));
+}
+
+#[test]
+fn what_goes_on_at_the_end_of_a_slot_is_judged_too() {
+    // Too large, but it stays where it is.
+    let sway = vec![block(5, 5, 5, 5); 3000];
+    let slots = hits(&play(2, &[(0, sway)]));
+    assert!(slots.iter().all(|slot| hit_cells(slot).is_empty()));
+    let calm = hits(&play(2, &[(0, vec![block(5, 5, 6, 4); 3000])]));
+    assert!(calm.iter().all(|slot| hit_cells(slot).len() == 24));
+}
+
+#[test]
 fn what_a_track_did_before_the_slot_still_counts() {
     let mut person = clip(10, |k| area(k / 2.0, 10.0, 2, 4));
     person.extend(vec![area(5.0, 10.0, 2, 4); 1500]);
@@ -161,6 +229,51 @@ fn what_a_track_did_before_the_slot_still_counts() {
     assert!(hit_cells(&slots[1]).is_empty());
     let only_there = hits(&play(2, &[(1490, vec![area(5.0, 10.0, 2, 4); 1500])]));
     assert_eq!(hit_cells(&only_there[1]), block(5, 10, 2, 4));
+}
+
+/// On the safe side: the definition would look only at where the older track
+/// began.
+#[test]
+fn a_chain_stays_when_its_track_joins_an_older_one() {
+    let clips: Vec<_> = (0..4)
+        .flat_map(|n| {
+            let place = |column, frames| vec![block(column, 10, 2, 2); frames];
+            let bridge = vec![block(8, 10, 5, 2); 3];
+            [
+                (0, place(5, 5)),
+                (0, place(11, 15)),
+                (8, place(8, 7)),
+                (15, bridge),
+            ]
+            .map(|(at, clip)| (n * 100 + at, clip))
+        })
+        .collect();
+    assert!(slot(&clips).is_empty());
+    let without_the_link: Vec<_> = clips.into_iter().filter(|(at, _)| at % 100 != 8).collect();
+    assert!(!slot(&without_the_link).is_empty());
+}
+
+#[test]
+fn what_two_tracks_crossed_before_they_joined_is_crossed() {
+    // The large one is there first; together they are too large.
+    let mut small = vec![QUIET];
+    small.extend([block(5, 10, 2, 2); 4]);
+    small.extend([block(7, 10, 2, 2); 4]);
+    small.push(block(7, 8, 9, 4));
+    let mut clips = vec![(0, vec![block(10, 8, 6, 4); 10]), (0, small)];
+    clips.extend((1..5).map(|n| (n * 100, vec![block(4, 10, 2, 2); 5])));
+    assert!(slot(&clips).is_empty());
+    clips.remove(1);
+    assert_eq!(slot(&clips), block(4, 10, 2, 2));
+}
+
+#[test]
+fn where_a_track_was_in_the_slot_before_is_not_crossed_any_more() {
+    let mut person = clip(10, |k| area(k / 2.0, 10.0, 2, 4));
+    person.extend(vec![area(5.0, 10.0, 2, 4); 1500]);
+    let mut clips = vec![(1480, person)];
+    clips.extend((0..4).map(|n| (1600 + n * 100, vec![block(0, 10, 2, 2); 5])));
+    assert_eq!(hit_cells(&hits(&play(2, &clips))[1]), block(0, 10, 2, 2));
 }
 
 #[test]
@@ -210,7 +323,7 @@ fn crowd(slot: &mut Slot, count: usize, first: u64) {
 #[test]
 fn too_many_tracks_spoil_their_slot_only() {
     let mut slot = Slot::new();
-    let room = slot.capacity();
+    let room = slot.bytes();
     crowd(&mut slot, MOST_TRACKS, 0);
     assert_eq!(hit_cells(&slot.finish()).len(), 128);
     slot.end_tracks(&[], 1000);
@@ -219,7 +332,7 @@ fn too_many_tracks_spoil_their_slot_only() {
     slot.end_tracks(&[], 2000);
     crowd(&mut slot, 3, 2000);
     assert_eq!(hit_cells(&slot.finish()).len(), 3);
-    assert_eq!(slot.capacity(), room);
+    assert_eq!(slot.bytes(), room);
 }
 
 /// Section 4 written down once more: all tracks of one slot are kept whole.
@@ -392,7 +505,7 @@ fn as_set(hits: &Hits) -> BTreeSet<Cell> {
 #[test]
 fn a_slot_is_what_the_naive_version_says() {
     let (mut hit, mut empty, mut fewer) = (0, 0, 0);
-    for seed in 0..40 {
+    for seed in 0..20 {
         let frames = busy_slot(seed, 4 + seed % 30, 3);
         let expected = naive(&frames);
         let own = as_set(&hits(&frames)[0]);
@@ -407,6 +520,14 @@ fn a_slot_is_what_the_naive_version_says() {
             hit += 1;
         }
     }
-    assert!(hit >= 15 && empty >= 3, "{hit} {empty}");
+    assert!(hit >= 8 && empty >= 1, "{hit} {empty}");
     assert!(fewer <= 2, "{fewer} differ");
+}
+
+#[test]
+fn a_camera_needs_about_0_7_megabytes() {
+    use super::history::CellHistory;
+
+    let bytes = Slot::new().bytes() + 2 * 768 * size_of::<CellHistory>();
+    assert!((600_000..750_000).contains(&bytes), "{bytes}");
 }

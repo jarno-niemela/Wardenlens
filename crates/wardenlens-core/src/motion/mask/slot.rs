@@ -275,10 +275,11 @@ impl Slot {
         hits
     }
 
-    /// The memory held, in tracks.
+    /// The memory held, which stays the same.
     #[cfg(test)]
-    pub(super) fn capacity(&self) -> usize {
-        self.tracks.capacity()
+    pub(super) fn bytes(&self) -> usize {
+        let tracks = self.tracks.capacity().saturating_mul(size_of::<Track>());
+        size_of::<Self>().saturating_add(tracks)
     }
 
     /// The track with this id, a new one if there is none; `None` when there is
