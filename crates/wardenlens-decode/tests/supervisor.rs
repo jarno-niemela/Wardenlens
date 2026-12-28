@@ -321,19 +321,27 @@ async fn repeats_over_a_media_jump_are_marked() {
 /// The decoder writes its error into one pipe and then the frames into the other.
 #[tokio::test]
 async fn frames_after_an_error_of_the_decoder_are_damaged() {
-    // It takes the init segment and 30 fragments (3 s), and gives 4 frames before the error and 17 after it.
+    // It takes the init segment and 29 fragments and gives 4 frames. The last fragment comes when these were seen, so no pipe holds one of them when the
+    // error is written. Then come 17 frames.
     let fake = Fake::new(&format!(
-        "head -c 304 > /dev/null; head -c 460800 /dev/zero; echo broken >&2; head -c 1958400 /dev/zero; {SWALLOW}"
+        "head -c 294 > /dev/null; head -c 460800 /dev/zero; head -c 10 > /dev/null; echo broken >&2; head -c 1958400 /dev/zero; {SWALLOW}"
     ));
+    let (count, seen) = tokio::sync::watch::channel(0);
     let mut steps = video(30, 10);
+    steps.insert(29, Step::AfterFrames(4, seen));
     steps.push(Step::End(LiveEndReason::Shutdown));
     let (mut decoder, _work) = start(&fake, steps);
-    let (frames, ended) = session(&mut decoder).await;
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        frames.push(next_frame(&mut decoder).await);
+    }
+    count.send_replace(4);
+    let (rest, ended) = session(&mut decoder).await;
+    frames.extend(rest);
     assert_eq!(ended.stderr, "broken");
     let damaged: Vec<bool> = frames.iter().map(|f| f.damaged).collect();
     assert_eq!(damaged.len(), 21);
-    assert_eq!(damaged[..3], [false; 3]);
-    // Frame 3 may still be in its pipe when the error comes; then it counts as damaged too, which is safe.
+    assert_eq!(damaged[..4], [false; 4]);
     assert_eq!(damaged[4..20], [true; 16]);
     // The newest fragment starts at 2.9 s, so 3.9 s is the end.
     assert!(!damaged[20]);
