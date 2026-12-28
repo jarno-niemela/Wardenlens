@@ -2,7 +2,7 @@
 //! except where a comment says otherwise. They describe pictures, not a site, so
 //! none of them is configurable (ADR 0017 section 9, ARCH-7).
 
-/// Frames before an event that belong to it (3 s). "The judge sees".
+/// Frames before the start of an event that belong to it (3 s). "The judge sees".
 pub(super) const LOOK_BACK_FRAMES: u64 = 15;
 /// Frames of a track that must show the same for R1, R2 and R4.
 pub(super) const TRACK_FRAMES: usize = 3;
@@ -27,13 +27,15 @@ pub(super) const DOUBT_FRAMES_OF_EVENT: usize = 5;
 /// picture. Section 5, "A mask that covers too much".
 pub(super) const LARGEST_AREA_CELLS: u32 = 192;
 
-/// An event is judged once a frame has arrived that is at most this much older
-/// than its open: 2 frames, the delay of the analysis (`LAG` of the prototype in
+/// A frame can show what happened up to this long before it arrived. So an event is
+/// judged once a frame has arrived that is at most this much older than its open,
+/// and until one has arrived that is this much later than its close: 2 frames, the delay of the analysis (`LAG` of the prototype in
 /// `spikes/video-analysis/rules.py`).
 pub(super) const ANALYSIS_DELAY_MS: u64 = 400;
-/// Frames whose arrival is remembered, to find where an event began (5 s). Not
-/// from the ADR: an event is told at once, so nearly all of it is reserve.
-pub(super) const KEPT_ARRIVALS: usize = 25;
+/// Frames whose arrival is remembered, to find where an event began (45 s). Not
+/// from the ADR: an event waits up to 40 s for a token of the engine (ADR 0007
+/// section 4, rule 7), and the rest is reserve.
+pub(super) const KEPT_ARRIVALS: usize = 225;
 /// Events judged at a time. Not from the ADR: one is open, and the engine keeps
 /// at most 14 closed ones for a late verdict.
 pub(super) const MOST_EVENTS: usize = 15;

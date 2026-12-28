@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 
-use super::super::grid::CellSet;
+use super::super::grid::{Cell, CellSet};
 use super::super::mask::MotionMask;
 use super::super::mask::scenes::{Clip, QUIET, area, mask_of, overlap};
 use super::super::picture::Mode;
@@ -42,6 +42,26 @@ fn tracks(frames: &[CellSet]) -> Vec<Track> {
     tracks
 }
 
+/// Whether the centre had moved 4 cells since the track began, in a frame of the
+/// event.
+fn travels(track: &Track, first: usize) -> bool {
+    let mut centres = Vec::new();
+    track.iter().any(|(frame, blobs)| {
+        let all = union(blobs);
+        let mean = |of: fn(Cell) -> u8| {
+            let sum: f64 = all.iter().map(|cell| f64::from(of(cell))).sum();
+            sum / f64::from(all.len())
+        };
+        centres.push((mean(Cell::column), mean(Cell::row)));
+        let pair = |a: &(f64, f64)| {
+            centres
+                .iter()
+                .any(|b| (a.0 - b.0).abs() > 3.99 || (a.1 - b.1).abs() > 3.99)
+        };
+        *frame >= first && centres.iter().any(pair)
+    })
+}
+
 /// The verdict on the event of these frames, of which the first are look-back.
 fn naive(frames: &[CellSet], first: usize, mask: &MotionMask) -> Verdict {
     let area = mask.area(Mode::Day);
@@ -67,6 +87,7 @@ fn naive(frames: &[CellSet], first: usize, mask: &MotionMask) -> Verdict {
                 !overlap(blob, &area).is_empty() && cells > (2.0 * usual).max(usual + 6.0)
             }));
         }
+        is_doubt |= travels(&track, first);
         is_real |= outside >= 3 || larger >= 3;
         is_usual |= inside >= 3;
     }
@@ -83,7 +104,7 @@ fn naive(frames: &[CellSet], first: usize, mask: &MotionMask) -> Verdict {
 /// Plants in the mask and things that come and go anywhere.
 fn scene(dice: &mut Dice) -> (MotionMask, Clip) {
     let mask = mask_of(&block(8, 8, 8, 6), u8::try_from(3 + dice.roll(9)).unwrap());
-    let mut frames = vec![QUIET; 90];
+    let mut frames = vec![QUIET; 95];
     for thing in 0..2 + dice.roll(5) {
         let (x, y) = if thing == 0 || dice.roll(2) == 0 {
             (7.0 + f64::from(dice.roll(8)), 7.0 + f64::from(dice.roll(6)))
@@ -119,7 +140,7 @@ fn the_judge_hides_only_what_the_rules_hide() {
         stage.play(&frames[opened..last]);
         stage.close(1);
         stage.play(&frames[last..]);
-        let expected = naive(&frames[..=last], opened - 15, &stage.mask);
+        let expected = naive(&frames[..=last + 2], opened - 15, &stage.mask);
         let verdict = stage.verdict(1);
         // Tracks that join after both were seen outside in one frame are doubt.
         assert!(
@@ -159,9 +180,9 @@ proptest! {
         let mut stage = Stage::new(plant_mask());
         stage.play(&scene[..40]);
         stage.open(1);
-        stage.play(&scene[40..119]);
+        stage.play(&scene[40..117]);
         stage.close(1);
-        stage.play(&scene[119..]);
+        stage.play(&scene[117..]);
         prop_assert_ne!(stage.verdict(1), USUAL);
         prop_assert_ne!(stage.verdict(1), Verdict::Pending);
     }

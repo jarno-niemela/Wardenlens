@@ -168,7 +168,7 @@ pub(super) fn windy_days() -> Vec<u32> {
 
 /// A hedge in which branches of 2x2 cells move for 1 to 2 s, at random places
 /// and on average every `every` seconds.
-pub(super) fn hedge(dice: &mut Dice, width: u32, every: f64) -> Clip {
+pub(in crate::motion) fn hedge(dice: &mut Dice, width: u32, every: f64) -> Clip {
     let mut clips = Vec::new();
     for first in 0..usize::from(SLOT_FRAMES) {
         if random(dice) < 0.2 / every {

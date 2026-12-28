@@ -3,7 +3,7 @@
 
 use super::super::activity::{Activity, Report, ValidFrame};
 use super::super::grid::CellSet;
-use super::super::mask::MotionMask;
+use super::super::mask::{CENTRE_PARTS, MotionMask, PASSING_WAY};
 use super::super::picture::Mode;
 use super::super::track::{JoinedTracks, MOST_TRACKS, TrackId};
 use super::MaskUse;
@@ -14,12 +14,40 @@ use super::constants::{
 use super::finding::{Finding, Findings};
 use super::latest::Latest;
 
+/// The cells of a track in one frame, as sums.
+#[derive(Debug, Clone, Copy, Default)]
+struct Current {
+    frame: u64,
+    outside: u32,
+    inside: u32,
+    columns: u32,
+    rows: u32,
+}
+
+/// The lowest and the highest place of a centre along one axis, in parts of a cell.
+#[derive(Debug, Clone, Copy)]
+struct Range(u32, u32);
+
+impl Range {
+    const EMPTY: Self = Self(u32::MAX, 0);
+
+    fn with(self, other: Self) -> Self {
+        Self(self.0.min(other.0), self.1.max(other.1))
+    }
+
+    fn is_way(self) -> bool {
+        self.1.saturating_sub(self.0) >= u32::from(PASSING_WAY)
+    }
+}
+
 /// What a track showed, by frame.
 #[derive(Debug, Clone, Copy)]
 struct TrackEvidence {
     id: TrackId,
-    /// The frame whose blobs are being added, with its cells outside and inside.
-    current: (u64, u32, u32),
+    /// The frame whose blobs are being added.
+    current: Current,
+    /// Where its centre has been since it began, across and down.
+    way: [Range; 2],
     /// Frames with any cell outside.
     seen_outside: Latest<4>,
     /// Frames that count for R1.
@@ -34,7 +62,14 @@ impl TrackEvidence {
     const fn new(id: TrackId) -> Self {
         Self {
             id,
-            current: (0, 0, 0),
+            current: Current {
+                frame: 0,
+                outside: 0,
+                inside: 0,
+                columns: 0,
+                rows: 0,
+            },
+            way: [Range::EMPTY; 2],
             seen_outside: Latest::NONE,
             outside: Latest::NONE,
             larger: Latest::NONE,
@@ -42,32 +77,48 @@ impl TrackEvidence {
         }
     }
 
-    /// Adds one of its blobs in frame `frame`. Returns its cells outside in this
-    /// frame so far.
-    fn add_blob(&mut self, frame: u64, outside: u32, inside: u32, is_larger: bool) -> u32 {
-        let (last, before_outside, before_inside) = self.current;
-        let (outside, inside) = if last == frame {
-            (
-                outside.saturating_add(before_outside),
-                inside.saturating_add(before_inside),
-            )
-        } else {
-            (outside, inside)
-        };
-        self.current = (frame, outside, inside);
-        if outside > 0 {
-            self.seen_outside.add(frame);
+    /// Adds one of its blobs in frame `frame`.
+    fn add_blob(&mut self, frame: u64, blob: &CellSet, area: &CellSet, is_larger: bool) {
+        if self.current.frame != frame {
+            self.current = Current {
+                frame,
+                ..Current::default()
+            };
         }
-        if outside >= OUTSIDE_CELLS {
-            self.outside.add(frame);
-        }
-        if inside >= INSIDE_CELLS {
-            self.inside.add(frame);
+        let current = &mut self.current;
+        let inside = blob.count_in(area);
+        current.inside = current.inside.saturating_add(inside);
+        let outside = blob.len().saturating_sub(inside);
+        current.outside = current.outside.saturating_add(outside);
+        for cell in blob.iter() {
+            current.columns = current.columns.saturating_add(cell.column().into());
+            current.rows = current.rows.saturating_add(cell.row().into());
         }
         if is_larger {
             self.larger.add(frame);
         }
-        outside
+    }
+
+    /// Counts the frame, once all its blobs are added.
+    fn finish_frame(&mut self) {
+        let current = self.current;
+        if current.outside > 0 {
+            self.seen_outside.add(current.frame);
+        }
+        if current.outside >= OUTSIDE_CELLS {
+            self.outside.add(current.frame);
+        }
+        if current.inside >= INSIDE_CELLS {
+            self.inside.add(current.frame);
+        }
+        let cells = current.inside.saturating_add(current.outside);
+        let centres = [current.columns, current.rows].map(|sum| {
+            let parts = sum.saturating_mul(u32::from(CENTRE_PARTS));
+            parts.checked_div(cells).unwrap_or(0)
+        });
+        for (way, centre) in self.way.iter_mut().zip(centres) {
+            *way = way.with(Range(centre, centre));
+        }
     }
 }
 
@@ -158,26 +209,31 @@ impl Evidence {
         }
         let area = mask.area(mode);
         for blob in frame.blobs() {
-            let inside = blob.cells().count_in(&area);
-            let outside = blob.cells().len().saturating_sub(inside);
             let is_larger = is_much_larger(blob.cells(), mask, mode);
             let number = self.frame;
-            let Some(track) = self.track(blob.track()) else {
-                continue;
-            };
-            let outside_of_track = track.add_blob(number, outside, inside, is_larger);
-            let track = *track;
+            if let Some(track) = self.track(blob.track()) {
+                track.add_blob(number, blob.cells(), &area, is_larger);
+            }
+        }
 
-            let findings = &mut self.findings;
+        let (findings, frame) = (&mut self.findings, self.frame);
+        let mut is_outside = false;
+        let seen = self.tracks.iter_mut();
+        for track in seen.filter(|track| track.current.frame == frame) {
+            track.finish_frame();
+            is_outside |= track.current.outside > 0;
             findings.add(Finding::MovedOutside, track.outside.oldest());
             findings.add(Finding::MuchLarger, track.larger.oldest());
             findings.add(Finding::UsualMotion, track.inside.oldest());
-            if outside_of_track >= DOUBT_CELLS {
-                self.found(Finding::SeenOutside);
+            if track.current.outside >= DOUBT_CELLS {
+                findings.add(Finding::SeenOutside, Some(frame));
             }
-            if outside > 0 {
-                self.see_outside();
+            if track.way.iter().any(|way| way.is_way()) {
+                findings.add(Finding::Travelled, Some(frame));
             }
+        }
+        if is_outside {
+            self.see_outside();
         }
     }
 
@@ -210,6 +266,9 @@ impl Evidence {
         let seen = from.seen_outside.iter();
         let common = seen.filter(|frame| into.seen_outside.contains(*frame));
         let common = common.max();
+        for (way, other) in into.way.iter_mut().zip(from.way) {
+            *way = way.with(other);
+        }
         into.seen_outside.add_all(&from.seen_outside);
         into.outside.add_all(&from.outside);
         into.larger.add_all(&from.larger);

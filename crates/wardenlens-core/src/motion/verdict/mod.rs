@@ -10,15 +10,16 @@
 //! * A judgement can change: `Filtered` becomes `Real` or `None` when a later
 //!   frame of the event shows a reason, and `None` becomes `Real`. `Real` is
 //!   final. [`Verdict::may_become`] decides, as in the engine.
-//! * The 3 s before the event belong to it, so that somebody is seen who walked
-//!   into the mask before the camera noticed. They must be complete.
+//! * An event is judged from 3 s before its **first activity**, so that somebody is
+//!   seen who walked into the mask before the camera noticed. The engine may open
+//!   it up to 40 s after that. All these frames must be there.
 //! * A warm-up is a missing frame. A frame that the decoder marks as after a gap
 //!   or as damaged must restart the analyser
 //!   ([`MotionAnalyser::restart`](super::MotionAnalyser::restart)), and then it
 //!   is one.
 //!
 //! The judge is pure: the times are inputs, and the same inputs give the same
-//! judgements. It needs about 100 KB, allocated when it is made. The history is
+//! judgements. It needs about 120 KB, allocated when it is made. The history is
 //! not kept but reduced to the newest frame from which on each finding holds, so
 //! an event of an hour costs no more than one of a second.
 //!
@@ -28,8 +29,10 @@
 //!    the arrival time of the frame. Whether [`MotionMask::observe`] sees a
 //!    report before or after the judge does not matter.
 //! 2. Call [`open`](MotionJudge::open) for each motion event the engine opens
-//!    (not for each signal: the engine can open one by itself) and
-//!    [`close`](MotionJudge::close) when it closes.
+//!    (not for each signal: the engine can open one by itself) with the times that
+//!    [`Engine::open_times`](crate::events::Engine::open_times) gives after that
+//!    step, and [`close`](MotionJudge::close) when it closes, with the time of the
+//!    step. One step can do both.
 //! 3. Send each judgement to the engine as `EngineInput::Judged`, and log its
 //!    [`Finding`].
 //!
@@ -44,6 +47,8 @@ mod evidence;
 mod finding;
 mod latest;
 
+#[cfg(test)]
+mod adversary_tests;
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]
@@ -62,12 +67,14 @@ use std::collections::VecDeque;
 use super::activity::Report;
 use super::mask::MotionMask;
 use super::picture::Mode;
-use crate::events::{EventId, FRESH_MS, PENDING_MS, Verdict};
+use crate::events::{EventId, FRESH_MS, OpenTimes, PENDING_MS, Verdict};
 use crate::time::{DurationMs, MonoMs};
 use constants::{
     ANALYSIS_DELAY_MS, KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS,
 };
 use evidence::Evidence;
+
+const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
 
 /// What the judge can do with the mask of a mode. For the page of the camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,7 +124,7 @@ impl Judgement {
 #[derive(Debug, Clone, Copy)]
 struct JudgedEvent {
     id: EventId,
-    opened: MonoMs,
+    times: OpenTimes,
     closed: Option<MonoMs>,
     /// The first frame that belongs to it, once there are frames up to the open.
     first: Option<u64>,
@@ -167,29 +174,34 @@ impl MotionJudge {
         for event in &mut self.events {
             out.extend(event.judge(&self.evidence, &self.arrivals));
         }
-        self.events
-            .retain(|event| event.closed.is_none_or(|closed| at < closed));
+        self.events.retain(|event| !event.is_over(at));
     }
 
-    /// The engine opened motion event `id` at `at`. If the frames up to now
-    /// decide it, the judgement is appended to `out` at once.
+    /// The engine opened motion event `id`. If the frames up to now decide it, the
+    /// judgement is appended to `out` at once.
     ///
     /// A camera has one open event, so one that was still open is closed.
-    pub fn open(&mut self, id: EventId, at: MonoMs, out: &mut Vec<Judgement>) {
+    ///
+    /// An event is refused when it started before the frames the judge remembers
+    /// (45 s), or when 15 events are being judged already. It gets
+    /// [`Finding::MissingFrames`] at once and is always shown, but it never becomes
+    /// `Real`, whatever is seen later.
+    pub fn open(&mut self, id: EventId, times: OpenTimes, out: &mut Vec<Judgement>) {
         let before = self.events.iter().find(|event| event.closed.is_none());
         if let Some(before) = before.map(|event| event.id) {
-            self.close(before, at, out);
+            self.close(before, times.opened, out);
         }
         let mut event = JudgedEvent {
             id,
-            opened: at,
+            times,
             closed: None,
             first: None,
             verdict: Verdict::Pending,
         };
-        // Without a frame from before the open it is not known what is missing.
+        // Without a frame from before the start it is not known what is missing.
         // So many events at a time can only wait for frames that do not come.
-        let is_unseen = self.arrivals.front().is_some_and(|first| *first >= at);
+        let first = self.arrivals.front();
+        let is_unseen = first.is_some_and(|first| *first >= times.started);
         if is_unseen || self.events.len() >= MOST_EVENTS {
             out.push(event.found(Finding::MissingFrames));
             return;
@@ -199,8 +211,9 @@ impl MotionJudge {
     }
 
     /// The engine closed event `id` at `at`. It is judged up to the first frame
-    /// that arrived then or later. If the newest frame is over 2 s old, that is
-    /// doubt at once: the engine would not hide the event either.
+    /// that arrived 0.4 s later or after that, because a frame can be so much older
+    /// than its arrival. If the newest frame is over 2 s old, that is doubt at once:
+    /// the engine would not hide the event either.
     pub fn close(&mut self, id: EventId, at: MonoMs, out: &mut Vec<Judgement>) {
         let is_fresh = self.arrivals.back().is_some_and(|newest| {
             at.saturating_duration_since(*newest) <= DurationMs::from_millis(FRESH_MS)
@@ -230,22 +243,26 @@ impl JudgedEvent {
         }
     }
 
+    /// Whether no frame after one that arrived at `at` can show the event.
+    fn is_over(&self, at: MonoMs) -> bool {
+        self.closed
+            .is_some_and(|closed| at >= closed.saturating_add(DELAY))
+    }
+
     /// Judges it with all frames so far. `None` when nothing changes.
     fn judge(&mut self, evidence: &Evidence, arrivals: &VecDeque<MonoMs>) -> Option<Judgement> {
         let newest = *arrivals.back()?;
-        let delay = DurationMs::from_millis(ANALYSIS_DELAY_MS);
-        if newest.saturating_add(delay) < self.opened {
+        let OpenTimes { started, opened } = self.times;
+        if newest.saturating_add(DELAY) < opened {
             return None; // what happened at the open is not analysed yet
         }
         let first = *self
             .first
-            .get_or_insert_with(|| first_frame(self.opened, evidence.frame(), arrivals));
+            .get_or_insert_with(|| first_frame(started, evidence.frame(), arrivals));
 
-        let deadline = self
-            .opened
-            .saturating_add(DurationMs::from_millis(PENDING_MS));
+        let deadline = opened.saturating_add(DurationMs::from_millis(PENDING_MS));
         let is_late = newest >= deadline;
-        let is_last = self.closed.is_some_and(|closed| newest >= closed);
+        let is_last = self.is_over(newest);
         let finding = match evidence.since(first) {
             None | Some(Finding::UsualMotion) if is_late => Finding::NoEvidence,
             None if is_last => Finding::NoEvidence,
@@ -261,10 +278,10 @@ impl JudgedEvent {
     }
 }
 
-/// The first frame of an event: 15 frames before the first that arrived at the
-/// open or later, or before the next one if there is none yet.
-fn first_frame(opened: MonoMs, newest: u64, arrivals: &VecDeque<MonoMs>) -> u64 {
-    let since = arrivals.iter().rev().take_while(|at| **at >= opened);
+/// The first frame of an event: 15 frames before the first that arrived at its
+/// start or later, or before the next one if there is none yet.
+fn first_frame(started: MonoMs, newest: u64, arrivals: &VecDeque<MonoMs>) -> u64 {
+    let since = arrivals.iter().rev().take_while(|at| **at >= started);
     let since = u64::try_from(since.count()).unwrap_or(u64::MAX);
     let next = newest.saturating_add(1);
     next.saturating_sub(since).saturating_sub(LOOK_BACK_FRAMES)

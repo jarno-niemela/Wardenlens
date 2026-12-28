@@ -84,13 +84,13 @@ fn a_new_judge_needs_a_whole_look_back() {
     }
 }
 
-/// The judge knows when the last 25 frames arrived.
+/// The judge knows when the last 225 frames arrived.
 #[test]
 fn an_event_that_is_told_too_late_is_doubt() {
-    for (late, expected) in [(24, USUAL), (25, NONE), (30, NONE)] {
+    for (late, expected) in [(224, USUAL), (225, NONE), (300, NONE)] {
         let mut stage = Stage::ready(plant_mask());
-        stage.play(&plant(40));
-        stage.open_at(1, stage.now - late * FRAME_MS);
+        stage.play(&plant(320));
+        stage.open_after(1, stage.now - late * FRAME_MS, stage.now);
         assert_eq!(stage.verdict(1), expected, "{late} frames");
     }
 }
@@ -156,6 +156,7 @@ fn an_event_without_evidence_ends_with_its_close() {
     stage.open(1);
     stage.play(&[QUIET; 10]);
     stage.close(1);
+    stage.play(&[QUIET; 2]);
     assert_eq!(stage.verdict(1), PENDING, "the last frames are to come");
     stage.play(&[QUIET]);
     assert_eq!(stage.last(1), Some(Finding::NoEvidence));
@@ -174,8 +175,10 @@ fn frames_that_arrived_before_the_close_still_count_after_it() {
     };
     let quiet = [QUIET; 5];
     assert_eq!(end(&[&quiet[..], &[person(); 3]].concat()), REAL);
-    let after = [&quiet[..], &[QUIET; 3], &[area(20.0, 5.0, 3, 3)]].concat();
-    assert_eq!(end(&after), USUAL, "what comes later is another event");
+    // The frame that arrives 0.4 s after the close is the last one.
+    let shown = |after: usize| [&vec![QUIET; 7 + after][..], &[area(20.0, 5.0, 3, 3)]].concat();
+    assert_eq!(end(&shown(2)), NONE);
+    assert_eq!(end(&shown(3)), USUAL, "what comes later is another event");
 }
 
 #[test]
@@ -327,7 +330,7 @@ fn the_memory_is_fixed_and_the_same_input_gives_the_same_result() {
     };
     let (a, b) = (run(), run());
     assert_eq!(a.out, b.out);
-    assert_eq!(a.judge.arrivals.len(), 25);
+    assert_eq!(a.judge.arrivals.len(), 225);
     let mut stage = a;
     assert_eq!(stage.judge.evidence.tracks().1, 460);
     stage.play(&[QUIET; 3]);
@@ -372,7 +375,11 @@ impl Service {
             for transition in &self.log[from..] {
                 let event = transition.event.id().get();
                 match transition.change {
-                    Change::Opened => self.stage.open_at(event, ms),
+                    Change::Opened => {
+                        let times = self.engine.open_times(&camera(), id(event)).unwrap();
+                        let judge = &mut self.stage.judge;
+                        judge.open(id(event), times, &mut self.stage.out);
+                    }
                     Change::Closed => self.stage.close_at(event, ms),
                     _ => {}
                 }
@@ -396,6 +403,36 @@ impl Service {
         self.step(ms, EngineInput::Signal(signal));
     }
 
+    fn lose_source(&mut self, ms: u64) {
+        let (camera, source) = (camera(), EventSource::Cgi);
+        let at = Self::at(ms);
+        self.step(ms, EngineInput::Lost { camera, source, at });
+    }
+
+    /// Wind with an event every 5.6 s, until one had to wait for a token and is
+    /// over. The next token is 10 s away then, less the frames since.
+    fn use_all_tokens(&mut self) {
+        let mut signals = 0;
+        while self.engine.counters().pending_opens == 0 {
+            signals += 1;
+            assert!(signals < 100, "the bucket is never empty");
+            self.signal(SignalState::Pulse);
+            self.play(&plant(28));
+        }
+        self.play_until_opened(signals);
+        self.play(&plant(1));
+    }
+
+    fn play_until_opened(&mut self, event: u64) {
+        for _ in 0..60 {
+            if self.log.iter().any(|t| t.event.id() == id(event)) {
+                return;
+            }
+            self.play(&plant(1));
+        }
+        panic!("event {event} did not open in 12 s");
+    }
+
     fn play(&mut self, frames: &[CellSet]) {
         for cells in frames {
             let ms = self.stage.now;
@@ -416,6 +453,20 @@ impl Service {
 
 fn camera() -> CameraId {
     CameraId::new("cam-a").unwrap()
+}
+
+/// A filtered event of the greatest length is followed by another one at once, and
+/// no frame is between them: it starts when the first one closes.
+#[test]
+fn the_next_event_of_endless_wind_starts_where_the_last_one_closed() {
+    let mut service = Service::new(60);
+    service.play(&plant(20));
+    service.signal(SignalState::Active);
+    service.play(&plant(320));
+    let times = |event| service.engine.open_times(&camera(), id(event)).unwrap();
+    let length = DurationMs::from_secs(60);
+    assert_eq!(times(2), at_once(times(1).started.saturating_add(length)));
+    assert_eq!(service.engine.open_times(&camera(), id(3)), None);
 }
 
 #[test]
@@ -449,4 +500,102 @@ fn an_event_that_closed_while_the_frames_stood_still_is_shown() {
     service.stage.now = close + 200;
     service.play(&plant(20));
     assert_eq!(service.verdict(1), NONE);
+}
+
+/// The bucket of the engine is empty, so the next event opens over 6 s after
+/// its first activity. Only that activity is a person; at the open the plant moves.
+/// The activity stops at once, so that the event opens and closes in one step, or
+/// it goes on.
+#[test]
+fn an_event_that_waited_for_a_token_is_judged_from_its_start() {
+    for state in [SignalState::Pulse, SignalState::Active] {
+        for (person, expected) in [(true, REAL), (false, USUAL)] {
+            let mut service = Service::new(60);
+            service.use_all_tokens();
+            let from = service.log.len();
+            let event = service.log.last().unwrap().event.id().get() + 1;
+            service.signal(state);
+            assert_eq!(service.log.len(), from, "it waits");
+            let shown = |_| area(20.0, 5.0, 2, 4);
+            service.play(&plant_and(10, |k| if person { shown(k) } else { QUIET }));
+            service.play_until_opened(event);
+            let waited = service.engine.open_times(&camera(), id(event)).unwrap();
+            let wait = waited.opened.saturating_duration_since(waited.started);
+            assert!(wait > DurationMs::from_secs(6), "{wait:?}");
+            let new = &service.log[from..];
+            let is_one_step = new.iter().take(2).any(|t| t.change == Change::Closed);
+            assert_eq!(is_one_step, matches!(state, SignalState::Pulse));
+            service.play(&plant(20));
+            assert_eq!(service.verdict(event), expected, "{state:?}");
+        }
+    }
+}
+
+/// More activity while it waits belongs to the same event, and its start stays.
+#[test]
+fn activity_that_joins_a_waiting_event_does_not_move_its_start() {
+    let mut service = Service::new(60);
+    service.use_all_tokens();
+    let event = service.log.last().unwrap().event.id().get() + 1;
+    let started = service.stage.now;
+    service.signal(SignalState::Pulse);
+    service.play(&plant_and(5, |_| area(20.0, 5.0, 2, 4)));
+    for _ in 0..3 {
+        service.play(&plant(8));
+        service.signal(SignalState::Pulse);
+    }
+    service.play(&plant(40));
+    let times = service.engine.open_times(&camera(), id(event)).unwrap();
+    assert_eq!(times.started, MonoMs::from_millis(started));
+    assert_eq!(service.verdict(event), REAL);
+}
+
+/// The deadline of 10 s counts from the open, not from the start.
+#[test]
+fn a_waiting_event_has_10_s_from_its_open() {
+    for (after_open, expected) in [(9_800, USUAL), (10_000, NONE)] {
+        let mut stage = Stage::ready(plant_mask());
+        let opened = stage.now + 30_000;
+        stage.play(&[QUIET; 151]);
+        stage.open_after(1, opened - 30_000, opened);
+        let last = opened + after_open;
+        while stage.now + 2 * FRAME_MS < last {
+            stage.play(&[QUIET]);
+        }
+        stage.play(&[plant_frame(); 3]);
+        assert_eq!(stage.verdict(1), expected);
+    }
+}
+
+fn plant_frame() -> CellSet {
+    area(5.0, 10.0, 3, 3)
+}
+
+/// The connection drops just after the first signal, but the video goes on. A
+/// picture can be 0.4 s older than its arrival.
+#[test]
+fn somebody_who_is_seen_just_after_a_source_was_lost_is_not_hidden() {
+    for (frames, expected) in [(2, NONE), (3, USUAL)] {
+        let mut service = Service::new(60);
+        service.play(&plant(20));
+        service.signal(SignalState::Active);
+        assert_eq!(service.verdict(1), USUAL);
+        service.lose_source(service.stage.now);
+        assert_eq!(service.log.last().unwrap().change, Change::Closed);
+        service.play(&plant(frames));
+        service.play(&plant_and(1, |_| area(20.0, 5.0, 2, 4)));
+        assert_eq!(service.verdict(1), expected, "after {frames} frames");
+    }
+}
+
+/// Usual motion after its start must not decide it before its open is seen.
+#[test]
+fn a_waiting_event_is_not_judged_before_the_frames_reach_its_open() {
+    let mut stage = Stage::ready(plant_mask());
+    let started = stage.now;
+    stage.play(&plant(20));
+    stage.open_after(1, started, stage.now + 2 * FRAME_MS);
+    assert_eq!(stage.verdict(1), PENDING);
+    stage.play(&plant(1));
+    assert_eq!(stage.verdict(1), USUAL);
 }

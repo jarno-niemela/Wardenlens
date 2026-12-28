@@ -215,7 +215,7 @@ fn filmed(mask: &MotionMask, paint: impl Fn(usize, &mut Picture)) -> Verdict {
             arrival: MonoMs::from_millis(at),
         };
         match number {
-            40 => judge.open(id(1), time.arrival, &mut out),
+            40 => judge.open(id(1), at_once(time.arrival), &mut out),
             75 => judge.close(id(1), time.arrival, &mut out),
             _ => {}
         }

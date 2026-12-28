@@ -5,8 +5,8 @@
 )]
 
 use super::super::grid::CellSet;
-use super::super::mask::scenes::{Clip, QUIET, area, mask_from, mask_of};
-use super::super::scene::{block, union};
+use super::super::mask::scenes::{Clip, QUIET, SEVEN_HOURS, area, hedge, hits, mask_from, mask_of};
+use super::super::scene::{Dice, block, union};
 use super::stage::*;
 use super::*;
 
@@ -113,8 +113,8 @@ fn a_joined_track_has_the_frames_of_both() {
 #[test]
 fn tracks_that_were_outside_together_before_they_joined_are_doubt() {
     let left = |outside: u8| block(4, 9 - outside, 1, 1 + outside);
-    let right = |outside: u8| block(8, 9 - outside, 1, 1 + outside);
-    let bridge = block(5, 9, 3, 1);
+    let right = |outside: u8| block(7, 9 - outside, 1, 1 + outside);
+    let bridge = block(5, 9, 2, 1);
     let plant = block(8, 12, 2, 1);
     let run = |frames: &[CellSet]| {
         let mut stage = Stage::ready(plant_mask());
@@ -393,6 +393,7 @@ fn every_finding_has_its_verdict_and_an_own_name() {
         (Finding::LightChange, NONE),
         (Finding::WideChange, NONE),
         (Finding::SeenOutside, NONE),
+        (Finding::Travelled, NONE),
         (Finding::MaskTooLarge, NONE),
         (Finding::UsualMotion, USUAL),
         (Finding::NoEvidence, NONE),
@@ -401,5 +402,78 @@ fn every_finding_has_its_verdict_and_an_own_name() {
     assert_eq!(names.len(), all.len());
     for (finding, verdict) in all {
         assert_eq!(finding.verdict(), verdict, "{finding:?}");
+    }
+}
+
+/// Somebody of 2x3 cells inside a large area. 4 cells of way are the limit, as for
+/// a track that never teaches the mask, across and down, for one track or two that
+/// join, and also when most of the way was before the event.
+#[test]
+fn a_track_that_travels_4_cells_inside_the_mask_is_doubt() {
+    let mask = mask_of(&block(4, 4, 14, 8), 6);
+    let last = |before: &[CellSet], event: &[CellSet]| {
+        let mut stage = Stage::ready(mask.clone());
+        stage.play(before);
+        stage.open(1);
+        stage.play(event);
+        stage.last(1)
+    };
+    let (usual, travelled) = (Some(Finding::UsualMotion), Some(Finding::Travelled));
+    for (cells, expected) in [(3, usual), (4, travelled)] {
+        let across: Clip = (0..=cells).map(|k| block(6 + k, 7, 2, 3)).collect();
+        let back: Clip = (0..=cells).map(|k| block(12 - k, 7, 2, 3)).collect();
+        let down: Clip = (0..=cells).map(|k| block(8, 6 + k, 2, 3)).collect();
+        let joined = [
+            union(&[block(6, 7, 1, 3), block(6 + cells, 7, 1, 3)]),
+            union(&[block(6, 7, 1, 3), block(6 + cells, 7, 1, 3)]),
+            block(6, 7, 1 + cells, 1),
+        ];
+        for way in [&across[..], &back, &down, &joined] {
+            assert_eq!(last(&[], way), expected, "{cells}");
+        }
+        let (early, late) = across.split_at(across.len() - 1);
+        let stays = [late[0]; 20];
+        assert_eq!(last(early, &stays), expected, "{cells}, begun before");
+    }
+    // The centre moves 3.9 cells, from 6.5 to 10.4.
+    let almost = [6, 7, 8].map(|column| block(column, 7, 2, 3));
+    let almost = [
+        &almost[..],
+        &[union(&[block(10, 7, 1, 3), block(11, 7, 1, 2)])],
+    ]
+    .concat();
+    assert_eq!(last(&[], &almost), usual);
+    let gone: Clip = (0..=6).map(|k| block(6 + k, 7, 2, 3)).collect();
+    let before = [&gone[..], &[QUIET; 20]].concat();
+    assert_eq!(last(&before, &[block(8, 7, 2, 3); 4]), usual);
+}
+
+/// The rule against travelling costs nothing where branches move all over a hedge.
+#[test]
+fn a_learned_hedge_never_travels() {
+    let mut dice = Dice::new(3);
+    let slots: Vec<_> = (0..12)
+        .flat_map(|_| hits(&hedge(&mut dice, 26, 7.0)))
+        .collect();
+    let mut stage = Stage::ready(mask_from(&slots, &SEVEN_HOURS, 12));
+    let frames = hedge(&mut dice, 26, 7.0);
+    let mut filtered = 0;
+    for (event, part) in (1..).zip(frames.chunks(100)) {
+        stage.open(event);
+        stage.play(&part[..50]);
+        stage.close(event);
+        stage.play(&part[50..]);
+        assert_ne!(stage.last(event), Some(Finding::Travelled));
+        filtered += u32::from(stage.verdict(event) == USUAL);
+    }
+    assert!(filtered >= 5, "{filtered} of 15");
+}
+
+/// The frame counts as one with cells outside, whichever track comes first.
+#[test]
+fn a_cell_outside_counts_also_when_the_track_of_the_plant_comes_later() {
+    for (row, name) in [(5, "above"), (17, "below")] {
+        let frames = plant_and(3, |_| block(20, row, 1, 1));
+        assert_eq!(judged(&plant_mask(), &frames), NONE, "{name}");
     }
 }

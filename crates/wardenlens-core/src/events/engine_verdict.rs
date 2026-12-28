@@ -7,9 +7,9 @@ use super::engine::{Engine, sync};
 use super::engine_key::{DueKind, KeyState, OpenEv};
 use super::engine_rules::{Shared, Who};
 use super::verdict::JUDGED_KIND;
-use super::{Arrival, Change, EndReason, EventId, EventSources, Transition, Verdict};
+use super::{Arrival, Change, EndReason, EventId, EventSources, OpenTimes, Transition, Verdict};
 use crate::camera::CameraId;
-use crate::time::UnixMs;
+use crate::time::{MonoMs, UnixMs};
 
 /// How long the newest valid frame keeps the analysis of its camera alive.
 const LEASE_MS: u64 = 5_000;
@@ -323,6 +323,18 @@ impl Shared {
 }
 
 impl Engine {
+    /// When `motion` event `id` of `camera` began. The engine knows it while the event is open and
+    /// for 30 s after its close, so ask after the step that opened it, also if the same step closed it.
+    #[must_use]
+    pub fn open_times(&self, camera: &CameraId, id: EventId) -> Option<OpenTimes> {
+        let k = self.keys.get(camera)?.get(&JUDGED_KIND)?;
+        let mut held = k.kept.iter().map(|kept| &kept.ev).chain(&k.ev);
+        held.find(|e| e.id == id).map(|e| OpenTimes {
+            started: MonoMs::from_millis(e.started_mono),
+            opened: MonoMs::from_millis(e.opened_mono),
+        })
+    }
+
     /// `EngineInput::Analysis`.
     pub(super) fn analysis(&mut self, camera: &CameraId, at: Arrival, out: &mut Vec<Transition>) {
         let m = self.advance(at);

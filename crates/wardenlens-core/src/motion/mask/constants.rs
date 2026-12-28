@@ -28,10 +28,10 @@ pub(super) const LEARN_APART: usize = 3;
 pub(super) const FORGET_BLOCKS: u8 = 90;
 
 /// Parts of a cell in which centres are measured. Not from the ADR.
-pub(super) const CENTRE_PARTS: u16 = 256;
+pub(in crate::motion) const CENTRE_PARTS: u16 = 256;
 /// Way of a centre from which a track or chain passes, in parts of a cell (4
 /// cells). "Passing track", "Chain".
-pub(super) const PASSING_WAY: u16 = 4 * CENTRE_PARTS;
+pub(in crate::motion) const PASSING_WAY: u16 = 4 * CENTRE_PARTS;
 /// A track with a larger blob than this passes. "Passing track".
 pub(super) const LARGEST_USUAL_BLOB: u8 = 24;
 /// Frames from which a change of size counts. "Passing track".

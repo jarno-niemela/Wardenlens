@@ -11,7 +11,7 @@ use super::super::mask::scenes::{Clip, QUIET, area, cloth, mask_of};
 use super::super::picture::Mode;
 use super::super::track::Tracker;
 use super::{Finding, Judgement, MotionJudge};
-use crate::events::{EventId, FilterReason, Verdict};
+use crate::events::{EventId, FilterReason, OpenTimes, Verdict};
 use crate::time::MonoMs;
 
 pub(super) const FRAME_MS: u64 = 200;
@@ -21,6 +21,14 @@ pub(super) const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
 
 pub(super) fn id(event: u64) -> EventId {
     EventId::new(event).unwrap()
+}
+
+/// An event that did not have to wait.
+pub(super) fn at_once(at: MonoMs) -> OpenTimes {
+    OpenTimes {
+        started: at,
+        opened: at,
+    }
 }
 
 /// One frame of a scene.
@@ -116,8 +124,14 @@ impl Stage {
     }
 
     pub(super) fn open_at(&mut self, event: u64, at: u64) {
-        let at = MonoMs::from_millis(at);
-        self.judge.open(id(event), at, &mut self.out);
+        self.open_after(event, at, at);
+    }
+
+    /// The event waited for a token from `started` to `opened`.
+    pub(super) fn open_after(&mut self, event: u64, started: u64, opened: u64) {
+        let [started, opened] = [started, opened].map(MonoMs::from_millis);
+        let times = OpenTimes { started, opened };
+        self.judge.open(id(event), times, &mut self.out);
     }
 
     pub(super) fn close(&mut self, event: u64) {
@@ -154,7 +168,7 @@ pub(super) fn judged_shots(mask: &MotionMask, shots: &[Shot]) -> Verdict {
     }
     stage.play(&[QUIET; 25]);
     stage.close(1);
-    stage.play(&[QUIET]);
+    stage.play(&[QUIET; 3]);
     assert!(stage.judge.events.is_empty(), "the event is over");
     stage.verdict(1)
 }
