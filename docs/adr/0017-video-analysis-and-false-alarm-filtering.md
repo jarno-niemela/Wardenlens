@@ -120,7 +120,7 @@ image, so a missing call or a hole fails the build check. The strace test of ADR
 | gap | a marked frame starts a new warm-up, since ffmpeg repeats pictures where it has none, and repeats must not count as "nothing moved". Marked are: every frame up to the first one after a step of over 1 s, or backwards, in media or arrival time; frames of video that gained over 1 s on its arrival time (join burst, backlog after a stall), until it gains at most 0.2 s in a second; frames that come out over 1 s later than the least delay of the last 25 frames, until the delay is within 0.4 s of it (video that cannot be decoded); every frame with a delay of over 3 s; **damaged** frames, next row |
 | damaged | ffmpeg conceals a damaged slice with the last picture, on time, so no clock shows it. Its error text does (`-loglevel repeat+error`: equal messages are written too). A frame is damaged from an error on, until 1 s after the newest video fed by then. ffmpeg writes the error before the frame. When a frame was read, the service asks the kernel what waits in the pipe of stderr, so the order of the two pipes does not matter; text that came just after the frame marks it too, which is safe. A camera whose video always makes ffmpeg complain has only damaged frames: no warm-up ends, every event is shown, and the frames say `damaged`, so the state can name it. After 1 MiB of text the session starts again |
 | delay | the start of the newest fragment fed, less the media time of the frame. The pinned 8.1.4 has 0.20, 0.13 and 0.12 s at 5, 15 and 25 pictures per second (synthetic clip, in the image). ffmpeg 8.0.1 of a distribution has 0.3 to 1.0 s, a value that differs from start to start, and up to 1.8 s at one. A busy host or a slow consumer adds to it; a new steady delay is normal after 25 frames, but above 3 s in all no warm-up ends and every event is shown |
-| not marked | video lost without an error: up to about a second, and up to 7 repeats (1.4 s) at the end of a longer stretch; video at up to 1.25 times its pace. Damage without an error, measured with ffmpeg 8.0.1 on a synthetic clip: one flipped bit in one picture gave no error in 28 of 60 cases, 10 bits in 49 of 60, and then the picture was wrong, not still. If a camera leaves out whole slices without a gap in RTP, there is no error either, and that part of the picture can stand still (at most 8 frames, 1.6 s, seen). In 10 s of damage in every picture (26 kinds, 5 and 15 fps) at most 4 frames in a row (0.8 s) showed nothing new without a mark. A stream made on purpose of valid still pictures cannot be told from a still scene |
+| not marked | video lost without an error: up to about a second, and up to 7 repeats (1.4 s) at the end of a longer stretch; video at up to 1.25 times its pace. Damage without an error, measured with ffmpeg 8.0.1 on a synthetic clip: one flipped bit in one picture gave no error in 28 of 60 cases, 10 bits in 49 of 60, and then the picture was wrong, not still. If a camera leaves out whole slices without a gap in RTP, there is no error either, and that part of the picture can stand still (at most 8 frames, 1.6 s, seen by the adversary in round 3 of #816 with ffmpeg 8.0.1 and a synthetic clip with 4 slices per picture). In 10 s of damage in every picture (26 kinds, 5 and 15 fps) at most 4 frames in a row (0.8 s) showed nothing new without a mark. A stream made on purpose of valid still pictures cannot be told from a still scene |
 
 Tests use small fake programs. The test with a real decoder is skipped with a message when ffmpeg is absent, and fails instead when `WARDENLENS_REQUIRE_DECODER=1`.
 `scripts/docker-selftest` always runs the real file in the sandbox, in the image, without a GPU.
@@ -412,8 +412,8 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 ## Consequences
 
 - Easier: Recent shows what matters without a click; the sub stream is decoded once for everything that comes later.
-- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in `docker/Dockerfile` and in
-  `docker.test.sh`, which checks the pin (steps: `docs/deploy.md`).
+- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in `docker/Dockerfile` and in the
+  fixture that `docker.test.sh` compares it with, and rebuilds after a glibc advisory, since the program contains the C library (steps: `docs/deploy.md`).
 - Cost for five cameras: about 17 % of one core, about 150 MiB in the children, one more permanent camera connection each. The sub hubs of ADR 0008 now always exist.
 
 ## Residual risks
@@ -437,7 +437,9 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
    camera reports again. A lens covered by something with a pattern is not a plain picture and can be filtered the same way.
 7. After a camera is turned, the old mask stays for 30 days. The user can remove it all.
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
-   decoders), and 512 MiB per decoder and 256 threads for all that start together.
+   decoders), and 512 MiB per decoder and 256 threads for all that start together. Decoders
+   that are taken over one after another hold up to 256 more each, because each start counts the tasks that exist: about six of them can use up the `pids_limit` of 2048, and
+   then the service cannot start threads and recording can suffer.
 9. If the service is killed (`SIGKILL`), its decoders are not. Linux can tie a child only to the **thread** that started it, and such a thread of the service may end while the
    service runs. ffmpeg ends at the end of its input. A decoder that was taken over can stay, inside its sandbox, until the container stops.
 

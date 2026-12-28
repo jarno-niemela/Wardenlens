@@ -2,6 +2,7 @@
 #   docker build -f docker/Dockerfile -t wardenlens:local .
 # Every base image is pinned by digest (scripts/tests/docker.test.sh checks it). To update a pin, resolve the new
 # tag with `docker buildx imagetools inspect <image:tag>`, review the change, and edit the digest below.
+# scripts/tests/fixtures/dockerfile-stages.txt has every FROM line and every instruction of ffmpeg-build, base and runtime: change it together with them.
 
 # Builder: Rust toolchain of rust-toolchain.toml (1.100.0; rustup honours the copied file), a C compiler for
 # rusqlite `bundled` and for the vendored AWS-LC of aws-lc-sys (gcc and libc headers come with the slim image; the
@@ -60,7 +61,7 @@ ADD https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz ffmpeg.tar.xz
 RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum --check --strict - \
  && mkdir src \
  && tar -xJf ffmpeg.tar.xz -C src --strip-components=1
-# The configure line of ADR 0017 Appendix A, word for word (scripts/tests/docker.test.sh compares them).
+# The configure line of ADR 0017 Appendix A, word for word.
 RUN cd src \
  && ./configure --disable-everything --disable-autodetect --disable-network --disable-doc --disable-ffplay --disable-ffprobe --disable-avdevice \
       --disable-swresample --disable-debug --enable-decoder=h264 --enable-parser=h264 --enable-demuxer=mov --enable-protocol=pipe \
@@ -72,8 +73,11 @@ RUN install -D -m 0755 src/ffmpeg /out/libexec/ffmpeg \
  && { echo "ffmpeg ${FFMPEG_VERSION}, LGPL-2.1-or-later, not modified. Source:"; \
       echo "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"; \
       echo "sha256 ${FFMPEG_SHA256}"; \
-      /out/libexec/ffmpeg -version | grep '^configuration: '; } > /out/licence/SOURCE \
+      /out/libexec/ffmpeg -version | grep '^configuration: '; \
+      dpkg-query -W -f='It contains the static C library of Debian, glibc ${Version}, LGPL-2.1-or-later. Source: https://sources.debian.org/src/glibc/\n' libc6-dev; \
+    } > /out/licence/SOURCE \
  && grep -q '^configuration: ' /out/licence/SOURCE \
+ && grep -q 'glibc [0-9]' /out/licence/SOURCE \
  && chmod 0644 /out/licence/SOURCE
 
 # Test executables of the crate that uses openat2 / renameat2 (ADR 0005 section 11), built here and run by

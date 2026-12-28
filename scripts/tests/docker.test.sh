@@ -43,68 +43,39 @@ check_gitignore() {
   local f=$1 e
   for e in '/secrets/' '*.key'; do has "$f" "$e" || echo "gitignore lacks $e"; done
 }
-check_dockerfile() {
-  local f=$1 line n=0
-  # Every external FROM is pinned by a 64-hex sha256 digest; a stage reference (FROM builder) is not external.
-  local -a stages=()
-  while read -r line; do
-    n=$((n + 1))
-    # shellcheck disable=SC2206  # intentional word splitting of one FROM line
-    local w=($line)
-    local img=${w[1]}
-    local known=0 s
-    for s in "${stages[@]}"; do [[ $img == "$s" ]] && known=1; done
-    [[ ${w[2]:-} == AS || ${w[2]:-} == as ]] && stages+=("${w[3]}")
-    [[ $known == 1 ]] && continue
-    [[ $img =~ @sha256:[0-9a-f]{64}$ ]] || echo "FROM $img is not pinned by digest"
-  done < <(grep -E '^FROM ' "$f")
-  [[ $n -ge 2 ]] || echo "not a multi-stage build"
-  contains "$f" '^FROM nvidia/cuda:12\.9\.1-base-ubuntu24\.04@sha256:[0-9a-f]{64}( |$)' || echo "base image is not nvidia/cuda:12.9.1-base-ubuntu24.04 pinned by digest"
-  contains "$f" '^ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility$' || echo "NVIDIA_DRIVER_CAPABILITIES missing"
+check_dockerfile() { # what the fixture of check_decoder does not hold: the stages that build, and rules for every stage
+  local f=$1
+  # Every image that is not a stage (one word) is pinned by a 64-hex sha256 digest.
+  grep -E '^FROM ' "$f" | grep -vE '^FROM ([a-z-]+|[^ ]+@sha256:[0-9a-f]{64}) AS [a-z-]+$' | sed 's/$/ is not pinned by digest/'
   contains "$f" 'cargo build --release --locked -p wardenlens-cli' || echo "release locked build missing"
   contains "$f" '^COPY cameras( |/ )' || echo "the builder does not copy cameras/ (embedded catalogue)"
   contains "$f" '^COPY third_party( |/ )' || echo "the builder does not copy third_party/ (the patched retina)"
   contains "$f" '^COPY rust-toolchain\.toml ' || echo "rust-toolchain.toml not copied into the builder"
-  # The default (last) stage runs as a fixed numeric non-root user.
-  local last_user
-  last_user=$(grep -E '^USER ' "$f" | tail -n1)
-  [[ $last_user =~ ^USER\ [1-9][0-9]*(:[1-9][0-9]*)?$ ]] || echo "the runtime user is not a fixed non-root uid: ${last_user:-none}"
   ncontains "$f" 'curl|wget' && echo "the image must stay curl-free"
-  # The UI stage (#289) uses the same pinned Rust image as the builder, and the runtime takes only the built bundle from it.
-  local bd ud
-  bd=$(sed -nE 's/^FROM rust:[^ ]+@(sha256:[0-9a-f]{64}) AS builder$/\1/p' "$f")
-  ud=$(sed -nE 's/^FROM rust:[^ ]+@(sha256:[0-9a-f]{64}) AS ui-build$/\1/p' "$f")
-  [[ -n $bd && $bd == "$ud" ]] || echo "the ui-build FROM digest is not the builder's"
-  local from_ui
-  from_ui=$(grep -E -- '--from=ui-build' "$f")
-  [[ $from_ui == 'COPY --from=ui-build /wardenlens-ui-build/target/ui/dist/ /usr/local/share/wardenlens/ui/' ]] \
-    || echo "the image must take only --from=ui-build target/ui/dist/ at /usr/local/share/wardenlens/ui/: ${from_ui:-none}"
-  awk '/^FROM /{r = ($0 ~ / AS runtime$/)} r && /--from=ui-build/{f=1} END{exit !f}' "$f" \
-    || echo "the --from=ui-build copy is not in the runtime stage"
-  contains "$f" '^ENTRYPOINT ' || echo "no ENTRYPOINT"
   grep -qiE 'password|secret_key|(^|[^a-z])token=' "$f" && echo "a secret-looking word in the Dockerfile"
   return 0
 }
 check_compose() {
-  local f=$1
-  contains "$f" 'restart: unless-stopped' || echo "restart policy missing"
+  local f=$1 out want=scripts/tests/fixtures/compose-service.txt
+  # The top level, the names of the services, every setting of the service and the whole of `build:`, line for line and in order. So each hardening line is
+  # there once, and a further one (cap_add, privileged, target, pid, devices, network_mode, env_file, another service...) is a difference.
+  out=$(diff "$root/$want" <(awk '/^[[:space:]]*(#|$)/{next} /^ ? ? ? ?[^ ]/{b = ($0 == "    build:"); print; next} b' "$f") 2>&1) \
+    || printf 'compose.yaml is not as in %s (< expected, > found). A change on purpose changes both files together:\n%s\n' "$want" "$out"
+  # A quoted text over several lines would hide lines from the comparison.
+  grep -vE '^[[:space:]]*#' "$f" | awk -F"[\"']" 'NF && NF % 2 == 0 {print "an open quotation mark: " $0}'
+  ncontains "$f" 'TOKIO_WORKER_THREADS' && echo "TOKIO_WORKER_THREADS changes the number of threads that pids_limit counts"
   contains "$f" 'driver: nvidia' || echo "GPU reservation (driver nvidia) missing"
   contains "$f" 'capabilities: \[gpu\]' || echo "GPU capabilities missing"
-  contains "$f" '^ +ulimits:' && contains "$f" '^ +nofile:' || echo "ulimits.nofile missing"
+  contains "$f" '^ +nofile:' || echo "ulimits.nofile missing"
   contains "$f" 'max-size:' || echo "logging max-size missing"
   contains "$f" 'test: \["CMD", "wardenlens", "health"\]' || echo "healthcheck is not 'wardenlens health'"
-  contains "$f" '^    user: "\$\{WARDENLENS_UID:-10001\}:\$\{WARDENLENS_GID:-10001\}"$' || echo "the service user is not \${WARDENLENS_UID:-10001}:\${WARDENLENS_GID:-10001} (the pinned TLS probe must run as the service uid)"
   # The probe fails with "pinned leaf mismatch" until the server reloads a rotated certificate (up to the 60 s poll, ADR 0009 8.6),
   # so interval x retries must exceed 60 s or a rotation restarts the container (ADR 0016 Decision 4a, obligation 6).
   local hi hr
   hi=$(sed -nE 's/^      interval: ([0-9]+)s *$/\1/p' "$f"); hr=$(sed -nE 's/^      retries: ([0-9]+) *$/\1/p' "$f")
   [[ $hi =~ ^[0-9]+$ && $hr =~ ^[0-9]+$ ]] && (( hi * hr > 60 )) || echo "healthcheck interval x retries (${hi:-?}s x ${hr:-?}) does not exceed 60 s"
   contains "$f" 'propagation: rslave' || echo "archive bind lacks rslave propagation"
-  contains "$f" '^    read_only: true$' || echo "the service rootfs is not read_only"
-  contains "$f" '^    stop_grace_period: 15s$' || echo "stop_grace_period 15s missing"
-  ncontains "$f" 'privileged:|network_mode: *host' && echo "privileged or host network"
   contains "$f" '^        read_only: true$' || echo "the config mount is not read_only"
-  contains "$f" '^ +file: \$\{WARDENLENS_KEY_FILE_HOST:-/etc/wardenlens/key/vault\.key\}$' || echo "key secret source is not \${WARDENLENS_KEY_FILE_HOST:-/etc/wardenlens/key/vault.key}"
   contains "$f" 'WARDENLENS_VAULT_KEY_FILE: /run/secrets/wardenlens_vault_key' || echo "WARDENLENS_VAULT_KEY_FILE missing"
   contains "$f" '^ +- "\$\{WARDENLENS_LAN_ADDR:-127\.0\.0\.1\}:' || echo "the published port is not on \${WARDENLENS_LAN_ADDR:-127.0.0.1}"
   ncontains "$f" '0\.0\.0\.0' && echo "compose.yaml names 0.0.0.0"
@@ -119,54 +90,27 @@ check_compose() {
   return 0
 }
 
-# stage_text DOCKERFILE STAGE: the instructions of one stage, FROM included: comments dropped, continuation lines joined, runs of spaces made one.
-stage_text() {
-  grep -vE '^[[:space:]]*#' "$1" | sed -e ':a' -e '/\\$/{N;s/\\\n//;ba}' | awk -v want="$2" '/^FROM /{s = ($NF == want)} s' | tr -s ' '
+# dockerfile_view FILE: every FROM line in order, then the stages ffmpeg-build, base, selftest and runtime, one instruction per line as Docker reads it: no comments and
+# blank lines, continuation lines joined. Anything else that could make Docker read the file in another way is printed as a line that the fixture lacks.
+dockerfile_view() {
+  grep -niE '^[[:space:]]*#[[:space:]]*(syntax|escape|check)[[:space:]]*=' "$1" | sed 's/^/a parser directive in line /'
+  grep -vE '^[[:space:]]*(#|$)' "$1" | sed -e ':a' -e '/\\[[:space:]]*$/{$!{N;s/\\[[:space:]]*\n//;ba}}' | awk '
+    /<</ {print "a here-document: " $0}
+    !/^[A-Z]+ / {print "not an instruction in capitals: " $0}
+    /^FROM / {list = list $0 "\n"; stage = $NF}
+    stage == "" {print "before the first stage: " $0}
+    stage ~ /^(ffmpeg-build|base|selftest|runtime)$/ {text = text $0 "\n"}
+    END {printf "%s--\n%s", list, text}'
 }
-# check_decoder DOCKERFILE ADR (#817, ADR 0017 section 2): the pinned ffmpeg, checked before it is unpacked, built with the configure line of the ADR, at the
-# path of the ADR, of root, with its licence, in the stage that the service image and the self-test image start from. The lines are compared whole: another
-# way to write one is flagged and needs a look. A new version is entered here and in the Dockerfile (docs/deploy.md, "Updating ffmpeg").
+# check_decoder DOCKERFILE ADR (#817, ADR 0017 section 2): the stages that make, hold and run the decoder are exactly those of the fixture. It has the pin of the source,
+# the check before the unpacking, the owner and path of the program, its licence, and the service image as the last stage.
 check_decoder() {
-  local f=$1 adr=$2 version=8.1.4 sha=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
-  local stage line n check build digest flags want from
-  stage=$(stage_text "$f" ffmpeg-build)
-  [[ -n $stage ]] || { echo "there is no ffmpeg-build stage"; return 0; }
-  digest=$(sed -nE 's/^FROM (rust:[^ ]+) AS builder$/\1/p' "$f")
-  [[ -n $digest && $(head -n1 <<<"$stage") == "FROM $digest AS ffmpeg-build" ]] || echo "the ffmpeg-build stage does not start from the builder's image"
-  grep -qxF "ENV FFMPEG_VERSION=$version FFMPEG_SHA256=$sha" <<<"$stage" || echo "the ffmpeg version or sha256 is not the pinned one ($version, $sha)"
-  [[ $(ncount "$f" 'FFMPEG_VERSION=') == 1 && $(ncount "$f" 'FFMPEG_SHA256=') == 1 ]] || echo "the ffmpeg pin is not set exactly once"
-  grep -qE '^ARG |^ONBUILD |^SHELL |^COPY ' <<<"$stage" && echo "the ffmpeg-build stage has an ARG, ONBUILD, SHELL or COPY"
-  grep -qxF 'RUN apt-get update && apt-get install -y --no-install-recommends make nasm xz-utils && rm -rf /var/lib/apt/lists/*' <<<"$stage" \
-    || echo "the ffmpeg-build stage does not install exactly make, nasm and xz-utils (ADR 0017 Owner action 1)"
-  # The one download, then the check and the unpacking in one instruction, then the build.
-  # shellcheck disable=SC2016
-  { line='ADD https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz ffmpeg.tar.xz'
-    check='RUN echo "${FFMPEG_SHA256} ffmpeg.tar.xz" | sha256sum --check --strict - && mkdir src && tar -xJf ffmpeg.tar.xz -C src --strip-components=1'; }
-  [[ $(grep -c '^ADD ' <<<"$stage") == 1 ]] && grep -qxF -- "$line" <<<"$stage" || echo "the ffmpeg source is not downloaded exactly once from ffmpeg.org"
-  grep -qxF -- "$check" <<<"$stage" || echo "the ffmpeg source is not checked with sha256sum before it is unpacked"
-  [[ $(grep -cE '(^|[^a-z.])(tar|unxz|xz) ' <<<"$stage") == 1 ]] || echo "the ffmpeg source is unpacked in more than the one place that checks it"
-  flags=$(awk '/^\.\/configure /{c = 1} /^make ffmpeg$/{c = 0} c' "$adr" | sed 's/\\$//' | tr -s ' \n' ' ' | sed 's/ $//')
-  build=$(grep -E '^RUN cd src ' <<<"$stage")
-  # shellcheck disable=SC2016
-  [[ -n $flags && $build == "RUN cd src && $flags && make -j\"\$(nproc)\" ffmpeg" ]] || echo "the ffmpeg configure line is not that of ADR 0017 Appendix A"
-  [[ $(grep -c '\./configure\|make ' <<<"$stage") == 2 ]] || echo "ffmpeg is configured or built in more than one place"
-  grep -q '^RUN install -D -m 0755 src/ffmpeg /out/libexec/ffmpeg && install -D -m 0644 src/COPYING.LGPLv2.1 /out/licence/COPYING.LGPLv2.1 && ' <<<"$stage" \
-    || echo "the ffmpeg program (0755) or its licence text (0644) is not installed"
-  # shellcheck disable=SC2016
-  grep -qF 'echo "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"; echo "sha256 ${FFMPEG_SHA256}";' <<<"$stage" && grep -q '> /out/licence/SOURCE' <<<"$stage" \
-    || echo "the source address of ffmpeg is not written for the image"
-  # Into the image: exactly these, in the common base, and nothing touches the directories afterwards.
-  grep -qF '`/usr/local/libexec/wardenlens/ffmpeg`' "$adr" || echo "the path of the decoder is not that of ADR 0017"
-  want='COPY --from=ffmpeg-build --chown=0:0 /out/libexec/ /usr/local/libexec/wardenlens/
-COPY --from=ffmpeg-build --chown=0:0 /out/licence/ /usr/local/share/licenses/ffmpeg/'
-  [[ $(stage_text "$f" base | grep -E '^COPY ') == "$want" ]] || echo "the base stage does not copy the decoder and its licence, as root, to their paths"
-  [[ $(ncount "$f" '--from=ffmpeg-build') == 2 && $(ncount "$f" '/usr/local/(libexec|share/licenses)') == 2 ]] || echo "something else uses the decoder's files or directories"
-  for n in runtime selftest; do
-    [[ $(stage_text "$f" "$n" | head -n1) == "FROM base AS $n" ]] || echo "the $n stage does not start from base, which has the decoder"
-  done
-  # The test programs are in the self-test image only.
-  from=$(grep -vE '^[[:space:]]*#' "$f" | awk '/^FROM /{s = $NF} /--from=(decoder|fsutil)-tests-build/{print s}' | sort -u)
-  [[ $from == selftest ]] || echo "test programs are copied into: ${from:-no stage}"
+  local out flags want=scripts/tests/fixtures/dockerfile-stages.txt
+  out=$(diff "$root/$want" <(dockerfile_view "$1") 2>&1) \
+    || printf 'docker/Dockerfile is not as in %s (< expected, > found). A change on purpose changes both files together:\n%s\n' "$want" "$out"
+  flags=$(awk '/^\.\/configure /{c = 1} /^make ffmpeg$/{c = 0} c' "$2" | sed 's/\\$//' | tr -s ' \n' ' ')
+  [[ -n $flags ]] && dockerfile_view "$1" | tr -s ' ' | grep -qF -- "&& $flags&& make " || echo "the ffmpeg configure line is not that of ADR 0017 Appendix A"
+  ncontains "$1" 'TOKIO_WORKER_THREADS' && echo "TOKIO_WORKER_THREADS changes the number of threads that pids_limit counts"
   return 0
 }
 # ncount FILE REGEX: how many lines that are no comment match.
@@ -335,6 +279,8 @@ mutant() {
   sed -E "$edit" "$file" >"$tmp/mutant"
   if cmp -s "$file" "$tmp/mutant"; then bad "$name (mutant not built)"; else expect_flagged "$name" "$pat" "$check" "$tmp/mutant" "$@"; fi
 }
+# env_root DIRECTORY COMMAND...: with another repository root.
+env_root() { local root=$1; shift; "$@"; }
 ad=$root/docs/adr/0017-video-analysis-and-false-alarm-filtering.md
 lr=$root/crates/wardenlens-decode/src/launcher/limits.rs sr=$root/crates/wardenlens-cli/src/commands/serve.rs
 expect_clean "the decoder is the pinned ffmpeg of ADR 0017, checked before it is unpacked" check_decoder "$df" "$ad"
@@ -342,40 +288,33 @@ expect_clean "compose.yaml has a pids_limit for the service and 16 analysed came
 while IFS='|' read -r name pat edit; do
   mutant "a Dockerfile with $name is flagged" "$pat" "$edit" check_decoder "$df" "$ad"
 done <<'ROWS'
-no ffmpeg stage|no ffmpeg-build stage|/^FROM .* AS ffmpeg-build$/,/^# Test executables/d
-another version|not the pinned one|s/FFMPEG_VERSION=8\.1\.4/FFMPEG_VERSION=8.1.3/
-no version|not the pinned one|s/^ENV FFMPEG_VERSION=8\.1\.4 /ENV /
-another sha256|not the pinned one|s/FFMPEG_SHA256=8155/FFMPEG_SHA256=8156/
-no sha256|not the pinned one|s/FFMPEG_SHA256=[0-9a-f]{64}/FFMPEG_SHA256=/
-a pin that is set again|not set exactly once|s/^WORKDIR \/ffmpeg$/&\nENV FFMPEG_SHA256=00/
-a build argument|has an ARG|s/^WORKDIR \/ffmpeg$/&\nARG FFMPEG_VERSION/
-another base for ffmpeg|builder's image|s/^FROM rust:(.*)@sha256:.* AS ffmpeg-build$/FROM rust:\1@sha256:0000000000000000000000000000000000000000000000000000000000000000 AS ffmpeg-build/
-one more package|exactly make, nasm|s/make nasm xz-utils/make nasm xz-utils pkg-config/
-another source|exactly once from ffmpeg.org|s#^ADD https://ffmpeg\.org/#ADD https://ffmpeg.example/#
-a second download|exactly once from ffmpeg.org|s#^ADD https://ffmpeg\.org/.*#&\nADD https://ffmpeg.example/x.patch x.patch#
-no check|not checked with sha256sum|/sha256sum --check/s/^RUN echo.*$/RUN true \\/
-a check whose result is ignored|not checked with sha256sum|s/sha256sum --check --strict - \\/sha256sum --check --strict - ; true \\/
-a check of nothing|not checked with sha256sum|s/ffmpeg\.tar\.xz" \|/other.tar.xz" \|/
-the unpacking before the check|more than the one place|s#^ADD https://ffmpeg\.org/.*#&\nRUN tar -xJf ffmpeg.tar.xz#
-one more decoder built in|configure line|s/--enable-decoder=h264/--enable-decoder=h264,hevc/
-network support|configure line|s/ --disable-network//
-no static link|configure line|s/ --extra-ldexeflags=-static//
-a program that others can write|0755|s/-m 0755 src\/ffmpeg/-m 0777 src\/ffmpeg/
-no licence text|licence text|s/src\/COPYING\.LGPLv2\.1/src\/README.md/
-no source address|source address|/^ +echo "https:\/\/ffmpeg\.org/d
-no decoder in the image|base stage does not copy|/^COPY --from=ffmpeg-build .*libexec/d
-no licence in the image|base stage does not copy|/^COPY --from=ffmpeg-build .*licence/d
-the decoder at another path|base stage does not copy|s#/usr/local/libexec/wardenlens/$#/usr/local/bin/#
-a decoder that the service uid owns|base stage does not copy|s/^(COPY --from=ffmpeg-build --chown=)0:0(.*libexec)/\110001:10001\2/
-an owner change later|something else uses|s#^EXPOSE 8080$#&\nRUN chown -R 10001 /usr/local/libexec#
-a service image without the decoder|runtime stage does not start from base|s#^FROM base AS runtime$#FROM nvidia/cuda:x AS runtime#
-a self-test without the decoder|selftest stage does not start from base|s#^FROM base AS selftest$#FROM nvidia/cuda:x AS selftest#
-test programs in the service image|copied into|s#^EXPOSE 8080$#&\nCOPY --from=decoder-tests-build /out/programs/ /x/#
+no ffmpeg stage|AS ffmpeg-build|/^FROM .* AS ffmpeg-build$/,/^# Test executables/d
+another version|FFMPEG_VERSION=8.1.3|s/FFMPEG_VERSION=8\.1\.4/FFMPEG_VERSION=8.1.3/
+another sha256|FFMPEG_SHA256=8156|s/FFMPEG_SHA256=8155/FFMPEG_SHA256=8156/
+no check of the source|^> RUN mkdir src|s/^RUN echo.*sha256sum --check.*$/RUN mkdir src \\/
+one more instruction in the ffmpeg stage|^> RUN true|s/^# What goes into the image.*/RUN true/
+one more instruction in the base stage|^> RUN true|s/^# Self-test image .*/RUN true/
+one more instruction at the end|^> RUN true|$a RUN true
+no decoder in the image|^< COPY --from=ffmpeg-build|/^COPY --from=ffmpeg-build .*libexec/d
+another order|^> USER|/^USER 10001:10001$/{N;s/(.*)\n(EXPOSE.*)/\2\n\1/}
+the self-test as the last stage|^> FROM base AS selftest|/^FROM base AS selftest$/d; $a FROM base AS selftest
+a service image from another base|^> FROM builder AS runtime|s/^FROM base AS runtime$/FROM builder AS runtime/
+an instruction in small letters|not an instruction in capitals|s/^WORKDIR \/src$/workdir \/src/
+an indented instruction|not an instruction in capitals|s/^WORKDIR \/src$/ &/
+a FROM line that a continuation swallows|^< FROM base AS runtime|/^# The service image/s/.*/RUN true \\  /
+a build argument before the first stage|before the first stage|1i ARG X=1
+a here-document|here-document|s/^WORKDIR \/src$/&\nCOPY <<X \/x/
+a parser directive|parser directive|1i # escape=`
+another frontend|parser directive|1i #syntax = example.invalid/frontend
 ROWS
 sed 's/--enable-demuxer=mov/--enable-demuxer=mov,avi/' "$ad" >"$tmp/ad"
 expect_flagged "an ADR with another configure line is flagged" "configure line" check_decoder "$df" "$tmp/ad"
-sed 's#`/usr/local/libexec/wardenlens/ffmpeg`#`/usr/bin/ffmpeg`#' "$ad" >"$tmp/ad"
-expect_flagged "an ADR with another path is flagged" "path of the decoder" check_decoder "$df" "$tmp/ad"
+sed 's/^WORKDIR \/src$/# a comment\n\n&/' "$df" >"$tmp/df"
+expect_clean "comments and blank lines are free" check_decoder "$tmp/df" "$ad"
+sed 's/^FROM base AS runtime$/&\nENV TOKIO_WORKER_THREADS 9/' "$df" >"$tmp/df"
+expect_flagged "TOKIO_WORKER_THREADS in the Dockerfile is flagged" "number of threads" check_decoder "$tmp/df" "$ad"
+expect_flagged "a missing fixture is flagged" "No such file" env_root "$tmp" check_decoder "$df" "$ad"
+no "the entrypoint does not set TOKIO_WORKER_THREADS" grep -q TOKIO_WORKER_THREADS "$root/docker/entrypoint.sh"
 while IFS='|' read -r name pat edit; do
   mutant "a compose.yaml with $name is flagged" "$pat" "$edit" check_pids "$cf" "$lr" "$sr"
 done <<'ROWS'
@@ -406,15 +345,6 @@ for e in 'target/' 'spikes/' '.git' '*.secret*' '*.local.*' '/secrets/' '*.key' 
   grep -vxF -- "$e" "$di" >"$tmp/di"
   expect_flagged "dockerignore without $e is flagged" "lacks" check_dockerignore "$tmp/di"
 done
-# UI stage mutants (#289).
-awk '/ AS ui-build$/ {sub(/@sha256:[0-9a-f]+/, "@sha256:" sprintf("%064d", 1))} {print}' "$df" >"$tmp/df"
-expect_flagged "a ui-build digest that differs from the builder's is flagged" "ui-build FROM digest" check_dockerfile "$tmp/df"
-sed -E 's#^(COPY --from=ui-build )/wardenlens-ui-build/target/ui/dist/ #\1/wardenlens-ui-build/target/ #' "$df" >"$tmp/df"
-expect_flagged "copying more than dist from the ui stage is flagged" "only --from=ui-build" check_dockerfile "$tmp/df"
-{ cat "$df"; echo 'COPY --from=ui-build /wardenlens-ui-build/Cargo.toml /x'; } >"$tmp/df"
-expect_flagged "a second copy from the ui stage is flagged" "only --from=ui-build" check_dockerfile "$tmp/df"
-grep -v -- '--from=ui-build' "$df" >"$tmp/df"
-expect_flagged "a runtime without the bundle is flagged" "only --from=ui-build" check_dockerfile "$tmp/df"
 grep -vxF -- '!scripts/ui-build' "$di" >"$tmp/di"
 expect_flagged "dockerignore without !scripts/ui-build is flagged" "exceptions" check_dockerignore "$tmp/di"
 { cat "$di"; echo '!docs/'; } >"$tmp/di"
@@ -427,12 +357,6 @@ awk '/^FROM rust/ && !d {sub(/@sha256:[0-9a-f]+/, ""); d=1} {print}' "$df" >"$tm
 expect_flagged "an unpinned builder is flagged" "rust" check_dockerfile "$tmp/df"
 sed -E 's/@sha256:[0-9a-f]{64}/@sha256:abc/' "$df" >"$tmp/df"
 expect_flagged "a short digest is flagged" "not pinned" check_dockerfile "$tmp/df"
-sed -E 's/12\.9\.1-base-ubuntu24\.04/12.9.1-runtime-ubuntu24.04/' "$df" >"$tmp/df"
-expect_flagged "another CUDA base is flagged" "base image" check_dockerfile "$tmp/df"
-sed -E 's/^USER 10001:10001$/USER root/' "$df" >"$tmp/df"
-expect_flagged "a root runtime is flagged" "non-root" check_dockerfile "$tmp/df"
-sed -E 's/^USER 10001:10001$/USER 0/' "$df" >"$tmp/df"
-expect_flagged "uid 0 is flagged" "non-root" check_dockerfile "$tmp/df"
 grep -v '^COPY cameras' "$df" >"$tmp/df"
 expect_flagged "a builder without cameras/ is flagged" "cameras" check_dockerfile "$tmp/df"
 { cat "$di"; echo 'cameras/'; } >"$tmp/di"
@@ -447,20 +371,33 @@ sed -E 's/ --locked -p wardenlens-cli/ -p wardenlens-cli/' "$df" >"$tmp/df"
 expect_flagged "an unlocked build is flagged" "locked build" check_dockerfile "$tmp/df"
 { cat "$df"; echo 'RUN apt-get install -y curl'; } >"$tmp/df"
 expect_flagged "curl in the image is flagged" "curl-free" check_dockerfile "$tmp/df"
-sed -E '/^ENV NVIDIA_DRIVER_CAPABILITIES/d' "$df" >"$tmp/df"
-expect_flagged "missing driver capabilities are flagged" "NVIDIA_DRIVER_CAPABILITIES" check_dockerfile "$tmp/df"
-for pat in 'restart: unless-stopped' 'driver: nvidia' 'nofile:' 'max-size:' 'propagation: rslave' 'stop_grace_period: 15s'; do
+for pat in 'driver: nvidia' 'nofile:' 'max-size:' 'propagation: rslave'; do
   grep -vF -- "$pat" "$cf" >"$tmp/cf"
   expect_flagged "compose without '$pat' is flagged" "missing\|lacks\|nofile\|max-size" check_compose "$tmp/cf"
 done
-sed -E 's/^    stop_grace_period: 15s$/    stop_grace_period: 10s/' "$cf" >"$tmp/cf"
-expect_flagged "a 10 s grace period is flagged" "stop_grace_period" check_compose "$tmp/cf"
-grep -vxF '    read_only: true' "$cf" >"$tmp/cf"
-expect_flagged "a writable rootfs is flagged although the config mount is read_only" "rootfs" check_compose "$tmp/cf"
-sed -E 's/^    restart: unless-stopped$/    restart: unless-stopped\n    privileged: true/' "$cf" >"$tmp/cf"
-expect_flagged "privileged is flagged" "privileged" check_compose "$tmp/cf"
-sed -E 's/^    restart: unless-stopped$/    restart: unless-stopped\n    network_mode: host/' "$cf" >"$tmp/cf"
-expect_flagged "host networking is flagged" "host network" check_compose "$tmp/cf"
+while IFS='|' read -r name pat edit; do
+  mutant "a compose.yaml with $name is flagged" "$pat" "$edit" check_compose "$cf"
+done <<'ROWS'
+a 10 s grace period|^> *stop_grace_period: 10s|s/^    stop_grace_period: 15s$/    stop_grace_period: 10s/
+a writable root file system, the config mount still read_only|^< *read_only: true|/^    read_only: true$/d
+another service user|^> *user: "0:0"|s/^    user: .*$/    user: "0:0"/
+a capability kept|^> *cap_drop: .NET_RAW|s/^    cap_drop: .*/    cap_drop: [NET_RAW]/
+another security option|^> *security_opt|s/^    security_opt: .*/    security_opt: ["no-new-privileges:true", "seccomp=unconfined"]/
+an executable tmpfs|^> *tmpfs|s/^    tmpfs: .*/    tmpfs: ["\/tmp:exec"]/
+another pids_limit|^> *pids_limit: 4096|s/^    pids_limit: .*/    pids_limit: 4096/
+a hardening line twice|^> *read_only: false|s/^    read_only: true$/&\n    read_only: false/
+a hardening line in a comment|^< *cap_drop|s/^    cap_drop: /    # cap_drop: /
+a quoted key|^> *"cap_add"|s/^    cap_drop: .*/&\n    "cap_add": [ALL]/
+an environment file|^> *env_file|s/^    environment:$/    env_file: x.env\n&/
+another service|^> *other:|s/^services:$/&\n  other:\n    image: x/
+an included file|^> include:|s/^services:$/include: [x.yaml]\n&/
+hardening lines inside a quoted text|open quotation mark|s/^    read_only: true$/    x: "\n&\n    "/
+a build argument|^> *args:|s/^      context: \.$/&\n      args: {X: y}/
+more worker threads|number of threads|s/^    environment:$/&\n      TOKIO_WORKER_THREADS: "9"/
+ROWS
+for key in privileged network_mode target pid ipc userns_mode devices cap_add cgroup command entrypoint; do
+  mutant "a compose.yaml with $key is flagged" "^>     $key: x" "s/^    restart: .*/&\n    $key: x/" check_compose "$cf"
+done
 sed -E 's/\$\{WARDENLENS_LAN_ADDR:-127\.0\.0\.1\}/0.0.0.0/' "$cf" >"$tmp/cf"
 expect_flagged "a 0.0.0.0 publish is flagged" "0.0.0.0" check_compose "$tmp/cf"
 sed -E 's#file: \$\{WARDENLENS_KEY_FILE_HOST:-/etc/wardenlens/key/vault.key\}#file: ./secrets/vault.key#' "$cf" >"$tmp/cf"
@@ -475,8 +412,6 @@ sed -E 's/^      interval: 30s$/      interval: 21s/' "$cf" >"$tmp/cf"
 expect_clean "21 s x 3 retries (63 s) is accepted" check_compose "$tmp/cf"
 grep -v '^      retries:' "$cf" >"$tmp/cf"
 expect_flagged "a healthcheck without retries is flagged" "does not exceed 60 s" check_compose "$tmp/cf"
-sed -E 's/^    user: .*$/    user: "0:0"/' "$cf" >"$tmp/cf"
-expect_flagged "a service user other than the pinned 10001 default is flagged" "service user" check_compose "$tmp/cf"
 sed -E 's#test: \["CMD", "wardenlens", "health"\]#test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/health"]#' "$cf" >"$tmp/cf"
 expect_flagged "a curl healthcheck is flagged" "healthcheck" check_compose "$tmp/cf"
 sed -E 's#^( +WARDENLENS_VAULT_KEY_FILE: .*)#\1\n      WARDENLENS_VAULT_KEY: x#' "$cf" >"$tmp/cf"

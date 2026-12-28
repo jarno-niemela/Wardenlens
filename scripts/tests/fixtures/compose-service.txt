@@ -1,0 +1,30 @@
+name: wardenlens
+services:
+  wardenlens:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: wardenlens:local
+    restart: unless-stopped
+    stop_grace_period: 15s
+    user: "${WARDENLENS_UID:-10001}:${WARDENLENS_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    pids_limit: 2048
+    environment:
+    secrets:
+    ports:
+    volumes:
+    ulimits:
+    logging:
+    healthcheck:
+    deploy:
+secrets:
+  wardenlens_vault_key:
+    file: ${WARDENLENS_KEY_FILE_HOST:-/etc/wardenlens/key/vault.key}
+  wardenlens_tls_cert:
+    file: ${WARDENLENS_TLS_CERT_FILE_HOST:-/etc/wardenlens/tls/server.crt}
+  wardenlens_tls_key:
+    file: ${WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key}

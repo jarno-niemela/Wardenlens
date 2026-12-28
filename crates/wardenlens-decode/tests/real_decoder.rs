@@ -15,39 +15,18 @@ mod ffmpeg;
 
 use bytes::Bytes;
 use common::{Step, session};
-use ffmpeg::ffmpeg;
+use ffmpeg::{clip, ffmpeg};
 use wardenlens_core::live::LiveEndReason;
 use wardenlens_decode::{DecodeEnd, FRAME_BYTES, LUMA_BYTES};
 
-const CLIP: &[u8] = include_bytes!("fixtures/moving.mp4");
-
-/// The clip as its init segment and one fragment per picture of 9000 ticks.
-fn clip() -> (Bytes, Vec<Bytes>) {
-    let mut boxes = Vec::new();
-    let mut rest = CLIP;
-    while let Some((size, _)) = rest.split_first_chunk::<4>() {
-        let (one, after) = rest.split_at(usize::try_from(u32::from_be_bytes(*size)).unwrap());
-        boxes.push(one);
-        rest = after;
-    }
-    let is = |b: &[u8], kind: &[u8]| b.get(4..8) == Some(kind);
-    let first = boxes.iter().position(|b| is(b, b"moof")).unwrap();
-    let (init, media) = boxes.split_at(first);
-    let fragments = media
-        .chunks(2)
-        .filter(|pair| pair.len() == 2 && is(pair[0], b"moof") && is(pair[1], b"mdat"))
-        .map(|pair| Bytes::from(pair.concat()))
-        .collect();
-    (Bytes::from(init.concat()), fragments)
-}
-
-fn steps(fragments: Vec<Bytes>) -> Vec<Step> {
+/// The fragments of the clip, 9000 ticks each.
+fn steps(fragments: Vec<Vec<u8>>) -> Vec<Step> {
     let mut steps: Vec<_> = (0..)
         .zip(fragments)
         .map(|(i, bytes)| Step::Fragment {
             tfdt: i * 9000,
             duration: 9000,
-            bytes,
+            bytes: Bytes::from(bytes),
         })
         .collect();
     steps.push(Step::End(LiveEndReason::Shutdown));
@@ -59,7 +38,6 @@ fn steps(fragments: Vec<Bytes>) -> Vec<Step> {
 async fn a_clip_gives_five_frames_per_second_in_order() {
     let Some(fake) = ffmpeg() else { return };
     let (init, fragments) = clip();
-    assert_eq!(fragments.len(), 30);
     let (mut decoder, _work) = common::start_with(&fake, init, steps(fragments));
     let (frames, ended) = session(&mut decoder).await;
     assert!(

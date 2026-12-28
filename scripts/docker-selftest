@@ -25,7 +25,7 @@ cleanup() {
   if [[ $built == 1 ]]; then docker image rm "$image" >/dev/null || echo "the image $image was not removed" >&2; fi
 }
 trap cleanup EXIT
-mkdir "$tmp/fs"
+mkdir "$tmp/fs" "$tmp/read-only"
 docker build -f docker/Dockerfile --target selftest -t "$image" . >"$tmp/build" 2>&1 || { tail -n 60 "$tmp/build"; echo "FAIL the image build"; exit 1; }
 built=1
 
@@ -34,13 +34,21 @@ ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; status=1; }
 # failed NAME: FAIL, with the end of the last output.
 failed() { bad "$1"; tail -n 60 "$tmp/out"; }
+# all_passed: how many tests passed in the last output; nothing if one failed, was ignored or printed SKIPPED (those that miss something do, and pass), or if
+# there is not exactly one summary.
+all_passed() {
+  local n
+  n=$(grep '^test result: ' "$tmp/out" | sed -nE '1!d; s/^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored; .*/\1/p')
+  [[ $(grep -c '^test result: ' "$tmp/out") == 1 ]] && ! grep -q SKIPPED "$tmp/out" && echo "$n"
+}
 
 if docker run --rm --entrypoint /bin/ls "$image" /selftest/fsutil >"$tmp/list" 2>&1 && [[ -s $tmp/list ]]; then
   while read -r exe; do
-    # The tests create their files under TMPDIR: the bind mount, a real host filesystem.
-    if docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/mnt/fs -v "$tmp/fs:/mnt/fs" \
-        --entrypoint "/selftest/fsutil/$exe" "$image" --quiet >"$tmp/out" 2>&1 </dev/null; then
-      ok "$exe"
+    # The tests create their files under TMPDIR: the bind mount, a real host filesystem. One needs a read-only mount.
+    if docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/mnt/fs -v "$tmp/fs:/mnt/fs" -v "$tmp/read-only:/mnt/read-only:ro" \
+        --entrypoint "/selftest/fsutil/$exe" "$image" --show-output >"$tmp/out" 2>&1 </dev/null \
+        && got=$(all_passed) && [[ $got -ge 1 ]]; then
+      ok "$exe ($got tests)"
     else
       failed "$exe"
     fi
@@ -71,17 +79,17 @@ if in_image 10001 "$decoder" -version && grep -qF "ffmpeg version $version Copyr
 
 name="the licence text and the source address are in the image"
 if in_image 10001 /bin/cat /usr/local/share/licenses/ffmpeg/COPYING.LGPLv2.1 /usr/local/share/licenses/ffmpeg/SOURCE \
-    && grep -qF "GNU LESSER GENERAL PUBLIC LICENSE" "$tmp/out" && grep -qxF "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" "$tmp/out"; then ok "$name"; else failed "$name"; fi
+    && grep -qF "GNU LESSER GENERAL PUBLIC LICENSE" "$tmp/out" && grep -qE "static C library of Debian, glibc [0-9]" "$tmp/out" \
+    && grep -qxF "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" "$tmp/out"; then ok "$name"; else failed "$name"; fi
 
 # decoder_test NAME CRATE EXPECTED-FEWER [ARGUMENT...]: one test executable. It must run as many tests as its source has, less EXPECTED-FEWER, and none may
-# fail, be ignored or print SKIPPED (those that miss something they need do, and pass).
+# fail, be ignored or skip itself.
 decoder_test() {
   local name=$1 source=crates/$2/tests/$1.rs fewer=$3 want got; shift 3
   want=$(($(grep -cE '^#\[(tokio::)?test' "$source") - fewer))
   if ! in_image 10001 "/selftest/decoder/$name" --show-output "$@"; then failed "$name"; return; fi
-  got=$(sed -nE 's/^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored; .*/\1/p' "$tmp/out")
-  if grep -q SKIPPED "$tmp/out"; then failed "$name: a test skipped itself"
-  elif [[ $want -lt 1 || $got != "$want" ]]; then failed "$name: ${got:-no} tests passed, not $want"
+  got=$(all_passed) || true
+  if [[ $want -lt 1 || $got != "$want" ]]; then failed "$name: not $want tests passed, none failed, ignored or skipped"
   else ok "$name ($got tests)"; fi
 }
 decoder_test real_decoder wardenlens-decode 0

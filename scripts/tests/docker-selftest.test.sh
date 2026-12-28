@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tooling test for scripts/docker-selftest (#817): with a stub in place of docker, every check that fails or does not run must fail the script, and only
 # the image that it built may be removed. No image is built and no container is started.
-# shellcheck disable=SC2016  # the stub's text is not expanded here
+# shellcheck disable=SC2016,SC2059  # the stub's text is not expanded here; the options are the format of printf
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
@@ -24,11 +24,13 @@ result() { # NAME COUNT
   [[ $BREAK == "$1 fewer" ]] && set -- "$1" $(($2 - 1))
   [[ $BREAK == "$1 none" ]] && set -- "$1" 0
   [[ $BREAK == "$1 silent" ]] && return
+  [[ $BREAK == "$1 twice" ]] && echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
   if [[ $BREAK == "$1 ignored" ]]; then echo "test result: ok. $2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"
   else echo "test result: ok. $2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"; fi
 }
 case "$*" in
   *"/bin/ls "*) [[ $BREAK == no-fsutil ]] || echo fs-test ;;
+  *"/selftest/fsutil/fs-test "*) result fs-test 1 ;;
   *"/usr/bin/stat "*)
     for d in /usr /usr/local /usr/local/libexec /usr/local/libexec/wardenlens; do echo "$d 0:0 755 directory"; done
     if [[ $BREAK == writable ]]; then echo "/usr/local/libexec/wardenlens/ffmpeg 10001:10001 755 regular file"
@@ -36,7 +38,8 @@ case "$*" in
   *"/ffmpeg "*" -version") v=$STUB_VERSION; [[ $BREAK == version ]] && v=8.0.1; echo "ffmpeg version $v Copyright (c) the FFmpeg developers" ;;
   *COPYING*)
     [[ $BREAK == licence ]] || echo "                  GNU LESSER GENERAL PUBLIC LICENSE"
-    [[ $BREAK == address ]] || echo "https://ffmpeg.org/releases/ffmpeg-$STUB_VERSION.tar.xz" ;;
+    [[ $BREAK == address ]] || echo "https://ffmpeg.org/releases/ffmpeg-$STUB_VERSION.tar.xz"
+    [[ $BREAK == glibc ]] || echo "It contains the static C library of Debian, glibc 2.36-9, LGPL-2.1-or-later." ;;
   *"/selftest/decoder/real_decoder "*) result real_decoder "$(count wardenlens-decode real_decoder)" ;;
   *"/selftest/decoder/decode_adversary_816 "*) result decode_adversary_816 "$(count wardenlens-decode decode_adversary_816)" ;;
   *"/selftest/decoder/decode_adversary_816_r2 "*) result decode_adversary_816_r2 "$(count wardenlens-decode decode_adversary_816_r2)" ;;
@@ -51,7 +54,6 @@ case "$*" in
     echo "decode-child: sandbox unavailable: the task limit does not bind root; run the service as another user"
     [[ $BREAK == root-code ]] && exit 1
     exit 120 ;;
-  *"/selftest/fsutil/fs-test "*) ;;
   *) echo "the stub does not know: $*"; exit 98 ;;
 esac
 STUB
@@ -67,23 +69,28 @@ built=$(sed -nE 's/^build .* -t ([^ ]+) .*/\1/p' "$tmp/log")
 runs=$(grep -c '^run ' "$tmp/log")
 if [[ -n $built && $(grep '^image rm' "$tmp/log") == "image rm $built" ]]; then ok "it removes the image that it built and no other"; else bad "it removes: $(grep '^image rm' "$tmp/log")"; fi
 if [[ $built != "$(run nothing; sed -nE 's/^build .* -t ([^ ]+) .*/\1/p' "$tmp/log")" ]]; then ok "each run has a name of its own"; else bad "two runs built $built"; fi
-# Every decoder run has the restrictions of compose.yaml.
-pids=$(sed -nE 's/^    pids_limit: ([0-9]+)$/\1/p' "$root/compose.yaml")
-tmpfs=$(sed -nE 's/^    tmpfs: \["([^"]+)"\]$/\1/p' "$root/compose.yaml")
-total=0
-while read -r call; do
-  total=$((total + 1))
-  for flag in --read-only '--cap-drop ALL' '--security-opt no-new-privileges:true' '--network none' "--pids-limit ${pids:-missing}" "--tmpfs ${tmpfs:-missing}" --rm; do
-    [[ $call == *" $flag "* ]] || bad "a decoder run lacks $flag: $call"
-  done
-  [[ $call == *" --gpus "* || $call == *" --privileged "* || $call == *" -v "* ]] && bad "a decoder run has more than compose.yaml gives: $call"
-  [[ $call == *" --user 10001:10001 "* || $call == *" --user 0:0 "*" decode-child "* ]] || bad "a decoder run is not the service uid: $call"
-done < <(grep '^run ' "$tmp/log" | grep -v fsutil)
-if [[ $total == 10 ]]; then ok "10 decoder runs, each checked for the restrictions of compose.yaml"; else bad "$total decoder runs, not 10"; fi
+# The complete options of every container, so that a looser one is noticed. What compose.yaml sets is read from it (docker.test.sh holds those lines).
+of_compose() { sed -nE "s/^    $1: \[?\"?([^]\"]+)\"?\]?\$/\1/p" "$root/compose.yaml"; }
+locked="--read-only --cap-drop $(of_compose cap_drop) --security-opt $(of_compose security_opt) --pids-limit $(of_compose pids_limit) --network none"
+locked+=" --tmpfs $(of_compose tmpfs) --tmpfs /work:exec,size=64m,mode=1777 -e TMPDIR=/work -e WARDENLENS_REQUIRE_DECODER=1 -e WARDENLENS_REQUIRE_SANDBOX=1"
+locked+=" -e WARDENLENS_TEST_PROGRAMS=/selftest/programs -e WARDENLENS_TEST_LAUNCHER=/usr/local/bin/wardenlens"
+locked+=" -e WARDENLENS_TEST_DECODER=/usr/local/libexec/wardenlens/ffmpeg"
+service="run --rm --user 10001:10001 $locked --entrypoint" root_user="run --rm --user 0:0 $locked --entrypoint"
+want="run --rm --entrypoint /bin/ls
+run --rm --user $(id -u):$(id -g) -e TMPDIR=/mnt/fs -v TMP/fs:/mnt/fs -v TMP/read-only:/mnt/read-only:ro --entrypoint /selftest/fsutil/fs-test
+$service /usr/bin/stat
+$service /usr/local/libexec/wardenlens/ffmpeg
+$service /bin/cat
+$(printf "$service /selftest/decoder/%s\n" real_decoder decode_adversary_816 decode_adversary_816_r2 decode_child_816 decode_child_adversary_816 decoder_delay)
+$root_user /usr/local/bin/wardenlens"
+# containers: the docker run lines of the log up to the name of the image, without the name of the temporary directory.
+containers() { grep '^run ' "$tmp/log" | sed -E 's/ wardenlens-selftest:run-.*//; s# -v [^ :]*/(fs|read-only):# -v TMP/\1:#g'; }
+if [[ $(containers) == "$want" ]]; then ok "each container has exactly the options of compose.yaml and of its test"
+else bad "the containers have other options (< expected, > found):"; diff <(echo "$want") <(containers); fi
 
-breaks=(no-fsutil writable version licence address delay root-runs root-other root-code)
-for t in real_decoder decode_adversary_816 decode_adversary_816_r2 decode_child_816 decode_child_adversary_816 decoder_delay; do
-  for how in skipped fewer none silent ignored; do breaks+=("$t $how"); done
+breaks=(no-fsutil writable version licence address glibc delay root-runs root-other root-code)
+for t in fs-test real_decoder decode_adversary_816 decode_adversary_816_r2 decode_child_816 decode_child_adversary_816 decoder_delay; do
+  for how in skipped fewer none silent ignored twice; do breaks+=("$t $how"); done
 done
 # Each container in turn does not start at all. The first two lines of the log are the look for the name and the build.
 for ((n = 3; n < 3 + runs; n++)); do breaks+=("run $n"); done

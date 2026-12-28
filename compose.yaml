@@ -20,7 +20,8 @@ services:
     #    578  serve at most: 512 blocking threads (tokio's default), one worker per core (64 allowed for), the main and the storage thread
     #     16  the healthcheck and `docker compose exec`
     #   1120  16 analysed cameras at 70 each. ffmpeg needs about 10; one decoder that was taken over can hold 256 (EXTRA_TASKS in wardenlens-decode)
-    # = 1714, rounded up. For more analysed cameras add 70 each.
+    # = 1714, rounded up. For more analysed cameras add 70 each. Several decoders taken over one after another hold 256 more each: about six can use up the
+    # limit, and then `serve` cannot start threads (ADR 0017, residual risk 8).
     pids_limit: 2048
     environment:
       WARDENLENS_CONFIG: /etc/wardenlens/wardenlens.toml

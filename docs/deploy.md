@@ -9,8 +9,8 @@ A multi-stage build. The builder is `rust:1.100.0-slim-bookworm` (the version in
 `cargo build --release --locked -p wardenlens-cli`; the C compiler for `rusqlite` `bundled` comes with that image. The runtime is
 `nvidia/cuda:12.9.1-base-ubuntu24.04` with CA certificates, the `wardenlens` binary, the video decoder and the web UI, with
 `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`. Both base images are **pinned by digest**; to update a pin, resolve the new
-tag with `docker buildx imagetools inspect <image:tag>`, review it and edit `docker/Dockerfile`
-(`scripts/tests/docker.test.sh` fails on an unpinned `FROM`). The service runs as the fixed non-root **uid/gid 10001**. There is no
+tag with `docker buildx imagetools inspect <image:tag>`, review it and edit `docker/Dockerfile` and `scripts/tests/fixtures/dockerfile-stages.txt`
+(`scripts/tests/docker.test.sh` fails on an unpinned `FROM`, and when the two files differ). The service runs as the fixed non-root **uid/gid 10001**. There is no
 `curl`: the healthcheck is `wardenlens health`.
 
 The image also carries the web UI (#289, ADR 0010 section 6). A separate `ui-build` stage (the same pinned Rust image,
@@ -35,12 +35,13 @@ excludes `/secrets/`, `*.key`, `*.secret*`, `*.local.*` and `.env*`.
 
 The video analysis (ADR 0017) decodes the sub stream of each analysed camera with **ffmpeg 8.1.4**, built in the image build from the pinned source of
 ffmpeg.org: one static program with the H.264 decoder, the MP4 reader and scaling only, at `/usr/local/libexec/wardenlens/ffmpeg`, owned by root. It is
-LGPL-2.1-or-later; the licence text, the source address, its sha256 and the build options are in `/usr/local/share/licenses/ffmpeg/`. `make`, `nasm` and
+LGPL-2.1-or-later; the licence text, the source address, its sha256 and the build options are in `/usr/local/share/licenses/ffmpeg/`. The program also
+contains the static C library (glibc) of the pinned builder image; the file `SOURCE` there names its version. `make`, `nasm` and
 `xz-utils` are in the build stage only.
 
 | | |
 |---|---|
-| image size | 4.6 MiB more; the first build also downloads 11.2 MiB of source and compiles for about 3 minutes of CPU time |
+| image size | the decoder file is 4.6 MiB; the whole image is 591 MB, against 584 MB before. The first build also downloads 11.2 MiB of source and compiles for about 3 minutes of CPU time |
 | CPU | five sub streams: about 11 % of one core for decoding, about 17 % with the analysis. All decoders share one core at low priority |
 | memory | at most 35 MiB per camera, 156 MiB for five; the hard limit is 512 MiB per decoder |
 | GPU | not used |
@@ -51,7 +52,8 @@ The CPU and memory figures are those of ADR 0017 (sections 2, 3 and 10; syntheti
 Each decoder locks itself into a sandbox before it sees video. It has no weaker mode: where the sandbox cannot be set up, nothing is decoded.
 
 **When the decoder or the sandbox is missing**, recording, live view and events go on. Only the filtering of false alarms stops: **every event is
-shown**. The analysis state of the camera, and one log line per change with the camera id, name the cause (ADR 0017 section 9):
+shown**. From #822 on, which connects the analysis to `serve`, the analysis state of the camera, and one log line per change with the camera id, name the
+cause (ADR 0017 section 9):
 
 | cause | meaning | what to do |
 |---|---|---|
@@ -69,7 +71,8 @@ A working decoder complains that it got no video (`moov atom not found`). Otherw
 `decode-child: sandbox unavailable: ...` or `decode-child: not executed: ...`, with the reason.
 
 **Task limit.** `pids_limit` in `compose.yaml` counts the threads of the service and of all decoders. 2048 allows for 16 analysed cameras at 70
-each (the sum is in the file; ffmpeg itself needs about 10). For more cameras add 70 each in your copy.
+each (the sum is in the file; ffmpeg itself needs about 10). For more cameras add 70 each in your copy, and in
+`scripts/tests/fixtures/compose-service.txt` if you run the tests on it.
 
 ### Updating ffmpeg
 
@@ -77,11 +80,14 @@ Whoever maintains the image follows <https://ffmpeg.org/security.html>. An updat
 
 1. Download the archive and its `.asc` from <https://ffmpeg.org/releases/>, check the signature against the FFmpeg release key
    `FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8`, and take the sha256 of the file that you checked.
-2. Change `FFMPEG_VERSION` and `FFMPEG_SHA256` in `docker/Dockerfile`, and the same two values in `check_decoder` of `scripts/tests/docker.test.sh`.
+2. Change `FFMPEG_VERSION` and `FFMPEG_SHA256` in `docker/Dockerfile`, and the same line in `scripts/tests/fixtures/dockerfile-stages.txt`.
    Look for a changed licence, and update the version named here.
 3. Trace the system calls of the new build (`strace -f`) and compare them with the pass-list in `crates/wardenlens-decode/src/launcher/sandbox.rs`.
 4. Run `scripts/tests/docker.test.sh` and `scripts/docker-selftest`. The second one shows a call that the sandbox lacks, a way out of it, and the delay.
 5. Build and deploy the image as usual. The service starts the new file with the next container.
+
+**After a glibc advisory** the decoder needs a rebuild too, because the C library is inside the program: enter a new digest of the `rust` image in all its
+`FROM` lines and in the fixture, build, and do steps 3 to 5.
 
 ## Host preparation (once)
 
@@ -343,6 +349,8 @@ filesystem. Then it runs the decoder in the image as the service uid, with the r
 try every way out of the sandbox, and the refusal of root. It also prints how far the decoder is behind live video at 5, 15 and 25 pictures per second.
 It needs a host kernel of 6.12 or later. It prints one line per check and exits with 0 only if all of them ran and passed; it removes only the image that
 it built. Run it after changing the base image, ffmpeg, the sandbox, the Docker version, the kernel or the seccomp profile.
-`scripts/tests/docker.test.sh` (part of `scripts/gate`) checks the static properties: the ignore files, digest pins, a non-root numeric user, no `curl`, the pinned decoder, and the compose settings.
+`scripts/tests/docker.test.sh` (part of `scripts/gate`) checks the static properties: the ignore files, digest pins, a non-root numeric user, no `curl`, and the compose settings.
+It compares the stages that make and hold the decoder, and the service in `compose.yaml`, line for line with two files in `scripts/tests/fixtures/`, so a
+change there is made in both places.
 
 Building the image in CI needs a workflow change, which is human-only and a separate chore.
