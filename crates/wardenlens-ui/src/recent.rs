@@ -56,12 +56,19 @@ pub const PAGE_LIMIT: u32 = 50;
 pub const MAX_PAGES: usize = 10;
 /// Most cards the list holds: the pages that can be loaded and a hundred live arrivals. Past it the oldest cards go.
 pub const MAX_CARDS: usize = 600;
-/// How far before the newest card a requery without lookback counts: events dated a little before a newer one that the
-/// server stored after the page was read. Event times are the server's wall-clock arrival stamps (ADR 0007), not camera
-/// clocks; the real bound is a rate-limited deferred open, which becomes visible up to 4 pending entries x 10 s = 40 s after
-/// its start (ADR 0007 rule 7 and the `max_open` row of section 5), so a minute covers it. A backward step of the server's
+/// How long after its end an event can still close: the longest `hold` a camera may have
+/// (`wardenlens_core::events::MAX_HOLD_MS`; `ended_at` is when the motion stopped). A copy, like [`MAX_EVENT_DURATION_MS`].
+const LATE_CLOSE_MS: i64 = 60_000;
+/// How long a rate-limited deferred open waits for its place: up to 4 pending entries x 10 s (ADR 0007 rule 7 and the
+/// `max_open` row of section 5).
+const LATE_OPEN_MS: i64 = 40_000;
+/// How long after the close the verdict can still change (ADR 0017 section 6).
+const LATE_VERDICT_MS: i64 = 30_000;
+/// How far before the newest card a requery without lookback counts: an event that ended that long before a newer one began
+/// can still have become visible after the page was read, by its late open, its late close and its late verdict, one after the
+/// other. Event times are the server's wall-clock arrival stamps (ADR 0007), not camera clocks. A backward step of the server's
 /// clock is not covered (#623). Far below a page of events on any ordinary camera, so the requery stays one request.
-pub const REQUERY_SLACK_MS: i64 = 60_000;
+pub const REQUERY_SLACK_MS: i64 = LATE_OPEN_MS + LATE_CLOSE_MS + LATE_VERDICT_MS;
 /// The longest a closed event lasts (`wardenlens_core::events::MAX_EVENT_DURATION_MS`, ADR 0007 section 8), milliseconds.
 /// A copy (the UI does not depend on the core crate): it is not in the specification, so no test here reads it from the
 /// server; the requery tests pin how it is used.

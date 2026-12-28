@@ -2315,6 +2315,24 @@ mod filtered {
         assert_eq!(f.cards()[1].ended_at, None);
     }
 
+    // ---- how far back ----
+
+    /// Motion of an event that waited 40 s for its place stops at once; it closes after the longest hold (60 s), and its verdict
+    /// changes at the last moment (30 s later). The page was read just before that.
+    #[test]
+    fn a_requery_without_lookback_reaches_an_event_whose_verdict_came_at_the_last_moment() {
+        assert_eq!(REQUERY_SLACK_MS, 130_000);
+        let (mut f, q) = feed(Show::Shown, vec![closed(9, 0, "none")], None);
+        let base = f.take_requery_base();
+        let r = q.requery_for(base, false, NOON).expect("requery");
+        let ended = |ago: i64| {
+            let end = before_noon(ago);
+            ev(1, end - SEC, Some(end), "none")
+        };
+        assert!(r.spans(&ended(130)));
+        assert!(!r.spans(&ended(131)));
+    }
+
     // ---- what the server deleted ----
 
     #[test]
