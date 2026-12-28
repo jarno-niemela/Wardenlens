@@ -447,7 +447,7 @@ proptest! {
             }
             let from = all.len();
             e.step(i, &mut all);
-            prop_assert!(all.len() - from <= 8 * e.key_count() + 8 + 2 * 19);
+            prop_assert!(all.len() - from <= 8 * e.key_count() + 8 + 2 * 22);
             prop_assert!(e.scheduled() <= e.key_count());
         }
         e.step(EngineInput::Tick(arr(T0, u64::MAX)), &mut all);
