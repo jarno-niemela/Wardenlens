@@ -69,7 +69,7 @@ fn the_layout_is_the_documented_one() {
         hours,
         size: 0x0403,
         idle: 1,
-        slots: 5,
+        slots: 2,
     };
     history.infrared.learned = Cell::new(31, 23).into_iter().collect();
     let stored = bytes::to_bytes(&history);
@@ -82,7 +82,7 @@ fn the_layout_is_the_documented_one() {
     assert_eq!(stored[16..41], empty);
     let mut cell = [0; 25];
     (cell[0], cell[1], cell[20]) = (0x80, 0x01, 0x60);
-    (cell[21], cell[22], cell[23], cell[24]) = (0x03, 0x04, 1, 0x85);
+    (cell[21], cell[22], cell[23], cell[24]) = (0x03, 0x04, 1, 0x82);
     assert_eq!(stored[MASK_BYTES - 25..], cell);
     let mut sealed = stored.clone();
     seal(&mut sealed);
@@ -158,29 +158,30 @@ fn impossible_values_are_refused_at_their_limits() {
             hours,
             size: 24 * 256,
             idle: 3,
-            slots: 5,
+            slots: 2,
         };
         bytes::to_bytes(&history)
     };
     assert!(read(&base).is_ok());
-    let cases: [(&str, Changes, bool); 21] = [
+    let cases: [(&str, Changes, bool); 22] = [
         (
             "8 hours in hour 7, its third slot hit",
-            &[(8, 7), (16, 8), (39, 0)],
+            &[(8, 7), (16, 8), (39, 0), (40, 5)],
             true,
         ),
-        ("9 of them", &[(8, 7), (16, 9), (39, 0)], false),
+        ("9 of them", &[(8, 7), (16, 9), (39, 0), (40, 5)], false),
         (
             "8 hours in hour 7, 2 slots hit",
             &[(8, 7), (16, 8), (39, 0), (40, 2)],
             false,
         ),
-        ("2 hours in hour 0", &[(16, 2), (39, 0)], false),
+        ("2 hours in hour 0", &[(16, 2), (39, 0), (40, 5)], false),
+        ("3 slots hit, but no hour counted", &[(40, 3)], false),
         ("hour 7", &[(8, 7)], true),
         ("hour 8", &[(8, 8)], false),
         ("slot 11", &[(9, 11)], true),
         ("slot 12", &[(9, 12)], false),
-        ("fewer slots than hits", &[(9, 4)], false),
+        ("fewer slots than hits", &[(9, 1)], false),
         ("first spare byte", &[(10, 1)], false),
         ("second spare byte", &[(11, 1)], false),
         ("9 hours in a block", &[(17, 0x90)], false),
@@ -200,7 +201,7 @@ fn impossible_values_are_refused_at_their_limits() {
             false,
         ),
         ("idle for 92 blocks", &[(17, 0), (39, 92)], false),
-        ("an unknown flag", &[(40, 0x45)], false),
+        ("an unknown flag", &[(40, 0x42)], false),
     ];
     for (name, changes, is_good) in cases {
         let mut bytes = base.clone();

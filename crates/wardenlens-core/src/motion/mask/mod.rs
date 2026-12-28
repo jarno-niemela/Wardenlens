@@ -28,6 +28,8 @@ mod slot;
 mod way;
 
 #[cfg(test)]
+mod adversary_tests;
+#[cfg(test)]
 mod bytes_tests;
 #[cfg(test)]
 mod people_tests;
@@ -78,7 +80,8 @@ pub struct MotionMask {
     last: Option<(u64, Mode)>,
 }
 
-/// What a finished slot of 5 minutes changed.
+/// What a finished slot of 5 minutes changed. New cells are told only once.
+#[must_use = "newly learned cells are not reported again"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SlotEnd {
@@ -118,6 +121,7 @@ impl MotionMask {
     /// running slot starts again.
     ///
     /// Returns what changed when the report completes a slot.
+    #[must_use = "newly learned cells are not reported again"]
     pub fn observe(&mut self, report: &Report<'_>) -> Option<SlotEnd> {
         if let Some((number, mode)) = self.last {
             if number.checked_add(1) != Some(report.frame) {

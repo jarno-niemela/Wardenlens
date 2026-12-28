@@ -10,7 +10,7 @@ use super::super::track::{EndedTrack, JoinedTracks, TrackId};
 use super::constants::{
     CHAIN_FRAMES, CHAIN_PAUSE_FRAMES, CHAIN_REACH, HIT_FRAMES, HIT_WINDOWS, SPEED_FRAMES,
 };
-use super::way::{Centre, Extent, Sample, Way};
+use super::way::{Centre, Edges, Extent, Sample, Way, is_ahead};
 
 /// The most tracks at a time, those that wait for a continuation included. A
 /// picture with more teaches nothing about its slot. Heavy rain, with 28 drops
@@ -69,6 +69,9 @@ struct Track {
     first: u64,
     last: u64,
     last_centre: Centre,
+    /// The edges in the first and in the last frame.
+    first_edges: Edges,
+    last_edges: Edges,
     /// It was looked for what this one continues.
     is_connected: bool,
     has_ended: bool,
@@ -86,6 +89,8 @@ impl Track {
             first,
             last: first,
             last_centre: Centre { column: 0, row: 0 },
+            first_edges: Edges::NONE,
+            last_edges: Edges::NONE,
             is_connected: false,
             has_ended: false,
             way: Way::new(),
@@ -102,19 +107,44 @@ impl Track {
         self.marks.add(&other.marks);
     }
 
-    /// Whether `next` looks like this track seen again after a pause.
+    /// Whether `next` looks like this track seen again: after a pause, or in the
+    /// next gap between posts while the rest of it is still in this one.
     fn continues_as(&self, next: &Self) -> bool {
-        let pause = next.first.saturating_sub(self.last);
-        if !self.has_ended
-            || !(1..=CHAIN_PAUSE_FRAMES).contains(&pause)
+        if next.first <= self.first
             || self.way.frames() < CHAIN_FRAMES
             || next.way.frames() < CHAIN_FRAMES
         {
             return false;
         }
-        let (from, to) = (self.last_centre, next.way.first_centre());
-        is_near(from, to)
-            || (self.way.frames() >= SPEED_FRAMES && is_near(self.expected(pause), to))
+        let to = next.way.first_centre();
+        let pause = next.first.saturating_sub(self.last);
+        if pause == 0 {
+            let at = next.first.saturating_sub(self.first);
+            let was = self.way.centre_at(u32::try_from(at).unwrap_or(u32::MAX));
+            return is_near(was, to) || self.moves_towards(next);
+        }
+        // Until it has ended it can still go on by itself.
+        self.has_ended
+            && pause <= CHAIN_PAUSE_FRAMES
+            && (is_near(self.last_centre, to)
+                || (self.way.frames() >= SPEED_FRAMES && is_near(self.expected(pause), to))
+                || self.moves_towards(next))
+    }
+
+    /// Whether `next` begins a short way ahead of where this track left. Of
+    /// somebody behind a post only the edges tell how far he has come: the
+    /// centre of the part that is seen moves less than he does.
+    fn moves_towards(&self, next: &Self) -> bool {
+        if !self.has_ended || self.last > next.last.saturating_add(CHAIN_PAUSE_FRAMES) {
+            return false;
+        }
+        let (start, end) = (self.way.first_centre(), self.last_centre);
+        let to = next.way.first_centre();
+        let (own, other) = (self.last_edges, next.first_edges);
+        (is_ahead((start.column, end.column), own.columns, other.columns)
+            && end.row.abs_diff(to.row) <= CHAIN_REACH)
+            || (is_ahead((start.row, end.row), own.rows, other.rows)
+                && end.column.abs_diff(to.column) <= CHAIN_REACH)
     }
 
     /// Where the track would be `pause` frames after its end at the same speed.
@@ -201,9 +231,11 @@ impl Slot {
                 continue;
             };
             let mut sample = Sample::default();
+            let mut edges = Edges::NONE;
             for blob in blobs.iter().filter(|blob| blob.track() == id) {
                 let size = u8::try_from(blob.cells().len()).unwrap_or(u8::MAX);
                 sample.add(blob.cells());
+                edges.add(blob.cells());
                 track.way.note_blob(size);
                 track.cells.add(blob.cells());
                 if !frame.is_settling() {
@@ -217,6 +249,10 @@ impl Slot {
             track.way.add(u32::try_from(at).unwrap_or(u32::MAX), sample);
             track.last = number;
             track.last_centre = sample.centre();
+            track.last_edges = edges;
+            if track.first == number {
+                track.first_edges = edges;
+            }
             if !track.is_connected && track.way.frames() >= CHAIN_FRAMES {
                 track.is_connected = true;
                 self.connect(id);

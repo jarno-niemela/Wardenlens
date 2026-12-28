@@ -162,6 +162,7 @@ fn is_possible(history: &CellHistory, is_learned: bool, hour: u8, slot: u8) -> b
         && history.idle <= CellHistory::LONG_AGO
         && history.slots <= slot
         && whole_hours <= hour
+        && (history.slots < MOTION_SLOTS || running > 0)
         && newest.map_or(idle >= KEPT_BLOCKS, |newest| newest == idle)
         && (!is_learned || history.idle <= FORGET_BLOCKS)
 }

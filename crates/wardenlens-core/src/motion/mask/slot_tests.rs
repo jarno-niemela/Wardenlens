@@ -137,36 +137,143 @@ fn a_chain_that_stays_in_place_is_hit() {
     assert_eq!(slot(&hops(10, 3, 3)).len(), 8);
 }
 
+/// Whether the two become one chain: each alone teaches its place, and
+/// together they span over 4 cells.
+fn is_chain(a: (usize, Clip), b: (usize, Clip)) -> bool {
+    let four = |clips: &[(usize, Clip)]| {
+        let again = (0..4).flat_map(|n| clips.iter().map(move |(at, c)| (n * 100 + at, c.clone())));
+        slot(&again.collect::<Vec<_>>())
+    };
+    let alone = [
+        four(std::slice::from_ref(&a)),
+        four(std::slice::from_ref(&b)),
+    ];
+    assert!(alone.iter().all(|cells| !cells.is_empty()));
+    let both = four(&[a, b]);
+    assert!(both.is_empty() || both == alone.iter().flat_map(CellSet::iter).collect());
+    both.is_empty()
+}
+
+fn still(column: u8, row: u8, frames: usize) -> Clip {
+    vec![block(column, row, 2, 2); frames]
+}
+
 #[test]
-fn a_track_that_begins_while_another_goes_on_is_no_chain() {
+fn a_track_that_begins_beside_one_that_is_still_seen_continues_it() {
+    // The first one has moved 2 cells: compared is where it was, not where it is.
+    let aside = |place: u8| {
+        let mut clip = still(place, 10, 5);
+        clip.extend(still(place + 1, 10, 15));
+        clip
+    };
+    assert!(is_chain((0, aside(5)), (5, still(9, 10, 20))));
+    assert!(
+        is_chain((0, aside(5)), (19, still(9, 10, 20))),
+        "its last frame"
+    );
+    let back = |place: u8| {
+        let mut clip = aside(place);
+        clip.extend(still(place, 10, 5));
+        clip
+    };
+    assert!(is_chain((0, back(5)), (15, still(9, 10, 20))));
+    assert!(
+        !is_chain((0, back(5)), (3, still(9, 10, 20))),
+        "4 cells away then"
+    );
+    assert!(
+        !is_chain((0, back(5)), (22, still(9, 10, 20))),
+        "and again later"
+    );
+}
+
+#[test]
+fn tracks_that_begin_together_are_no_chain() {
+    let place = |column| (0, still(column, 10, 20));
     let clips: Vec<_> = (0..6)
-        .flat_map(|n| {
-            let place = |column| vec![block(column, 10, 2, 2); 20];
-            [
-                (n * 100, place(5)),
-                (n * 100 + 10, place(8)),
-                (n * 100 + 20, place(11)),
-            ]
-        })
+        .flat_map(|n| [place(5), place(8), place(11)].map(|(at, clip)| (n * 100 + at, clip)))
         .collect();
-    // 5 ends when 11 begins: 6 cells, too far. 8 overlaps both.
     assert_eq!(slot(&clips).len(), 12);
 }
 
 #[test]
-fn a_track_that_begins_while_another_blinks_is_no_chain() {
-    // Each goes on after 2 empty frames, in which the next one began.
-    let blinking = |column| {
-        let mut place = vec![block(column, 10, 2, 2); 22];
-        (place[10], place[11]) = (QUIET, QUIET);
-        place
+fn a_pause_is_no_end_when_the_track_goes_on() {
+    // It moves aside, is not seen for 2 frames and comes back. Had it ended, the
+    // other one would be where it was expected.
+    let mut there_and_back = vec![5, 5, 6, 6, 7]
+        .into_iter()
+        .flat_map(|c| still(c, 10, 1))
+        .collect::<Clip>();
+    there_and_back.extend([QUIET, QUIET]);
+    there_and_back.extend(still(6, 10, 1));
+    there_and_back.extend(still(5, 10, 12));
+    let other = vec![block(11, 10, 1, 2); 5];
+    assert!(!is_chain(
+        (0, there_and_back[..15].to_vec()),
+        (6, other.clone())
+    ));
+    assert!(is_chain((0, there_and_back[..5].to_vec()), (6, other)));
+}
+
+/// Somebody who comes into view: the centre moves by half a cell.
+fn entering(frames: usize) -> Clip {
+    let mut clip = vec![block(5, 10, 1, 2); 3];
+    clip.extend(vec![block(5, 10, 2, 2); frames - 3]);
+    clip
+}
+
+#[test]
+fn a_chain_reaches_5_cells_ahead_of_the_edge_where_the_track_left() {
+    let next = |column, row| (4, still(column, row, 10));
+    let mirrored = |clip: Clip| -> Clip {
+        let mirror = |c: Cell| Cell::new(23 - c.column(), c.row()).unwrap();
+        clip.iter()
+            .map(|cells| cells.iter().map(mirror).collect())
+            .collect()
     };
-    let clips: Vec<_> = (0..6)
-        .flat_map(|n| {
-            [(0, 11), (10, 8), (20, 5)].map(|(at, column)| (n * 100 + at, blinking(column)))
-        })
-        .collect();
-    assert_eq!(slot(&clips).len(), 12);
+    let turned = |clip: Clip| -> Clip {
+        let turn = |c: Cell| Cell::new(c.row(), c.column()).unwrap();
+        clip.iter()
+            .map(|cells| cells.iter().map(turn).collect())
+            .collect()
+    };
+    let changes: [&dyn Fn(Clip) -> Clip; 4] =
+        [&|c| c, &mirrored, &turned, &|c| turned(mirrored(c))];
+    // Its last edge is column 6.
+    for (column, row, expected) in [
+        (11, 10, true),
+        (12, 10, false),
+        (11, 13, true),
+        (11, 14, false),
+    ] {
+        for change in changes {
+            let (at, clip) = next(column, row);
+            let chain = is_chain((0, change(entering(8))), (at, change(clip)));
+            assert_eq!(chain, expected, "{column} {row}");
+        }
+    }
+    // Also after a pause, but not against the direction.
+    assert!(is_chain((0, entering(8)), (22, still(11, 10, 10))));
+    assert!(!is_chain((0, entering(8)), (23, still(11, 10, 10))));
+    assert!(!is_chain((0, entering(8)), (4, still(0, 10, 10))));
+}
+
+#[test]
+fn a_direction_needs_half_a_cell_of_way() {
+    // The last frame has one cell in the next column: a third of a cell.
+    let mut clip = vec![block(5, 10, 1, 2); 3];
+    let more = [block(5, 10, 1, 2), block(6, 10, 1, 1)];
+    clip.extend(vec![
+        more.iter().flat_map(CellSet::iter).collect::<CellSet>();
+        5
+    ]);
+    assert!(!is_chain((0, clip), (4, still(11, 10, 10))));
+}
+
+#[test]
+fn a_track_that_stays_for_3_s_longer_than_the_next_one_did_not_move_on() {
+    assert!(is_chain((0, entering(24)), (4, still(11, 10, 5))));
+    assert!(!is_chain((0, entering(25)), (4, still(11, 10, 5))));
 }
 
 #[test]
@@ -432,14 +539,43 @@ fn naive(frames: &[CellSet]) -> BTreeSet<Cell> {
     let follows = |a: &Track, b: &Track| {
         let (start, end) = (*a.keys().next().unwrap(), *a.keys().last().unwrap());
         let begin = *b.keys().next().unwrap();
-        if a.len() < 2 || b.len() < 2 || begin <= end || begin - end > 15 {
+        if a.len() < 2 || b.len() < 2 || begin <= start || begin > end + 15 {
             return false;
         }
         let (from, last, to) = (centre(&a[&start]), centre(&a[&end]), centre(&b[&begin]));
+        let edges = |blobs: &[CellSet]| {
+            let ends = |axis: fn(Cell) -> u8| {
+                let places = || {
+                    blobs
+                        .iter()
+                        .flat_map(CellSet::iter)
+                        .map(|c| i32::from(axis(c)))
+                };
+                (places().min().unwrap(), places().max().unwrap())
+            };
+            [ends(Cell::column), ends(Cell::row)]
+        };
+        let (own, other) = (edges(&a[&end]), edges(&b[&begin]));
+        let is_towards = end <= b.keys().last().unwrap() + 15
+            && [0, 1].into_iter().any(|axis| {
+                let moved = last[axis] - from[axis];
+                let distance = if moved > 0.0 {
+                    other[axis].0 - own[axis].1
+                } else {
+                    own[axis].0 - other[axis].1
+                };
+                moved.abs() >= 0.499
+                    && (0..=5).contains(&distance)
+                    && (last[1 - axis] - to[1 - axis]).abs() <= 3.0
+            });
+        if begin <= end {
+            let was = a.range(..=begin).next_back().unwrap().1;
+            return far(centre(was), to) <= 3.0 || is_towards;
+        }
         let float = |n: usize| f64::from(u32::try_from(n).unwrap());
         let ahead = float(begin - end) / float(end - start);
         let expected = [0, 1].map(|axis| last[axis] + (last[axis] - from[axis]) * ahead);
-        far(last, to) <= 3.0 || (a.len() >= 3 && far(expected, to) <= 3.0)
+        far(last, to) <= 3.0 || (a.len() >= 3 && far(expected, to) <= 3.0) || is_towards
     };
     let mut chains: Vec<usize> = (0..tracks.len()).collect();
     for (x, a) in tracks.iter().enumerate() {

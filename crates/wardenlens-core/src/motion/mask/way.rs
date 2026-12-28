@@ -3,8 +3,8 @@
 
 use super::super::grid::CellSet;
 use super::constants::{
-    CENTRE_PARTS, LARGEST_USUAL_BLOB, MOVING_SWELL_TENTHS, MOVING_WAY, PASSING_WAY, SWELL_CELLS,
-    SWELL_FRAMES, SWELL_TENTHS,
+    CENTRE_PARTS, DIRECTED_WAY, EDGE_REACH, LARGEST_USUAL_BLOB, MOVING_SWELL_TENTHS, MOVING_WAY,
+    PASSING_WAY, SWELL_CELLS, SWELL_FRAMES, SWELL_TENTHS,
 };
 
 /// Samples kept. A way of up to this many frames is kept whole; of a longer one
@@ -64,6 +64,39 @@ impl Extent {
     pub(super) fn passes(self) -> bool {
         self.way() >= PASSING_WAY
     }
+}
+
+/// The first and last column and row of what is seen of a track in one frame.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Edges {
+    pub(super) columns: (u8, u8),
+    pub(super) rows: (u8, u8),
+}
+
+impl Edges {
+    pub(super) const NONE: Self = Self {
+        columns: (u8::MAX, 0),
+        rows: (u8::MAX, 0),
+    };
+
+    pub(super) fn add(&mut self, blob: &CellSet) {
+        let with = |(low, high): (u8, u8), at: u8| (low.min(at), high.max(at));
+        for cell in blob.iter() {
+            self.columns = with(self.columns, cell.column());
+            self.rows = with(self.rows, cell.row());
+        }
+    }
+}
+
+/// Whether, along one axis, a track whose centre went from `start` to `end` and
+/// whose edges are `own` in the end was on the way to `other`.
+pub(super) fn is_ahead((start, end): (u16, u16), own: (u8, u8), other: (u8, u8)) -> bool {
+    let distance = if end > start {
+        other.0.checked_sub(own.1)
+    } else {
+        own.0.checked_sub(other.1)
+    };
+    end.abs_diff(start) >= DIRECTED_WAY && distance.is_some_and(|cells| cells <= EDGE_REACH)
 }
 
 /// The cells of a track in one frame, as sums. Without cells it is unused.
@@ -193,6 +226,13 @@ impl Way {
     /// Where the track was in its first frame.
     pub(super) fn first_centre(&self) -> Centre {
         self.seen().next().unwrap_or_default().centre()
+    }
+
+    /// Where the track was `at` frames after its first one, or when it was last
+    /// seen before.
+    pub(super) fn centre_at(&self, at: u32) -> Centre {
+        let before = self.seen().take_while(|sample| sample.at <= at);
+        before.last().unwrap_or_default().centre()
     }
 
     pub(super) fn extent(&self) -> Extent {

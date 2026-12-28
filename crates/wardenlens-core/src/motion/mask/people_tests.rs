@@ -1,6 +1,12 @@
 //! People do not teach the mask, however often they come (ADR 0017 section 4).
 //! What still does is residual risk 3 there, and is kept here as `gap_` tests.
 #![expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "test code over synthetic data"
+)]
+#![expect(
     clippy::arithmetic_side_effects,
     reason = "test code over synthetic data; an overflow is a failing test"
 )]
@@ -167,14 +173,36 @@ fn walkers_who_are_missed_at_random_teach_nothing() {
     }
 }
 
-/// In a fixed rhythm everybody appears at the same places, as behind a fence.
+/// Row of posts: cells that are seen and hidden.
+const POSTS: [(u8, u8); 10] = [
+    (1, 1),
+    (2, 1),
+    (3, 1),
+    (2, 2),
+    (3, 2),
+    (4, 2),
+    (3, 3),
+    (4, 3),
+    (5, 3),
+    (3, 4),
+];
+
+/// In a fixed rhythm everybody appears at the same places. Somebody who is
+/// wider than a post is in the next gap before he has left this one.
 #[test]
 fn people_behind_a_row_of_posts_teach_nothing() {
-    for (seen, hidden) in [(3, 1), (3, 2), (3, 3), (2, 2), (4, 2), (4, 3), (5, 3)] {
-        for speed in [0.2, 0.3, 0.5] {
-            let person = behind_posts(seen, hidden, speed, 4, 10.0);
-            let name = format!("{seen} cells seen, {hidden} hidden, {speed}");
-            assert_teaches_nothing(&name, 5, &person);
+    for (n, posts) in (0..).zip(POSTS) {
+        for width in 2..=4 {
+            // Of the slow ones only those that are not lost for over 3 s.
+            let speed = [0.2, 0.3, 0.5][(n + usize::try_from(width).unwrap()) % 3];
+            let speed = if posts.1 > 3 { 0.3 } else { speed };
+            let height = 3 + 2 * (width - 1);
+            let person = behind_posts((width, height), posts, speed);
+            let learned = traffic(&spread(5, || person.clone()));
+            assert!(
+                learned.is_empty(),
+                "{width} wide, {posts:?}, {speed}: {learned:?}"
+            );
         }
     }
 }
@@ -226,11 +254,58 @@ fn gap_a_short_visible_stretch_can_be_learned() {
     }
 }
 
-/// Residual risk 3: 4 cells hidden after 3 visible ones is more than a chain
-/// reaches when all go the same way at the same speed.
+/// Somebody else each time: width, height, speed and direction.
+fn anybody_behind_posts(dice: &mut Dice, posts: (u8, u8)) -> Clip {
+    let width = 2 + i32::from(dice.roll(3) > 0) + i32::from(dice.roll(3) > 1);
+    let height = 4 + i32::from(dice.roll(2) > 0) + i32::from(dice.roll(2) > 0);
+    let mut clip = behind_posts((width, height), posts, between(dice, 0.2, 0.7));
+    if dice.roll(2) == 0 {
+        clip.reverse();
+    }
+    clip
+}
+
+/// Residual risk 3: a chain does not reach over more than 4 hidden cells. It
+/// takes people who are all alike.
 #[test]
-fn gap_a_row_of_wide_posts_can_be_learned() {
-    let person = behind_posts(3, 4, 0.3, 4, 10.0);
-    let learned = traffic(&spread(5, || person.clone()));
-    assert!(is_hidden(&learned, &person));
+fn gap_a_row_of_wide_posts_can_be_learned_from_equal_people() {
+    let posts = (3, 5);
+    let person = behind_posts((3, 5), posts, 0.3);
+    assert!(is_hidden(&traffic(&spread(5, || person.clone())), &person));
+
+    let mut dice = Dice::new(9);
+    let slots: Vec<_> = (0..9)
+        .flat_map(|_| hits(&spread(5, || anybody_behind_posts(&mut dice, posts))))
+        .collect();
+    let learned = learned_from(&slots, &SEVEN_HOURS, 3);
+    let next = (0..24).map(|_| anybody_behind_posts(&mut dice, posts));
+    assert_eq!(next.filter(|clip| is_hidden(&learned, clip)).count(), 0);
+}
+
+/// Residual risk 3: a chain bridges 3 s. Somebody faint and slow who is seen for
+/// 1 s and lost for over 3 s, again and again, teaches his path if 8 of them
+/// come in a slot.
+#[test]
+fn gap_slow_people_who_are_lost_for_over_3_s_can_be_learned() {
+    let mut dice = Dice::new(9);
+    let mut hidden = |speed: f64, times: usize| {
+        let mut walk = || {
+            let phase = dice.roll(22) as usize;
+            let mut frames = clip((32.0 / speed) as usize, |k| area(speed * k, 8.0, 2, 5));
+            for (k, cells) in frames.iter_mut().enumerate() {
+                if (k + phase) % 22 >= 5 {
+                    *cells = QUIET;
+                }
+            }
+            frames
+        };
+        let slots: Vec<_> = (0..6)
+            .flat_map(|_| hits(&spread(times, &mut walk)))
+            .collect();
+        let learned = learned_from(&slots, &SEVEN_HOURS, 3);
+        (0..20).filter(|_| is_hidden(&learned, &walk())).count()
+    };
+    assert!(hidden(0.2, 8) > 0);
+    assert_eq!(hidden(0.2, 4), 0);
+    assert_eq!(hidden(0.3, 8), 0);
 }

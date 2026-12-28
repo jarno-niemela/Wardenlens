@@ -55,3 +55,9 @@ pub(super) const CHAIN_REACH: u16 = 3 * CENTRE_PARTS;
 pub(super) const CHAIN_FRAMES: usize = 2;
 /// Frames a track needs before its speed tells where it went on. "Chain".
 pub(super) const SPEED_FRAMES: usize = 3;
+/// Way of the centre that shows a direction, in parts of a cell (half a cell).
+/// "Chain".
+pub(super) const DIRECTED_WAY: u16 = CENTRE_PARTS / 2;
+/// Cells from the last edge of a track to the first edge of one that continues
+/// it in its direction. "Chain".
+pub(super) const EDGE_REACH: u8 = 5;

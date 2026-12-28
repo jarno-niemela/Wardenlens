@@ -195,15 +195,18 @@ pub(super) fn with_insects(dice: &mut Dice, mut frames: Clip, rate: f64) -> Clip
     frames
 }
 
-/// Somebody of 2 cells width walks behind a row of posts: `seen` cells are
-/// visible, then `hidden` are not.
-pub(super) fn behind_posts(seen: u8, hidden: u8, speed: f64, height: i32, row: f64) -> Clip {
+/// Somebody of `width` x `height` cells walks behind a row of posts: of every
+/// `seen + hidden` columns the first `seen` are visible.
+pub(super) fn behind_posts(
+    (width, height): (i32, i32),
+    (seen, hidden): (u8, u8),
+    speed: f64,
+) -> Clip {
     let gaps: CellSet = Cell::all()
         .filter(|cell| cell.column() % (seen + hidden) < seen)
         .collect();
-    let frames = (34.0 / speed) as usize;
-    clip(frames, |k| {
-        overlap(&area(-2.0 + speed * k, row, 2, height), &gaps)
+    clip((36.0 / speed) as usize, |k| {
+        overlap(&area(-4.0 + speed * k, 8.0, width, height), &gaps)
     })
 }
 

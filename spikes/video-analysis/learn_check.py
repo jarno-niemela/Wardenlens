@@ -128,11 +128,11 @@ for name, clip in gap.items():
     once, m = learned(parts, (0,), 12), learned(parts)
     check(f"{name}, 4 times per slot for one hour: nothing learned, the next one is real", not once.on and judged(once, clip)[0] == "real", judged(once, clip))
     check(f"  residual: the same in 3 slots of 6 hours on two days is learned", bool(m.on), f"{len(m.on)} cells, {judged(m, clip)}")
-for hidden in (2, 3, 4):
-    posts = [frozenset(i for i in box(-2 + 0.3 * k, 10, 2, 4) if i % 32 % (3 + hidden) < 3) for k in range(113)]
+for wide, hidden in ((2, 2), (2, 3), (2, 4), (3, 1), (3, 3), (4, 1), (4, 4), (3, 5)):
+    posts = [frozenset(i for i in box(-wide + 0.3 * k, 10, wide, wide + 2) if i % 32 % (3 + hidden) < 3) for k in range(120)]
     m = learned(spread(posts, 5))
     v = judged(m, posts, infrared=False)
-    check(f"{'  residual: ' if hidden == 4 else ''}a row of posts, 3 cells visible and {hidden} hidden, 5 equal passes per slot: {'learned' if hidden == 4 else 'not learned'}", bool(m.on) == (hidden == 4) == (v[0] == "filtered"), f"{len(m.on)} cells, {v}")
+    check(f"{'  residual: ' if hidden == 5 else ''}a row of posts, 3 cells visible and {hidden} hidden, 5 equal passes per slot, {wide} cells wide: {'learned' if hidden == 5 else 'not learned'}", bool(m.on) == (hidden == 5) == (v[0] == "filtered"), f"{len(m.on)} cells, {v}")
 
 wall = [[110 + (x * 7 + y * 3) % 23 + 12 * ((x // 40 + y // 30) % 2) for x in range(320)] for y in range(240)]
 rnd = random.Random(7)
