@@ -350,7 +350,7 @@ try every way out of the sandbox, and the refusal of root. It also prints how fa
 It needs a host kernel of 6.12 or later. It prints one line per check and exits with 0 only if all of them ran and passed; it removes only the image that
 it built. Run it after changing the base image, ffmpeg, the sandbox, the Docker version, the kernel or the seccomp profile.
 `scripts/tests/docker.test.sh` (part of `scripts/gate`) checks the static properties: the ignore files, digest pins, a non-root numeric user, no `curl`, and the compose settings.
-It compares the stages that make and hold the decoder, and the service in `compose.yaml`, line for line with two files in `scripts/tests/fixtures/`, so a
-change there is made in both places.
+It compares `compose.yaml` and the stages of the Dockerfile that build and hold the service and the decoder line for line with two files in
+`scripts/tests/fixtures/`, so a change there is made in both places. Both files are plain ASCII without tabs.
 
 Building the image in CI needs a workflow change, which is human-only and a separate chore.

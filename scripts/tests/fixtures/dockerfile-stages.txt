@@ -7,6 +7,14 @@ FROM nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:29e5e3425e2e0f5a4e97c9fb4695ba48
 FROM base AS selftest
 FROM base AS runtime
 --
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
+WORKDIR /src
+ENV AWS_LC_SYS_USE_SYSTEM=0     AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu=0
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY third_party ./third_party
+COPY cameras ./cameras
+RUN cargo build --release --locked -p wardenlens-cli -p wardenlens-tls
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS ffmpeg-build
 ENV FFMPEG_VERSION=8.1.4     FFMPEG_SHA256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
 WORKDIR /ffmpeg

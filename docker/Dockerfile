@@ -2,7 +2,7 @@
 #   docker build -f docker/Dockerfile -t wardenlens:local .
 # Every base image is pinned by digest (scripts/tests/docker.test.sh checks it). To update a pin, resolve the new
 # tag with `docker buildx imagetools inspect <image:tag>`, review the change, and edit the digest below.
-# scripts/tests/fixtures/dockerfile-stages.txt has every FROM line and every instruction of ffmpeg-build, base and runtime: change it together with them.
+# scripts/tests/fixtures/dockerfile-stages.txt has every FROM line and every instruction of builder, ffmpeg-build, base, selftest and runtime: change it together with them.
 
 # Builder: Rust toolchain of rust-toolchain.toml (1.100.0; rustup honours the copied file), a C compiler for
 # rusqlite `bundled` and for the vendored AWS-LC of aws-lc-sys (gcc and libc headers come with the slim image; the

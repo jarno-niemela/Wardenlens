@@ -2,6 +2,7 @@
 # Tooling test for the Docker files (#69): .dockerignore / .gitignore entries, base images pinned by digest, the
 # Dockerfile and compose.yaml properties the tickets and ADRs require, and the container entrypoint. Static: no image is
 # built and no container started. The checks take file paths, so the mutants below prove each one can fail.
+# They guard against mistakes and careless edits that a review can miss; they are no defence against somebody who hides a change on purpose.
 # shellcheck disable=SC2016,SC2329  # literal ${...} is compose text; the check functions are called through expect_clean / expect_flagged
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -43,55 +44,36 @@ check_gitignore() {
   local f=$1 e
   for e in '/secrets/' '*.key'; do has "$f" "$e" || echo "gitignore lacks $e"; done
 }
-check_dockerfile() { # what the fixture of check_decoder does not hold: the stages that build, and rules for every stage
-  local f=$1
+check_dockerfile() { # that the file reads as it looks, and the rules for every stage; check_decoder compares the stages with the fixture
+  local f=$1 odd
+  odd=$(LC_ALL=C grep -naE '[^ -~]|\\\\ *$' "$f" | cat -v)
+  [[ -z $odd ]] || { printf 'only plain ASCII without tabs, and no line that ends in two backslashes:\n%s\n' "$odd"; return 0; }
   # Every image that is not a stage (one word) is pinned by a 64-hex sha256 digest.
   grep -E '^FROM ' "$f" | grep -vE '^FROM ([a-z-]+|[^ ]+@sha256:[0-9a-f]{64}) AS [a-z-]+$' | sed 's/$/ is not pinned by digest/'
-  contains "$f" 'cargo build --release --locked -p wardenlens-cli' || echo "release locked build missing"
-  contains "$f" '^COPY cameras( |/ )' || echo "the builder does not copy cameras/ (embedded catalogue)"
-  contains "$f" '^COPY third_party( |/ )' || echo "the builder does not copy third_party/ (the patched retina)"
-  contains "$f" '^COPY rust-toolchain\.toml ' || echo "rust-toolchain.toml not copied into the builder"
   ncontains "$f" 'curl|wget' && echo "the image must stay curl-free"
   grep -qiE 'password|secret_key|(^|[^a-z])token=' "$f" && echo "a secret-looking word in the Dockerfile"
   return 0
 }
 check_compose() {
-  local f=$1 out want=scripts/tests/fixtures/compose-service.txt
-  # The top level, the names of the services, every setting of the service and the whole of `build:`, line for line and in order. So each hardening line is
-  # there once, and a further one (cap_add, privileged, target, pid, devices, network_mode, env_file, another service...) is a difference.
-  out=$(diff "$root/$want" <(awk '/^[[:space:]]*(#|$)/{next} /^ ? ? ? ?[^ ]/{b = ($0 == "    build:"); print; next} b' "$f") 2>&1) \
+  local f=$1 odd out want=scripts/tests/fixtures/compose-service.txt
+  odd=$(LC_ALL=C grep -na '[^ -~]' "$f" | cat -v)
+  [[ -z $odd ]] || { printf 'only plain ASCII without tabs:\n%s\n' "$odd"; return 0; }
+  # Every line that is no comment, in order: a setting that is missing, changed or new is a difference.
+  out=$(diff "$root/$want" <(grep -vE '^ *(#|$)' "$f") 2>&1) \
     || printf 'compose.yaml is not as in %s (< expected, > found). A change on purpose changes both files together:\n%s\n' "$want" "$out"
-  # A quoted text over several lines would hide lines from the comparison.
-  grep -vE '^[[:space:]]*#' "$f" | awk -F"[\"']" 'NF && NF % 2 == 0 {print "an open quotation mark: " $0}'
-  ncontains "$f" 'TOKIO_WORKER_THREADS' && echo "TOKIO_WORKER_THREADS changes the number of threads that pids_limit counts"
-  contains "$f" 'driver: nvidia' || echo "GPU reservation (driver nvidia) missing"
-  contains "$f" 'capabilities: \[gpu\]' || echo "GPU capabilities missing"
-  contains "$f" '^ +nofile:' || echo "ulimits.nofile missing"
-  contains "$f" 'max-size:' || echo "logging max-size missing"
-  contains "$f" 'test: \["CMD", "wardenlens", "health"\]' || echo "healthcheck is not 'wardenlens health'"
+  # The secrets: block, the service's mounts and every other service: canonical form only.
+  compose_shape "$f"
+}
+check_health() { # a rule about two numbers, which a change of both compose.yaml and its fixture can break
   # The probe fails with "pinned leaf mismatch" until the server reloads a rotated certificate (up to the 60 s poll, ADR 0009 8.6),
   # so interval x retries must exceed 60 s or a rotation restarts the container (ADR 0016 Decision 4a, obligation 6).
-  local hi hr
+  local f=$1 hi hr
   hi=$(sed -nE 's/^      interval: ([0-9]+)s *$/\1/p' "$f"); hr=$(sed -nE 's/^      retries: ([0-9]+) *$/\1/p' "$f")
   [[ $hi =~ ^[0-9]+$ && $hr =~ ^[0-9]+$ ]] && (( hi * hr > 60 )) || echo "healthcheck interval x retries (${hi:-?}s x ${hr:-?}) does not exceed 60 s"
-  contains "$f" 'propagation: rslave' || echo "archive bind lacks rslave propagation"
-  contains "$f" '^        read_only: true$' || echo "the config mount is not read_only"
-  contains "$f" 'WARDENLENS_VAULT_KEY_FILE: /run/secrets/wardenlens_vault_key' || echo "WARDENLENS_VAULT_KEY_FILE missing"
-  contains "$f" '^ +- "\$\{WARDENLENS_LAN_ADDR:-127\.0\.0\.1\}:' || echo "the published port is not on \${WARDENLENS_LAN_ADDR:-127.0.0.1}"
-  ncontains "$f" '0\.0\.0\.0' && echo "compose.yaml names 0.0.0.0"
-  ncontains "$f" '\./secrets|\./.*\.key' && echo "a secret source inside the work tree"
-  ncontains "$f" 'WARDENLENS_VAULT_KEY[^_F]|WARDENLENS_VAULT_KEY:|WARDENLENS_VAULT_KEY=' && echo "key material in an environment variable"
-  # The secrets: block, the service's mounts and every other service: canonical form only (compose_shape).
-  compose_shape "$f"
-  grep -vE '^[[:space:]]*#' "$f" | grep 'WARDENLENS_TLS_KEY' | grep -qv 'WARDENLENS_TLS_KEY_FILE_HOST' && echo "TLS key material in an environment variable"
-  contains "$f" 'WARDENLENS_HOT_HOST:-/srv/wardenlens/recordings' || echo "hot host default missing"
-  contains "$f" 'WARDENLENS_ARCHIVE_HOST:-/srv/wardenlens/archive' || echo "archive host default missing"
-  contains "$f" 'target: /var/lib/wardenlens$' || echo "state volume missing"
-  return 0
 }
 
-# dockerfile_view FILE: every FROM line in order, then the stages ffmpeg-build, base, selftest and runtime, one instruction per line as Docker reads it: no comments and
-# blank lines, continuation lines joined. Anything else that could make Docker read the file in another way is printed as a line that the fixture lacks.
+# dockerfile_view FILE: every FROM line in order, then the stages builder, ffmpeg-build, base, selftest and runtime, one instruction per line as Docker
+# reads it: no comments and blank lines, continuation lines joined. Anything else that could make Docker read the file in another way is printed as a line that the fixture lacks.
 dockerfile_view() {
   grep -niE '^[[:space:]]*#[[:space:]]*(syntax|escape|check)[[:space:]]*=' "$1" | sed 's/^/a parser directive in line /'
   grep -vE '^[[:space:]]*(#|$)' "$1" | sed -e ':a' -e '/\\[[:space:]]*$/{$!{N;s/\\[[:space:]]*\n//;ba}}' | awk '
@@ -99,18 +81,19 @@ dockerfile_view() {
     !/^[A-Z]+ / {print "not an instruction in capitals: " $0}
     /^FROM / {list = list $0 "\n"; stage = $NF}
     stage == "" {print "before the first stage: " $0}
-    stage ~ /^(ffmpeg-build|base|selftest|runtime)$/ {text = text $0 "\n"}
+    stage ~ /^(builder|ffmpeg-build|base|selftest|runtime)$/ {text = text $0 "\n"}
     END {printf "%s--\n%s", list, text}'
 }
-# check_decoder DOCKERFILE ADR (#817, ADR 0017 section 2): the stages that make, hold and run the decoder are exactly those of the fixture. It has the pin of the source,
-# the check before the unpacking, the owner and path of the program, its licence, and the service image as the last stage.
+# check_decoder DOCKERFILE ADR (#817, ADR 0017 section 2): the stages that make, hold and run the decoder and the service are exactly those of the
+# fixture. It has the pin of the source, the check before the unpacking, the owner and path of the program, its licence, and the service image as the last stage.
 check_decoder() {
-  local out flags want=scripts/tests/fixtures/dockerfile-stages.txt
+  local out flags dir want=scripts/tests/fixtures/dockerfile-stages.txt
   out=$(diff "$root/$want" <(dockerfile_view "$1") 2>&1) \
     || printf 'docker/Dockerfile is not as in %s (< expected, > found). A change on purpose changes both files together:\n%s\n' "$want" "$out"
   flags=$(awk '/^\.\/configure /{c = 1} /^make ffmpeg$/{c = 0} c' "$2" | sed 's/\\$//' | tr -s ' \n' ' ')
   [[ -n $flags ]] && dockerfile_view "$1" | tr -s ' ' | grep -qF -- "&& $flags&& make " || echo "the ffmpeg configure line is not that of ADR 0017 Appendix A"
-  ncontains "$1" 'TOKIO_WORKER_THREADS' && echo "TOKIO_WORKER_THREADS changes the number of threads that pids_limit counts"
+  dir=$(sed -nE 's/^COPY --from=ffmpeg-build .* \/out\/libexec\/ (\/[^ ]+\/)$/\1/p' "$1")
+  [[ -n $dir ]] && grep -qF -- "\`${dir}ffmpeg\`" "$2" || echo "the decoder is not at the path that ADR 0017 names"
   return 0
 }
 # ncount FILE REGEX: how many lines that are no comment match.
@@ -268,6 +251,7 @@ df=$root/docker/Dockerfile cf=$root/compose.yaml di=$root/.dockerignore gi=$root
 expect_clean "the repository .dockerignore has every entry" check_dockerignore "$di"
 expect_clean "the repository .gitignore has the secret entries" check_gitignore "$gi"
 expect_clean "the Dockerfile is pinned, multi-stage, non-root and curl-free" check_dockerfile "$df"
+expect_clean "the healthcheck outlasts a certificate rotation" check_health "$cf"
 expect_clean "compose.yaml carries every required setting" check_compose "$cf"
 cc=$root/docs/config.docker.toml ee=$root/docker/env.example dd=$root/docs/deploy.md
 expect_clean "env.example keeps the published port on loopback while the port serves plain HTTP" check_lan "$ee" "$cf"
@@ -296,6 +280,12 @@ one more instruction in the ffmpeg stage|^> RUN true|s/^# What goes into the ima
 one more instruction in the base stage|^> RUN true|s/^# Self-test image .*/RUN true/
 one more instruction at the end|^> RUN true|$a RUN true
 no decoder in the image|^< COPY --from=ffmpeg-build|/^COPY --from=ffmpeg-build .*libexec/d
+the decoder in another directory|the path that ADR 0017 names|/^COPY --from=ffmpeg-build /s/libexec\/wardenlens/libexec\/other/
+a builder without cameras/|^< COPY cameras|/^COPY cameras/d
+a builder without third_party/|^< COPY third_party|/^COPY third_party/d
+a builder without the toolchain file|^< COPY rust-toolchain|s/^COPY rust-toolchain\.toml /COPY /
+an unlocked build|^> RUN cargo build --release -p|s/ --locked -p wardenlens-cli/ -p wardenlens-cli/
+one more instruction in the builder|^> RUN true|s/^RUN cargo build --release/RUN true\n&/
 another order|^> USER|/^USER 10001:10001$/{N;s/(.*)\n(EXPOSE.*)/\2\n\1/}
 the self-test as the last stage|^> FROM base AS selftest|/^FROM base AS selftest$/d; $a FROM base AS selftest
 a service image from another base|^> FROM builder AS runtime|s/^FROM base AS runtime$/FROM builder AS runtime/
@@ -311,8 +301,10 @@ sed 's/--enable-demuxer=mov/--enable-demuxer=mov,avi/' "$ad" >"$tmp/ad"
 expect_flagged "an ADR with another configure line is flagged" "configure line" check_decoder "$df" "$tmp/ad"
 sed 's/^WORKDIR \/src$/# a comment\n\n&/' "$df" >"$tmp/df"
 expect_clean "comments and blank lines are free" check_decoder "$tmp/df" "$ad"
+sed 's/libexec\/wardenlens\/ffmpeg/libexec\/other\/ffmpeg/' "$ad" >"$tmp/ad"
+expect_flagged "an ADR with another decoder path is flagged" "the path that ADR 0017 names" check_decoder "$df" "$tmp/ad"
 sed 's/^FROM base AS runtime$/&\nENV TOKIO_WORKER_THREADS 9/' "$df" >"$tmp/df"
-expect_flagged "TOKIO_WORKER_THREADS in the Dockerfile is flagged" "number of threads" check_decoder "$tmp/df" "$ad"
+expect_flagged "TOKIO_WORKER_THREADS in the Dockerfile is flagged" "^> ENV TOKIO" check_decoder "$tmp/df" "$ad"
 expect_flagged "a missing fixture is flagged" "No such file" env_root "$tmp" check_decoder "$df" "$ad"
 no "the entrypoint does not set TOKIO_WORKER_THREADS" grep -q TOKIO_WORKER_THREADS "$root/docker/entrypoint.sh"
 while IFS='|' read -r name pat edit; do
@@ -357,23 +349,17 @@ awk '/^FROM rust/ && !d {sub(/@sha256:[0-9a-f]+/, ""); d=1} {print}' "$df" >"$tm
 expect_flagged "an unpinned builder is flagged" "rust" check_dockerfile "$tmp/df"
 sed -E 's/@sha256:[0-9a-f]{64}/@sha256:abc/' "$df" >"$tmp/df"
 expect_flagged "a short digest is flagged" "not pinned" check_dockerfile "$tmp/df"
-grep -v '^COPY cameras' "$df" >"$tmp/df"
-expect_flagged "a builder without cameras/ is flagged" "cameras" check_dockerfile "$tmp/df"
 { cat "$di"; echo 'cameras/'; } >"$tmp/di"
 expect_flagged "a dockerignore excluding cameras/ is flagged" "camera catalogue" check_dockerignore "$tmp/di"
-grep -v '^COPY third_party' "$df" >"$tmp/df"
-expect_flagged "a builder without third_party/ is flagged" "third_party" check_dockerfile "$tmp/df"
 { cat "$di"; echo 'third_party/'; } >"$tmp/di"
 expect_flagged "a dockerignore excluding third_party/ is flagged" "patched retina" check_dockerignore "$tmp/di"
 { cat "$di"; echo '*.patch'; } >"$tmp/di"
 expect_flagged "a dockerignore excluding *.patch is flagged" "patched retina" check_dockerignore "$tmp/di"
-sed -E 's/ --locked -p wardenlens-cli/ -p wardenlens-cli/' "$df" >"$tmp/df"
-expect_flagged "an unlocked build is flagged" "locked build" check_dockerfile "$tmp/df"
 { cat "$df"; echo 'RUN apt-get install -y curl'; } >"$tmp/df"
 expect_flagged "curl in the image is flagged" "curl-free" check_dockerfile "$tmp/df"
 for pat in 'driver: nvidia' 'nofile:' 'max-size:' 'propagation: rslave'; do
   grep -vF -- "$pat" "$cf" >"$tmp/cf"
-  expect_flagged "compose without '$pat' is flagged" "missing\|lacks\|nofile\|max-size" check_compose "$tmp/cf"
+  expect_flagged "compose without '$pat' is flagged" "^< .*$pat" check_compose "$tmp/cf"
 done
 while IFS='|' read -r name pat edit; do
   mutant "a compose.yaml with $name is flagged" "$pat" "$edit" check_compose "$cf"
@@ -391,31 +377,57 @@ a quoted key|^> *"cap_add"|s/^    cap_drop: .*/&\n    "cap_add": [ALL]/
 an environment file|^> *env_file|s/^    environment:$/    env_file: x.env\n&/
 another service|^> *other:|s/^services:$/&\n  other:\n    image: x/
 an included file|^> include:|s/^services:$/include: [x.yaml]\n&/
-hardening lines inside a quoted text|open quotation mark|s/^    read_only: true$/    x: "\n&\n    "/
+hardening lines inside a quoted text|^> *x: "|s/^    read_only: true$/    x: "\n&\n    "/
 a build argument|^> *args:|s/^      context: \.$/&\n      args: {X: y}/
-more worker threads|number of threads|s/^    environment:$/&\n      TOKIO_WORKER_THREADS: "9"/
+more worker threads|^> *TOKIO_WORKER_THREADS|s/^    environment:$/&\n      TOKIO_WORKER_THREADS: "9"/
+ROWS
+while IFS='|' read -r name edit; do
+  mutant "a Dockerfile with $name is flagged" "only plain ASCII" "$edit" check_dockerfile "$df"
+  mutant "a compose.yaml with $name is flagged" "only plain ASCII" "$edit" check_compose "$cf"
+done <<'ROWS'
+a carriage return in a comment|1s/$/\r/
+a form feed in a comment|1s/$/\x0c/
+a tab in a comment|1s/$/\t/
+a delete character in a comment|1s/$/\x7f/
+a letter outside ASCII in a comment|1s/$/\xc3\xa9/
+a line separator in a comment|1s/$/\xe2\x80\xa8/
+a byte that is no text in a comment|1s/$/\xff/
+ROWS
+for end in '' ' '; do
+  mutant "a Dockerfile line that ends in two backslashes${end:+ and a space} is flagged" "two backslashes" "s/^WORKDIR \/src\$/&\nRUN true \\\\\\\\$end/" check_dockerfile "$df"
+done
+while IFS='|' read -r name pat edit; do
+  mutant "a compose.yaml with $name is flagged" "$pat" "$edit" check_compose "$cf"
+done <<'ROWS'
+another volume|^> .*docker.sock|s/^    volumes:$/&\n      - \/var\/run\/docker.sock:\/var\/run\/docker.sock/
+another variable|^> .*LD_PRELOAD|s/^    environment:$/&\n      LD_PRELOAD: \/tmp\/x.so/
+another limit|^> .*nproc|s/^    ulimits:$/&\n      nproc: 20/
+another port|^> .*9090|s/^    ports:$/&\n      - "9090:9090"/
+another log driver|^> .*driver: none|s/^      driver: json-file$/      driver: none/
+the config mount writable|^< *read_only: true|/^        read_only: true$/d
+a deploy setting|^> .*replicas|s/^    deploy:$/&\n      replicas: 2/
 ROWS
 for key in privileged network_mode target pid ipc userns_mode devices cap_add cgroup command entrypoint; do
   mutant "a compose.yaml with $key is flagged" "^>     $key: x" "s/^    restart: .*/&\n    $key: x/" check_compose "$cf"
 done
 sed -E 's/\$\{WARDENLENS_LAN_ADDR:-127\.0\.0\.1\}/0.0.0.0/' "$cf" >"$tmp/cf"
-expect_flagged "a 0.0.0.0 publish is flagged" "0.0.0.0" check_compose "$tmp/cf"
+expect_flagged "a 0.0.0.0 publish is flagged" "^> .*0\.0\.0\.0" check_compose "$tmp/cf"
 sed -E 's#file: \$\{WARDENLENS_KEY_FILE_HOST:-/etc/wardenlens/key/vault.key\}#file: ./secrets/vault.key#' "$cf" >"$tmp/cf"
-expect_flagged "a key inside the work tree is flagged" "work tree" check_compose "$tmp/cf"
+expect_flagged "a key inside the work tree is flagged" "^> .*\./secrets" check_compose "$tmp/cf"
 for iv in 10 20; do
   sed -E "s/^      interval: 30s\$/      interval: ${iv}s/" "$cf" >"$tmp/cf"
-  expect_flagged "a ${iv} s healthcheck interval (x 3 retries, at most 60 s) is flagged" "does not exceed 60 s" check_compose "$tmp/cf"
+  expect_flagged "a ${iv} s healthcheck interval (x 3 retries, at most 60 s) is flagged" "does not exceed 60 s" check_health "$tmp/cf"
 done
 sed -E 's/^      retries: 3$/      retries: 2/' "$cf" >"$tmp/cf"
-expect_flagged "30 s x 2 retries (exactly 60 s) is flagged" "does not exceed 60 s" check_compose "$tmp/cf"
+expect_flagged "30 s x 2 retries (exactly 60 s) is flagged" "does not exceed 60 s" check_health "$tmp/cf"
 sed -E 's/^      interval: 30s$/      interval: 21s/' "$cf" >"$tmp/cf"
-expect_clean "21 s x 3 retries (63 s) is accepted" check_compose "$tmp/cf"
+expect_clean "21 s x 3 retries (63 s) is accepted" check_health "$tmp/cf"
 grep -v '^      retries:' "$cf" >"$tmp/cf"
-expect_flagged "a healthcheck without retries is flagged" "does not exceed 60 s" check_compose "$tmp/cf"
+expect_flagged "a healthcheck without retries is flagged" "does not exceed 60 s" check_health "$tmp/cf"
 sed -E 's#test: \["CMD", "wardenlens", "health"\]#test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/health"]#' "$cf" >"$tmp/cf"
-expect_flagged "a curl healthcheck is flagged" "healthcheck" check_compose "$tmp/cf"
+expect_flagged "a curl healthcheck is flagged" "^> .*curl" check_compose "$tmp/cf"
 sed -E 's#^( +WARDENLENS_VAULT_KEY_FILE: .*)#\1\n      WARDENLENS_VAULT_KEY: x#' "$cf" >"$tmp/cf"
-expect_flagged "key material in the environment is flagged" "environment" check_compose "$tmp/cf"
+expect_flagged "key material in the environment is flagged" "^> .*WARDENLENS_VAULT_KEY: x" check_compose "$tmp/cf"
 # Secret drift mutants (#690).
 { cat "$cc"; echo 'extra = "/run/secrets/wardenlens_other"'; } >"$tmp/cc"
 expect_flagged "a config secret path that compose.yaml does not declare is flagged" "wardenlens_other.*not declared" check_secrets "$tmp/cc" "$cf"
@@ -456,7 +468,7 @@ for d in './tls/server.crt' 'server.crt' 'tls/server.pem'; do
   expect_flagged "a TLS cert default '$d' is flagged" "secret wardenlens_tls_cert is not declared exactly once" check_compose "$tmp/cf"
 done
 sed -E 's#^( +WARDENLENS_VAULT_KEY_FILE: .*)#\1\n      WARDENLENS_TLS_KEY: x#' "$cf" >"$tmp/cf"
-expect_flagged "TLS key material in the environment is flagged" "TLS key material" check_compose "$tmp/cf"
+expect_flagged "TLS key material in the environment is flagged" "^> .*WARDENLENS_TLS_KEY: x" check_compose "$tmp/cf"
 sed -E 's#^    file: \$\{WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key\}$#    environment: WARDENLENS_TLS_KEY_PEM#' "$cf" >"$tmp/cf"
 expect_flagged "a TLS key secret sourced with environment: is flagged" "secret wardenlens_tls_key is not declared exactly once" check_compose "$tmp/cf"
 # check_secrets: comments, the service scope and the long and quoted forms.
