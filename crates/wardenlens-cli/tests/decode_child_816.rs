@@ -307,7 +307,8 @@ fn root_is_refused() {
             .output()
     };
     if !root(Path::new("/bin/true"), &[]).is_ok_and(|o| o.status.success()) {
-        skip("this user cannot make a user namespace to be root in");
+        // Not `skip`: this says nothing about the sandbox. The rule itself has a unit test in `wardenlens-decode`.
+        eprintln!("SKIPPED: this user cannot make a user namespace to be root in");
         return;
     }
     let out = root(&lab.path("launcher"), &["decode-child", "/bin/true"]).unwrap();
