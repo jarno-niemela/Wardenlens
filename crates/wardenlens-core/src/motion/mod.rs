@@ -1,0 +1,54 @@
+//! Cell activity: what moves in the picture of a camera (ADR 0017 section 3).
+//!
+//! [`MotionAnalyser`] takes the decoded frames of one camera, 5 per second, in
+//! order. For each it says which cells of a 32x24 grid changed, whether the
+//! light of the whole picture changed, whether the camera is in infrared, and
+//! which [tracks](TrackId) the active cells belong to. The module is pure: the
+//! frame times are inputs, and after [`MotionAnalyser::new`] nothing is
+//! allocated. The same frames and times always give the same reports.
+//!
+//! A report is an [`Activity`]: a frame of the warm-up carries no cells, so it
+//! cannot be mistaken for a frame in which nothing moved.
+//!
+//! # What later parts get from here
+//!
+//! * **Learned mask (section 4):** the mode of each frame and the frames of a
+//!   mode change; which frames count as analysed time ([`Activity::Valid`]) and
+//!   which do not train ([`ValidFrame::is_settling`]); the cells and the size of
+//!   each blob with its track; first and last frame of a track, for chains.
+//! * **Rules against the mask (section 5: R0, R1, R2, R4):** blobs with their
+//!   track per frame, wide changes, plain pictures and the invalid frames.
+//! * **Streaks and light changes (section 5: R3, R5):** the end of each track
+//!   with its first frame, the light steps with their cause, and the mode.
+//!
+//! Not here: the history of a track. The analyser remembers only the 3 frames
+//! it needs to continue tracks. The mask and the rules keep different things for
+//! different times (a slot of 300 s, a look-back of 3 s), so each accumulates
+//! its own per [`TrackId`] and adds two together when a [`JoinedTracks`] says so.
+//! Slots, passing tracks, chains, masks and verdicts are not here either.
+
+mod activity;
+mod analyser;
+mod background;
+mod constants;
+mod frame;
+mod grid;
+mod picture;
+mod track;
+
+#[cfg(test)]
+mod analyser_tests;
+#[cfg(test)]
+mod prototype_tests;
+#[cfg(test)]
+mod scene;
+#[cfg(test)]
+mod track_tests;
+
+pub use activity::{Activity, LightStep, Report, StepCause, ValidFrame};
+pub use analyser::MotionAnalyser;
+pub use constants::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
+pub use frame::{Frame, FrameSizeError, FrameTime};
+pub use grid::{Cell, CellSet};
+pub use picture::Mode;
+pub use track::{Blob, EndedTrack, JoinedTracks, TrackId};
