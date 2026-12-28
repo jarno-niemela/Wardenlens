@@ -4,6 +4,7 @@
 - Date: 2026-11-29
 - Ticket: #273 (epic #17); amended by #390 (see "Review history", Amendment #390)
 - Amended by ADR 0017 (#813): sections 1, 4, 5, 8, 9 and 12 (a `motion` event carries a verdict; new engine inputs, columns, retention rule, socket and list fields; ADR 0017 sections 6 to 8).
+- Amended by ADR 0019 (#845): sections 1 and 3 (source `analysis`, code 8; its signals carry the wall time of the frame; ADR 0019 section 3).
 
 Examples use camera ids such as `cam-a` and no addresses (ARCH-7). Vendor channel names (Baichuan, ONVIF PullPoint,
 Dahua CGI) are protocol facts from ADR 0002, not site facts. Every measurement below used synthetic data on a scratch
@@ -93,6 +94,7 @@ fine at 64 cameras and not at 1,024, the section says so.
 ### 1. What an event is
 
 > Amended by ADR 0017 (#813): an event also has `verdict` and `filter_reason` (ADR 0017 section 6).
+> Amended by ADR 0019 (#845): code 8 is the source `analysis` (ADR 0019 section 3).
 
 An **event** is one contiguous period during which one camera reported one **kind** of activity, from at least one
 **source** (channel).
@@ -274,6 +276,8 @@ shared with the recorders and the storage task (section 6). `api` consumes `Even
 not depend on each other).
 
 ### 3. Time base
+
+> Amended by ADR 0019 (#845): signals of the source `analysis` carry the wall time of the frame they speak of, not of the decision (ADR 0019 section 3).
 
 - **Stored times are wall-clock arrival, UTC Unix milliseconds, as `UnixMs`** (2000-01-01 to 2099-12-31, the bounds of the
   `segments` CHECKs). Camera times (`timeStamp`, `UtcTime`; Dahua parts have none) are discarded. This matches ADR 0002

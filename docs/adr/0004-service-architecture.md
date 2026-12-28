@@ -14,6 +14,7 @@
 - Amended by ADR 0014 (#345): section 8 (a new adapter crate `egress`, the only creator of outbound sockets; depends on core only, only `cli` depends on it; core gains the module `mode`) and section 9 (the unauthenticated health body gains `mode`, owner ruling 2026-11-29; the accept loop gains the inbound admission by peer class; `api.allow_cgnat_bind` keeps its meaning and is not mode-gated; ADR 0014 sections 3, 4.5, 7).
 - Amended by ADR 0015 (#372): section 9 (the bind rules gain the mode ceiling, two bind classes `TailnetV6` and `Public`, `api.allow_public_bind` and the decision on `api.allow_unspecified_bind`; `api.allow_cgnat_bind` is kept; remote access is `tailscale serve` to a loopback proxy listener, ADR 0015 sections 1 to 3; the health body gains the field `remote`, section 10).
 - Amended by ADR 0017 (#813): section 8 (crate map: new adapter crate `decode`, depends on core, used by `cli`; ADR 0017 section 2).
+- Amended by ADR 0019 (#845): section 8 (crate map: new adapter crate `motion-gpu`, depends on core, used by `cli`; ADR 0019 section 5).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002).
 Examples use only `192.0.2.x` (TEST-NET-1) or `*.invalid`. Crate facts below were observed on 2026-11-23 with
@@ -149,6 +150,7 @@ apply to `[dev-dependencies]`, which are unrestricted (test helpers never ship).
 ### 8. Crate map and dependency direction
 
 > Amended by ADR 0017 (#813): one more adapter crate, `decode` (the supervised decoder child), depends on core only; only `cli` depends on it (ADR 0017 section 2).
+> Amended by ADR 0019 (#845): one more adapter crate, `motion-gpu`, depends on core only; only `cli` depends on it (ADR 0019 section 5).
 
 All crates are named `wardenlens-<name>` and live under `crates/` (ARCH-2). Direction: arrows point to what a crate
 depends on. **`core` depends on no workspace crate**, `cli` depends on everything except the dev-only `e2e`, and adapters never depend on each

@@ -21,6 +21,7 @@
 - Defers to: **ADR 0015** (#372, epic #371) for everything about Tailscale. This ADR owns only the mode rows for it.
 - Amended by ADR 0015 (#372): sections 2.1, 2.2, 3, 4.6 and 6 (the classifier gains `TailnetV6` and `Public`, the tailnet and UPnP inventory rows, the inbound peer tables A, S and L, and the `api.allow_public_bind` config row; ADR 0015 sections 3, 6, 11 and 12).
 - Amended by ADR 0017 (#813): section 4.7 (one more pinned `Command::new`: the decoder child, which cannot open a socket; ADR 0017 section 2).
+- Amended by ADR 0019 (#845): section 4.7 (one more pinned `Command::new`: the GPU child; ADR 0019 section 5).
 
 Examples use only synthetic values: `192.0.2.x`, `*.invalid`, `nvr.example.ts.net`, `owner@example.invalid`, and placeholder model ids. No camera
 name, address, hostname, tailnet name or key of any real site appears here (ARCH-7, SEC-6).
@@ -273,6 +274,7 @@ crate and its `target/` were deleted): the paths that the Unmeasured list at the
 suppressed with no unfulfilled-expectation warning.
 
 > Amended by ADR 0017 (#813): the decoder child of `wardenlens-decode` is one more pinned `Command::new`, by file and count (ADR 0017 section 2).
+> Amended by ADR 0019 (#845): the GPU child of `wardenlens-motion-gpu` is one more pinned `Command::new` (ADR 0019 section 5).
 
 ```
 std::net::TcpStream::connect          std::net::TcpStream::connect_timeout
