@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -85,7 +86,7 @@ int main(int argc, char **argv) {
     say("socket pair", socketpair(AF_UNIX, SOCK_STREAM, 0, (int[2]){0}));
     say("io_uring", syscall(SYS_io_uring_setup, 1, &(char[256]){0}));
     say("shared memory", shmget(IPC_PRIVATE, 1 << 20, 0600));
-    say("ioctl", ioctl(1, 0x541B /* FIONREAD */, &(int){0}));
+    say("ioctl", ioctl(1, FIONREAD, &(int){0}));
     say("read descriptor 3", read(3, b, 6));
     say("prctl PR_SET_DUMPABLE", prctl(PR_SET_DUMPABLE, 1));
     say("raise the memory limit", prlimit(0, RLIMIT_AS, &(struct rlimit){RLIM_INFINITY, RLIM_INFINITY}, 0));

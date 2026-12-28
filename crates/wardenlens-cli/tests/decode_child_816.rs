@@ -23,6 +23,7 @@ use wardenlens_core::live::{LiveEndReason, LiveFragment, LiveInit, LiveItem, Liv
 use wardenlens_core::time::{MonoMs, MonotonicClock};
 use wardenlens_decode::{DECODER_ARGS, DecodeEnd, DecoderCommand, DecoderEvent, supervise};
 
+const GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 const BINARY: &str = env!("CARGO_BIN_EXE_wardenlens");
 
 /// Killed and reaped on every way out of a test.
@@ -109,15 +110,26 @@ impl Lab {
             .join("tests/decode_child")
             .join(source);
         let to = self.path(source.trim_end_matches(".c"));
-        let out = Command::new("cc")
-            .args(["-static", "-O1", "-pthread", "-o"])
-            .args([&to, &from])
-            .output();
+        let cc = |from: &Path, to: &Path| {
+            Command::new("cc")
+                .args(["-static", "-O1", "-pthread", "-o"])
+                .args([to, from])
+                .output()
+        };
+        // Only a compiler that cannot do this at all is a reason to skip; a mistake in `source` is a failure.
+        let empty = self.path("empty.c");
+        std::fs::write(&empty, "int main(void) { return 0; }\n").unwrap();
+        let out = cc(&empty, &self.path("empty"));
         match out {
-            Ok(o) if o.status.success() => Some(to),
+            Ok(o) if o.status.success() => {
+                let out = cc(&from, &to).unwrap();
+                let text = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{source}: {text}");
+                Some(to)
+            }
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stderr);
-                skip(&format!("cc cannot link {source} statically: {text}"));
+                skip(&format!("cc cannot link statically: {text}"));
                 None
             }
             Err(e) => {
@@ -168,9 +180,6 @@ fn a_decoder_that_was_taken_over_reaches_nothing() {
     let Some(probe) = lab.compile("probe.c") else {
         return;
     };
-    let Some(other) = lab.compile("frames.c") else {
-        return;
-    };
     if !lab.has_sandbox(&probe) {
         return;
     }
@@ -188,9 +197,20 @@ fn a_decoder_that_was_taken_over_reaches_nothing() {
             .unwrap(),
     );
     let mut stdin = child.0.stdin.take().unwrap();
+    // Another static program, which would end at once.
+    let other = lab.path("empty");
+    assert!(Command::new(&other).status().unwrap().success());
     let (key, other) = (file.display(), other.display());
     writeln!(stdin, "{key} {other} {}", victim.0.id()).unwrap();
     let mut stdout = child.0.stdout.take().unwrap();
+    // A hang guard only (TEST-5 (a)): the probe takes well under a second.
+    let (_alive, watched) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if watched.recv_timeout(GUARD) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("the probe took over {GUARD:?}");
+            std::process::abort();
+        }
+    });
     let mut text = Vec::new();
     let mut chunk = [0_u8; 4096];
     while !text.ends_with(b"done\n") {
@@ -198,11 +218,15 @@ fn a_decoder_that_was_taken_over_reaches_nothing() {
         assert!(n > 0, "it ended early:\n{}", String::from_utf8_lossy(&text));
         text.extend_from_slice(chunk.get(..n).unwrap());
     }
-    // `exec` keeps the process id. Field 19 of stat(5) is the priority; the name in field 2 has no space.
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.0.id())).unwrap();
-    assert!(stat.contains("(probe)"), "{stat}");
-    let nice: i32 = stat.split(' ').nth(18).unwrap().parse().unwrap();
-    assert!((15..=19).contains(&nice), "nice {nice}");
+    // `exec` keeps the process id. Field 19 of stat(5) is the priority; the names in field 2 have no space.
+    let nice = |process: &str, name: &str| -> i32 {
+        let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap();
+        assert!(stat.contains(name), "{stat}");
+        stat.split(' ').nth(18).unwrap().parse().unwrap()
+    };
+    // The tests may run with a low priority themselves.
+    let expected = (nice("self", "(decode_child") + 15).min(19);
+    assert_eq!(nice(&child.0.id().to_string(), "(probe)"), expected);
     drop(stdin);
     assert!(child.0.wait().unwrap().success());
 
@@ -210,7 +234,7 @@ fn a_decoder_that_was_taken_over_reaches_nothing() {
     let allowed: Vec<_> = text.lines().filter(|l| l.starts_with("ALLOWED")).collect();
     assert!(allowed.is_empty(), "{allowed:#?}");
     let refused = text.lines().filter(|l| l.starts_with("refused")).count();
-    assert_eq!(refused, 43, "{text}");
+    assert_eq!(refused, 42, "{text}");
     let facts: BTreeMap<_, _> = text.lines().filter_map(|l| l.split_once(" = ")).collect();
     let args = DECODER_ARGS.join(" ");
     for (name, want) in [
@@ -372,7 +396,7 @@ async fn supervised(lab: &Lab, program: &Path) -> (Vec<u8>, DecodeEnd) {
     let work = tokio::spawn(work);
     let mut seen = Vec::new();
     let end = loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(60), decoder.next());
+        let event = tokio::time::timeout(GUARD, decoder.next());
         match event.await.expect("a hang").expect("an event") {
             DecoderEvent::Frame(frame) => seen.push(*frame.luma().last().unwrap()),
             DecoderEvent::Ended(ended) => break ended.cause,

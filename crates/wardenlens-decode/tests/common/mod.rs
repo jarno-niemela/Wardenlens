@@ -200,7 +200,11 @@ pub async fn session(decoder: &mut Decoder) -> (Vec<Frame>, Ended) {
     let mut frames = Vec::new();
     loop {
         match next(decoder).await {
-            DecoderEvent::Frame(frame) => frames.push(frame),
+            DecoderEvent::Frame(frame) => {
+                // No test has more; a supervisor that takes frames without end must not fill the memory.
+                assert!(frames.len() < 100, "frames without end");
+                frames.push(frame);
+            }
             DecoderEvent::Ended(ended) => return (frames, ended),
             other => panic!("unknown event {other:?}"),
         }

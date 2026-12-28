@@ -19,7 +19,8 @@ const READ_INIT: &str = "head -c 4 > /dev/null";
 const ONE_FRAME: &str = "head -c 4 > /dev/null; head -c 115200 /dev/zero";
 /// Reads the video to its end and says nothing; descriptor 3 keeps the output open meanwhile.
 const SWALLOW: &str = "exec cat 3>&1 > /dev/null";
-const HANG: &str = "exec sleep 600";
+/// Longer than the hang guard, and still ends by itself if that guard has to abort the test.
+const HANG: &str = "exec sleep 100";
 
 #[tokio::test]
 async fn frames_come_whole_in_order_and_with_their_times() {
@@ -85,6 +86,8 @@ async fn every_way_to_end_is_a_distinct_cause_and_the_child_is_reaped() {
         ("kill -SEGV $$", "Killed(11)"),
         ("head -c 115199 /dev/zero", "ShortFrame { got: 115199 }"),
         ("exec cat /dev/zero >&2", "StderrFlood"),
+        // The same with the output still open.
+        ("exec cat /dev/zero 3>&1 >&2", "StderrFlood"),
         ("exec cat /dev/zero", "AheadOfInput"),
         (
             "echo 'decode-child: sandbox unavailable: x' >&2; exit 120",
