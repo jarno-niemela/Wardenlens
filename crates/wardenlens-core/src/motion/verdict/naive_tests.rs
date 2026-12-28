@@ -42,23 +42,27 @@ fn tracks(frames: &[CellSet]) -> Vec<Track> {
     tracks
 }
 
-/// Whether the centre had moved 4 cells since the track began, in a frame of the
-/// event.
+/// Whether the centre moved 4 cells in this and the last two parts of 25 frames,
+/// in a frame of the event. The first frame has number 1.
 fn travels(track: &Track, first: usize) -> bool {
-    let mut centres = Vec::new();
-    track.iter().any(|(frame, blobs)| {
+    let centres = track.iter().map(|(frame, blobs)| {
         let all = union(blobs);
         let mean = |of: fn(Cell) -> u8| {
             let sum: f64 = all.iter().map(|cell| f64::from(of(cell))).sum();
             sum / f64::from(all.len())
         };
-        centres.push((mean(Cell::column), mean(Cell::row)));
-        let pair = |a: &(f64, f64)| {
-            centres
+        (*frame, mean(Cell::column), mean(Cell::row))
+    });
+    let centres: Vec<_> = centres.collect();
+    let part = |frame: usize| (frame + 1) / 25;
+    centres.iter().any(|&(now, ..)| {
+        let is_near = |c: &&(usize, f64, f64)| c.0 <= now && part(c.0) + 2 >= part(now);
+        let near: Vec<_> = centres.iter().filter(is_near).collect();
+        let is_far = |a: f64, b: f64| (a - b).abs() > 3.99;
+        now >= first
+            && near
                 .iter()
-                .any(|b| (a.0 - b.0).abs() > 3.99 || (a.1 - b.1).abs() > 3.99)
-        };
-        *frame >= first && centres.iter().any(pair)
+                .any(|a| near.iter().any(|b| is_far(a.1, b.1) || is_far(a.2, b.2)))
     })
 }
 
@@ -142,7 +146,9 @@ fn the_judge_hides_only_what_the_rules_hide() {
         stage.play(&frames[last..]);
         let expected = naive(&frames[..=last + 2], opened - 15, &stage.mask);
         let verdict = stage.verdict(1);
-        // Tracks that join after both were seen outside in one frame are doubt.
+        // The judge has two doubts more, both for tracks that join: when both were
+        // seen outside in one frame, and when their ways together are 4 cells
+        // long. Here they have a common centre, as in the mask.
         assert!(
             verdict == expected || (verdict == NONE && expected != NONE),
             "{verdict:?} for {expected:?}"

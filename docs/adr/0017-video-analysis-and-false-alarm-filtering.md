@@ -268,8 +268,11 @@ R4 and R5 wait.
 - a missing or invalid frame in the look-back or later. The look-back must be complete, so an event in the first 3 s after a warm-up is shown. An event whose newest frame is over 2 s old at
   its close is doubt too, also while it is `pending` (section 6 refuses a late `filtered` then as well);
 - a mask that covers too much, see below;
-- a track whose centre moved at least 4 cells since it began, seen in a frame of the event: as far as a track that never trains (section 4). Somebody who walks along inside a wide area
-  is shown. In the scenes it took nothing from learned hedges 4 to 26 cells wide, nothing from a cloth up to 6 cells wide and 11 of 174 events from one of 8 or 10 cells;
+- a track whose centre moved at least 4 cells in the last 10 to 15 s, seen in a frame of the event: as far as a track that never trains (section 4). Somebody who walks along inside a
+  wide area is shown, also when he began before the event. **The way is forgotten**, because whoever goes through a cloth that never rests is one track with it from then on, for hours.
+  10 s are enough for 0.08 cells per frame; the slowest walker of the scenes has 0.2. For tracks that join, the judge unites the ranges of their centres, while the mask computes a common
+  centre again: two parts of one wide cloth, 4 cells apart, can train the mask and still be doubt when they join. In the scenes the rule took nothing from learned hedges 4 to 26 cells
+  wide, nothing from a cloth up to 6 cells wide and 7 of 174 events from one of 8 or 10 cells;
 - an event that started before the frames whose arrival the judge remembers (45 s);
 - two tracks that become one after both had outside cells in the same frame (the judge does not keep the cells of old frames, so it cannot add them up).
 
@@ -327,6 +330,11 @@ not matter to it. **It starts at the instant of the close on the clock of the in
 after that input: where the old one ends, unless the wall clock was stepped meanwhile. Then the step heals with this event, and after a step back it may start before the stored
 end of the old one. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
 count as active from that verdict on, but not from before the stored end of the old event.
+
+**A doubtful event in wind that never stops still latches.** If somebody walks through such a cloth and the next event opens within about 18 s (15 s and the look-back), it is `none`, or `real` if he is seen
+outside. When the camera reports motion without a break until `max_open`, the source is latched, and somebody who comes then has no event until the source reports `Inactive` or is lost.
+That can last as long as the wind. It is no worse than without a filter, where every event is `none` and the first `max_open` latches in the same way (ADR 0007, open risk 4). The
+recording goes on, and the health report counts the latch.
 
 **Store.** Next free migration: `verdict INTEGER NOT NULL DEFAULT 0` and `filter_reason INTEGER`, with CHECKs (a verdict other than 0 only for kind 1, a reason exactly for code
 3), and the partial indexes `events_filtered (camera_id, started_at_ms, id) WHERE verdict = 3` and `events_pending (id) WHERE verdict = 1`. Old rows get 0 and stay visible. The

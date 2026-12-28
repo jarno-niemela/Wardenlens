@@ -20,7 +20,7 @@ pub enum Finding {
     /// Doubt: something was seen outside the mask, too little for
     /// [`MovedOutside`](Self::MovedOutside).
     SeenOutside,
-    /// Doubt: something travelled inside the mask, as far as what never teaches the
+    /// Doubt: something lately travelled inside the mask, as far as what never teaches the
     /// mask: 4 cells. Cloth and plants stay in their place.
     Travelled,
     /// Doubt: the mask covers too much of the picture

@@ -19,7 +19,7 @@
 //!   is one.
 //!
 //! The judge is pure: the times are inputs, and the same inputs give the same
-//! judgements. It needs about 120 KB, allocated when it is made. The history is
+//! judgements. It needs about 140 KB, allocated when it is made. The history is
 //! not kept but reduced to the newest frame from which on each finding holds, so
 //! an event of an hour costs no more than one of a second.
 //!
@@ -46,7 +46,10 @@ mod constants;
 mod evidence;
 mod finding;
 mod latest;
+mod way;
 
+#[cfg(test)]
+mod adversary_r2_tests;
 #[cfg(test)]
 mod adversary_tests;
 #[cfg(test)]

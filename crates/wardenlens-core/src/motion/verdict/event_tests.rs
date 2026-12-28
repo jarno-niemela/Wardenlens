@@ -599,3 +599,32 @@ fn a_waiting_event_is_not_judged_before_the_frames_reach_its_open() {
     stage.play(&plant(1));
     assert_eq!(stage.verdict(1), USUAL);
 }
+
+/// Somebody goes through the plant just before the event, so it is shown and
+/// latches the source if the camera reports motion without a break. That is what
+/// happens without any analysis as well, and it ends in the same way.
+#[test]
+fn an_event_just_after_a_passer_by_latches_as_without_analysis() {
+    let mut service = Service::new(60);
+    let policy = EnginePolicy::new(DurationMs::from_secs(5), DurationMs::from_secs(60));
+    let mut bare = (Engine::new(policy.unwrap(), id(1)), Vec::new());
+    let mut signal = |service: &mut Service, state| {
+        let at = Service::at(service.stage.now);
+        let signal = RawSignal::new(camera(), EventKind::Motion, EventSource::Cgi, state, at);
+        bare.0.step(EngineInput::Signal(signal), &mut bare.1);
+        service.signal(state);
+        [&service.engine, &bare.0].map(|engine| engine.latched().count())
+    };
+    let through = |k| area(f64::from(u32::try_from(k).unwrap()) / 2.0, 10.0, 2, 4);
+    service.play(&plant(20));
+    service.play(&plant_and(18, through));
+    service.play(&plant(20));
+    assert_eq!(signal(&mut service, SignalState::Active), [0, 0]);
+    service.play(&plant(310));
+    assert_eq!(service.verdict(1), NONE);
+    assert_eq!(signal(&mut service, SignalState::Active), [1, 1]);
+    assert_eq!(signal(&mut service, SignalState::Inactive), [0, 0]);
+    signal(&mut service, SignalState::Active);
+    service.play(&plant(10));
+    assert_eq!(service.verdict(2), USUAL);
+}

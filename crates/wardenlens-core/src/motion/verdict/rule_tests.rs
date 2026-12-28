@@ -477,3 +477,74 @@ fn a_cell_outside_counts_also_when_the_track_of_the_plant_comes_later() {
         assert_eq!(judged(&plant_mask(), &frames), NONE, "{name}");
     }
 }
+
+/// A thing goes 4 cells and then stays, without a pause. The way counts while its
+/// first frame is at most 50 frames old and never from 75 on, whenever it began.
+#[test]
+fn a_way_is_forgotten_after_10_to_15_s() {
+    let mask = mask_of(&block(4, 4, 14, 8), 6);
+    for (age, expected) in [(50, Finding::Travelled), (75, Finding::UsualMotion)] {
+        for shift in 0..25 {
+            let mut stage = Stage::ready(mask.clone());
+            stage.play(&vec![QUIET; shift]);
+            stage.play(&[6, 7, 8, 9].map(|column| block(column, 7, 2, 3)));
+            // The first frame of the event is `age` frames after the first here.
+            stage.play(&vec![block(10, 7, 2, 3); age + 15 - 4]);
+            stage.open(1);
+            stage.play(&[block(10, 7, 2, 3)]);
+            assert_eq!(stage.last(1), Some(expected), "{age} {shift}");
+        }
+    }
+}
+
+/// A join does not make a way younger, nor lose it.
+#[test]
+fn the_way_of_a_joined_track_keeps_its_age() {
+    let mask = mask_of(&block(4, 4, 14, 8), 6);
+    let stays = block(8, 9, 2, 1);
+    for (age, expected) in [(50, Finding::Travelled), (75, Finding::UsualMotion)] {
+        for shift in 0..25 {
+            for is_older in [false, true] {
+                let mut stage = Stage::ready(mask.clone());
+                stage.play(&vec![QUIET; shift]);
+                if is_older {
+                    stage.play(&[stays; 5]);
+                }
+                let way = [6, 7, 8, 9].map(|column| block(column, 5, 2, 2));
+                let (gone, bridge) = (block(10, 5, 2, 2), block(8, 7, 2, 2));
+                stage.play(&way.map(|cells| union(&[cells, stays])));
+                stage.play(&vec![union(&[gone, stays]); age + 15 - 5]);
+                stage.play(&[union(&[gone, bridge, stays])]);
+                stage.open(1);
+                stage.play(&[union(&[gone, stays])]);
+                assert_eq!(stage.last(1), Some(expected), "{age} {shift} {is_older}");
+            }
+        }
+    }
+}
+
+/// The plant never rests and what came near it is one track with it from then on.
+/// No finding outlives its frames: an event that has none of them is filtered.
+#[test]
+fn nothing_that_joined_a_plant_that_never_rests_counts_in_later_events() {
+    let table = [
+        (block(9, 9, 3, 3), Finding::MovedOutside),
+        (block(4, 9, 6, 4), Finding::MuchLarger),
+        (block(10, 9, 2, 1), Finding::MovedOutside),
+        (block(10, 9, 1, 1), Finding::SeenOutside),
+    ];
+    for (extra, expected) in table {
+        let mut stage = Stage::ready(plant_mask());
+        stage.play(&plant(20));
+        stage.play(&plant_and(6, |_| extra));
+        stage.open(1);
+        stage.play(&plant(5));
+        assert_eq!(stage.last(1), Some(expected));
+        stage.close(1);
+        stage.play(&plant(10));
+        stage.open(2);
+        stage.play(&plant(5));
+        let last = stage.last(2);
+        assert_eq!(last, Some(Finding::UsualMotion), "after {expected:?}");
+    }
+}

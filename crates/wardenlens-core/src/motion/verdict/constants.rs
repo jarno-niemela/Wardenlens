@@ -23,13 +23,22 @@ pub(super) const DOUBT_WINDOW: u64 = 25;
 /// Frames with cells outside the mask, anywhere in an event, that are doubt (R0).
 pub(super) const DOUBT_FRAMES_OF_EVENT: usize = 5;
 
+/// The way of a track is remembered in this many parts,
+pub(super) const WAY_PARTS: usize = 3;
+/// each of this many frames (5 s). The last one is being filled, so a way counts
+/// for 10 to 15 s. The slowest walker of the scenes, with 0.2 cells per frame, needs
+/// 4 s for 4 cells, and 10 s are enough for one 2.5 times slower. Longer only makes
+/// more events doubtful after somebody went through a cloth that never rests.
+pub(super) const WAY_PART_FRAMES: u64 = 25;
+
 /// Cells of the area above which the judge filters nothing: a quarter of the
 /// picture. Section 5, "A mask that covers too much".
 pub(super) const LARGEST_AREA_CELLS: u32 = 192;
 
 /// A frame can show what happened up to this long before it arrived. So an event is
 /// judged once a frame has arrived that is at most this much older than its open,
-/// and until one has arrived that is this much later than its close: 2 frames, the delay of the analysis (`LAG` of the prototype in
+/// and until one has arrived that is this much later than its close: 2 frames, the
+/// delay of the analysis (`LAG` of the prototype in
 /// `spikes/video-analysis/rules.py`).
 pub(super) const ANALYSIS_DELAY_MS: u64 = 400;
 /// Frames whose arrival is remembered, to find where an event began (45 s). Not

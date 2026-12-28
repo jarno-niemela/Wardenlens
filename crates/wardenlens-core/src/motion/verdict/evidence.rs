@@ -3,7 +3,7 @@
 
 use super::super::activity::{Activity, Report, ValidFrame};
 use super::super::grid::CellSet;
-use super::super::mask::{CENTRE_PARTS, MotionMask, PASSING_WAY};
+use super::super::mask::{CENTRE_PARTS, MotionMask};
 use super::super::picture::Mode;
 use super::super::track::{JoinedTracks, MOST_TRACKS, TrackId};
 use super::MaskUse;
@@ -13,6 +13,7 @@ use super::constants::{
 };
 use super::finding::{Finding, Findings};
 use super::latest::Latest;
+use super::way::Way;
 
 /// The cells of a track in one frame, as sums.
 #[derive(Debug, Clone, Copy, Default)]
@@ -24,30 +25,13 @@ struct Current {
     rows: u32,
 }
 
-/// The lowest and the highest place of a centre along one axis, in parts of a cell.
-#[derive(Debug, Clone, Copy)]
-struct Range(u32, u32);
-
-impl Range {
-    const EMPTY: Self = Self(u32::MAX, 0);
-
-    fn with(self, other: Self) -> Self {
-        Self(self.0.min(other.0), self.1.max(other.1))
-    }
-
-    fn is_way(self) -> bool {
-        self.1.saturating_sub(self.0) >= u32::from(PASSING_WAY)
-    }
-}
-
 /// What a track showed, by frame.
 #[derive(Debug, Clone, Copy)]
 struct TrackEvidence {
     id: TrackId,
     /// The frame whose blobs are being added.
     current: Current,
-    /// Where its centre has been since it began, across and down.
-    way: [Range; 2],
+    way: Way,
     /// Frames with any cell outside.
     seen_outside: Latest<4>,
     /// Frames that count for R1.
@@ -69,7 +53,7 @@ impl TrackEvidence {
                 columns: 0,
                 rows: 0,
             },
-            way: [Range::EMPTY; 2],
+            way: Way::NONE,
             seen_outside: Latest::NONE,
             outside: Latest::NONE,
             larger: Latest::NONE,
@@ -116,9 +100,7 @@ impl TrackEvidence {
             let parts = sum.saturating_mul(u32::from(CENTRE_PARTS));
             parts.checked_div(cells).unwrap_or(0)
         });
-        for (way, centre) in self.way.iter_mut().zip(centres) {
-            *way = way.with(Range(centre, centre));
-        }
+        self.way.add(current.frame, centres);
     }
 }
 
@@ -228,7 +210,7 @@ impl Evidence {
             if track.current.outside >= DOUBT_CELLS {
                 findings.add(Finding::SeenOutside, Some(frame));
             }
-            if track.way.iter().any(|way| way.is_way()) {
+            if track.way.is_long() {
                 findings.add(Finding::Travelled, Some(frame));
             }
         }
@@ -266,9 +248,7 @@ impl Evidence {
         let seen = from.seen_outside.iter();
         let common = seen.filter(|frame| into.seen_outside.contains(*frame));
         let common = common.max();
-        for (way, other) in into.way.iter_mut().zip(from.way) {
-            *way = way.with(other);
-        }
+        into.way.join(from.way);
         into.seen_outside.add_all(&from.seen_outside);
         into.outside.add_all(&from.outside);
         into.larger.add_all(&from.larger);
