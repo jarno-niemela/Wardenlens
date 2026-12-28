@@ -12,14 +12,20 @@
 //!
 //! # What later parts get from here
 //!
-//! * **Learned mask (section 4):** the mode of each frame and the frames of a
-//!   mode change; which frames count as analysed time ([`Activity::Valid`]) and
-//!   which do not train ([`ValidFrame::is_settling`]); the cells and the size of
-//!   each blob with its track; first and last frame of a track, for chains.
+//! * **Learned mask (section 4):** the mode of each frame. Compared from report
+//!   to report it shows every mode change, also one in a warm-up or over a gap,
+//!   which is no [`StepCause::ModeChange`]. Which frames count as analysed time
+//!   ([`Activity::Valid`]) and which do not train ([`ValidFrame::is_settling`]);
+//!   the cells and the size of each blob with its track; first and last frame of
+//!   a track, for chains.
 //! * **Rules against the mask (section 5: R0, R1, R2, R4):** blobs with their
-//!   track per frame, wide changes, plain pictures and the invalid frames.
+//!   track per frame, wide changes and plain pictures. Only
+//!   [`Activity::WarmingUp`] is a missing frame; a light step is a seen one.
 //! * **Streaks and light changes (section 5: R3, R5):** the end of each track
 //!   with its first frame, the light steps with their cause, and the mode.
+//!
+//! Their tests can make reports without pictures, with the `for_test`
+//! constructors of the `test-support` feature.
 //!
 //! Not here: the history of a track. The analyser remembers only the 3 frames
 //! it needs to continue tracks. The mask and the rules keep different things for

@@ -1,13 +1,15 @@
 //! The background: what the picture looks like when nothing moves.
 
-use super::constants::{FRAME_WIDTH, PIXEL_CHANGE, PIXELS};
+use core::fmt;
+
+use super::constants::{FRAME_WIDTH, NEGLIGIBLE_LEVEL, PIXEL_CHANGE, PIXELS};
 use super::grid::{CellSet, per_cell};
 
 /// The running average of the pictures of one camera.
 ///
 /// The values are averages of bytes, so they stay between 0 and 255 and are
 /// never NaN or infinite.
-#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Background {
     /// Whether `average` holds pictures of the running stream.
     is_filled: bool,
@@ -17,6 +19,15 @@ pub(super) struct Background {
     difference: Box<[f32]>,
     /// A copy of `difference` that finding the median may reorder.
     ordered: Box<[f32]>,
+}
+
+/// Shows no levels: they are the picture of somebody's home.
+impl fmt::Debug for Background {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Background")
+            .field("is_filled", &self.is_filled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Background {
@@ -53,7 +64,8 @@ impl Background {
         let pixels = self.average.iter_mut().zip(&self.smooth);
         for (difference, (average, now)) in self.difference.iter_mut().zip(pixels) {
             *difference = now - *average;
-            *average += rate * *difference;
+            let level = *average + rate * *difference;
+            *average = if level < NEGLIGIBLE_LEVEL { 0.0 } else { level };
         }
         self.ordered.copy_from_slice(&self.difference);
         let (_, &mut median, _) = self
@@ -185,6 +197,26 @@ mod tests {
                 .count();
             assert_eq!(seen, active_frames, "{rate}");
         }
+    }
+
+    #[test]
+    fn a_background_that_fades_to_black_becomes_exactly_black() {
+        let mut model = Background::new();
+        let black = Picture::flat(0);
+        model.update(black.frame().luma(), STEADY_RATE);
+        for (before, is_black) in [(1.05e-30, false), (1.02e-30, true)] {
+            model.average.fill(before);
+            model.update(black.frame().luma(), STEADY_RATE);
+            assert_eq!(model.average.iter().all(|&v| v == 0.0), is_black);
+        }
+    }
+
+    #[test]
+    fn debug_shows_no_picture() {
+        assert_eq!(
+            format!("{:?}", Background::new()),
+            "Background { is_filled: false, .. }"
+        );
     }
 
     #[test]

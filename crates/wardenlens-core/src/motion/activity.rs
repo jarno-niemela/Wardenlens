@@ -11,6 +11,10 @@ pub struct Report<'a> {
     /// frame has one, whatever its [`Activity`].
     pub frame: u64,
     /// Day or infrared.
+    ///
+    /// Compare it with the report before to find every change. One in a warm-up
+    /// or over a gap shows only here, because such a frame is
+    /// [`Activity::WarmingUp`] and not a [`LightStep`].
     pub mode: Mode,
     /// Whether the picture is nearly uniform or dark, as from a covered lens.
     pub is_plain: bool,
@@ -22,6 +26,10 @@ pub struct Report<'a> {
 }
 
 /// Whether and how a frame can be judged.
+///
+/// Only [`WarmingUp`](Self::WarmingUp) is missing evidence. A
+/// [`LightStep`](Self::LightStep) was seen: it is no gap in the frames, although
+/// it has no cells to judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity<'a> {
     /// The background is not known yet, after a start or a gap. Nothing can be
@@ -50,7 +58,7 @@ pub enum StepCause {
     /// More than half of the picture changed at once.
     Brightness,
     /// The camera changed between day and infrared, with or without a change of
-    /// brightness.
+    /// brightness. Not every change is reported so: see [`Report::mode`].
     ModeChange,
 }
 
@@ -91,5 +99,25 @@ impl<'a> ValidFrame<'a> {
     /// this frame already carry the id that stays.
     pub const fn joined(&self) -> &'a [JoinedTracks] {
         self.joined
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<'a> ValidFrame<'a> {
+    /// A frame for tests of what judges or learns from frames. It is not
+    /// checked that the blobs make up the cells.
+    #[must_use]
+    pub const fn for_test(
+        cells: CellSet,
+        is_settling: bool,
+        blobs: &'a [Blob],
+        joined: &'a [JoinedTracks],
+    ) -> Self {
+        Self {
+            cells,
+            is_settling,
+            blobs,
+            joined,
+        }
     }
 }

@@ -35,7 +35,8 @@ enum Phase {
 /// assert_eq!(analyser.push(frame, time).activity, Activity::WarmingUp);
 /// # Ok::<(), wardenlens_core::motion::FrameSizeError>(())
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct MotionAnalyser {
     background: Background,
     tracker: Tracker,

@@ -1,5 +1,5 @@
 //! Every number of the method, in one place. All come from ADR 0017 section 3,
-//! except where another section is named. They describe pictures, not a site, so
+//! except where a comment says otherwise. They describe pictures, not a site, so
 //! none of them is configurable (ADR 0017 section 9, ARCH-7). Counts of frames
 //! assume 5 frames per second (section 3, "frame rate, size").
 
@@ -34,6 +34,11 @@ pub(super) const ACTIVE_PIXELS: u8 = 20;
 pub(super) const SETTLING_RATE: f32 = 0.2;
 /// The same afterwards. Section 3, "`r`".
 pub(super) const STEADY_RATE: f32 = 0.03;
+
+/// A background level below this counts as black. Not from the ADR and without
+/// effect on a result: it only keeps a fade to black from reaching subnormal
+/// numbers, which are slow to compute with.
+pub(super) const NEGLIGIBLE_LEVEL: f32 = 1e-30;
 
 /// Frames without a valid result after a start, gap or size change. Section 3,
 /// "warm-up".

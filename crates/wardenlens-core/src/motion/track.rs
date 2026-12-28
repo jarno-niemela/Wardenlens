@@ -16,6 +16,15 @@ const MOST_TRACKS: usize = MOST_BLOBS * KEPT_FRAMES;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TrackId(u64);
 
+#[cfg(any(test, feature = "test-support"))]
+impl TrackId {
+    /// Any id, for tests of what follows tracks.
+    #[must_use]
+    pub const fn for_test(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 /// Active cells that touch each other, diagonals included, in one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blob {
@@ -32,6 +41,16 @@ impl Blob {
     /// The track it belongs to. A track can have several blobs in a frame.
     pub const fn track(&self) -> TrackId {
         self.track
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Blob {
+    /// A blob for tests of what follows tracks. It is not checked that the
+    /// cells touch.
+    #[must_use]
+    pub const fn for_test(cells: CellSet, track: TrackId) -> Self {
+        Self { cells, track }
     }
 }
 
@@ -57,7 +76,8 @@ pub struct EndedTrack {
 }
 
 /// Puts the blobs of each frame into tracks. Its memory is fixed.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Tracker {
     /// Blobs of the current frame, then of the ones before it.
     frames: [Vec<Blob>; KEPT_FRAMES],

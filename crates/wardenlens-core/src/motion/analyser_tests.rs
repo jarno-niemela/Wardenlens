@@ -280,6 +280,70 @@ fn a_mode_change_names_itself_when_the_brightness_changes_too() {
 }
 
 #[test]
+fn a_mode_change_replaces_the_background() {
+    let mut camera = Camera::steady();
+    let mut day = Picture::flat(100).with_chroma(140);
+    day.fill_cells(&block(5, 5, 4, 4), 200);
+    assert_eq!(camera.see(&day), Seen::Step(StepCause::ModeChange, 16));
+    assert_eq!(camera.see_times(&day, 15), vec![calm(true); 15]);
+}
+
+#[test]
+fn the_mode_is_kept_over_a_gap() {
+    let between = Picture::flat(100).with_chroma_distance(60_000);
+    let mut camera = Camera::steady();
+    camera.arrival += 5000;
+    let report = camera.report(&between);
+    assert_eq!(report.activity, Activity::WarmingUp);
+    assert_eq!(report.mode, Mode::Infrared);
+}
+
+#[test]
+fn a_mode_change_over_a_gap_shows_only_as_another_mode() {
+    let mut camera = Camera::steady();
+    camera.arrival += 5000;
+    let report = camera.report(&Picture::flat(100).with_chroma(140));
+    assert_eq!(report.activity, Activity::WarmingUp);
+    assert_eq!(report.mode, Mode::Day);
+}
+
+#[test]
+fn infrared_after_a_start_between_the_limits_is_a_mode_change() {
+    let between = Picture::flat(100).with_chroma_distance(60_000);
+    let mut camera = Camera::new();
+    camera.see_times(&between, 25);
+    assert_eq!(camera.report(&between).mode, Mode::Day);
+    let seen = camera.see(&Picture::flat(100));
+    assert_eq!(seen, Seen::Step(StepCause::ModeChange, 0));
+}
+
+#[test]
+fn debug_of_an_analyser_shows_no_picture() {
+    let mut camera = Camera::new();
+    camera.see(&Picture::flat(77));
+    let shown = format!("{:?}", camera.analyser);
+    assert!(shown.contains("Background { is_filled: true, .. }"));
+    assert!(!shown.contains("77.0") && shown.len() < 1000, "{shown}");
+}
+
+#[test]
+fn reports_can_be_made_without_pictures() {
+    let (cells, track) = (block(5, 5, 2, 2), TrackId::for_test(4));
+    let blobs = [Blob::for_test(cells, track)];
+    let joined = [JoinedTracks {
+        from: TrackId::for_test(7),
+        into: track,
+    }];
+    let frame = ValidFrame::for_test(cells, true, &blobs, &joined);
+    assert_eq!((*frame.cells(), frame.is_settling()), (cells, true));
+    assert_eq!(
+        (*frame.blobs()[0].cells(), frame.blobs()[0].track()),
+        (cells, track)
+    );
+    assert_eq!(frame.joined(), joined);
+}
+
+#[test]
 fn a_first_picture_between_the_limits_counts_as_day() {
     let between = Picture::flat(100).with_chroma_distance(60_000);
     let mut camera = Camera::new();
