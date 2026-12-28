@@ -183,12 +183,12 @@ through it, until it rests once: his way belongs to its track. Their events stay
 
 | traffic, repeated in 3 slots of 7 hours over 30 hours (`learn_check.py`) | learned |
 |---|---|
-| crossing, also when the walker is seen in only 3 to 6 of 10 frames, in a fixed rhythm or not, up to 8 times per slot; persons 2 to 4 cells wide behind a row of posts that hide 1 to 4 cells, 5 times | no |
+| crossing, also when the walker is seen in only 3 to 6 of 10 frames, in a fixed rhythm or not, up to 8 times per slot; persons 2 to 4 cells wide behind a row of posts that hide 1 to 4 cells, 5 times, except when hidden for over 3 s or seen through slits of 1 cell | no |
 | approaches that were tested: from 1x2 to 4x11 cells in 15 s, 1 to 4 per slot, also back again; one of 45 s; the whole way from 18 to 4 m, 4 per slot | no |
 | end-on paths that were tested: persons growing from 2x3 to 3x5 or 2x4 to 3x6 cells, up to 4 per slot; a near person (5x14, 4x12 cells) on a visible path of 10 to 12 cells; a 5-cell doorway | no |
 | a visitor who stands at the door for 10 to 40 s; who walks in and stays 23 minutes, moving all the time | no |
 | cloth beside a path that is crossed in every slot | yes, without the crossed cells |
-| **a gap of 3 cells, 4 times per slot; a row of posts that hide 5 cells or more, 5 equal walkers; somebody at 0.2 cells per frame who is lost for over 3 s at a time, 8 times; only the stretch from 9 to 5 m, straight to the camera, from 3 times; somebody working in one place; far away and end-on, 1x3 to 2x4 cells** | **yes**, residual risk 3. Not after one hour or one day of it |
+| **a gap of 3 cells, 4 times per slot; a row of posts that hide 5 cells or more, 5 equal walkers; boards with slits of 1 cell that hide 3, 5 equal or 8 different walkers; equal walkers on a full diagonal behind posts that show 3 cells and hide 4; somebody at 0.2 cells per frame who is lost for over 3 s at a time, 8 times; only the stretch from 9 to 5 m, straight to the camera, from 3 times; somebody working in one place; far away and end-on, 1x3 to 2x4 cells** | **yes**, residual risk 3. Not after one hour or one day of it |
 
 **How far a chain reaches** (#818, the tests of `core::motion::mask` and an experiment with them; walkers at 0.3 to 1.2 cells per frame, 4 or 8 per slot, all with the same rhythm;
 *hidden*: all of the next 6 persons stay inside the grown mask).
@@ -213,9 +213,12 @@ post is in the next gap before he has left this one, which this rule does not se
 | **both, 5 cells ahead** | **2** | **0** | **0, 0** | **16, 5** | **8** |
 | both, 6 cells ahead | 2 | 0 | 0, 0 | 16, 5 | 9 |
 
+The column of the hedges is one run by chance: it compares the rules and says little about the number of cells. With the chosen rule and 12 slots of a hedge of 12 cells, 8 runs learned
+10 to 27 cells when a branch of 2x2 cells moves every 7 s on average (the kept test), 16 to 25 at every 9 s, and 0 to 6 at every 5 s.
+
 The 2 are slow persons whom a post hides for over 3 s. Cloth among 0.5 and 1.5 insects a second is learned with every rule: 12 and 10 of 12 slots train it with the first, 10 and 10
 with the chosen one. Drawn as pictures and run through the analyser, 18 of 120 equal persons were hidden before and 2 are now, both behind posts that hide 5 cells. **The order of
-the choice:** a person is not hidden, then cloth and the small hedge are learned, then the rest. So plants 7 cells apart and most of a wide hedge are given up; they only stay
+the choice:** a person is not hidden, then cloth and the small hedge are learned, then the rest. So plants 7 cells apart and part of a wide hedge are given up; they only stay
 visible. The rules were not measured on the labelled evening; there chains made no difference (section 10).
 
 Tracks that touch the edge of the picture may train: leaving them out costs 28 of 47 filtered events, because the cloth hangs at the edge.
@@ -238,8 +241,8 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
 
 > Amended by ADR 0019 (#845): only while an event's sources are exactly `{analysis}`, R4 needs `min(2, s)` cells, `s` = the sensitivity; for every other event 2 cells, as below. For events with source `analysis`, R0 has two more cases: a blob outside `E` that only the raising method sees, and a series of light steps that raised or continued the event (ADR 0019 section 4).
 
-Only kind `motion` is judged. The judge sees the valid frames from 15 frames (3 s) before the event opened until the event closes and any second look is over. It runs at every
-frame, in this order. `E` is the effective mask; cells outside it are *outside*.
+Only kind `motion` is judged. The judge sees the valid frames from 15 frames (3 s) before the **first activity** of the event until 0.4 s after its close and until any second look is over (a frame can be 0.4 s
+older than its arrival). It runs at every frame, in this order. `E` is the effective mask; cells outside it are *outside*.
 
 | # | rule | result |
 |---|---|---|
@@ -262,8 +265,28 @@ R4 and R5 wait.
 - a wide change, unless a light step follows within 2 frames (a lamp that comes on slowly). This is how somebody close to the camera ends a filtered event;
 - in the 55 frames after a light step: any outside cell in any frame, or a plain picture;
 - a light step more than 15 s after the first one of a series (each step starts the second look again; a series ends with a second look that is complete);
-- missing or invalid frames between the open and the verdict.
+- a missing or invalid frame in the look-back or later. The look-back must be complete, so an event in the first 3 s after a warm-up is shown. An event whose newest frame is over 2 s old at
+  its close is doubt too, also while it is `pending` (section 6 refuses a late `filtered` then as well);
+- a mask that covers too much, see below;
+- a track whose centre moved at least 4 cells in the last 10 to 15 s, seen in a frame of the event: as far as a track that never trains (section 4). Somebody who walks along inside a
+  wide area is shown, also when he began before the event. **The way is forgotten**, because whoever goes through a cloth that never rests is one track with it from then on, for hours.
+  10 s are enough for 0.08 cells per frame; the slowest walker of the scenes has 0.2. For tracks that join, the judge unites the ranges of their centres, while the mask computes a common
+  centre again: two parts of one wide cloth, 4 cells apart, can train the mask and still be doubt when they join. In the scenes the rule took nothing from learned hedges 4 to 26 cells
+  wide, nothing from a cloth up to 6 cells wide and 7 of 174 events from one of 8 or 10 cells;
+- an event that started before the frames whose arrival the judge remembers (45 s);
+- two tracks that become one after both had outside cells in the same frame (the judge does not keep the cells of old frames, so it cannot add them up).
 
+- **A mask that covers too much.** When `E` has more than **192 cells, a quarter of the picture**, nothing is filtered in that mode, and the state of the camera says so. It is checked at
+  every frame, so also for a mask from the storage. The two measured masks cover about 3 %, and the widest hedge of the tests less than 10 %, so a normal view has room. Places that move
+  all over the picture taught over 40 %, and a pattern made on purpose all of it. A quarter is also where the UI warns (section 8), so there is one number to explain.
+- **An event that waited for a token.** The engine opens at most 10 events at once and then one per 10 s (ADR 0007 section 4, rule 7), so an event can open up to 40 s after its first
+  activity, and close in the same step. Judged from the open, whoever caused it would not be looked at. The engine therefore gives both times on the monotonic clock, the look-back
+  counts from the start, and the 10 s below count from the open.
+- **Stricter than `rules.py`.** The prototype of section 10 has no limit for large masks and no rule for tracks that travel, accepts an incomplete look-back, and does not know waiting
+  events. The Rust judge therefore filters the same or less.
+- The first verdict comes when a frame has arrived that is at most 0.4 s older than the open. R4 counts only until 10 s after the open, when the engine gives up as well.
+- **Built in steps.** #820 builds R0, R1, R2 and R4. Until #828 adds R3 and R5, every light step, the 15 frames after it and every streak are doubt, so these events are shown. The cases
+  of ADR 0019 follow with its source (#847).
 - R1 and R2 do not count the 15 frames after a step.
 - **Entering and leaving** are R1: a track that enters or leaves has frames outside. The look-back covers what came in before the camera reported.
 - **A lamp is often switched on by a person.** Two of the three real events in the data began with a light step. With the warm-up frames of their clips admitted (`--set WARM=0`),
@@ -307,6 +330,11 @@ not matter to it. **It starts at the instant of the close on the clock of the in
 after that input: where the old one ends, unless the wall clock was stepped meanwhile. Then the step heals with this event, and after a step back it may start before the stored
 end of the old one. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
 count as active from that verdict on, but not from before the stored end of the old event.
+
+**A doubtful event in wind that never stops still latches.** If somebody walks through such a cloth and the next event opens within about 18 s (15 s and the look-back), it is `none`, or `real` if he is seen
+outside. When the camera reports motion without a break until `max_open`, the source is latched, and somebody who comes then has no event until the source reports `Inactive` or is lost.
+That can last as long as the wind. It is no worse than without a filter, where every event is `none` and the first `max_open` latches in the same way (ADR 0007, open risk 4). The
+recording goes on, and the health report counts the latch.
 
 **Store.** Next free migration: `verdict INTEGER NOT NULL DEFAULT 0` and `filter_reason INTEGER`, with CHECKs (a verdict other than 0 only for kind 1, a reason exactly for code
 3), and the partial indexes `events_filtered (camera_id, started_at_ms, id) WHERE verdict = 3` and `events_pending (id) WHERE verdict = 1`. Old rows get 0 and stay visible. The
@@ -372,12 +400,12 @@ for a deleted event.
 | `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (a new cursor version for `shown` and `filtered`; `all` keeps the old one, #819); a cursor of another choice is 400 |
 | `GET /api/v1/events/ws` | viewer, admin | `verdict` and `filter_reason` (or null) in every event. A change is `updated`, also for a closed event: `ended_at` tells. The snapshot holds the open events with their current verdict, filtered ones too, so a `resync` needs nothing new |
 | `POST /api/v1/events/{id}/verdict` | admin | body `{"verdict":"real"}` only; through the engine for an event it holds, else by the store statement (from any code to 2); 404 if unknown, 409 for a kind other than `motion` |
-| `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `off`, or not analysed with cause); counts since start of real, none and filtered by reason; revision |
+| `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `too_large` when the mask covers over a quarter of the picture and so filters nothing (section 5), `off`, or not analysed with cause); counts since start of real, none and filtered by reason; revision |
 | `PUT /api/v1/cameras/{id}/motion-mask` | admin | replaces the user areas and the switch `filter` (on or off); body at most 16 KiB; a cell outside the grid, listed twice or with two marks is 400; an old revision is 409. Works on the next frame, without a restart. With `filter` off no event is filtered; learning goes on |
 | `POST /api/v1/cameras/{id}/motion-mask/seen` | admin | sent by the mask page with the new cells it has drawn (at most 16 KiB); only these stop being new |
 
 - Writes follow ADR 0009 (CSRF, `Origin`). A mask write is logged with user id, camera id and the numbers of cells, since a large added area can blind a camera.
-- The UI warns when `E` covers more than 25 % of the picture. In the data it covered about 3 %.
+- The UI warns when `E` covers more than 25 % of the picture, because nothing is filtered then (section 5). In the data it covered about 3 %.
 - The mask is drawn over the live player that exists; the server makes no picture. Kinds of cells differ by pattern as well as colour, with a legend and a text summary. Every
   edit works by keyboard, and the switches have a name and a state for screen readers.
 
@@ -466,9 +494,10 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, `analysis.enabled = false` ends
    it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
-   whole event and not larger than R2 allows. Locking the area prevents it.
+   whole event, is not larger than R2 allows and moves less than 4 cells. Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
+   seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.
 3. **A place where people move without passing can be learned**: somebody working on one spot, or **a stretch between two hidden places on which the centre moves less than 4
-   cells**. That can be a gap, a row of such gaps if a post hides 5 cells or more, or hides somebody for over 3 s, and all persons are alike, or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with
+   cells**. That can be a gap, a row of such gaps if a post hides 5 cells or more, or hides somebody for over 3 s, and all persons are alike, or a row of slits of 1 cell with 3 hidden (there also different persons), or a full diagonal behind posts that show 3 cells and hide 4 (equal persons), or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with
    persons of up to about 20 cells. It takes 4 windows in each of 3 slots of 6 hours within 14 days, over at least 17 hours. For the way at 5 to 9 m that was at least 3 passes
    per slot, so 54 passes. Measured with 4 slots per hour, of 24 later persons 0 to 6 were filtered at 3 per slot, 14 to 22 at 4, none at 2. Then the same movement there is filtered until 30 days without it.
    Somebody faint who is seen for 1 s and lost
@@ -482,7 +511,7 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 6. **The lamp shows a person who then stands still** for the whole second look: he is part of the new background, and the event is filtered as a light change. When he moves, the
    camera reports again. A lens covered by something with a pattern is not a plain picture and can be filtered the same way.
 7. After a camera is turned, the old mask stays for 30 days. The user can remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
-   over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore refuses to filter above a share (#820).
+   over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore filters nothing above a quarter (section 5).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
    decoders), and 512 MiB per decoder and 256 threads for all that start together.
 9. If the service is killed (`SIGKILL`), its decoders are not. Linux can tie a child only to the **thread** that started it, and such a thread of the service may end while the

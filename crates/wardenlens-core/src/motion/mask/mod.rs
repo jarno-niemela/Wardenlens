@@ -36,7 +36,9 @@ mod people_tests;
 #[cfg(test)]
 mod plant_tests;
 #[cfg(test)]
-mod scenes;
+pub(super) mod scenes;
+#[cfg(test)]
+mod slit_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
@@ -50,6 +52,7 @@ use super::activity::{Activity, Report};
 use super::constants::COLUMNS;
 use super::grid::{Cell, CellSet};
 use super::picture::Mode;
+pub(super) use constants::{CENTRE_PARTS, PASSING_WAY};
 use constants::{SLOT_FRAMES, WINDOW_FRAMES};
 use history::{History, SIZE_PARTS};
 use slot::Slot;

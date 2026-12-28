@@ -9,7 +9,7 @@ pub(super) const MOST_BLOBS: usize = 115;
 /// The frames whose blobs are kept: the current one and those it can reach.
 const KEPT_FRAMES: usize = TRACK_REACH_FRAMES + 1;
 /// The most tracks at a time. Each has a blob in one of the kept frames.
-const MOST_TRACKS: usize = MOST_BLOBS * KEPT_FRAMES;
+pub(super) const MOST_TRACKS: usize = MOST_BLOBS * KEPT_FRAMES;
 
 /// Names a track of one [`MotionAnalyser`](super::MotionAnalyser). Later tracks
 /// have larger ids, and an id is never used again.
