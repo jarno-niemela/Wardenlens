@@ -782,6 +782,11 @@ fn an_event_that_is_filtered_after_it_latched_releases_its_source() {
     assert_eq!(r.0.latched().count(), 0);
     // the source is followed again
     assert_eq!(r.off(61_500), closed(6, PENDING));
+    // with evidence from after the end, the new event starts at that evidence
+    let mut r = pending_at_the_maximum();
+    r.judge(5, USUAL, 61_000);
+    let start = r.0.open_events().next().unwrap().started_at;
+    assert_eq!(start.as_i64(), T0 + 61_000);
 
     for v in [NONE, REAL] {
         let mut r = pending_at_the_maximum();
