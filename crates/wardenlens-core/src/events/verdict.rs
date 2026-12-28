@@ -3,6 +3,9 @@
 
 use super::EventKind;
 
+/// The one kind that is judged.
+pub(super) const JUDGED_KIND: EventKind = EventKind::Motion;
+
 /// Why an event was filtered (ADR 0017 sections 5 and 6; stored codes are append-only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -69,7 +72,7 @@ impl Verdict {
     /// Whether an event of `kind` can carry a verdict other than `None`: only `motion` is judged.
     #[must_use]
     pub const fn applies_to(kind: EventKind) -> bool {
-        matches!(kind, EventKind::Motion)
+        matches!(kind, JUDGED_KIND)
     }
 
     /// Whether an event with this verdict, open or closed, may be changed to `to`: the only place

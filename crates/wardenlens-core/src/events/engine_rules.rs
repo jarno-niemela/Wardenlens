@@ -162,14 +162,16 @@ impl Shared {
                 let newly = k.active;
                 k.latched |= k.active;
                 k.active = 0;
-                self.counters.latches_set = self
-                    .counters
-                    .latches_set
-                    .saturating_add(u64::from(newly.count_ones()));
                 let end = started
                     .unwrap_or(0)
                     .saturating_add(i64::try_from(self.max_open_ms()).unwrap_or(i64::MAX));
                 self.close(out, who, k, end, EndReason::MaxDuration, d);
+                // A filtered event does not silence its sources (ADR 0017 section 6).
+                self.latched_by_last(out, who, k, newly, d);
+                self.counters.latches_set = self
+                    .counters
+                    .latches_set
+                    .saturating_add(u64::from((newly & k.latched).count_ones()));
             }
             (DueKind::Token, _) => {
                 k.take(d); // at the token's own instant
@@ -207,16 +209,29 @@ impl Shared {
         wall: UnixMs,
         m: u64,
     ) {
-        let bit = src.source_bit();
-        if k.latched & bit != 0 {
-            return;
+        if k.latched & src.source_bit() == 0 {
+            self.activity(out, who, k, EventSources::of(src), wall, m);
         }
-        k.active |= bit;
+    }
+
+    /// Activity of `sources`, none of them latched, from `wall` and `m` on: it joins the open event
+    /// or the newest waiting one, or it opens an event, now or with the next token.
+    pub(super) fn activity(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        sources: EventSources,
+        wall: UnixMs,
+        m: u64,
+    ) {
+        k.active |= sources.bits();
         let hold = self.hold_ms();
         if let Some(e) = &mut k.ev {
             e.hold = None;
-            if !e.seen.contains(src) {
-                e.seen = e.seen.with(src);
+            let seen = e.seen.union(sources);
+            if seen != e.seen {
+                e.seen = seen;
                 let snapshot = e.clone();
                 self.emit(out, who, &snapshot, Change::Updated, None, wall);
             }
@@ -228,22 +243,22 @@ impl Shared {
             let flap = matches!(last.stop, Some(PendStop::Inactive { mono, .. })
                 if m.saturating_sub(mono) < hold);
             if last.stop.is_none() {
-                last.sources = last.sources.with(src); // same activity
+                last.sources = last.sources.union(sources); // same activity
             } else if flap {
-                last.sources = last.sources.with(src); // within the hold of the stop (a lost stop is final)
+                last.sources = last.sources.union(sources); // within the hold of the stop (a lost stop is final)
                 last.stop = None;
             } else if full {
-                last.sources = last.sources.with(src); // no free entry: coalesced, counted
+                last.sources = last.sources.union(sources); // no free entry: coalesced, counted
                 last.stop = None;
                 self.counters.coalesced_opens = self.counters.coalesced_opens.saturating_add(1);
             } else {
-                k.pending.push_back(new_pending(src, wall, m)); // a new activity gets its own entry
+                k.pending.push_back(new_pending(sources, wall, m)); // a new activity gets its own entry
                 self.counters.pending_opens = self.counters.pending_opens.saturating_add(1);
             }
         } else if k.take(m) {
-            self.open(out, who, k, &new_pending(src, wall, m), m);
+            self.open(out, who, k, &new_pending(sources, wall, m), m);
         } else {
-            k.pending.push_back(new_pending(src, wall, m));
+            k.pending.push_back(new_pending(sources, wall, m));
             self.counters.pending_opens = self.counters.pending_opens.saturating_add(1);
         }
     }
@@ -303,11 +318,11 @@ impl Shared {
     }
 }
 
-fn new_pending(src: EventSource, wall: UnixMs, m: u64) -> Pending {
+fn new_pending(sources: EventSources, wall: UnixMs, m: u64) -> Pending {
     Pending {
         started: wall,
         started_mono: m,
-        sources: EventSources::of(src),
+        sources,
         stop: None,
     }
 }

@@ -511,7 +511,8 @@ fn an_event_closes_as_filtered_only_with_a_frame_of_the_last_2_s() {
                 assert_eq!(r.off(59_000), []);
             }
             assert_eq!(r.frame(newest), []);
-            assert_eq!(close(&mut r), closed(1, want), "{name}, frame at {newest}");
+            let got = close(&mut r);
+            assert_eq!(got[..1], closed(1, want), "{name}, frame at {newest}");
         }
     }
 }
@@ -607,6 +608,209 @@ fn an_event_that_waited_for_its_open_is_kept_for_30_s_from_that_open() {
         assert_eq!(r.tick(10_000), want_open);
         assert_eq!(r.judge(2, REAL, at), want, "at {at}");
     }
+}
+
+#[test]
+fn a_late_filtered_needs_a_frame_of_the_last_2_s_before_the_close() {
+    for (newest, ok) in [(3000, true), (2999, false)] {
+        let mut r = Run::with(policy(0, 600_000, 10));
+        r.frame(newest);
+        r.on(newest);
+        assert_eq!(r.off(5000), closed(1, PENDING));
+        r.frame(5001); // too late: what happened before the close was not seen
+        let want = if ok { updated(1, USUAL) } else { vec![] };
+        assert_eq!(r.judge(1, USUAL, 5002), want, "newest frame {newest}");
+        assert_eq!(r.ignored(), (0, 0, u64::from(!ok)));
+        if !ok {
+            for s in 6..13 {
+                assert_eq!(r.frame(s * 1000), []);
+            }
+            assert_eq!(r.tick(12_999), updated(1, NONE), "its own deadline");
+        }
+    }
+    // the other verdicts do not need it
+    for v in [NONE, REAL] {
+        let mut r = Run::with(policy(0, 600_000, 10));
+        r.frame(0);
+        r.on(0);
+        r.off(4000);
+        assert_eq!(r.judge(1, v, 4001), updated(1, v));
+    }
+}
+
+// ----------------------------------------------------------------------- the end at `max_open`
+
+/// Motion from 0 that never stops, with a frame every second up to 60,000 and `max_open` 60 s.
+fn endless(verdict: Verdict) -> Run {
+    let mut r = Run::with(policy(1000, 60_000, 10));
+    r.frame(0);
+    r.on(0);
+    r.judge(1, verdict, 0);
+    for s in 1..60 {
+        assert_eq!(r.frame(s * 1000), []);
+    }
+    r
+}
+
+#[test]
+fn a_filtered_event_at_its_maximum_is_followed_by_a_new_one_at_once() {
+    let mut r = endless(USUAL);
+    assert_eq!(r.tick(59_999), []);
+    let out = r.step(engine_input(In::Tick, 60_000, 60_000));
+    assert_eq!(
+        got(&out),
+        [(1, Change::Closed, USUAL), (2, Change::Opened, PENDING)]
+    );
+    let (old, new) = (&out[0].event, &out[1].event);
+    assert_eq!(old.end_reason(), Some(EndReason::MaxDuration));
+    assert_eq!(Some(new.started_at()), old.ended_at(), "no gap, no overlap");
+    assert_eq!(r.0.latched().count(), 0);
+    assert_eq!(r.0.counters().latches_set, 0);
+    // what the old one turns into later does not matter to the new one
+    assert_eq!(r.judge(1, REAL, 60_001), updated(1, REAL));
+    assert_eq!(r.judge(2, REAL, 60_002), updated(2, REAL));
+    // the new one is shown, so it latches at its own maximum
+    assert_eq!(r.tick(119_999), []);
+    assert_eq!(r.tick(120_000), closed(2, REAL));
+    assert_eq!(r.0.latched().count(), 1);
+    assert_eq!(r.0.counters().latches_set, 1);
+}
+
+#[test]
+fn a_shown_event_at_its_maximum_latches_as_before() {
+    for v in [NONE, REAL] {
+        let mut r = endless(v);
+        assert_eq!(r.tick(60_000), closed(1, v));
+        assert_eq!(r.on(60_001), [], "latched");
+        assert_eq!(r.0.latched().count(), 1);
+    }
+    // filtered, but not seen in the last 2 s: it closes as none
+    let mut r = Run::with(policy(1000, 60_000, 10));
+    r.frame(0);
+    r.on(0);
+    r.judge(1, USUAL, 0);
+    for s in 1..58 {
+        r.frame(s * 1000);
+    }
+    assert_eq!(r.tick(60_000), closed(1, NONE));
+    assert_eq!(r.0.latched().count(), 1);
+}
+
+#[test]
+fn only_the_sources_that_are_active_at_the_maximum_carry_on() {
+    let mut r = endless(USUAL);
+    r.feed(act(B), 59_100);
+    r.feed(act(C), 59_200);
+    r.feed(ina(C), 59_300);
+    let out = r.step(engine_input(In::Tick, 60_000, 60_000));
+    assert_eq!(got(&out).len(), 2, "one event for both");
+    assert_eq!(out[1].event.sources().bits(), bit(A) | bit(B));
+    // both are followed: the new event ends when the last one stops
+    assert_eq!(r.off(60_100), []);
+    assert_eq!(r.feed(ina(B), 60_200), []);
+    assert_eq!(r.tick(61_200), closed(2, PENDING));
+}
+
+#[test]
+fn without_a_token_the_next_event_waits_and_is_not_lost() {
+    // burst 1; the public policy has a token back long before `max_open`, so this one is spent by hand
+    let mut r = Run::with(policy(0, 60_000, 1));
+    r.on(0);
+    r.off(0); // event 1 took the token; the next one comes at 10,000
+    r.on(1);
+    r.frame(9_000);
+    assert_eq!(r.tick(10_000), opened(2, PENDING)); // started at 1, so its maximum is 60,001
+    r.judge(2, USUAL, 10_000);
+    for s in 10..60 {
+        r.frame(s * 1000);
+    }
+    r.0.keys
+        .get_mut(&camera('a'))
+        .and_then(|k| k.get_mut(&MOTION))
+        .map(|k| k.take(60_000));
+    assert_eq!(r.tick(60_001), closed(2, USUAL));
+    assert_eq!(r.0.counters().pending_opens, 2);
+    r.frame(64_000);
+    r.frame(68_000);
+    assert_eq!(r.tick(69_999), []);
+    let out = r.step(engine_input(In::Tick, 70_000, 70_000));
+    assert_eq!(got(&out), opened(3, PENDING));
+    assert_eq!(out[0].event.started_at().as_i64(), T0 + 60_001);
+}
+
+/// Event 5 waited for its token until 40,000 and still pends at its maximum, 60,003, in its second
+/// look. It is shown, so it latches.
+fn pending_at_the_maximum() -> Run {
+    let mut r = Run::with(policy(0, 60_000, 1));
+    r.on(0);
+    r.off(0);
+    for t in 1..4 {
+        r.on(t);
+        r.off(t);
+    }
+    r.on(4);
+    for s in 1..=40 {
+        r.frame(s * 1000);
+    }
+    assert_eq!(r.judge(5, PENDING, 40_001), []);
+    for s in 41..=60 {
+        assert_eq!(r.frame(s * 1000), []);
+    }
+    assert_eq!(r.tick(60_004), closed(5, PENDING));
+    assert_eq!(r.0.latched().count(), 1);
+    r
+}
+
+#[test]
+fn an_event_that_is_filtered_after_it_latched_releases_its_source() {
+    let mut r = pending_at_the_maximum();
+    let out = r.step(EngineInput::Judged {
+        id: id(5),
+        camera: camera('a'),
+        verdict: USUAL,
+        at: arrival(T0 + 60_000, 61_000),
+    });
+    assert_eq!(
+        got(&out),
+        [(5, Change::Updated, USUAL), (6, Change::Opened, PENDING)]
+    );
+    assert_eq!(
+        Some(out[1].event.started_at()),
+        out[0].event.ended_at(),
+        "never before the end of the old one"
+    );
+    assert_eq!(r.0.latched().count(), 0);
+    // the source is followed again
+    assert_eq!(r.off(61_500), closed(6, PENDING));
+
+    for v in [NONE, REAL] {
+        let mut r = pending_at_the_maximum();
+        assert_eq!(r.judge(5, v, 61_000), updated(5, v));
+        assert_eq!(r.0.latched().count(), 1, "shown: {v:?}");
+    }
+}
+
+#[test]
+fn a_late_release_touches_only_a_source_that_is_still_silent() {
+    // the source reported its stop in between: nothing moves any more
+    let mut r = pending_at_the_maximum();
+    r.off(60_500);
+    assert_eq!(r.judge(5, USUAL, 61_000), updated(5, USUAL));
+    assert_eq!(r.0.open_events().count(), 0);
+    // another source has opened an event: the released one joins it
+    let mut r = pending_at_the_maximum();
+    assert_eq!(r.feed(act(B), 60_500), opened(6, PENDING));
+    let out = r.step(EngineInput::Judged {
+        id: id(5),
+        camera: camera('a'),
+        verdict: USUAL,
+        at: arrival(T0 + 61_000, 61_000),
+    });
+    assert_eq!(
+        got(&out),
+        [(5, Change::Updated, USUAL), (6, Change::Updated, PENDING)]
+    );
+    assert_eq!(out[1].event.sources().bits(), bit(A) | bit(B));
 }
 
 // ------------------------------------------------------------------------------------- the stop

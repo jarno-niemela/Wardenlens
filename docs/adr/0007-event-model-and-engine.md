@@ -366,7 +366,8 @@ clarity and compares **normalised, sorted** output, so the order is not part of 
 can emit an `Opened` and a `Closed`, and a step that expires a deadline for a key can also close its event (which then
 cannot have pending entries, so the two do not add). At `MAX_CAMERAS` that is 65,544 transitions in the worst, contrived
 step (every key with 4 pending opens and 4 tokens back at once, A4); a realistic step emits a handful. The sizes that depend
-on it are in section 6 and 9.
+on it are in section 6 and 9. With the verdict inputs of ADR 0017 a `motion` key can emit 22 more: one verdict change for each of
+its 14 kept events, the open one and the 4 pending opens, and 3 for the event that follows a filtered one at `max_open`.
 
 **Rules** (each is a scenario in the table below; the implementing ticket takes the table as its test list).
 
@@ -391,7 +392,8 @@ on it are in section 6 and 9.
    `Inactive` or is lost. A latch never affects another source: an edge from a different source of the same key opens
    or joins an event normally (S3). Latches are visible: each is logged once at `warn` and counted in the health gauge
    `events_latched` with `(camera, kind, source)` in the health report, so a silent source is not invisible. A genuinely
-   continuous activity longer than `max_open` is reported as its first `max_open` (open risk 4).
+   continuous activity longer than `max_open` is reported as its first `max_open` (open risk 4). A **filtered** event does
+   not latch: its active sources go on in a new event (ADR 0017 section 6).
 6. **`Lost` from source s on camera c.** For every key of c: clear s from `latched`. If an event of that key is **in its
    hold**, do nothing (the hold completes as `stopped` at the stop's wall time, S4c). Otherwise remove s from `active`, and
    if `active` is now empty and an event is open, close it **at once** as `source_lost` with `ended_at` = the wall time of

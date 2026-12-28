@@ -40,9 +40,6 @@ use crate::time::{DurationMs, UnixMs};
 /// engine's own bound on hostile input (SEC-2).
 pub const MAX_ENGINE_KEYS: usize = 8_192;
 
-/// The one kind that is judged (`Verdict::applies_to`).
-const JUDGED_KIND: EventKind = EventKind::Motion;
-
 /// Longest `hold` the policy accepts (ADR 0007 section 4).
 pub const MAX_HOLD_MS: u64 = 60_000;
 /// Shortest `max_open` the policy accepts: more than the longest wait of a pending open (ADR 0007
@@ -165,6 +162,9 @@ pub enum EngineInput {
     /// A change that [`Verdict::may_become`] allows emits one `Updated`; any other is only counted.
     /// `Pending` for a pending event says that a second look is running: it then becomes `None`
     /// 30 s after the open instead of 10 s.
+    ///
+    /// `Filtered` for a closed event is refused unless the newest valid frame was at most 2 s old at
+    /// the close. If that event latched its sources, they are released and count as active again.
     Judged {
         /// The event.
         id: EventId,
@@ -211,7 +211,8 @@ pub struct EngineCounters {
     pub coalesced_opens: u64,
     /// Pending opens discarded by `Shutdown`.
     pub discarded_pending: u64,
-    /// Latches set by a `max_duration` close; the service logs each at `warn` (rule 5).
+    /// Latches set by a `max_duration` close; the service logs each at `warn` (rule 5). A filtered
+    /// event sets none; one that is filtered later has been counted.
     pub latches_set: u64,
     /// Opens refused because the id space is exhausted (the first id was near `i64::MAX`).
     pub dropped_ids_exhausted: u64,
@@ -232,11 +233,11 @@ pub struct EngineCounters {
 /// The event engine of ADR 0007 section 4; see the module documentation.
 #[derive(Debug)]
 pub struct Engine {
-    shared: Shared,
-    keys: BTreeMap<CameraId, BTreeMap<EventKind, KeyState>>,
+    pub(super) shared: Shared,
+    pub(super) keys: BTreeMap<CameraId, BTreeMap<EventKind, KeyState>>,
     key_count: usize,
     /// One entry per key with a deadline: `(deadline mono, camera, kind)`.
-    deadlines: BTreeSet<(u64, CameraId, EventKind)>,
+    pub(super) deadlines: BTreeSet<(u64, CameraId, EventKind)>,
     /// The largest monotonic time seen: the engine's own clock.
     last: u64,
 }
@@ -307,8 +308,8 @@ impl Engine {
 
     /// Feeds one input; the step's transitions are appended to `out` in deadline order, then the
     /// input's own. At most 8 transitions per key plus 8 (ADR 0007 section 4, "Step bound"), and with
-    /// verdict inputs 19 more per `motion` key: one `None` for each of its 14 kept events, the open one
-    /// and the 4 pending opens. Never panics and never blocks.
+    /// verdict inputs 22 more per `motion` key: one `None` for each of its 14 kept events, the open one
+    /// and the 4 pending opens, and 3 for the event that follows a filtered one at `max_open`. Never panics and never blocks.
     pub fn step(&mut self, input: EngineInput, out: &mut Vec<Transition>) {
         match input {
             EngineInput::Signal(sig) => self.signal(&sig, out),
@@ -329,13 +330,13 @@ impl Engine {
     }
 
     /// The engine clock after an input at `at`: monotonic, an earlier mono counts as `last`.
-    fn advance(&mut self, at: Arrival) -> u64 {
+    pub(super) fn advance(&mut self, at: Arrival) -> u64 {
         self.last = at.mono.as_millis().max(self.last);
         self.last
     }
 
     /// Creates the key if it is new; past [`MAX_ENGINE_KEYS`] it is counted instead.
-    fn ensure_key(&mut self, camera: &CameraId, kind: EventKind) {
+    pub(super) fn ensure_key(&mut self, camera: &CameraId, kind: EventKind) {
         let known = self
             .keys
             .get(camera)
@@ -353,54 +354,6 @@ impl Engine {
             .or_default()
             .insert(kind, KeyState::new(self.shared.policy.burst));
         self.key_count = self.key_count.saturating_add(1);
-    }
-
-    fn analysis(&mut self, camera: &CameraId, at: Arrival, out: &mut Vec<Transition>) {
-        let m = self.advance(at);
-        self.expire(m, out);
-        self.ensure_key(camera, JUDGED_KIND);
-        if let Some(k) = self
-            .keys
-            .get_mut(camera)
-            .and_then(|kinds| kinds.get_mut(&JUDGED_KIND))
-        {
-            k.forget_kept(m);
-            // The frame's own arrival, not the engine clock: a late report must not stretch the lease.
-            k.saw_frame(at.mono.as_millis());
-            sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
-        }
-    }
-
-    fn judged(
-        &mut self,
-        id: EventId,
-        camera: &CameraId,
-        verdict: Verdict,
-        at: Arrival,
-        out: &mut Vec<Transition>,
-    ) {
-        let m = self.advance(at);
-        self.expire(m, out);
-        let holds = |k: &KeyState| k.ev.as_ref().is_some_and(|e| e.id == id);
-        let kinds = self.keys.get_mut(camera);
-        let wrong_kind = kinds.as_ref().is_some_and(|kinds| {
-            kinds
-                .iter()
-                .any(|(kind, k)| *kind != JUDGED_KIND && holds(k))
-        });
-        let c = &mut self.shared.counters;
-        if wrong_kind {
-            c.verdicts_wrong_kind = c.verdicts_wrong_kind.saturating_add(1);
-        } else if let Some(k) = kinds.and_then(|kinds| kinds.get_mut(&JUDGED_KIND)) {
-            let who = Who {
-                camera,
-                kind: JUDGED_KIND,
-            };
-            self.shared.judge(out, who, k, id, verdict, (at.wall, m));
-            sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
-        } else {
-            c.verdicts_unknown_event = c.verdicts_unknown_event.saturating_add(1);
-        }
     }
 
     fn signal(&mut self, sig: &RawSignal, out: &mut Vec<Transition>) {
@@ -485,7 +438,7 @@ impl Engine {
     }
 
     /// Fires every deadline at or before `m`, each at its own instant, in deadline order.
-    fn expire(&mut self, m: u64, out: &mut Vec<Transition>) {
+    pub(super) fn expire(&mut self, m: u64, out: &mut Vec<Transition>) {
         let max_open = self.shared.max_open_ms();
         while let Some((d, camera, kind)) = self.deadlines.first().cloned() {
             if d > m {
@@ -515,7 +468,7 @@ impl Engine {
 }
 
 /// Registers the key's earliest deadline in the index, replacing the one it had.
-fn sync(
+pub(super) fn sync(
     deadlines: &mut BTreeSet<(u64, CameraId, EventKind)>,
     shared: &Shared,
     camera: &CameraId,

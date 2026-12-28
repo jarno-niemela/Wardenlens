@@ -3,9 +3,12 @@
 //!
 //! Fail open: whatever ends without a judgement ends as `Verdict::None`, which is shown.
 
+use super::engine::{Engine, sync};
 use super::engine_key::{DueKind, KeyState, OpenEv};
 use super::engine_rules::{Shared, Who};
-use super::{Change, EndReason, EventId, Transition, Verdict};
+use super::verdict::JUDGED_KIND;
+use super::{Arrival, Change, EndReason, EventId, EventSources, Transition, Verdict};
+use crate::camera::CameraId;
 use crate::time::UnixMs;
 
 /// How long the newest valid frame keeps the analysis of its camera alive.
@@ -28,6 +31,11 @@ pub(super) struct Kept {
     ev: OpenEv,
     end: (UnixMs, EndReason),
     until: u64,
+    /// Whether the newest valid frame was fresh at the close: without it no late verdict may hide
+    /// the event.
+    fresh: bool,
+    /// The sources that this event's `max_duration` close latched.
+    latched: u8,
 }
 
 /// What asking for a verdict did.
@@ -120,13 +128,17 @@ impl KeyState {
         self.frame = self.frame.max(Some(frame));
     }
 
+    /// Whether the newest valid frame is at most [`FRESH_MS`] old at `now`.
+    fn is_fresh(&self, now: u64) -> bool {
+        self.frame
+            .is_some_and(|frame| now.saturating_sub(frame) <= FRESH_MS)
+    }
+
     /// Whether `verdict` can stand when its event closes at `now`: a filtered one only with a fresh
     /// frame, a pending one only while the lease runs.
     fn stands_at_close(&self, verdict: Verdict, now: u64) -> bool {
         match verdict {
-            Verdict::Filtered(_) => self
-                .frame
-                .is_some_and(|frame| now.saturating_sub(frame) <= FRESH_MS),
+            Verdict::Filtered(_) => self.is_fresh(now),
             Verdict::Pending => now < self.lease_end(),
             Verdict::None | Verdict::Real => true,
         }
@@ -162,6 +174,9 @@ impl Shared {
 
     /// Handles a verdict timer of the key at instant `d`: `None` for every event that depends on the
     /// lost analysis, or for the pending ones whose deadline has come.
+    ///
+    /// `Engine::expire` ends only because of this: afterwards no held event may still ask for a
+    /// verdict timer at or before `d`, so the filter here is the condition that armed the timer.
     pub(super) fn on_verdict_due(
         &mut self,
         out: &mut Vec<Transition>,
@@ -196,7 +211,17 @@ impl Shared {
         let turn = if let Some(e) = k.ev.as_mut().filter(|e| e.id == id) {
             Some(self.change_verdict(out, who, e, None, to, wall))
         } else if let Some(kept) = k.kept.iter_mut().find(|kept| kept.ev.id == id) {
-            Some(self.change_verdict(out, who, &mut kept.ev, Some(kept.end), to, wall))
+            let hide = to.filter_reason().is_some();
+            if hide && !kept.fresh {
+                Some(Turn::Refused)
+            } else {
+                let turn = self.change_verdict(out, who, &mut kept.ev, Some(kept.end), to, wall);
+                if hide && turn == Turn::Changed {
+                    let (latched, end) = (kept.latched, kept.end.0);
+                    self.unlatch(out, who, k, latched, wall.max(end), now);
+                }
+                Some(turn)
+            }
         } else {
             None
         };
@@ -205,6 +230,46 @@ impl Shared {
             Some(Turn::Unchanged | Turn::Changed) => {}
             Some(Turn::Refused) => c.verdicts_refused = c.verdicts_refused.saturating_add(1),
             None => c.verdicts_unknown_event = c.verdicts_unknown_event.saturating_add(1),
+        }
+    }
+
+    /// The event that closed last, at instant `d`, latched `sources`. If it is filtered they are
+    /// released at once; otherwise a late `filtered` within its 30 s releases them.
+    pub(super) fn latched_by_last(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        sources: u8,
+        d: u64,
+    ) {
+        let Some(kept) = k.kept.back_mut() else {
+            return; // not a judged kind
+        };
+        if kept.ev.verdict.filter_reason().is_some() {
+            // It was judged after its open, so `d` is after the open too.
+            let end = kept.end.0;
+            self.unlatch(out, who, k, sources, end, d);
+        } else {
+            kept.latched = sources;
+        }
+    }
+
+    /// The event that latched `latched` is hidden now, and a hidden event must not silence a source:
+    /// those still latched count as active again from `now`.
+    fn unlatch(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        latched: u8,
+        wall: UnixMs,
+        now: u64,
+    ) {
+        let still = latched & k.latched;
+        k.latched &= !still;
+        if let Some(sources) = EventSources::from_bits(still) {
+            self.activity(out, who, k, sources, wall, now);
         }
     }
 
@@ -231,6 +296,8 @@ impl Shared {
             ev,
             end,
             until: now.saturating_add(KEEP_MS),
+            fresh: k.is_fresh(now),
+            latched: 0,
         });
     }
 
@@ -248,6 +315,58 @@ impl Shared {
         k.frame = None;
         for Kept { mut ev, end, .. } in std::mem::take(&mut k.kept) {
             self.change_verdict(out, who, &mut ev, Some(end), Verdict::None, wall);
+        }
+    }
+}
+
+impl Engine {
+    /// `EngineInput::Analysis`.
+    pub(super) fn analysis(&mut self, camera: &CameraId, at: Arrival, out: &mut Vec<Transition>) {
+        let m = self.advance(at);
+        self.expire(m, out);
+        self.ensure_key(camera, JUDGED_KIND);
+        if let Some(k) = self
+            .keys
+            .get_mut(camera)
+            .and_then(|kinds| kinds.get_mut(&JUDGED_KIND))
+        {
+            k.forget_kept(m);
+            // The frame's own arrival, not the engine clock: a late report must not stretch the lease.
+            k.saw_frame(at.mono.as_millis());
+            sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
+        }
+    }
+
+    /// `EngineInput::Judged`.
+    pub(super) fn judged(
+        &mut self,
+        id: EventId,
+        camera: &CameraId,
+        verdict: Verdict,
+        at: Arrival,
+        out: &mut Vec<Transition>,
+    ) {
+        let m = self.advance(at);
+        self.expire(m, out);
+        let holds = |k: &KeyState| k.ev.as_ref().is_some_and(|e| e.id == id);
+        let kinds = self.keys.get_mut(camera);
+        let wrong_kind = kinds.as_ref().is_some_and(|kinds| {
+            kinds
+                .iter()
+                .any(|(kind, k)| *kind != JUDGED_KIND && holds(k))
+        });
+        let c = &mut self.shared.counters;
+        if wrong_kind {
+            c.verdicts_wrong_kind = c.verdicts_wrong_kind.saturating_add(1);
+        } else if let Some(k) = kinds.and_then(|kinds| kinds.get_mut(&JUDGED_KIND)) {
+            let who = Who {
+                camera,
+                kind: JUDGED_KIND,
+            };
+            self.shared.judge(out, who, k, id, verdict, (at.wall, m));
+            sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
+        } else {
+            c.verdicts_unknown_event = c.verdicts_unknown_event.saturating_add(1);
         }
     }
 }

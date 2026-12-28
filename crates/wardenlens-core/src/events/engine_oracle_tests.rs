@@ -69,6 +69,10 @@ struct Shut {
     end: i64,
     reason: u8,
     cm: u64,
+    /// The analysis had seen the last 2 s before the close.
+    seen_to_end: bool,
+    /// Sources that this close latched.
+    silenced: u8,
 }
 
 impl Shut {
@@ -227,7 +231,8 @@ impl Oracle {
     ) {
         if let Some(mut e) = k.ev.take() {
             let at = now.0.max(e.om);
-            if e.v.0 == 3 && now.1.is_none_or(|f| at.saturating_sub(f) > 2000) {
+            let seen_to_end = now.1.is_some_and(|f| at.saturating_sub(f) <= 2000);
+            if e.v.0 == 3 && !seen_to_end {
                 e.v = NONE;
             }
             let end = clamp(end, e.sw);
@@ -236,6 +241,8 @@ impl Oracle {
                 end,
                 reason: r.code(),
                 cm: at,
+                seen_to_end,
+                silenced: 0,
             };
             out.push(Rec {
                 change: CLOSED,
@@ -311,9 +318,19 @@ impl Oracle {
                 } else if ty == 1 {
                     let e = k.ev.as_ref().unwrap();
                     let end = e.sw + i64::try_from(max).unwrap();
+                    let latched = k.latched;
                     k.latched |= k.active;
                     k.active = 0;
                     Self::close(k, *id, end, EndReason::MaxDuration, (d, frame), out);
+                    // Only a shown event may keep its sources silent.
+                    if let Some(s) = k.shut.last_mut() {
+                        s.silenced = k.latched & !latched;
+                        if s.e.v.0 == 3 {
+                            let (b, sw, at) = (s.silenced, s.end, s.cm);
+                            k.latched = latched;
+                            Self::activity(k, *id, b, sw, (at, frame), hold, out);
+                        }
+                    }
                 } else {
                     k.take(d);
                     let p = k.pend.remove(0);
@@ -425,7 +442,7 @@ impl Oracle {
             .get(&id)
             .and_then(|k| k.opened.checked_sub(back + 1));
         self.step(In::Tick, 0, mono, out);
-        let m = self.last;
+        let (m, wall) = (self.last, i64::try_from(mono).unwrap());
         let Some((k, nth)) = self.keys.get_mut(&id).zip(nth) else {
             self.ignored[0] += 1;
             return;
@@ -443,12 +460,23 @@ impl Oracle {
         };
         if e.v == to {
             e.look |= to == PENDING;
-        } else if allowed(e.v, to) {
+        } else if allowed(e.v, to) && is_open {
             e.v = to;
-            if is_open {
-                out.push(e.rec(id, UPDATED));
-            } else {
-                out.extend(k.shut.iter().find(|s| s.e.nth == nth).map(|s| s.rec(id)));
+            out.push(e.rec(id, UPDATED));
+        } else if allowed(e.v, to) {
+            let s = k.shut.iter_mut().find(|s| s.e.nth == nth).unwrap();
+            if to.0 == 3 && !s.seen_to_end {
+                self.ignored[2] += 1;
+                return;
+            }
+            s.e.v = to;
+            out.push(s.rec(id));
+            let silent = s.silenced & k.latched;
+            if to.0 == 3 && silent != 0 {
+                let from = wall.max(s.end);
+                k.latched &= !silent;
+                let frame = self.frames.get(&id.0).copied();
+                Self::activity(k, id, silent, from, (m, frame), self.hold, out);
             }
         } else {
             self.ignored[2] += 1;
@@ -464,13 +492,25 @@ impl Oracle {
         hold: u64,
         out: &mut Vec<Rec>,
     ) {
-        if k.latched & b != 0 {
-            return;
+        if k.latched & b == 0 {
+            Self::activity(k, id, b, wall, (m, frame), hold, out);
         }
+    }
+
+    /// Activity of the sources `b`, none of them latched.
+    fn activity(
+        k: &mut Key,
+        id: (char, u8),
+        b: u8,
+        wall: i64,
+        (m, frame): (u64, Option<u64>),
+        hold: u64,
+        out: &mut Vec<Rec>,
+    ) {
         k.active |= b;
         if let Some(e) = &mut k.ev {
             e.hold = None;
-            if e.seen & b == 0 {
+            if e.seen & b != b {
                 e.seen |= b;
                 out.push(e.rec(id, UPDATED));
             }
