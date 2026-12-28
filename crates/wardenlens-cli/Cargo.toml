@@ -33,6 +33,8 @@ wardenlens-api = { path = "../wardenlens-api" }
 wardenlens-baichuan = { path = "../wardenlens-baichuan" }
 wardenlens-core.workspace = true
 wardenlens-dahua = { path = "../wardenlens-dahua" }
+# ADR 0017 section 2: only this crate may depend on the decoder crate.
+wardenlens-decode = { path = "../wardenlens-decode" }
 # ADR 0014 4.5: only this crate may depend on the egress crate.
 wardenlens-egress = { path = "../wardenlens-egress" }
 wardenlens-fsutil = { path = "../wardenlens-fsutil" }
