@@ -70,6 +70,7 @@ fn ev(id: u64, camera: &str, kind: EventKind, start: i64, end: Option<i64>, upda
         started_at: ms(start),
         end,
         updated_at: ms(updated),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }

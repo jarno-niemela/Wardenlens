@@ -1,0 +1,638 @@
+//! The verdict rules of the engine (ADR 0017 section 6): the lease, the deadlines, the close, the
+//! kept events, the stop, and every change through every path. Limits are tested from both sides.
+
+use super::harness::*;
+use super::*;
+use crate::events::{Change, FilterReason};
+
+const NONE: Verdict = Verdict::None;
+const PENDING: Verdict = Verdict::Pending;
+const REAL: Verdict = Verdict::Real;
+const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
+const STREAK: Verdict = Verdict::Filtered(FilterReason::Streak);
+const LIGHT: Verdict = Verdict::Filtered(FilterReason::LightChange);
+const ALL: [Verdict; 6] = [NONE, PENDING, REAL, USUAL, STREAK, LIGHT];
+
+fn id(n: u64) -> EventId {
+    EventId::new(n).unwrap()
+}
+
+/// An engine on camera `a` with a hold of 1 s; every call returns what its step emitted.
+struct Run(Engine);
+
+/// `(id, change, verdict)`.
+type Got = (u64, Change, Verdict);
+
+impl Run {
+    fn new() -> Self {
+        Self::with(policy(1000, 600_000, 10))
+    }
+    fn with(p: EnginePolicy) -> Self {
+        Self(engine(p))
+    }
+    fn step(&mut self, input: EngineInput) -> Vec<Transition> {
+        let mut out = Vec::new();
+        self.0.step(input, &mut out);
+        assert_eq!(self.0.counters().invalid_transitions, 0);
+        out
+    }
+    fn feed(&mut self, input: In, mono: u64) -> Vec<Got> {
+        got(&self.step(engine_input(input, i64::try_from(mono).unwrap(), mono)))
+    }
+    fn on(&mut self, mono: u64) -> Vec<Got> {
+        self.feed(act(A), mono)
+    }
+    fn off(&mut self, mono: u64) -> Vec<Got> {
+        self.feed(ina(A), mono)
+    }
+    fn tick(&mut self, mono: u64) -> Vec<Got> {
+        self.feed(In::Tick, mono)
+    }
+    fn frame(&mut self, mono: u64) -> Vec<Got> {
+        got(&self.step(EngineInput::Analysis {
+            camera: camera('a'),
+            at: arrival(T0 + i64::try_from(mono).unwrap(), mono),
+        }))
+    }
+    fn judge(&mut self, n: u64, verdict: Verdict, mono: u64) -> Vec<Got> {
+        self.judge_on('a', n, verdict, mono)
+    }
+    fn judge_on(&mut self, cam: char, n: u64, verdict: Verdict, mono: u64) -> Vec<Got> {
+        got(&self.step(EngineInput::Judged {
+            id: id(n),
+            camera: camera(cam),
+            verdict,
+            at: arrival(T0 + i64::try_from(mono).unwrap(), mono),
+        }))
+    }
+    /// Verdicts that were ignored: `(unknown event, wrong kind, refused)`.
+    fn ignored(&self) -> (u64, u64, u64) {
+        let c = self.0.counters();
+        (
+            c.verdicts_unknown_event,
+            c.verdicts_wrong_kind,
+            c.verdicts_refused,
+        )
+    }
+    /// Event 1 with `verdict` at mono 100, open or closed, with the newest frame at 100. A closed one
+    /// stopped at 100 and closed at 100 (hold 0).
+    fn at_verdict(verdict: Verdict, open: bool) -> Self {
+        let mut r = Self::with(policy(0, 600_000, 10));
+        r.frame(0);
+        r.on(0);
+        if verdict != PENDING {
+            assert_eq!(r.judge(1, verdict, 50), [(1, Change::Updated, verdict)]);
+        }
+        r.frame(100);
+        if !open {
+            assert_eq!(r.off(100), [(1, Change::Closed, verdict)]);
+        }
+        r
+    }
+}
+
+fn got(out: &[Transition]) -> Vec<Got> {
+    out.iter()
+        .map(|t| (t.event.id().get(), t.change, t.event.verdict()))
+        .collect()
+}
+
+fn opened(n: u64, v: Verdict) -> Vec<Got> {
+    vec![(n, Change::Opened, v)]
+}
+fn updated(n: u64, v: Verdict) -> Vec<Got> {
+    vec![(n, Change::Updated, v)]
+}
+fn closed(n: u64, v: Verdict) -> Vec<Got> {
+    vec![(n, Change::Closed, v)]
+}
+
+// ---------------------------------------------------------------------------------- the lease
+
+#[test]
+fn a_motion_event_opens_as_pending_only_while_the_lease_runs() {
+    assert_eq!(Run::new().on(0), opened(1, NONE), "never analysed");
+    for (at, want) in [(0, PENDING), (4999, PENDING), (5000, NONE), (5001, NONE)] {
+        let mut r = Run::new();
+        assert_eq!(r.frame(0), []);
+        assert_eq!(r.on(at), opened(1, want), "opened at {at}");
+    }
+}
+
+#[test]
+fn a_lease_is_only_for_motion_on_its_own_camera() {
+    let mut r = Run::new();
+    r.frame(0);
+    assert_eq!(
+        r.feed(sig('b', MOTION, A, Op::Active), 1),
+        opened(1, NONE),
+        "another camera"
+    );
+    assert_eq!(
+        r.feed(sig('a', PERSON, A, Op::Active), 2),
+        opened(2, NONE),
+        "another kind"
+    );
+    assert_eq!(r.on(3), opened(3, PENDING));
+}
+
+#[test]
+fn the_end_of_the_lease_makes_what_depends_on_it_none() {
+    for open in [true, false] {
+        for v in ALL {
+            let mut r = Run::at_verdict(v, open);
+            let changes = !matches!(v, NONE | REAL);
+            assert_eq!(r.tick(5099), [], "{v:?}, open {open}");
+            let want = if changes { updated(1, NONE) } else { vec![] };
+            assert_eq!(r.tick(5100), want, "{v:?}, open {open}");
+            assert_eq!(r.tick(9000), [], "{v:?}, open {open}: once");
+            assert_eq!(r.ignored(), (0, 0, 0), "a timer is not a refused verdict");
+        }
+    }
+}
+
+#[test]
+fn a_lease_counts_from_the_newest_frame_not_from_its_report() {
+    let mut r = Run::at_verdict(USUAL, true);
+    r.tick(3000);
+    r.frame(2000); // reported late: the lease ends at 7000, not at 8000
+    r.frame(1000); // an older one does not shorten it
+    assert_eq!(r.tick(6999), []);
+    assert_eq!(r.tick(7000), updated(1, NONE));
+    // a report of a frame that is already too old starts no lease
+    r.off(8000);
+    r.tick(20_000);
+    r.frame(15_000);
+    assert_eq!(r.on(20_000), opened(2, NONE));
+    r.off(20_000);
+    r.frame(15_002);
+    assert_eq!(r.on(20_001), opened(3, PENDING));
+}
+
+#[test]
+fn a_new_lease_does_not_bring_a_verdict_back() {
+    let mut r = Run::at_verdict(USUAL, true);
+    assert_eq!(r.frame(5100), updated(1, NONE), "the old lease ended first");
+    assert_eq!(r.judge(1, USUAL, 5200), []);
+    assert_eq!(r.ignored(), (0, 0, 1));
+    assert_eq!(r.judge(1, REAL, 5300), updated(1, REAL));
+}
+
+#[test]
+fn an_idle_lease_needs_no_timer() {
+    let mut r = Run::new();
+    r.frame(0);
+    assert_eq!(r.0.scheduled(), 0);
+    r.on(1);
+    assert_eq!(r.0.scheduled(), 1);
+    r.judge(1, NONE, 2);
+    r.off(3);
+    r.tick(1003);
+    assert_eq!(r.0.scheduled(), 0, "a kept event without a timer");
+}
+
+// ------------------------------------------------------------------------------- the deadlines
+
+#[test]
+fn a_pending_verdict_runs_out_10_s_after_the_open_or_30_s_with_a_second_look() {
+    for (looks, limit) in [
+        (&[][..], 10_000u64),
+        (&[9_999][..], 30_000),
+        (&[1, 9_000, 29_999][..], 30_000), // saying it again does not extend it
+    ] {
+        for open in [true, false] {
+            let mut r = Run::new();
+            r.frame(0);
+            r.on(0);
+            if !open {
+                r.off(1);
+                assert_eq!(r.tick(1001), closed(1, PENDING));
+            }
+            let mut feed: Vec<(u64, bool)> = (1..30).map(|s| (s * 1000 + 500, false)).collect();
+            feed.extend(looks.iter().map(|t| (*t, true)));
+            feed.sort_unstable();
+            for (at, look) in feed.into_iter().filter(|(at, _)| *at < limit) {
+                let got = if look {
+                    r.judge(1, PENDING, at)
+                } else {
+                    r.frame(at)
+                };
+                let close = !open && at < 1001;
+                assert!(got.is_empty() || close, "{limit} at {at}: {got:?}");
+            }
+            assert_eq!(r.tick(limit - 1), [], "limit {limit}, open {open}");
+            assert_eq!(r.tick(limit), updated(1, NONE), "limit {limit}");
+            assert_eq!(r.ignored(), (0, 0, 0));
+        }
+    }
+}
+
+#[test]
+fn the_deadline_touches_only_a_pending_verdict() {
+    let mut r = Run::new();
+    for (n, v) in [(1, USUAL), (2, REAL), (3, NONE)] {
+        let t = (n - 1) * 100;
+        let mut r2 = Run::new();
+        r2.frame(t);
+        r2.on(t);
+        assert_eq!(r2.judge(1, v, t + 1), updated(1, v));
+        for s in 1..=40 {
+            assert_eq!(r2.frame(t + s * 1000), [], "{v:?} after {s} s");
+        }
+    }
+    // and of two pending ones only the one whose time has come
+    r.frame(0);
+    r.on(0);
+    r.off(0);
+    r.tick(1000);
+    r.frame(4000);
+    r.on(5000);
+    r.frame(8000);
+    assert_eq!(r.tick(10_000), updated(1, NONE));
+    r.frame(12_000);
+    assert_eq!(r.tick(14_999), []);
+    assert_eq!(r.tick(15_000), updated(2, NONE));
+}
+
+#[test]
+fn the_deadline_of_a_delayed_open_counts_from_the_open() {
+    // burst 1: the second activity starts at 100 and opens at 10,000, with the first token
+    let mut r = Run::with(policy(0, 600_000, 1));
+    r.on(0);
+    r.off(50);
+    r.on(100);
+    r.frame(9_000);
+    assert_eq!(r.tick(10_000), opened(2, PENDING));
+    assert_eq!(r.frame(13_000), []);
+    assert_eq!(r.frame(17_000), []);
+    assert_eq!(r.tick(19_999), []);
+    let out = r.step(engine_input(In::Tick, 0, 20_000));
+    assert_eq!(got(&out), updated(2, NONE));
+    let e = &out.first().unwrap().event;
+    assert_eq!(e.started_at().as_i64(), T0 + 100);
+    assert_eq!(
+        e.updated_at().as_i64(),
+        T0 + 20_000,
+        "the deadline's own time"
+    );
+}
+
+#[test]
+fn an_event_that_closes_as_it_opens_still_gets_its_second_look() {
+    // kept from 0 to 30,000 and pending until 30,000: the deadline is not lost with the event
+    let mut r = Run::with(policy(0, 600_000, 10));
+    r.frame(0);
+    r.on(0);
+    r.off(0);
+    r.judge(1, PENDING, 0);
+    for s in 1..30 {
+        assert_eq!(r.frame(s * 1000), []);
+    }
+    assert_eq!(r.tick(29_999), []);
+    assert_eq!(r.tick(30_000), updated(1, NONE));
+}
+
+// ------------------------------------------------------------------------------------ the judge
+
+#[test]
+fn a_verdict_gives_one_updated_with_the_whole_event_and_the_same_again_gives_none() {
+    let mut r = Run::new();
+    r.frame(0);
+    let first = r.step(engine_input(act(A), 0, 0));
+    let before = first.first().unwrap().event.clone();
+    let judged = |v, mono| EngineInput::Judged {
+        id: id(1),
+        camera: camera('a'),
+        verdict: v,
+        at: arrival(T0 + 700, mono),
+    };
+    let out = r.step(judged(USUAL, 600));
+    assert_eq!(out.len(), 1);
+    let t = out.first().unwrap();
+    assert_eq!((t.seq, t.change), (2, Change::Updated));
+    let mut want = before.into_parts();
+    want.verdict = USUAL;
+    want.updated_at = UnixMs::new(T0 + 700).unwrap();
+    assert_eq!(t.event.clone().into_parts(), want);
+    assert_eq!(r.step(judged(USUAL, 601)), []);
+    assert_eq!(r.ignored(), (0, 0, 0));
+    // the verdict stays with the event when a source joins it
+    let joined = r.step(engine_input(act(B), 602, 602));
+    assert_eq!(got(&joined), updated(1, USUAL));
+}
+
+#[test]
+fn a_verdict_on_a_closed_event_keeps_its_end() {
+    for reason in [
+        EndReason::Stopped,
+        EndReason::MaxDuration,
+        EndReason::SourceLost,
+    ] {
+        let mut r = Run::with(policy(1000, 60_000, 10));
+        r.on(0);
+        r.frame(500);
+        let close = match reason {
+            EndReason::Stopped => {
+                r.off(1000);
+                r.step(engine_input(In::Tick, 2000, 2000))
+            }
+            EndReason::MaxDuration => r.step(engine_input(In::Tick, 60_000, 60_000)),
+            _ => r.step(engine_input(lost(A), 2000, 2000)),
+        };
+        let end = close.first().unwrap().event.end();
+        assert_eq!(close.first().unwrap().event.end_reason(), Some(reason));
+        // evidence from before the end: `updated_at` still does not go back behind it
+        let out = r.step(EngineInput::Judged {
+            id: id(1),
+            camera: camera('a'),
+            verdict: REAL,
+            at: arrival(T0 + 600, 600),
+        });
+        assert_eq!(got(&out), updated(1, REAL));
+        let e = &out.first().unwrap().event;
+        assert_eq!(e.end(), end);
+        assert_eq!(e.started_at().as_i64(), T0);
+        assert_eq!(Some(e.updated_at()), e.ended_at());
+        assert_eq!(r.0.open_events().count(), 0, "it is not open again");
+    }
+}
+
+/// Every pair of verdicts through every path that can change one, for an open and a closed event.
+#[test]
+fn every_path_follows_the_table_of_allowed_changes() {
+    for open in [true, false] {
+        for from in ALL {
+            for to in ALL {
+                let mut r = Run::at_verdict(from, open);
+                let ok = match from {
+                    PENDING => to != PENDING,
+                    NONE => to == REAL,
+                    REAL => false,
+                    Verdict::Filtered(_) => matches!(to, NONE | REAL),
+                };
+                let want = if ok { updated(1, to) } else { vec![] };
+                let ctx = format!("{from:?} to {to:?}, open {open}");
+                assert_eq!(r.judge(1, to, 200), want, "{ctx}");
+                let refused = u64::from(!ok && from != to);
+                assert_eq!(r.ignored(), (0, 0, refused), "{ctx}");
+                // what the event has now is what its next transition says
+                let now = if ok { to } else { from };
+                if open {
+                    assert_eq!(r.off(200), closed(1, now), "{ctx}");
+                }
+            }
+            // the stop: a filtered or pending event is shown, open or closed
+            let mut r = Run::at_verdict(from, open);
+            let after = if from == REAL { REAL } else { NONE };
+            let want = match (open, from) {
+                (true, _) => closed(1, after),
+                (false, NONE | REAL) => vec![],
+                (false, _) => updated(1, NONE),
+            };
+            assert_eq!(r.feed(In::Shutdown, 200), want, "{from:?}, open {open}");
+        }
+    }
+}
+
+#[test]
+fn a_verdict_for_another_kind_changes_nothing_and_is_counted() {
+    let kinds = EventKind::ALL
+        .into_iter()
+        .filter(|k| k.is_event_kind() && *k != MOTION);
+    for kind in kinds {
+        let mut r = Run::with(policy(0, 600_000, 10));
+        r.frame(0);
+        r.feed(sig('a', kind, A, Op::Active), 0);
+        for v in ALL {
+            assert_eq!(r.judge(1, v, 1), [], "{kind:?} {v:?}");
+        }
+        assert_eq!(r.ignored(), (0, 6, 0), "{kind:?}");
+        assert_eq!(r.feed(sig('a', kind, A, Op::Inactive), 2), closed(1, NONE));
+        r.judge(1, REAL, 3);
+        assert_eq!(r.ignored(), (1, 6, 0), "a closed one is not kept");
+    }
+}
+
+#[test]
+fn a_verdict_for_an_event_the_engine_does_not_hold_is_counted_and_dropped() {
+    let mut r = Run::new();
+    assert_eq!(r.judge(1, REAL, 0), [], "no camera yet");
+    assert_eq!(r.0.key_count(), 0, "a verdict creates no key");
+    r.feed(sig('a', PERSON, A, Op::Active), 0);
+    assert_eq!(r.judge(9, REAL, 0), [], "no motion key yet");
+    r.on(0);
+    r.feed(sig('b', MOTION, A, Op::Active), 0);
+    assert_eq!(r.judge(9, REAL, 1), [], "no such id");
+    assert_eq!(r.judge_on('b', 2, REAL, 1), [], "the id of another camera");
+    assert_eq!(r.ignored(), (4, 0, 0));
+    assert_eq!(r.judge(2, REAL, 2), updated(2, REAL));
+}
+
+// ------------------------------------------------------------------------------- after the close
+
+#[test]
+fn an_event_closes_as_filtered_only_with_a_frame_of_the_last_2_s() {
+    type Close = fn(&mut Run) -> Vec<Got>;
+    let ways: [(&str, Close); 3] = [
+        ("hold", |r| r.tick(60_000)),
+        ("max", |r| r.tick(60_000)),
+        ("lost", |r| r.feed(lost(A), 60_000)),
+    ];
+    for (name, close) in ways {
+        for (newest, want) in [
+            (59_999, USUAL),
+            (58_000, USUAL),
+            (57_999, NONE),
+            (55_001, NONE),
+        ] {
+            let mut r = Run::with(policy(1000, 60_000, 10));
+            let opened_at = u64::from(name != "max");
+            r.frame(opened_at);
+            r.on(opened_at);
+            r.judge(1, USUAL, opened_at);
+            for s in 1..55 {
+                r.frame(s * 1000);
+            }
+            r.frame(55_001);
+            if newest < 59_000 {
+                r.frame(newest);
+            }
+            if name == "hold" {
+                assert_eq!(r.off(59_000), []);
+            }
+            assert_eq!(r.frame(newest), []);
+            assert_eq!(close(&mut r), closed(1, want), "{name}, frame at {newest}");
+        }
+    }
+}
+
+#[test]
+fn a_real_event_closes_as_real_without_any_frame() {
+    let mut r = Run::with(policy(0, 600_000, 10));
+    r.on(0);
+    r.judge(1, REAL, 1);
+    assert_eq!(r.off(50_000), closed(1, REAL));
+}
+
+#[test]
+fn a_closed_event_takes_a_verdict_for_30_s() {
+    for (at, want, unknown) in [(31_099, updated(1, REAL), 0), (31_100, vec![], 1)] {
+        let mut r = Run::new();
+        r.on(0);
+        r.off(100);
+        assert_eq!(r.tick(1100), closed(1, NONE));
+        assert_eq!(r.judge(1, REAL, at), want);
+        assert_eq!(r.ignored(), (unknown, 0, 0), "at {at}");
+    }
+}
+
+#[test]
+fn a_filtered_event_stays_filtered_once_its_30_s_are_over() {
+    // closed at 0; the last frame decides whether the lease ends at 29,999 or at 30,000
+    for (newest, want) in [(24_999, updated(1, NONE)), (25_000, vec![])] {
+        let mut r = Run::with(policy(0, 600_000, 10));
+        r.frame(0);
+        r.on(0);
+        r.judge(1, USUAL, 0);
+        assert_eq!(r.off(0), closed(1, USUAL));
+        for s in 1..25 {
+            r.frame(s * 1000);
+        }
+        r.frame(newest);
+        assert_eq!(r.tick(40_000), want, "newest frame {newest}");
+        assert_eq!(r.0.scheduled(), 0);
+    }
+}
+
+#[test]
+fn the_fifteenth_kept_event_pushes_out_the_oldest_which_is_then_shown() {
+    for v in ALL {
+        // a burst the real policy does not have
+        let mut r = Run::with(policy(0, 600_000, 40));
+        r.frame(0);
+        for n in 1..=14u64 {
+            r.on(n);
+            if n == 1 && v != PENDING {
+                r.judge(1, v, n);
+            } else if n > 1 {
+                r.judge(n, REAL, n);
+            }
+            let end = if n == 1 { v } else { REAL };
+            assert_eq!(r.off(n), closed(n, end));
+        }
+        assert_eq!(r.0.counters().kept_evicted, 0, "14 fit");
+        r.on(15);
+        r.judge(15, REAL, 15);
+        let mut want = closed(15, REAL);
+        if !matches!(v, NONE | REAL) {
+            want.extend(updated(1, NONE));
+        }
+        assert_eq!(r.off(15), want, "{v:?}");
+        assert_eq!(r.0.counters().kept_evicted, 1);
+        r.judge(1, REAL, 16);
+        assert_eq!(r.ignored(), (1, 0, 0), "the oldest is gone");
+        r.judge(2, REAL, 16);
+        assert_eq!(r.ignored(), (1, 0, 0), "the next one is not");
+    }
+}
+
+#[test]
+fn kept_events_whose_time_is_over_make_room() {
+    let mut r = Run::with(policy(0, 600_000, 40));
+    for n in 1..=14 {
+        r.on(n);
+        r.off(n);
+    }
+    r.on(30_014);
+    r.off(30_014);
+    assert_eq!(r.0.counters().kept_evicted, 0);
+}
+
+// ------------------------------------------------------------------------------------- the stop
+
+#[test]
+fn a_stop_shows_every_held_event_and_ends_the_analysis() {
+    let mut r = Run::with(policy(0, 600_000, 10));
+    r.frame(0);
+    for (n, v) in [(1, USUAL), (2, REAL), (3, LIGHT)] {
+        r.on(n);
+        r.judge(n, v, n);
+        r.off(n);
+    }
+    r.on(4); // closes pending
+    r.off(4);
+    r.on(5); // open
+    r.judge(5, STREAK, 5);
+    let out = r.step(engine_input(In::Shutdown, 900, 6));
+    assert_eq!(
+        got(&out),
+        [
+            (1, Change::Updated, NONE),
+            (3, Change::Updated, NONE),
+            (4, Change::Updated, NONE),
+            (5, Change::Closed, NONE),
+        ]
+    );
+    for t in &out {
+        assert_eq!(
+            t.event.updated_at().as_i64(),
+            T0 + 900,
+            "the time of the stop"
+        );
+    }
+    assert_eq!(r.0.scheduled(), 0);
+    assert_eq!(r.0.counters().kept_evicted, 0);
+    r.judge(5, REAL, 7);
+    r.judge(1, REAL, 7);
+    assert_eq!(r.ignored(), (2, 0, 0), "nothing is held after a stop");
+    assert_eq!(r.on(8), opened(6, NONE), "the lease ended with it");
+}
+
+// ---------------------------------------------------------------------------------- the bounds
+
+#[test]
+fn the_analysis_of_a_new_camera_counts_against_the_key_cap() {
+    let mut r = Run::new();
+    let cam = |n: usize| CameraId::new(&format!("cam-{n}")).unwrap();
+    let analysis = |n: usize| EngineInput::Analysis {
+        camera: cam(n),
+        at: arrival(T0, 0),
+    };
+    for n in 0..MAX_ENGINE_KEYS {
+        r.step(analysis(n));
+    }
+    assert_eq!(r.0.key_count(), MAX_ENGINE_KEYS);
+    assert_eq!(r.0.counters().dropped_keys, 0);
+    r.step(analysis(MAX_ENGINE_KEYS));
+    assert_eq!(r.0.key_count(), MAX_ENGINE_KEYS);
+    assert_eq!(r.0.counters().dropped_keys, 1);
+    r.step(analysis(0));
+    assert_eq!(r.0.counters().dropped_keys, 1, "a known one is not dropped");
+}
+
+#[test]
+fn the_ends_of_the_clocks_do_not_break_the_timers() {
+    let mut r = Run::new();
+    let end = |wall: i64, mono: u64| arrival(wall, mono);
+    let max = UnixMs::MAX.as_i64();
+    r.step(EngineInput::Analysis {
+        camera: camera('a'),
+        at: end(max, u64::MAX - 1),
+    });
+    let mut sig = |state, mono| {
+        r.step(EngineInput::Signal(RawSignal::new(
+            camera('a'),
+            MOTION,
+            source(A),
+            state,
+            end(max, mono),
+        )))
+    };
+    assert_eq!(
+        got(&sig(SignalState::Active, u64::MAX - 1)),
+        opened(1, PENDING)
+    );
+    let out = sig(SignalState::Active, u64::MAX);
+    assert_eq!(got(&out).first(), updated(1, NONE).first());
+    assert_eq!(out.first().unwrap().event.updated_at(), UnixMs::MAX);
+}

@@ -47,6 +47,7 @@ fn open_event(n: u64, camera: &str, kind: EventKind, start: i64) -> Event {
         started_at: t(start),
         end: EventEnd::Open,
         updated_at: t(start),
+        verdict: crate::events::Verdict::None,
     })
     .unwrap()
 }

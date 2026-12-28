@@ -34,6 +34,7 @@ fn event(id: u64, start: i64, end: Option<i64>) -> Event {
         started_at: UnixMs::new(start).unwrap(),
         end,
         updated_at: UnixMs::new(updated).unwrap(),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }

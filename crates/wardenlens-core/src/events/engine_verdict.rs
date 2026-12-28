@@ -1,0 +1,252 @@
+//! The verdict part of the event engine (ADR 0017 section 6): the analysis lease, the deadlines of
+//! a pending verdict, the closed events kept for a late verdict, and what a stop does to them.
+//!
+//! Fail open: whatever ends without a judgement ends as `Verdict::None`, which is shown.
+
+use super::engine_key::{DueKind, KeyState, OpenEv};
+use super::engine_rules::{Shared, Who};
+use super::{Change, EndReason, EventId, Transition, Verdict};
+use crate::time::UnixMs;
+
+/// How long the newest valid frame keeps the analysis of its camera alive.
+const LEASE_MS: u64 = 5_000;
+/// A pending verdict becomes `None` this long after the open.
+const PENDING_MS: u64 = 10_000;
+/// The same with a second look running.
+const SECOND_LOOK_MS: u64 = 30_000;
+/// How long a closed event is kept for a late verdict.
+const KEEP_MS: u64 = 30_000;
+/// Closed events kept per camera. The open limit allows 10 + 3 opens in [`KEEP_MS`] and one event
+/// was open before, so the engine's own policy never needs more.
+const MAX_KEPT: usize = 14;
+/// An event closes as filtered only if the newest valid frame is at most this old.
+const FRESH_MS: u64 = 2_000;
+
+/// A closed event that a late verdict may still change.
+#[derive(Debug, Clone)]
+pub(super) struct Kept {
+    ev: OpenEv,
+    end: (UnixMs, EndReason),
+    until: u64,
+}
+
+/// What asking for a verdict did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Unchanged,
+    Changed,
+    Refused,
+}
+
+impl OpenEv {
+    /// Asks for verdict `to`. The only place that changes the verdict of an event after its open.
+    fn turn(&mut self, to: Verdict) -> Turn {
+        if self.verdict == to {
+            // `Pending` again is how the judge says that a second look is running.
+            self.second_look |= to == Verdict::Pending;
+            Turn::Unchanged
+        } else if self.verdict.may_become(to) {
+            self.verdict = to;
+            Turn::Changed
+        } else {
+            Turn::Refused
+        }
+    }
+
+    /// True while a lost analysis would change the verdict.
+    fn needs_analysis(&self) -> bool {
+        self.verdict.may_become(Verdict::None)
+    }
+
+    /// When a pending verdict runs out; `None` for any other verdict.
+    fn verdict_deadline(&self) -> Option<u64> {
+        let wait = if self.second_look {
+            SECOND_LOOK_MS
+        } else {
+            PENDING_MS
+        };
+        (self.verdict == Verdict::Pending).then(|| self.opened_mono.saturating_add(wait))
+    }
+
+    /// The wall time of monotonic instant `mono`, counted from the event's start, for a change that
+    /// no input's wall time belongs to.
+    fn wall_at(&self, mono: u64) -> UnixMs {
+        let after = i64::try_from(mono.saturating_sub(self.started_mono)).unwrap_or(i64::MAX);
+        let wall = self.started.as_i64().saturating_add(after);
+        UnixMs::new(wall).unwrap_or(UnixMs::MAX)
+    }
+}
+
+impl KeyState {
+    /// The first instant at which the analysis counts as lost.
+    fn lease_end(&self) -> u64 {
+        self.frame.map_or(0, |frame| frame.saturating_add(LEASE_MS))
+    }
+
+    /// The verdict an event opens with at instant `now`.
+    pub(super) fn opening_verdict(&self, now: u64) -> Verdict {
+        if now < self.lease_end() {
+            Verdict::Pending
+        } else {
+            Verdict::None
+        }
+    }
+
+    /// The earliest verdict timer: the end of the lease while an event depends on it, or the
+    /// deadline of a pending verdict.
+    pub(super) fn verdict_due(&self) -> Option<(u64, DueKind)> {
+        let held = || self.kept.iter().map(|k| &k.ev).chain(&self.ev);
+        let lease = held()
+            .any(OpenEv::needs_analysis)
+            .then(|| (self.lease_end(), DueKind::Lease));
+        let pending = held()
+            .filter_map(OpenEv::verdict_deadline)
+            .min()
+            .map(|deadline| (deadline, DueKind::Verdict));
+        lease.into_iter().chain(pending).min()
+    }
+
+    /// Drops the kept events whose time is over at `now`, with the verdict they have. Not a timer:
+    /// nothing is emitted, so it is enough to do it before the kept events are used. A pending one
+    /// stays until its own deadline, which is never later, has made it `None`.
+    pub(super) fn forget_kept(&mut self, now: u64) {
+        self.kept
+            .retain(|k| now < k.until || k.ev.verdict == Verdict::Pending);
+    }
+
+    /// The analysis saw a valid frame that arrived at `frame`; the newest one counts.
+    pub(super) fn saw_frame(&mut self, frame: u64) {
+        self.frame = self.frame.max(Some(frame));
+    }
+
+    /// Whether `verdict` can stand when its event closes at `now`: a filtered one only with a fresh
+    /// frame, a pending one only while the lease runs.
+    fn stands_at_close(&self, verdict: Verdict, now: u64) -> bool {
+        match verdict {
+            Verdict::Filtered(_) => self
+                .frame
+                .is_some_and(|frame| now.saturating_sub(frame) <= FRESH_MS),
+            Verdict::Pending => now < self.lease_end(),
+            Verdict::None | Verdict::Real => true,
+        }
+    }
+
+    /// Settles the verdict of `e` for its close at `now`; the `Closed` transition carries it.
+    pub(super) fn settle_at_close(&self, e: &mut OpenEv, now: u64) {
+        if !self.stands_at_close(e.verdict, now) {
+            e.turn(Verdict::None);
+        }
+    }
+}
+
+impl Shared {
+    /// Asks for verdict `to` on `e` and emits the one `Updated` of a change. The end of a closed
+    /// event is passed through, and its `updated_at` is never before it.
+    fn change_verdict(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        e: &mut OpenEv,
+        end: Option<(UnixMs, EndReason)>,
+        to: Verdict,
+        touched: UnixMs,
+    ) -> Turn {
+        let turn = e.turn(to);
+        if turn == Turn::Changed {
+            let touched = end.map_or(touched, |(at, _)| touched.max(at));
+            self.emit(out, who, e, Change::Updated, end, touched);
+        }
+        turn
+    }
+
+    /// Handles a verdict timer of the key at instant `d`: `None` for every event that depends on the
+    /// lost analysis, or for the pending ones whose deadline has come.
+    pub(super) fn on_verdict_due(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        d: u64,
+        lease: bool,
+    ) {
+        k.forget_kept(d);
+        let over = |e: &OpenEv| lease || e.verdict_deadline().is_some_and(|due| due <= d);
+        for Kept { ev, end, .. } in k.kept.iter_mut().filter(|kept| over(&kept.ev)) {
+            let touched = ev.wall_at(d);
+            self.change_verdict(out, who, ev, Some(*end), Verdict::None, touched);
+        }
+        if let Some(e) = k.ev.as_mut().filter(|e| over(e)) {
+            let touched = e.wall_at(d);
+            self.change_verdict(out, who, e, None, Verdict::None, touched);
+        }
+    }
+
+    /// Applies a verdict for event `id` of the key, open or kept, that arrived at `now`.
+    pub(super) fn judge(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        id: EventId,
+        to: Verdict,
+        (wall, now): (UnixMs, u64),
+    ) {
+        k.forget_kept(now);
+        let turn = if let Some(e) = k.ev.as_mut().filter(|e| e.id == id) {
+            Some(self.change_verdict(out, who, e, None, to, wall))
+        } else if let Some(kept) = k.kept.iter_mut().find(|kept| kept.ev.id == id) {
+            Some(self.change_verdict(out, who, &mut kept.ev, Some(kept.end), to, wall))
+        } else {
+            None
+        };
+        let c = &mut self.counters;
+        match turn {
+            Some(Turn::Unchanged | Turn::Changed) => {}
+            Some(Turn::Refused) => c.verdicts_refused = c.verdicts_refused.saturating_add(1),
+            None => c.verdicts_unknown_event = c.verdicts_unknown_event.saturating_add(1),
+        }
+    }
+
+    /// Keeps `ev`, which closed at instant `now`, for a late verdict. If the camera already has
+    /// [`MAX_KEPT`], the oldest leaves early, unwatched, so it is settled like a lost analysis.
+    pub(super) fn keep(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        ev: OpenEv,
+        end: (UnixMs, EndReason),
+        now: u64,
+    ) {
+        k.forget_kept(now);
+        if k.kept.len() >= MAX_KEPT
+            && let Some(mut old) = k.kept.pop_front()
+        {
+            let touched = old.ev.wall_at(now);
+            self.change_verdict(out, who, &mut old.ev, Some(old.end), Verdict::None, touched);
+            self.counters.kept_evicted = self.counters.kept_evicted.saturating_add(1);
+        }
+        k.kept.push_back(Kept {
+            ev,
+            end,
+            until: now.saturating_add(KEEP_MS),
+        });
+    }
+
+    /// The service stops at `wall`: the analysis is lost and no late verdict will come. The open
+    /// event is settled by its close, which follows.
+    pub(super) fn stop_analysis(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        wall: UnixMs,
+        now: u64,
+    ) {
+        k.forget_kept(now);
+        k.frame = None;
+        for Kept { mut ev, end, .. } in std::mem::take(&mut k.kept) {
+            self.change_verdict(out, who, &mut ev, Some(end), Verdict::None, wall);
+        }
+    }
+}

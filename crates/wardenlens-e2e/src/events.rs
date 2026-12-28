@@ -18,7 +18,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Change, EndReason, Event, EventCursor, EventEnd, EventFeed, EventFilter, EventId, EventLimit,
     EventListError, EventLister, EventPage, EventParts, EventSource, EventSources, EventSubscribe,
-    FeedError, Subscription, Transition, parse_event_kind,
+    FeedError, Subscription, Transition, Verdict, parse_event_kind,
 };
 use wardenlens_core::time::UnixMs;
 
@@ -65,6 +65,7 @@ impl EventSeed<'_> {
             started_at: started,
             end,
             updated_at: started,
+            verdict: Verdict::None,
         })
         .map_err(|e| invalid("an event", e))
     }

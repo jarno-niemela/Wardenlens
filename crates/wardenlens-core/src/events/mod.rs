@@ -2,6 +2,7 @@
 //! and retention, and the REST list parameters the filter validates). Pure: no I/O, no runtime (ARCH-1).
 //!
 //! - `model`: [`Event`], [`EventId`], [`EventSources`], [`EndReason`], [`Transition`].
+//! - `verdict`: [`Verdict`] and [`FilterReason`], and which change of a verdict is allowed (ADR 0017 section 6).
 //! - `signal`: what a driver hands the engine: [`RawSignal`], [`SourceItem`] and the [`SignalSource`] port.
 //! - `filter`: the validated list query: [`EventFilter`], [`EventLimit`], [`EventCursor`], [`EventPage`].
 //! - `ports`: [`EventStore`] (writes), [`EventLister`] (reads), [`EventFeed`] and [`EventSubscribe`] (live).
@@ -17,11 +18,13 @@
 mod engine;
 mod engine_key;
 mod engine_rules;
+mod engine_verdict;
 mod filter;
 mod model;
 mod ports;
 mod retention;
 mod signal;
+mod verdict;
 
 #[cfg(test)]
 #[expect(
@@ -53,6 +56,8 @@ mod retention_tests;
     reason = "test arithmetic on small bounded values"
 )]
 mod signal_tests;
+#[cfg(test)]
+mod verdict_tests;
 
 pub use crate::catalogue::{EventKind, EventSource};
 pub use engine::{
@@ -74,3 +79,4 @@ pub use ports::{
 };
 pub use retention::backstop_cuts;
 pub use signal::{Arrival, RawSignal, SignalSource, SignalState, SourceError, SourceItem};
+pub use verdict::{FilterReason, Verdict};

@@ -155,6 +155,7 @@ fn ev(id: u64, camera: &str, kind: EventKind, start: i64, end: Option<i64>) -> E
             reason: EndReason::Stopped,
         }),
         updated_at: t(end.unwrap_or(start).max(start)),
+        verdict: crate::events::Verdict::None,
     })
     .unwrap()
 }

@@ -6,7 +6,7 @@ use super::engine::{EngineCounters, EnginePolicy};
 use super::engine_key::{DueKind, Hold, KeyState, MAX_PENDING, OpenEv, PendStop, Pending};
 use super::{
     Change, EndReason, Event, EventEnd, EventId, EventKind, EventParts, EventSource, EventSources,
-    MAX_EVENT_DURATION_MS, Transition,
+    MAX_EVENT_DURATION_MS, Transition, Verdict,
 };
 use crate::camera::CameraId;
 use crate::time::UnixMs;
@@ -68,6 +68,7 @@ impl Shared {
                 reason,
             }),
             updated_at: touched.max(e.started),
+            verdict: e.verdict,
         });
         match built {
             Ok(event) => {
@@ -85,15 +86,15 @@ impl Shared {
         }
     }
 
-    /// Opens an event for `sources` at its original arrival; false if the id space is exhausted.
+    /// Opens `p` at instant `now`, with its original arrival as the start; false if the id space is
+    /// exhausted.
     pub(super) fn open(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
-        sources: EventSources,
-        started: UnixMs,
-        started_mono: u64,
+        p: &Pending,
+        now: u64,
     ) -> bool {
         let Some(id) = self.next_id else {
             self.counters.dropped_ids_exhausted =
@@ -103,17 +104,20 @@ impl Shared {
         self.next_id = EventId::new(id.get().saturating_add(1)).ok();
         let e = OpenEv {
             id,
-            seen: sources,
-            started,
-            started_mono,
+            seen: p.sources,
+            started: p.started,
+            started_mono: p.started_mono,
+            opened_mono: now,
             hold: None,
+            verdict: k.opening_verdict(now),
+            second_look: false,
         };
-        self.emit(out, who, &e, Change::Opened, None, started);
+        self.emit(out, who, &e, Change::Opened, None, p.started);
         k.ev = Some(e);
         true
     }
 
-    /// Closes the key's open event, if any, ending at `end_ms` clamped.
+    /// Closes the key's open event, if any, at instant `now`, ending at `end_ms` clamped.
     pub(super) fn close(
         &mut self,
         out: &mut Vec<Transition>,
@@ -121,10 +125,15 @@ impl Shared {
         k: &mut KeyState,
         end_ms: i64,
         reason: EndReason,
+        now: u64,
     ) {
-        if let Some(e) = k.ev.take() {
+        if let Some(mut e) = k.ev.take() {
             let end = clamp_end(end_ms, e.started);
+            k.settle_at_close(&mut e, now);
             self.emit(out, who, &e, Change::Closed, Some((end, reason)), end);
+            if Verdict::applies_to(who.kind) {
+                self.keep(out, who, k, e, (end, reason), now);
+            }
         }
     }
 
@@ -139,9 +148,11 @@ impl Shared {
     ) {
         let hold = self.hold_ms();
         match (due, k.ev.as_ref().and_then(|e| e.hold)) {
+            (DueKind::Lease, _) => self.on_verdict_due(out, who, k, d, true),
+            (DueKind::Verdict, _) => self.on_verdict_due(out, who, k, d, false),
             // The activity had ended: stopped at the stop's wall time, no latch (S3b).
             (DueKind::Hold | DueKind::Max, Some(h)) => {
-                self.close(out, who, k, h.stop_wall.as_i64(), EndReason::Stopped);
+                self.close(out, who, k, h.stop_wall.as_i64(), EndReason::Stopped, d);
             }
             (DueKind::Hold | DueKind::Max, None) => {
                 let started = k.ev.as_ref().map(|e| e.started.as_i64());
@@ -156,19 +167,19 @@ impl Shared {
                 let end = started
                     .unwrap_or(0)
                     .saturating_add(i64::try_from(self.max_open_ms()).unwrap_or(i64::MAX));
-                self.close(out, who, k, end, EndReason::MaxDuration);
+                self.close(out, who, k, end, EndReason::MaxDuration, d);
             }
             (DueKind::Token, _) => {
                 k.take(d); // at the token's own instant
                 let Some(p) = k.pending.pop_front() else {
                     return;
                 };
-                if !self.open(out, who, k, p.sources, p.started, p.started_mono) {
+                if !self.open(out, who, k, &p, d) {
                     return;
                 }
                 match p.stop {
                     Some(PendStop::Lost { wall }) => {
-                        self.close(out, who, k, wall.as_i64(), EndReason::SourceLost);
+                        self.close(out, who, k, wall.as_i64(), EndReason::SourceLost, d);
                     }
                     Some(PendStop::Inactive { wall, mono }) => {
                         if let Some(e) = &mut k.ev {
@@ -228,7 +239,7 @@ impl Shared {
                 self.counters.pending_opens = self.counters.pending_opens.saturating_add(1);
             }
         } else if k.take(m) {
-            self.open(out, who, k, EventSources::of(src), wall, m);
+            self.open(out, who, k, &new_pending(src, wall, m), m);
         } else {
             k.pending.push_back(new_pending(src, wall, m));
             self.counters.pending_opens = self.counters.pending_opens.saturating_add(1);
@@ -269,6 +280,7 @@ impl Shared {
         k: &mut KeyState,
         src: EventSource,
         wall: UnixMs,
+        m: u64,
     ) {
         let bit = src.source_bit();
         k.latched &= !bit;
@@ -280,7 +292,7 @@ impl Shared {
             return;
         }
         if k.ev.is_some() {
-            self.close(out, who, k, wall.as_i64(), EndReason::SourceLost);
+            self.close(out, who, k, wall.as_i64(), EndReason::SourceLost, m);
         } else if let Some(p) = k.pending.back_mut()
             && p.stop.is_none()
         {
