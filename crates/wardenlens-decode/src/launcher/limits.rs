@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use rustix::process::{Resource, Rlimit, geteuid, nice, setrlimit};
+use rustix::process::{Resource, Rlimit, Uid, geteuid, nice, setrlimit};
 use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
 
 use super::LaunchError;
@@ -19,8 +19,8 @@ const OPEN_FILES: u64 = 16;
 const EXTRA_TASKS: u64 = 64;
 
 /// `RLIMIT_NPROC` does not bind root.
-pub(super) fn refuse_root() -> Result<(), LaunchError> {
-    if geteuid().is_root() {
+pub(super) fn refuse_root(user: Uid) -> Result<(), LaunchError> {
+    if user.is_root() {
         return Err(LaunchError::Root);
     }
     Ok(())
@@ -159,6 +159,12 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let text = format!("Name:\tx\nUid:\t{uid}\t0\t0\t0\nThreads:\t{threads}\n");
         fs::write(dir.join("status"), text).unwrap();
+    }
+
+    #[test]
+    fn only_root_is_refused() {
+        assert!(matches!(refuse_root(Uid::ROOT), Err(LaunchError::Root)));
+        assert!(refuse_root(Uid::from_raw(1)).is_ok());
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub fn decode_child(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 fn launch(program: &Path) -> LaunchError {
     use std::os::unix::process::CommandExt as _;
 
-    let limited = limits::refuse_root()
+    let limited = limits::refuse_root(rustix::process::geteuid())
         .and_then(|()| limits::no_other_descriptor())
         .and_then(|()| limits::lower_priority())
         .and_then(|()| limits::one_core())
@@ -106,7 +106,7 @@ fn launch(program: &Path) -> LaunchError {
     }
 }
 
-/// The call numbers of the filter are those of x86_64 linux: any other target has no sandbox, so no decoder.
+/// The call numbers of the filter are those of `x86_64` linux: any other target has no sandbox, so no decoder.
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn launch(_program: &Path) -> LaunchError {
     LaunchError::UnsupportedTarget
