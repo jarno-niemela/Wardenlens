@@ -4,7 +4,7 @@
 pub const WINDOW: usize = 5;
 pub const NEEDED: usize = 3;
 pub const QUIET: u32 = 10;
-pub const PLAIN: u32 = 25;
+pub const BLIND: u32 = 25;
 pub const BUCKET: u64 = 10;
 pub const REFILL: u64 = 120_000;
 pub const SILENCE: u64 = 2_000;
@@ -15,18 +15,27 @@ pub enum Seen {
     Nothing,
     /// A light step; whether the picture was still settling from the one before.
     Step { settling: bool },
-    /// A valid frame: enough cells in one blob, or a wide change; whether the picture is plain.
-    Valid { moving: bool, plain: bool },
+    /// A valid frame: enough cells in one blob, or a wide change; how much there is to see in the picture.
+    Valid { moving: bool, sight: Sight },
 }
+/// The spread of the cell means: below the limit, between the two limits, above both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sight { Blind, Edge, Clear }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Signal { Active(i64), Inactive(i64), Lost(i64) }
 
 pub struct Rules {
     hold: u64,
-    window: Vec<(i64, bool)>,
+    /// Wall time, moving, further light step.
+    window: Vec<(i64, bool, bool)>,
     open: bool,
     quiet: u32,
-    plain: u32,
+    /// Frames without movement in a row, blind ones too.
+    still: u32,
+    blind_frames: u32,
+    blind: bool,
+    /// A further light step was among the moving frames of the open event: the judge must not call it a light change.
+    doubt: bool,
     last_moving: i64,
     last_seen: i64,
     last_frame: u64,
@@ -39,35 +48,49 @@ pub struct Rules {
 }
 impl Rules {
     pub fn new(hold: u64) -> Self {
-        Self { hold, window: vec![], open: false, quiet: 0, plain: 0, last_moving: 0, last_seen: 0, last_frame: 0, tokens: BUCKET, refilled: 0, due: None, joins_until: 0 }
+        Self { hold, window: vec![], open: false, quiet: 0, still: 0, blind_frames: 0, blind: false, doubt: false, last_moving: 0, last_seen: 0, last_frame: 0, tokens: BUCKET, refilled: 0, due: None, joins_until: 0 }
     }
     pub fn is_open(&self) -> bool { self.open }
     /// The state `limited`.
     pub fn is_limited(&self) -> bool { self.due.is_some() }
-    pub fn is_plain(&self) -> bool { self.plain >= PLAIN }
+    pub fn is_blind(&self) -> bool { self.blind }
+    pub fn is_doubt(&self) -> bool { self.doubt }
 
     /// A frame arrived.
     pub fn frame(&mut self, wall: i64, mono: u64, seen: Seen) -> Option<Signal> {
         self.last_frame = mono;
+        let (mut is_step, mut is_quiet) = (false, false);
         let moving = match seen {
             Seen::Nothing => { self.lose(); return self.end(mono); }
-            Seen::Step { settling: false } => { self.window.clear(); self.last_seen = wall; return self.end(mono); }
-            Seen::Step { settling: true } => true,
-            Seen::Valid { moving, plain } => {
-                self.plain = if plain && !moving { self.plain.saturating_add(1) } else { 0 };
-                if self.plain == 0 { self.last_seen = wall; }
+            Seen::Step { settling } => {
+                self.last_seen = wall;
+                if !settling { self.window.clear(); return self.end(mono); }
+                is_step = true;
+                true
+            }
+            Seen::Valid { moving, sight } => {
+                match sight {
+                    Sight::Blind => { self.blind_frames += 1; self.blind |= self.blind_frames >= BLIND; }
+                    Sight::Edge => {}
+                    Sight::Clear => { self.blind_frames = 0; self.blind = false; }
+                }
+                is_quiet = sight == Sight::Clear || sight == Sight::Edge && !self.blind;
+                if moving || is_quiet { self.last_seen = wall; }
                 moving
             }
         };
-        self.window.push((wall, moving));
+        self.window.push((wall, moving, is_step));
         if self.window.len() > WINDOW { self.window.remove(0); }
         if moving {
             self.last_moving = wall;
             self.quiet = 0;
+            self.still = 0;
             if matches!(self.due, Some(Signal::Inactive(_))) { self.due = None; }
-        } else if self.plain == 0 {
-            self.quiet += 1;
+        } else {
+            self.still += 1;
+            self.quiet += u32::from(is_quiet);
         }
+        self.doubt |= self.open && is_step;
         let first = self.window.iter().find(|f| f.1).map(|f| f.0);
         if self.window.iter().filter(|f| f.1).count() >= NEEDED {
             self.due = None; // also after lost video: the movement joins the event that still waits for its end
@@ -75,11 +98,12 @@ impl Rules {
                 self.refill(mono);
                 if mono >= self.joins_until { self.tokens = self.tokens.saturating_sub(1); }
                 self.open = true;
+                self.doubt = self.window.iter().any(|f| f.2);
                 return first.map(Signal::Active);
             }
         }
-        if self.plain == PLAIN { self.lose(); }
         if self.open && self.quiet >= QUIET && self.due.is_none() { self.due = Some(Signal::Inactive(self.last_moving)); }
+        if self.still >= BLIND { self.lose(); } // too few of them were quiet: most of the picture cannot be seen
         self.end(mono)
     }
     /// Time passed, at least once a second.
@@ -105,7 +129,7 @@ impl Rules {
     }
     fn lose(&mut self) {
         self.window.clear();
-        self.quiet = 0;
+        (self.quiet, self.still) = (0, 0);
         if self.open && self.due.is_none() { self.due = Some(Signal::Lost(self.last_seen)); }
     }
     fn refill(&mut self, mono: u64) {
@@ -119,8 +143,7 @@ impl Rules {
         self.refill(mono);
         if self.tokens == 0 { return None; }
         self.open = false;
-        self.quiet = 0;
-        self.window.clear();
+        self.quiet = 0; // the five frames stay: a movement may just have begun
         if let Some(Signal::Inactive(_)) = self.due { self.joins_until = mono + self.hold; }
         self.due.take()
     }

@@ -5,7 +5,7 @@
 //   motion scenes               the names of the scenes
 #[path = "rules/src/lib.rs"]
 mod rules;
-use rules::{Rules, Seen, Signal};
+use rules::{Rules, Seen, Sight, Signal};
 use std::io::{Read, Write};
 use std::time::Instant;
 #[cfg(not(wide))]
@@ -19,9 +19,10 @@ const WARM: usize = 25;
 type Cells = [bool; 768];
 
 // ---------- scenes ----------
-const SCENES: [&str; 29] = [
+const SCENES: [&str; 42] = [
     "still", "still-night", "sway", "walk", "slow", "fast", "small", "low-contrast", "step-even", "step-lamp", "step-spot", "drift-even", "drift-cloud", "walk-by-sway", "stop-and-stay",
     "lens-part", "lens-all", "flash-1", "flash-2", "flash-3", "brief", "flat-12", "flat-20", "covered", "dark-walk", "dark-torch", "dark-30", "dark-20", "dark-lamp",
+    "patchy-20", "patchy-30", "fade-3", "fade-5", "fade-10", "near-coat", "strobe-short", "clock", "covered-clock", "dark-clock", "dark-walk-clock", "dark-walk-plant", "tree-half",
 ];
 struct Dice(u64);
 impl Dice {
@@ -67,6 +68,10 @@ fn object(scene: &str) -> Option<(f32, f32, f32, f32, usize)> {
         "brief" => (100.0, 240.0, -40.0, 170.0, 100),
         "flat-12" => (24.0, 60.0, -12.0, 8.0, 100),
         "flat-20" => (24.0, 60.0, -20.0, 8.0, 100),
+        "strobe-short" | "dark-walk-clock" | "dark-walk-plant" => (24.0, 60.0, -45.0, 8.0, 100),
+        "patchy-20" => (7.0, 47.0, 70.0, 2.0, 100),
+        "patchy-30" => (7.0, 67.0, 70.0, 2.0, 100),
+        "near-coat" => (320.0, 240.0, -70.0, 40.0, 100),
         "dark-walk" | "dark-30" | "dark-20" | "dark-lamp" => (24.0, 60.0, -45.0, 8.0, 100),
         "dark-torch" => (12.0, 12.0, 1500.0, 8.0, 100),
         "low-contrast" => (24.0, 60.0, -14.0, 8.0, 100),
@@ -83,7 +88,8 @@ fn place(scene: &str, n: usize) -> Option<(f32, f32, f32, f32)> {
     let start = if scene == "slow" { 60.0 } else { -w + 1.0 };
     let x = if scene == "brief" { -w + v * (t + 1.0) } else { start + v * t };
     if scene.starts_with("lens") { return Some((0.0, 0.0, w, h)); }
-    let y = if scene == "brief" { 0.0 } else { 130.0 };
+    if scene == "near-coat" { return (t < 28.0).then_some((0.0, 0.0, (v * (t + 1.0)).min(320.0), h)); }
+    let y = if scene == "brief" { 0.0 } else if scene.starts_with("patchy") { 100.0 } else { 130.0 };
     (x < W as f32).then_some((x, y, w, h))
 }
 fn draw(scene: &str, n: usize, base: &[f32], dice: &mut Dice, out: &mut [u8]) {
@@ -94,13 +100,14 @@ fn draw(scene: &str, n: usize, base: &[f32], dice: &mut Dice, out: &mut [u8]) {
         for x in 0..W {
             let (fx, fy) = (x as f32, y as f32);
             let mut v = if scene.starts_with("flat") { 110.0 } else { base[y * W + x] };
-            if scene.contains("sway") && (200..270).contains(&x) && (60..130).contains(&y) {
+            if (scene.contains("sway") || scene.ends_with("plant") || scene == "tree-half") && (200..270).contains(&x) && (60..130).contains(&y) {
                 let move_x = 5.0 * (t * 0.55 + fy * 0.05).sin() + 2.0 * (t * 0.23).sin();
                 v = 90.0 + 45.0 * texture(fx + move_x, fy, 9.0, 7);
             }
             if let (Some((ox, oy, ow, oh)), Some((_, _, contrast, ..))) = (at, object(scene)) {
                 if fx >= ox && fx < ox + ow && fy >= oy && fy < oy + oh {
-                    v = if scene.starts_with("flat") || scene == "dark-torch" { 110.0 + contrast }
+                    v = if scene.starts_with("patchy") { if (fy - oy) % if scene == "patchy-20" { 20.0 } else { 30.0 } < 7.0 { 180.0 } else { v } }
+                        else if scene.starts_with("flat") || scene == "dark-torch" { 110.0 + contrast }
                         else if scene.starts_with("lens") { let d = if scene == "lens-part" { 25.0 } else { 60.0 } * ((n as f32 - 100.0) * 1.7).sin(); 70.0 + 50.0 * texture(fx + d, fy + d, 25.0, 9) }
                         else if scene == "brief" { 70.0 + 35.0 * texture(fx - ox, fy, 25.0, 9) }
                         else { 110.0 + contrast + contrast.abs() * 0.5 * texture(fx - ox, fy - oy, 6.0, 9) };
@@ -108,8 +115,13 @@ fn draw(scene: &str, n: usize, base: &[f32], dice: &mut Dice, out: &mut [u8]) {
             }
             v = match scene {
                 "flash-1" | "flash-2" | "flash-3" if n >= 100 && (n - 100) / (scene.as_bytes()[6] - b'0') as usize % 2 == 0 => v * (1.0 + 0.9 * (-(fx / 200.0).powi(2)).exp()),
-                "covered" if n >= 150 => 15.0,
-                "dark-walk" | "dark-torch" => v * 0.1,
+                "strobe-short" if (100..145).contains(&n) && n % 2 == 0 => v * (1.0 + 0.9 * (-(fx / 200.0).powi(2)).exp()),
+                "fade-3" | "fade-5" | "fade-10" if n >= 150 => v * (1.0 + 0.9 * ((n - 149) as f32 / scene[5..].parse::<f32>().unwrap()).min(1.0) * (-(fx / 200.0).powi(2)).exp()),
+                "covered" | "covered-clock" if n >= 150 => 15.0,
+                // the plant stands in the light of a lamp, the person walks in the dark
+                "dark-walk-plant" if (190..280).contains(&x) && (50..125).contains(&y) => v,
+                "tree-half" => v * 0.5,
+                "dark-walk" | "dark-torch" | "dark-clock" | "dark-walk-clock" | "dark-walk-plant" => v * 0.1,
                 "dark-30" => v * 0.3,
                 "dark-20" => v * 0.2,
                 // one street lamp at the upper middle; the person walks through the edge of its light
@@ -121,6 +133,12 @@ fn draw(scene: &str, n: usize, base: &[f32], dice: &mut Dice, out: &mut [u8]) {
                 "drift-cloud" if n >= 150 => v * (1.0 + 0.5 * ((t - 150.0) / 50.0).min(1.0) * (1.0 - fx / 320.0)),
                 _ => v,
             };
+            // one line of text burnt in by the camera; the last two of its 12 digits tick every 10 s and every second
+            if scene.ends_with("clock") && (4..124).contains(&x) && (4..18).contains(&y) {
+                let (digit, dx) = ((x - 4) / 10, (x - 4) % 10);
+                let tick = match digit { 10 => n / 50, 11 => n / 5, _ => 0 } as u32;
+                if dx < 8 && hash((dx / 2) as i32, ((y - 4) / 2) as i32, 77 + digit as u32 * 13 + tick * 101) > 0.0 { v = 235.0; }
+            }
             out[y * W + x] = (v + sigma * dice.normal()).round().clamp(0.0, 255.0) as u8;
         }
     }
@@ -323,35 +341,47 @@ impl Method for Flow {
 
 // ---------- one method over one scene ----------
 #[derive(Default)]
-struct Row { ms: Vec<f64>, cpu: f64, seen: usize, hit: usize, noisy: usize, away: usize, valid: usize, steps: usize, sens: [(Option<usize>, usize, bool); 3] }
+struct Row { ms: Vec<f64>, cpu: f64, seen: usize, hit: usize, noisy: usize, away: usize, valid: usize, steps: usize, sens: [(Option<usize>, usize, bool, bool); 3], cells: Vec<Cells> }
 fn near(scene: &str, n: usize, c: usize) -> bool {
     place(scene, n).is_some_and(|(x, y, w, h)| {
         let (cx, cy) = ((c % 32 * 10) as f32, (c / 32 * 10) as f32);
         cx + 20.0 > x && cx - 10.0 < x + w && cy + 20.0 > y && cy - 10.0 < y + h
     })
 }
-fn largest_blob(c: &Cells) -> usize {
-    let (mut left, mut most) = (*c, 0);
+/// Cells with at most one empty cell between them are one blob, as for the tracks of ADR 0017.
+fn blobs(c: &Cells) -> Vec<Vec<usize>> {
+    let (mut left, mut all) = (*c, vec![]);
     for first in 0..768 {
         if !left[first] { continue; }
-        let (mut stack, mut size) = (vec![first], 0);
+        let (mut stack, mut blob) = (vec![first], vec![]);
         left[first] = false;
         while let Some(i) = stack.pop() {
-            size += 1;
-            for y in (i / 32).saturating_sub(1)..=(i / 32 + 1).min(23) { for x in (i % 32).saturating_sub(1)..=(i % 32 + 1).min(31) {
+            blob.push(i);
+            for y in (i / 32).saturating_sub(2)..=(i / 32 + 2).min(23) { for x in (i % 32).saturating_sub(2)..=(i % 32 + 2).min(31) {
                 let j = y * 32 + x;
                 if left[j] { left[j] = false; stack.push(j); }
             } }
         }
-        most = most.max(size);
+        all.push(blob);
     }
-    most
+    all
 }
-/// Mean of the 768 cell means and their deviation. ADR 0019: below 1.5 the detector cannot see.
-fn plain(f: &[u8]) -> (f64, f64) {
-    let m: Vec<f64> = (0..768).map(|c| (0..100).map(|p| f64::from(f[(c / 32 * 10 + p / 10) * W + c % 32 * 10 + p % 10])).sum::<f64>() / 100.0).collect();
+/// Of the 768 cell means: the mean, the deviation, and the spread from the 5th to the 95th percentile (ADR 0019 section 3).
+fn plain(f: &[u8]) -> (f64, f64, f64) {
+    let mut m: Vec<f64> = (0..768).map(|c| (0..100).map(|p| f64::from(f[(c / 32 * 10 + p / 10) * W + c % 32 * 10 + p % 10])).sum::<f64>() / 100.0).collect();
     let mean = m.iter().sum::<f64>() / 768.0;
-    (mean, (m.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 768.0).sqrt())
+    let deviation = (m.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 768.0).sqrt();
+    m.sort_by(f64::total_cmp);
+    (mean, deviation, m[729] - m[38])
+}
+/// A stand-in for the learned mask: the cells the average had active in a twentieth of the frames before the object, grown by one.
+fn mask(cells: &[Cells], until: usize) -> Cells {
+    let mut e = [false; 768];
+    for i in 0..768 {
+        if cells[WARM..until].iter().filter(|c| c[i]).count() * 20 < until - WARM { continue; }
+        for y in (i / 32).saturating_sub(1)..=(i / 32 + 1).min(23) { for x in (i % 32).saturating_sub(1)..=(i % 32 + 1).min(31) { e[y * 32 + x] = true; } }
+    }
+    e
 }
 fn run(scene: &str, frames: &[u8], method: &mut dyn Method, dump: bool, name: &str) -> Row {
     let cpu = || std::fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<f64>().unwrap() / 1e6;
@@ -363,6 +393,7 @@ fn run(scene: &str, frames: &[u8], method: &mut dyn Method, dump: bool, name: &s
         let t = Instant::now();
         smooth(f, &mut b);
         let c = method.step(&b, order);
+        row.cells.push(c);
         row.ms.push(t.elapsed().as_secs_f64() * 1e3);
         let k = c.iter().filter(|c| **c).count();
         let step = k > 384;
@@ -378,7 +409,7 @@ fn run(scene: &str, frames: &[u8], method: &mut dyn Method, dump: bool, name: &s
         if place(scene, n).is_some() { row.seen += 1; row.hit += usize::from(at > 0); }
         row.away += k - at;
         row.noisy += usize::from(k > at);
-        let blob = largest_blob(&c);
+        let blob = blobs(&c).iter().map(Vec::len).max().unwrap_or(0);
         reports[n].1 = if k > MOST { 769 } else { blob + 1 };
     }
     row.cpu = (cpu() - begin) / row.ms.len() as f64;
@@ -389,10 +420,12 @@ fn run(scene: &str, frames: &[u8], method: &mut dyn Method, dump: bool, name: &s
             let seen = match reports[n] {
                 (_, 0, Some(settling)) => Seen::Step { settling },
                 (_, 0, None) => Seen::Nothing,
-                (_, blob, _) => Seen::Valid { moving: blob > *least, plain: plain(f).1 < 1.5 },
+                (_, blob, _) => Seen::Valid { moving: blob > *least, sight: match plain(f).2 { v if v < 5.0 => Sight::Blind, v if v < 6.0 => Sight::Edge, _ => Sight::Clear } },
             };
-            row.sens[i].2 = rules.is_plain();
-            match rules.frame(n as i64 * 200, n as u64 * 200, seen) {
+            row.sens[i].2 = rules.is_blind();
+            let signal = rules.frame(n as i64 * 200, n as u64 * 200, seen);
+            row.sens[i].3 |= rules.is_open() && rules.is_doubt();
+            match signal {
                 // a start in the engine's 5 s hold is the same event
                 Some(Signal::Active(_)) if end == 0 || n > end + 25 => match place(scene, n) {
                     Some(_) if row.sens[i].0.is_none() => row.sens[i].0 = Some(n - object(scene).unwrap().4),
@@ -429,12 +462,13 @@ fn main() {
                 let f: Vec<&[u8]> = all.chunks_exact(N).collect();
                 let (mut same, mut most) = (0, 0);
                 for w in f.windows(2) { same = if w[0] == w[1] { same + 1 } else { 0 }; most = most.max(same); }
-                let (mean, deviation) = plain(f[f.len() - 1]);
-                println!("{scene:14} last picture: mean {mean:.1} deviation of cells {deviation:.1}; longest run of equal pictures {most}");
+                let (mean, deviation, spread) = plain(f[f.len() - 1]);
+                println!("{scene:14} last picture: mean {mean:.1} deviation of cells {deviation:.1} spread {spread:.1}; longest run of equal pictures {most}");
             }
             let z = || vec![0.0 as F; N];
             let average = || Average { last: z(), g: z(), d: z(), s: z() };
             let flow = |full| Flow { hist: vec![], d: z(), s: z(), acc: [[0.0; 2]; 768], full, v: [[0; 2]; 768] };
+            let mut kept: Vec<(&str, Vec<Cells>)> = vec![];
             for (name, make) in [
                 ("difference", &(|| Box::new(Diff { p1: z(), p2: z(), d1: z(), d2: z(), s: z() }) as Box<dyn Method>) as &dyn Fn() -> Box<dyn Method>),
                 ("average", &|| Box::new(average())),
@@ -447,9 +481,21 @@ fn main() {
                 let mut r = run(scene, &all, &mut *make(), dump, name);
                 if dump { continue; }
                 r.ms.sort_by(f64::total_cmp);
-                let show = |(good, wrong, _): (Option<usize>, usize, bool)| format!("{}/{wrong}", good.map_or("-".into(), |g| format!("{:.1}s", g as f64 / 5.0)));
-                println!("{scene:14} {name:11} cpu ms {:5.2} median {:5.2} | object seen {:3}/{:3} | other cells {:6} in {:3} of {:3} frames | light steps {:3} | start/false: low {} medium {} high {}{}",
-                    r.cpu, r.ms[r.ms.len() / 2], r.hit, r.seen, r.away, r.noisy, r.valid, r.steps, show(r.sens[0]), show(r.sens[1]), show(r.sens[2]), if r.sens[1].2 { " | plain" } else { "" });
+                let show = |(good, wrong, ..): (Option<usize>, usize, bool, bool)| format!("{}/{wrong}", good.map_or("-".into(), |g| format!("{:.1}s", g as f64 / 5.0)));
+                println!("{scene:14} {name:11} cpu ms {:5.2} median {:5.2} | object seen {:3}/{:3} | other cells {:6} in {:3} of {:3} frames | light steps {:3} | start/false: low {} medium {} high {}{}{}",
+                    r.cpu, r.ms[r.ms.len() / 2], r.hit, r.seen, r.away, r.noisy, r.valid, r.steps, show(r.sens[0]), show(r.sens[1]), show(r.sens[2]), if r.sens[1].2 { " | blind" } else { "" }, if r.sens[1].3 { " | steps" } else { "" });
+                kept.push((name, r.cells));
+            }
+            // section 4: what the judge (the average) and the raising method see outside the mask while something usual moves
+            if ["sway", "plant", "clock", "tree-half"].iter().any(|s| scene.ends_with(s)) && !dump {
+                let first = object(scene).map_or(length(scene), |o| o.4);
+                let e = mask(&kept.iter().find(|k| k.0 == "average").unwrap().1, first);
+                for (name, cells) in &kept {
+                    let outside = |c: &Cells, least: usize| blobs(c).iter().any(|b| b.len() >= 2 && b.iter().filter(|i| !e[**i]).count() >= least);
+                    let count = |from: usize, to: usize, least| cells[from..to].iter().filter(|c| outside(c, least)).count();
+                    println!("{scene:14} {name:11} mask {} cells | frames with a moving blob outside it: before the object {} (2 cells: {}) of {}, with it {} (2 cells: {})",
+                        e.iter().filter(|c| **c).count(), count(WARM, first, 1), count(WARM, first, 2), first - WARM, count(first, length(scene), 1), count(first, length(scene), 2));
+                }
             }
         }
         _ => eprintln!("motion scenes | gen SCENE | run SCENE [cells]"),

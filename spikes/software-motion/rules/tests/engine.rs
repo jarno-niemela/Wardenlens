@@ -1,6 +1,6 @@
 //! The rules of ADR 0019 section 3 against the real event engine (ADR 0007). `Cgi` stands in for the new source: the engine
 //! treats every channel alike. The first six tests are those of the adversary of round 1.
-use software_motion_rules::{Rules, Seen, Signal};
+use software_motion_rules::{Rules, Seen, Sight, Signal};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{Arrival, Change, EndReason, Engine, EngineInput, EnginePolicy, EventId, EventKind, EventSource, RawSignal, SignalState, Transition};
 use wardenlens_core::time::{DurationMs, MonoMs, UnixMs};
@@ -9,8 +9,8 @@ const T0: i64 = 1_700_000_000_000;
 const FRAME: u64 = 200;
 const HOLD: i64 = 5_000;
 const TICK: i64 = 250;
-/// Section 3: the quiet time, or the silence before `Lost`, and then the longest wait for the bucket.
-const LATEST_END: i64 = 2_000 + 120_000;
+/// Section 3: the quiet time, or 25 frames without a sight before `Lost`, and then the longest wait for the bucket.
+const LATEST_END: i64 = 5_000 + 120_000;
 
 fn at(wall: i64, mono: u64) -> Arrival { Arrival { wall: UnixMs::new(T0 + wall).unwrap(), mono: MonoMs::from_millis(mono) } }
 
@@ -65,7 +65,7 @@ impl Task {
         }
     }
     fn see(&mut self, seen: Seen) { self.pass(); let s = self.rules.frame(self.now as i64, self.now, seen); self.send(s); }
-    fn frame(&mut self, moving: bool) { self.see(Seen::Valid { moving, plain: false }); }
+    fn frame(&mut self, moving: bool) { self.see(Seen::Valid { moving, sight: Sight::Clear }); }
     fn frames(&mut self, n: u32, moving: bool) { for _ in 0..n { self.frame(moving); } }
     fn blind(&mut self, ms: u64) { for _ in 0..ms / FRAME { self.pass(); let s = self.rules.tick(self.now); self.send(s); } }
     fn warm_up(&mut self) { for _ in 0..25 { self.see(Seen::Nothing); } }
@@ -146,16 +146,17 @@ fn a_series_of_light_steps_starts_an_event_and_one_lamp_does_not() {
     assert_eq!(task.opened(), 0);
     task.see(step(false)); for _ in 0..3 { task.see(step(true)); }
     assert_eq!(task.opened(), 1);
+    assert!(task.rules.is_doubt(), "R3 must not hide it");
 }
 #[test]
 fn a_plain_picture_is_lost_not_calm_and_movement_in_it_still_counts() {
     let mut task = Task::new();
     task.frames(10, true);
-    for _ in 0..30 { task.see(Seen::Valid { moving: false, plain: true }); }
-    assert!(task.rules.is_plain() && !task.is_event_open());
+    for _ in 0..30 { task.see(Seen::Valid { moving: false, sight: Sight::Blind }); }
+    assert!(task.rules.is_blind() && !task.is_event_open());
     assert_eq!(task.log.last().unwrap().1.event.end_reason(), Some(EndReason::SourceLost));
     task.frames(3, true);
-    assert!(task.is_event_open() && !task.rules.is_plain());
+    assert!(task.is_event_open());
 }
 /// Random wind, calm, light, lost video and dark pictures; the close is heard at once or 3 s late.
 #[test]
@@ -171,12 +172,13 @@ fn every_seen_movement_has_an_event_and_the_limits_hold() {
             match dice(10) {
                 0 => { task.blind(200 + dice(20_000)); task.warm_up(); }
                 1 => { task.see(Seen::Step { settling: false }); for _ in 0..dice(3) { task.see(Seen::Step { settling: true }); } }
-                2 => for _ in 0..dice(60) { task.see(Seen::Valid { moving: false, plain: true }); },
+                2 => for _ in 0..dice(60) { task.see(Seen::Valid { moving: false, sight: Sight::Blind }); },
                 n if n < 3 + busy => {
-                    // long enough to notice a close that is heard late; always at least 3 moving frames at the end
                     let n = 3 + dice(400) as u32;
                     task.frames(n, true);
-                    if n > 25 || task.lag == 0 && n > 5 { assert!(task.is_event_open(), "run {run}: {n} moving frames at {} and no event", task.now); }
+                    // a close is heard `lag` later, and then 3 frames start the next event
+                    let heard = task.log.last().is_none_or(|t| t.0 + task.lag + 1_000 < task.now);
+                    if n > 5 && heard { assert!(task.is_event_open(), "run {run}: {n} moving frames at {} and no event", task.now); }
                 }
                 _ => task.frames(dice(80) as u32, false),
             }
@@ -186,4 +188,117 @@ fn every_seen_movement_has_an_event_and_the_limits_hold() {
         assert!(task.latest_open() <= 2_000, "run {run}: opened {} ms late", task.latest_open());
         assert!(task.latest_close() <= HOLD + LATEST_END + TICK, "run {run}: closed {} ms late", task.latest_close());
     }
+}
+/// The adversary of round 2 wrote the tests from here on.
+fn valid(moving: bool, plain: bool) -> Seen { Seen::Valid { moving, sight: if plain { Sight::Blind } else { Sight::Clear } } }
+
+/// Section 4: the close comes at most 2 s + 120 s + hold after the stored end. A picture at the edge of the blind limit
+/// (dusk) is blind in most frames; those are not quiet, so the 10 quiet frames take far longer than 2 s.
+#[test]
+fn a_picture_at_the_blind_limit_stays_inside_the_crash_window() {
+    let mut task = Task::new();
+    task.empty_bucket();
+    for _ in 0..12 {
+        task.frames(3, true);
+        for i in 0..260 { task.see(valid(false, i % 24 != 23)); }
+    }
+    assert!(task.latest_close() <= HOLD + LATEST_END + TICK, "closed {} ms after its stored end", task.latest_close());
+}
+/// The same without the limit in play: the time an event outlives its movement.
+#[test]
+fn an_event_ends_soon_after_the_movement_in_a_picture_at_the_blind_limit() {
+    let mut task = Task::new();
+    task.frames(3, true);
+    for i in 0..400 { task.see(valid(false, i % 24 != 23)); }
+    assert!(task.latest_close() <= HOLD + 5_000 + TICK, "closed {} ms after its stored end", task.latest_close());
+}
+/// A lamp that fades in gives one step after another. The adversary expected no event; the ADR keeps this false event, because
+/// no rule told it from a person at the lens without delay. It is doubt, so it is shown.
+#[test]
+fn one_lamp_that_fades_in_starts_an_event_that_is_doubt() {
+    let mut task = Task::new();
+    task.see(Seen::Step { settling: false });
+    for _ in 0..3 { task.see(Seen::Step { settling: true }); }
+    assert!(task.rules.is_doubt());
+    task.frames(30, false);
+    assert_eq!(task.opened(), 1);
+}
+/// `Lost` waits for the bucket and goes out in the middle of a short movement: the frames before it must still count.
+#[test]
+fn an_end_that_goes_out_during_a_movement_does_not_swallow_it() {
+    let mut missed = 0;
+    for shift in 0..700 {
+        let mut task = Task::new();
+        while !task.rules.is_limited() { task.frames(3, true); task.frames(36, false); }
+        task.frames(3, true); // stays open
+        task.blind(3_000);
+        task.warm_up();
+        task.frames(shift, false);
+        let from = task.now as i64;
+        task.frames(3, true); // 0.6 s of movement
+        task.frames(5, false);
+        let covered = task.is_event_open() || task.log.iter().any(|t| t.1.event.ended_at().is_some_and(|e| e.as_i64() - T0 > from));
+        missed += u32::from(!covered);
+    }
+    assert_eq!(missed, 0, "start positions of 700 at which 3 moving frames have no event");
+}
+/// Everything at random, single frames too, all policies: 3 of 5 moving frames always have an event, starts are prompt, the
+/// limit holds, events of the camera do not overlap, and an end never waits for ever.
+#[test]
+fn random_frames_keep_the_promises() {
+    let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+    let mut dice = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 20) % n };
+    let (mut checked, mut worst) = (0, 0);
+    for run in 0..600 {
+        let hold = [0, 5, 60][run % 3];
+        let mut task = Task::new();
+        task.at_max = AT_MAX[(run / 3) % 3];
+        let max_open = 120 + dice(481);
+        task.engine = Engine::new(EnginePolicy::new(DurationMs::from_secs(hold), DurationMs::from_secs(max_open)).unwrap(), EventId::new(1).unwrap());
+        task.rules = Rules::new(hold * 1_000);
+        let mut recent: Vec<bool> = vec![];
+        while task.now < 1_800_000 {
+            let share = [1, 5, 20, 50, 80, 97][dice(6) as usize];
+            for _ in 0..1 + dice(300) {
+                let kind = dice(1000);
+                if kind == 0 { let ms = 200 + dice(9_000); task.blind(ms); task.warm_up(); recent.clear(); continue; }
+                if kind == 1 { task.see(Seen::Step { settling: false }); recent.clear(); continue; }
+                let moving = dice(100) < share;
+                let before = task.log.len();
+                task.see(valid(moving, dice(3) == 0));
+                let closed = task.log[before..].iter().any(|t| t.1.event.end_reason() == Some(EndReason::MaxDuration) || t.1.event.end_reason() == Some(EndReason::SourceLost));
+                if closed { recent.clear(); }
+                recent.push(moving);
+                if recent.len() > 5 { recent.remove(0); }
+                if !closed && moving && recent.iter().filter(|m| **m).count() >= 3 && recent.len() == 5 {
+                    checked += 1;
+                    assert!(task.is_event_open(), "run {run} hold {hold} max {max_open} {:?}: 3 of 5 moving at {} and no event", task.at_max, task.now);
+                }
+            }
+        }
+        let limit = 10 + task.now / 120_000 + 3;
+        assert!(task.opened() as u64 <= limit, "run {run} hold {hold} max {max_open} {:?}: {} opened, limit {limit}", task.at_max, task.opened());
+        assert!(task.latest_open() <= 2_000, "run {run}: opened {} ms late", task.latest_open());
+        let mut end = i64::MIN;
+        for (_, t) in &task.log {
+            if t.change == Change::Opened { assert!(t.event.started_at().as_i64() >= end, "run {run} hold {hold}: starts {} ms before the last end", end - t.event.started_at().as_i64()); }
+            if let Some(e) = t.event.ended_at() { end = e.as_i64(); }
+        }
+        worst = worst.max(task.latest_close() - hold as i64 * 1_000);
+    }
+    println!("{checked} checks, latest close less hold {worst} ms");
+    assert!(checked > 10_000);
+}
+/// A clock text moves all the time in a covered picture: blind all the same, and the state is left only above the second limit.
+#[test]
+fn movement_does_not_hide_that_the_picture_is_blind() {
+    let mut task = Task::new();
+    for _ in 0..25 { task.see(Seen::Valid { moving: true, sight: Sight::Blind }); }
+    assert!(task.rules.is_blind() && task.is_event_open());
+    for _ in 0..50 { task.see(Seen::Valid { moving: false, sight: Sight::Edge }); }
+    assert!(task.rules.is_blind() && !task.is_event_open());
+    task.frame(false);
+    assert!(!task.rules.is_blind());
+    for _ in 0..50 { task.see(Seen::Valid { moving: false, sight: Sight::Edge }); }
+    assert!(!task.rules.is_blind());
 }

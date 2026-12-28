@@ -4,7 +4,7 @@
 - Date: 2026-11-29
 - Ticket: #273 (epic #17); amended by #390 (see "Review history", Amendment #390)
 - Amended by ADR 0017 (#813): sections 1, 4, 5, 8, 9 and 12 (a `motion` event carries a verdict; new engine inputs, columns, retention rule, socket and list fields; ADR 0017 sections 6 to 8).
-- Amended by ADR 0019 (#845): sections 1 and 3 (source `analysis`, code 8; its signals carry the wall time of the frame; ADR 0019 section 3).
+- Amended by ADR 0019 (#845): sections 1, 2 and 3 (source `analysis`, code 8; its `Lost` can wait up to 120 s while the hourly limit is used up; its signals carry the wall time of the frame; ADR 0019 section 3).
 
 Examples use camera ids such as `cam-a` and no addresses (ARCH-7). Vendor channel names (Baichuan, ONVIF PullPoint,
 Dahua CGI) are protocol facts from ADR 0002, not site facts. Every measurement below used synthetic data on a scratch
@@ -159,6 +159,8 @@ stronger meaning does not close a weaker one either.
 
 All in `wardenlens-core`, module `events` (pure, no I/O, no tokio; ARCH-1). Names that collide with existing core names
 are module-qualified and not re-exported under their bare name at the crate root (`connection::Event` exists).
+
+> Amended by ADR 0019 (#845): the `Lost` of the source `analysis` can wait up to 120 s while its hourly limit is used up, with its true time (ADR 0019 section 3).
 
 **Naming deviation.** The ticket calls the source port `EventSource`, but `catalogue::EventSource` already exists in core
 as the channel enum (`Onvif`, `Baichuan`, `Cgi`) and is used by the catalogue TOML. This ADR keeps that enum as the
