@@ -177,8 +177,10 @@ struct Watched {
     verdict: Verdict,
     motion: bool,
     cam: char,
-    /// The step in which it opened and, if it did, closed.
+    /// The time of the step that opened it: at or after the open.
     opened: u64,
+    /// The time of the step before the one that closed it (at or before the close, which may be a
+    /// deadline between the two), and the close.
     closed: Option<(u64, Transition)>,
 }
 
@@ -190,6 +192,7 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
     let mut frames: BTreeMap<char, u64> = BTreeMap::new();
     let mut now = 0;
     for (mono, op) in evs {
+        let before = now;
         now = now.max(*mono);
         let from = out.len();
         let input = to_input(*op, *mono, &out);
@@ -204,7 +207,7 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
         }
         for (i, t) in out.iter().enumerate().skip(from) {
             assert_eq!(t.seq, u64::try_from(i).unwrap() + 1);
-            watch(&mut seen, t, now);
+            watch(&mut seen, t, before, now);
         }
         for (id, w) in &seen {
             let kept = w.closed.as_ref().is_none_or(|(at, _)| now < at + 30_000);
@@ -233,7 +236,7 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
 }
 
 /// Checks one transition against what was known about its event, and remembers it.
-fn watch(seen: &mut BTreeMap<EventId, Watched>, t: &Transition, now: u64) {
+fn watch(seen: &mut BTreeMap<EventId, Watched>, t: &Transition, before: u64, now: u64) {
     let v = t.event.verdict();
     let motion = t.event.kind() == MOTION;
     assert!(motion || v == Verdict::None);
@@ -258,7 +261,7 @@ fn watch(seen: &mut BTreeMap<EventId, Watched>, t: &Transition, now: u64) {
         assert_eq!(t.event.started_at(), close.event.started_at());
         assert!(Some(t.event.updated_at()) >= t.event.ended_at());
     } else if t.change == Change::Closed {
-        w.closed = Some((now, t.clone()));
+        w.closed = Some((before, t.clone()));
     } else {
         assert!(t.event.is_open());
     }
@@ -333,7 +336,13 @@ proptest! {
     /// When a tick runs changes no verdict (a frame reported late is an input older than the engine
     /// clock, so only frames reported at once are compared here).
     #[test]
-    fn verdicts_do_not_depend_on_the_tick_schedule(c in arb(false)) {
+    fn verdicts_do_not_depend_on_the_tick_schedule(mut c in arb(false)) {
+        // Which event is the newest is read from the output, so a delayed open that is due must be
+        // in it before a verdict is addressed, in every schedule.
+        c.evs = c.evs.iter().flat_map(|(at, op)| {
+            let tick = matches!(op, Op2::Judge { .. }).then_some((*at, Op2::Base(In::Tick)));
+            tick.into_iter().chain([(*at, *op)])
+        }).collect();
         let base = recs(&run_checked(&c, &with_ticks(&c, None)).0);
         for period in [250u64, 997, 3001] {
             let got = recs(&run_checked(&c, &with_ticks(&c, Some(period))).0);

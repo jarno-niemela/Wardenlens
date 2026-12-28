@@ -226,7 +226,8 @@ impl Oracle {
         out: &mut Vec<Rec>,
     ) {
         if let Some(mut e) = k.ev.take() {
-            if e.v.0 == 3 && now.1.is_none_or(|f| now.0.saturating_sub(f) > 2000) {
+            let at = now.0.max(e.om);
+            if e.v.0 == 3 && now.1.is_none_or(|f| at.saturating_sub(f) > 2000) {
                 e.v = NONE;
             }
             let end = clamp(end, e.sw);
@@ -234,7 +235,7 @@ impl Oracle {
                 e,
                 end,
                 reason: r.code(),
-                cm: now.0,
+                cm: at,
             };
             out.push(Rec {
                 change: CLOSED,
@@ -243,7 +244,7 @@ impl Oracle {
             if id.1 == 1 {
                 k.shut.push(shut);
                 assert!(
-                    k.shut.iter().filter(|s| s.alive(now.0)).count() <= 14,
+                    k.shut.iter().filter(|s| s.alive(at)).count() <= 14,
                     "the open limit bounds the kept events"
                 );
             }

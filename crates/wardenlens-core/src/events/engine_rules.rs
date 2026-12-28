@@ -117,7 +117,8 @@ impl Shared {
         true
     }
 
-    /// Closes the key's open event, if any, at instant `now`, ending at `end_ms` clamped.
+    /// Closes the key's open event, if any, at instant `now`, ending at `end_ms` clamped. An event
+    /// that waited for a token may have a deadline from before its open; it closes at its open.
     pub(super) fn close(
         &mut self,
         out: &mut Vec<Transition>,
@@ -129,6 +130,7 @@ impl Shared {
     ) {
         if let Some(mut e) = k.ev.take() {
             let end = clamp_end(end_ms, e.started);
+            let now = now.max(e.opened_mono);
             k.settle_at_close(&mut e, now);
             self.emit(out, who, &e, Change::Closed, Some((end, reason)), end);
             if Verdict::applies_to(who.kind) {

@@ -179,6 +179,16 @@ fn a_new_lease_does_not_bring_a_verdict_back() {
 }
 
 #[test]
+fn a_verdict_that_arrives_when_the_time_is_over_is_too_late() {
+    // no tick ran in between: the end of the lease is handled before the verdict
+    let mut r = Run::at_verdict(PENDING, true);
+    assert_eq!(r.judge(1, USUAL, 5099), updated(1, USUAL));
+    let mut r = Run::at_verdict(PENDING, true);
+    assert_eq!(r.judge(1, USUAL, 5100), updated(1, NONE));
+    assert_eq!(r.ignored(), (0, 0, 1));
+}
+
+#[test]
 fn an_idle_lease_needs_no_timer() {
     let mut r = Run::new();
     r.frame(0);
@@ -546,6 +556,21 @@ fn kept_events_whose_time_is_over_make_room() {
     r.on(30_014);
     r.off(30_014);
     assert_eq!(r.0.counters().kept_evicted, 0);
+}
+
+#[test]
+fn an_event_that_waited_for_its_open_is_kept_for_30_s_from_that_open() {
+    // burst 1: the pulse at 100 opens and closes at 10,000, with the first token
+    for (at, want) in [(39_999, updated(2, REAL)), (40_000, vec![])] {
+        let mut r = Run::with(policy(0, 600_000, 1));
+        r.on(0);
+        r.off(50);
+        r.feed(sig('a', MOTION, A, Op::Pulse), 100);
+        let mut want_open = opened(2, NONE);
+        want_open.extend(closed(2, NONE));
+        assert_eq!(r.tick(10_000), want_open);
+        assert_eq!(r.judge(2, REAL, at), want, "at {at}");
+    }
 }
 
 // ------------------------------------------------------------------------------------- the stop
