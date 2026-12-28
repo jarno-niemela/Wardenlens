@@ -1,0 +1,27 @@
+[package]
+name = "wardenlens-decode"
+description = "Supervised, sandboxed decoder child: live H.264 fragments in, small pictures out (ADR 0017 section 2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+# ADR 0017 "Owner actions" (approved by the owner on 2026-12-28): `decode -> core`, tokio, rustix, thiserror, landlock (with enumflags2) and
+# seccompiler, nothing else. Only `cli` depends on this crate.
+[dependencies]
+wardenlens-core.workspace = true
+landlock = "=0.4.8"
+rustix = { workspace = true, features = ["process", "thread"] }
+seccompiler = "=0.5.0"
+thiserror = { workspace = true }
+tokio = { version = "1.54.1", default-features = false, features = ["process", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+bytes.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "test-util"] }
+
+[lints]
+workspace = true

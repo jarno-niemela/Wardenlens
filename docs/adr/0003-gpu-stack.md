@@ -4,6 +4,7 @@
 - Date: 2026-11-23
 - Ticket: #21 (epic #15)
 - Amended by ADR 0017 (#813): "Decision", decoding of the sub streams starts on the CPU with a sandboxed ffmpeg child, NVDEC is not used in step 1, and an H.265 stream is not analysed (ADR 0017 sections 1 and 2).
+- Amended by ADR 0019 (#845): "Decision", custom kernels run in a child process of their own, in the crate `motion-gpu`, and the CPU stays the default for motion detection (ADR 0019 section 5).
 
 ## Context
 The NVR box has one GeForce GTX 970 (GM204, sm_52, 4 GB, driver 580.178.04, 163 W power limit, 1455 MHz max SM clock; `spikes/s2-gpu/results/gpu.txt`). Spike S1
@@ -120,6 +121,7 @@ depend on the chosen convolution algorithms); budget about 0.4 GB per model sess
 ## Decision
 
 > Amended by ADR 0017 (#813): step 1 decodes the sub streams on the CPU in a sandboxed ffmpeg child; an H.265 stream is not analysed. NVDEC stays the plan for step 2 only if ADR 0018 needs it (ADR 0017 sections 1 and 2).
+> Amended by ADR 0019 (#845): custom kernels run in a child process, crate `motion-gpu`; the CPU stays the default (ADR 0019 section 5).
 - **Decode**: NVDEC H.264 only, sub streams only. Main streams are recorded by passthrough (no decode). HEVC cameras are
   decoded on the CPU if they ever appear.
 - **Custom kernels**: cudarc (`=0.19.10`), kernels as CUDA C source compiled with NVRTC for `sm_52` at start-up, libraries

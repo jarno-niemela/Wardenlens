@@ -818,6 +818,114 @@ fn a_late_release_touches_only_a_source_that_is_still_silent() {
     assert_eq!(out[1].event.sources().bits(), bit(A) | bit(B));
 }
 
+// --------------------------------------------------- the start of the next event after a clock step
+
+const DAY: i64 = 86_400_000;
+
+/// Every input that can be the first one after the maximum, on camera `a`, at `at`.
+fn every_input(at: Arrival) -> Vec<EngineInput> {
+    let (wall_off, mono) = (at.wall.as_i64() - T0, at.mono.as_millis());
+    vec![
+        engine_input(In::Tick, wall_off, mono),
+        engine_input(act(A), wall_off, mono),
+        engine_input(ina(A), wall_off, mono),
+        engine_input(lost(A), wall_off, mono),
+        engine_input(In::Shutdown, wall_off, mono),
+        EngineInput::Analysis {
+            camera: camera('a'),
+            at,
+        },
+        EngineInput::Judged {
+            id: id(1),
+            camera: camera('a'),
+            verdict: REAL,
+            at,
+        },
+    ]
+}
+
+/// The clock steps while event 1 is open. Whatever input comes first after its maximum, and however
+/// late, event 2 starts at the instant of the close on the clock of that input, in both directions.
+#[test]
+fn a_clock_step_heals_with_the_event_that_follows() {
+    for step in [-DAY, -1, 0, 1, DAY] {
+        for late in [0u32, 1, 250, 3_000] {
+            let mono = 60_000 + u64::from(late);
+            let wall = T0 + 60_000 + i64::from(late) + step;
+            for input in every_input(arrival(wall, mono)) {
+                let mut r = endless(USUAL);
+                let out = r.step(input.clone());
+                let (old, new) = (&out[0].event, &out[1].event);
+                assert_eq!((old.id(), out[0].change), (id(1), Change::Closed));
+                assert_eq!((new.id(), out[1].change), (id(2), Change::Opened));
+                assert_eq!(old.ended_at().unwrap().as_i64(), T0 + 60_000, "old clock");
+                assert_eq!(
+                    new.started_at().as_i64(),
+                    T0 + 60_000 + step,
+                    "{step} {late} {input:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Motion that never stops: the step of a day reaches only the event that was open.
+#[test]
+fn only_the_open_event_keeps_the_old_clock_in_endless_motion() {
+    for step in [-DAY, DAY] {
+        let mut r = Run::with(policy(1000, 60_000, 10));
+        let mut starts = Vec::new();
+        for s in 0..300u32 {
+            let mono = u64::from(s) * 1000;
+            let wall = T0 + i64::from(s) * 1000 + if s < 90 { 0 } else { step };
+            let at = arrival(wall, mono);
+            let mut out = r.step(EngineInput::Analysis {
+                camera: camera('a'),
+                at,
+            });
+            out.extend(r.step(engine_input(act(A), wall - T0, mono)));
+            for t in out.iter().filter(|t| t.change == Change::Opened) {
+                starts.push(t.event.started_at().as_i64() - T0);
+                r.step(EngineInput::Judged {
+                    id: t.event.id(),
+                    camera: camera('a'),
+                    verdict: USUAL,
+                    at,
+                });
+            }
+        }
+        let healed = [120_000 + step, 180_000 + step, 240_000 + step];
+        assert_eq!(starts[..2], [0, 60_000]);
+        assert_eq!(starts[2..], healed);
+    }
+}
+
+/// An event that waits for its token keeps the healed start, whatever the clock does while it waits.
+#[test]
+fn a_waiting_event_that_follows_has_the_healed_start() {
+    let mut r = endless(USUAL);
+    let kinds = r.0.keys.get_mut(&camera('a')).unwrap();
+    let k = kinds.get_mut(&MOTION).unwrap();
+    while k.take(59_000) {}
+    let out = r.step(engine_input(In::Tick, 60_250 + DAY, 60_250));
+    assert_eq!(got(&out), closed(1, USUAL));
+    r.frame(64_000);
+    r.frame(68_000);
+    let out = r.step(engine_input(In::Tick, 70_000 - DAY, 70_000));
+    assert_eq!(got(&out), opened(2, PENDING));
+    assert_eq!(out[0].event.started_at().as_i64(), T0 + 60_000 + DAY);
+}
+
+#[test]
+fn the_start_of_the_next_event_saturates_at_the_smallest_time() {
+    for (above, want) in [(249, 0), (250, 0), (251, 1)] {
+        let mut r = endless(USUAL);
+        let min = UnixMs::MIN.as_i64();
+        let out = r.step(EngineInput::Tick(arrival(min + above, 60_250)));
+        assert_eq!(out[1].event.started_at().as_i64(), min + want);
+    }
+}
+
 // ------------------------------------------------------------------------------------- the stop
 
 #[test]

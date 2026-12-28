@@ -80,6 +80,9 @@ impl Verdict {
     ///
     /// `Pending` may become anything, `None` only `Real`, `Filtered` only `Real` or `None`, and
     /// `Real` nothing. The same verdict again is no change, so it is `false` too.
+    ///
+    /// One exception, which needs more than the two verdicts: the engine also refuses a late `Filtered`
+    /// for a closed event unless the newest valid frame was at most 2 s old at the close.
     #[must_use]
     pub const fn may_become(self, to: Self) -> bool {
         match (self, to) {

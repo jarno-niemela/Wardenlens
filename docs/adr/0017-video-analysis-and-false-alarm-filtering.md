@@ -8,6 +8,7 @@
   ADR 0007 sections 1, 4, 5, 8, 9 and 12 (the verdict: sections 6 to 8 here), ADR 0014 section 4.7 (one more pinned child process: section 2 here),
   ADR 0008 sections 1 and 10 (the sub session is permanent for an analysed camera; no recap of a filtered event: sections 1 and 7 here)
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
+- Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
 
 Cameras are never named. Results on real video are counts only. Each number comes from a command in Appendix A or from the source named beside it.
 
@@ -37,6 +38,8 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
 | Recent | holds a pending motion card back for at most 1.5 s | 7 |
 
 ## 1. Input and camera connections
+
+> Amended by ADR 0019 (#845): the analysis can also raise events (ADR 0019 section 3).
 
 | option | result | verdict |
 |---|---|---|
@@ -83,8 +86,9 @@ function, so the crate stays under `forbid(unsafe_code)` and needs no `pre_exec`
 
 1. refuse to start as root, or if a descriptor above 2 is open (Landlock does not cover open files);
 2. nice 15, and one core: the last one the process may use, the same for all decoders;
-3. limits: address space 512 MiB, core 0, file size 0, 16 open files, and **tasks**: the threads of this uid that `/proc` shows now, plus 64 (`RLIMIT_NPROC`; ffmpeg needs about
-   10). It is checked only when this child starts a thread; the service has no such limit. If the count cannot be read, the child does not start;
+3. limits: address space 512 MiB, core 0, file size 0, 16 open files, and **tasks**: the threads of this uid that `/proc` shows now, plus 256 (`RLIMIT_NPROC`; ffmpeg needs about
+   10). It is checked only when this child starts a thread; the service has no such limit. The kernel counts per user, so decoders that start together share the 256: about 25
+   have room. One that finds none ends, and its next start counts the others. If the count cannot be read, the child does not start;
 4. Landlock ABI 6 as a hard requirement (it also sets `no_new_privs`): the only file is the ffmpeg executable; no TCP; no signal to a process outside;
 5. seccomp as a **pass-list** of the 26 calls the pinned ffmpeg makes or may need (`PASS` in `sandbox.rs`), and five with a condition: `prlimit64` only for itself (pid 0),
    `clone` only with `CLONE_THREAD`, `fcntl` only `F_GETFD` and `F_SETFD`, `prctl` only for the thread name, `clone3` answers `ENOSYS` so that the C library uses `clone`.
@@ -93,10 +97,12 @@ function, so the crate stays under `forbid(unsafe_code)` and needs no `pre_exec`
    of stderr it kills the child (`decoder_failed`); a damaged stream wrote 19 KB.
 
 The call numbers are x86_64 only; any other target reports `sandbox_unavailable`. `probe.c` in place of ffmpeg tried 36 ways out (files, `/proc`, memory, signals also through
-`fcntl`, limits, scheduling, sockets, shared memory, `fork`, 600 MiB): all refused. It got 65 threads and one core. 65 spinning threads left another process 89 % of a core.
+`fcntl`, limits, scheduling, sockets, shared memory, `fork`, 600 MiB): all refused. It got one core and no thread above its limit. All decoders together can fill
+that one core: a process of normal priority that stays on it keeps 31 % beside 65 spinning threads and 11 % beside 256, with pauses of up to 92 ms. The other cores are not
+touched, and the threads of the service may move there; on a host with one core they cannot.
 ffmpeg decoded five good clips and a damaged one to the same bytes inside and outside. Landlock ABI 6 needs Linux 6.12; Docker's default seccomp profile allows the Landlock calls
 (moby `profiles`, `seccomp/default.json`, read 2026-12-25). The sandbox was not yet run in a container: there `/proc` shows only the container, so processes of the same uid
-outside it can use up the 64. `compose.yaml` also gets a `pids_limit` (docker task). **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every
+outside it can use up the 256. `compose.yaml` also gets a `pids_limit` (docker task). **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every
 event is shown.
 
 **On an ffmpeg update** the list is traced again (`strace -f`), and `scripts/docker-selftest` decodes a good and a damaged clip and runs the probe inside the sandbox of the new
@@ -109,9 +115,12 @@ image, so a missing call or a hole fails the build check. The strace test of ADR
 | command | no shell, absolute path, the fixed argument list of Appendix A; no camera address, credential or text |
 | input | init segment, then fragments, written one at a time. A slow child makes the subscription `lagged`, which ends it (ADR 0008 section 1). A fragment is never left out of the middle, since that would damage every picture up to the next keyframe |
 | output | frames of exactly 115,200 bytes (320x240, yuv420p). Frame `k` shows media time `k/5` s; it carries the arrival time of the newest fragment at or before that. Two frames are queued at most, then the reader waits |
-| ends | distinct errors: program missing, sandbox unavailable, exited (status 0 too: a damaged stream ended ffmpeg early with status 0), killed, over 1 MiB of stderr, no first frame in 10 s, no frame for 5 s while fragments arrive, short frame |
+| ends | distinct errors: program missing, sandbox unavailable, exited (status 0 too: a damaged stream ended ffmpeg early with status 0), killed, over 1 MiB of stderr, no first frame in 10 s, no frame for 5 s while fragments arrive, short frame, a frame in more than 1024 reads (ffmpeg needs 2 to 3; single bytes would cost the service CPU time), frames ahead of the video that was fed, output closed while the child goes on. Not the decoder's fault, and named so: no subscription, the subscription ended, the video went silent before the first frame, an error of the system |
 | restart | after every end: kill, reap, wait 1 s doubling to 60 s; back to 1 s after 60 s of frames. Dropping the handle kills and reaps |
-| gap | a step of over 1 s in media or arrival time starts a new warm-up. ffmpeg repeats pictures across a gap, so repeats must not count as "nothing moved" |
+| gap | a marked frame starts a new warm-up, since ffmpeg repeats pictures where it has none, and repeats must not count as "nothing moved". Marked are: every frame up to the first one after a step of over 1 s, or backwards, in media or arrival time; frames of video that gained over 1 s on its arrival time (join burst, backlog after a stall), until it gains at most 0.2 s in a second; frames that come out over 1 s later than the least delay of the last 25 frames, until the delay is within 0.4 s of it (video that cannot be decoded); every frame with a delay of over 3 s; **damaged** frames, next row |
+| damaged | ffmpeg conceals a damaged slice with the last picture, on time, so no clock shows it. Its error text does (`-loglevel repeat+error`: equal messages are written too). A frame is damaged from an error on, until 1 s after the newest video fed by then. ffmpeg writes the error before the frame. When a frame was read, the service asks the kernel what waits in the pipe of stderr, so the order of the two pipes does not matter; text that came just after the frame marks it too, which is safe. A camera whose video always makes ffmpeg complain has only damaged frames: no warm-up ends, every event is shown, and the frames say `damaged`, so the state can name it. After 1 MiB of text the session starts again |
+| delay | the start of the newest fragment fed, less the media time of the frame. ffmpeg 8.0.1 has 0.3 to 1.0 s at 5 to 25 pictures per second, a value that differs from start to start, and up to 1.8 s at one. A busy host or a slow consumer adds to it; a new steady delay is normal after 25 frames, but above 3 s in all no warm-up ends and every event is shown |
+| not marked | video lost without an error: up to about a second, and up to 7 repeats (1.4 s) at the end of a longer stretch; video at up to 1.25 times its pace. Damage without an error, measured with ffmpeg 8.0.1 on a synthetic clip: one flipped bit in one picture gave no error in 28 of 60 cases, 10 bits in 49 of 60, and then the picture was wrong, not still. In 10 s of damage in every picture (26 kinds, 5 and 15 fps) at most 4 frames in a row (0.8 s) showed nothing new without a mark. A stream made on purpose of valid still pictures cannot be told from a still scene |
 
 Tests use small fake programs. The test with a real decoder is skipped with a message when ffmpeg is absent, and fails instead when `WARDENLENS_REQUIRE_DECODER=1`.
 `scripts/docker-selftest` always runs the real file in the sandbox, in the image, without a GPU.
@@ -227,6 +236,8 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
 
 ## 5. The rules
 
+> Amended by ADR 0019 (#845): only while an event's sources are exactly `{analysis}`, R4 needs `min(2, s)` cells, `s` = the sensitivity; for every other event 2 cells, as below. For events with source `analysis`, R0 has two more cases: a blob outside `E` that only the raising method sees, and a series of light steps that raised or continued the event (ADR 0019 section 4).
+
 Only kind `motion` is judged. The judge sees the valid frames from 15 frames (3 s) before the event opened until the event closes and any second look is over. It runs at every
 frame, in this order. `E` is the effective mask; cells outside it are *outside*.
 
@@ -262,6 +273,8 @@ R4 and R5 wait.
 
 ## 6. The verdict on an event
 
+> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 125 s longer (ADR 0019 section 4).
+
 | code | `verdict` | meaning | shown |
 |---|---|---|---|
 | 0 | `none` | no judgement: other kind, old row, no analysis, no evidence in time, doubt | yes |
@@ -288,10 +301,12 @@ unchanged. Any other id is counted and dropped. An event closes as `filtered` on
 afterwards: if that frame was older, a late `filtered` is refused and counted, and `pending` runs out to `none`. Otherwise what the judge finds in those last 2 s or in a second
 look still changes it.
 
-**At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources that
-are still active open a **new** event at once: it starts where the old one ends, costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old
-event becomes later does not matter to it. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched
-are released and count as active from that verdict on.
+**At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources
+that are still active open a **new** event at once: it costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old event becomes later does
+not matter to it. **It starts at the instant of the close on the clock of the input that triggers it** (that input's wall time minus the monotonic time since the close), never
+after that input: where the old one ends, unless the wall clock was stepped meanwhile. Then the step heals with this event, and after a step back it may start before the stored
+end of the old one. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
+count as active from that verdict on, but not from before the stored end of the old event.
 
 **Store.** Next free migration: `verdict INTEGER NOT NULL DEFAULT 0` and `filter_reason INTEGER`, with CHECKs (a verdict other than 0 only for kind 1, a reason exactly for code
 3), and the partial indexes `events_filtered (camera_id, started_at_ms, id) WHERE verdict = 3` and `events_pending (id) WHERE verdict = 1`. Old rows get 0 and stay visible. The
@@ -358,6 +373,8 @@ for a deleted event.
   edit works by keyboard, and the switches have a name and a state for screen readers.
 
 ## 9. Configuration, state and failure
+
+> Amended by ADR 0019 (#845): settings per camera for raising events (ADR 0019 section 6).
 
 `[analysis] enabled` (default `true`). `false` means no sub session, no child, and `none` for every event. All other values are constants of this ADR: they describe pictures, not
 a site (ARCH-7). Staging sets `false`, because every analysed camera holds one more live connection to production (ADR 0013 section 3).
@@ -458,7 +475,9 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 7. After a camera is turned, the old mask stays for 30 days. The user can remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
    over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore refuses to filter above a share (#820).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
-   decoders), and 512 MiB and about 64 threads per decoder.
+   decoders), and 512 MiB per decoder and 256 threads for all that start together.
+9. If the service is killed (`SIGKILL`), its decoders are not. Linux can tie a child only to the **thread** that started it, and such a thread of the service may end while the
+   service runs. ffmpeg ends at the end of its input. A decoder that was taken over can stay, inside its sandbox, until the container stops.
 
 ## Owner actions
 
@@ -510,7 +529,7 @@ make ffmpeg
 The decoder's arguments:
 
 ```
--hide_banner -loglevel error -nostats -protocol_whitelist pipe -threads 1 -flags low_delay -probesize 4096 -analyzeduration 0 -f mov -i pipe:0
+-hide_banner -loglevel repeat+error -nostats -protocol_whitelist pipe -threads 1 -flags low_delay -probesize 4096 -analyzeduration 0 -f mov -i pipe:0
 -an -sn -dn -filter_threads 1 -vf fps=5,scale=320:240:flags=area,format=yuv420p -fps_mode passthrough -f rawvideo -flush_packets 1 pipe:1
 ```
 

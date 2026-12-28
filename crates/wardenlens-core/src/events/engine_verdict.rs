@@ -235,21 +235,23 @@ impl Shared {
 
     /// The event that closed last, at instant `d`, latched `sources`. If it is filtered they are
     /// released at once; otherwise a late `filtered` within its 30 s releases them.
+    ///
+    /// `wall` is `d` on the clock of the input that fired the close, not the stored end, which is
+    /// counted from the old start: a step of the wall clock would never heal in endless motion.
     pub(super) fn latched_by_last(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
         sources: u8,
-        d: u64,
+        (wall, d): (UnixMs, u64),
     ) {
         let Some(kept) = k.kept.back_mut() else {
             return; // not a judged kind
         };
         if kept.ev.verdict.filter_reason().is_some() {
             // It was judged after its open, so `d` is after the open too.
-            let end = kept.end.0;
-            self.unlatch(out, who, k, sources, end, d);
+            self.unlatch(out, who, k, sources, wall, d);
         } else {
             kept.latched = sources;
         }
@@ -323,7 +325,7 @@ impl Engine {
     /// `EngineInput::Analysis`.
     pub(super) fn analysis(&mut self, camera: &CameraId, at: Arrival, out: &mut Vec<Transition>) {
         let m = self.advance(at);
-        self.expire(m, out);
+        self.expire(at.wall, m, out);
         self.ensure_key(camera, JUDGED_KIND);
         if let Some(k) = self
             .keys
@@ -347,7 +349,7 @@ impl Engine {
         out: &mut Vec<Transition>,
     ) {
         let m = self.advance(at);
-        self.expire(m, out);
+        self.expire(at.wall, m, out);
         let holds = |k: &KeyState| k.ev.as_ref().is_some_and(|e| e.id == id);
         let kinds = self.keys.get_mut(camera);
         let wrong_kind = kinds.as_ref().is_some_and(|kinds| {
