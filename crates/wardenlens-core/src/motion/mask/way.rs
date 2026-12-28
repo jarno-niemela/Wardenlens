@@ -86,6 +86,14 @@ impl Edges {
             self.rows = with(self.rows, cell.row());
         }
     }
+
+    pub(super) fn with(self, other: Self) -> Self {
+        let both = |a: (u8, u8), b: (u8, u8)| (a.0.min(b.0), a.1.max(b.1));
+        Self {
+            columns: both(self.columns, other.columns),
+            rows: both(self.rows, other.rows),
+        }
+    }
 }
 
 /// Whether, along one axis, a track whose centre went from `start` to `end` and

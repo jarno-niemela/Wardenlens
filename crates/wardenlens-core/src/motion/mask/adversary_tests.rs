@@ -88,18 +88,21 @@ fn pictures(width: usize, (gap, post): (usize, usize), speed: usize) -> Clip {
     frames.split_off(40)
 }
 
-/// 25 pixels a second behind posts of 20 pixels, and two other people.
+fn assert_pictures_are_not_hidden(width: usize, posts: (usize, usize), speed: usize) {
+    let person = pictures(width, posts, speed);
+    let learned = traffic(&spread(5, || person.clone()));
+    assert!(!is_hidden(&learned, &person), "{} cells", learned.len());
+}
+
+/// 25 pixels a second behind posts of 20 pixels.
 #[test]
 fn pictures_of_people_who_are_wider_than_the_posts_teach_nothing() {
-    for (width, posts, speed) in [(40, (20, 20), 5), (20, (20, 20), 4)] {
-        let person = pictures(width, posts, speed);
-        let learned = traffic(&spread(5, || person.clone()));
-        assert!(
-            !is_hidden(&learned, &person),
-            "{width}, {posts:?}, {}",
-            learned.len()
-        );
-    }
+    assert_pictures_are_not_hidden(40, (20, 20), 5);
+}
+
+#[test]
+fn pictures_of_people_who_are_as_wide_as_the_posts_teach_nothing() {
+    assert_pictures_are_not_hidden(20, (20, 20), 4);
 }
 
 /// The decoder repeats pictures up to 5 per second.

@@ -187,22 +187,28 @@ const POSTS: [(u8, u8); 10] = [
     (3, 4),
 ];
 
-/// In a fixed rhythm everybody appears at the same places. Somebody who is
-/// wider than a post is in the next gap before he has left this one.
+/// In a fixed rhythm everybody appears at the same places, as behind a fence.
 #[test]
 fn people_behind_a_row_of_posts_teach_nothing() {
-    for (n, posts) in (0..).zip(POSTS) {
-        for width in 2..=4 {
-            // Of the slow ones only those that are not lost for over 3 s.
-            let speed = [0.2, 0.3, 0.5][(n + usize::try_from(width).unwrap()) % 3];
-            let speed = if posts.1 > 3 { 0.3 } else { speed };
-            let height = 3 + 2 * (width - 1);
-            let person = behind_posts((width, height), posts, speed);
-            let learned = traffic(&spread(5, || person.clone()));
-            assert!(
-                learned.is_empty(),
-                "{width} wide, {posts:?}, {speed}: {learned:?}"
-            );
+    for posts in POSTS {
+        for speed in [0.2, 0.3, 0.5] {
+            // Lost for over 3 s: residual risk 3, kept as a `gap_` test.
+            if (posts, speed) != ((3, 4), 0.2) {
+                let person = behind_posts((2, 4), posts, speed);
+                assert_teaches_nothing(&format!("{posts:?}, {speed}"), 5, &person);
+            }
+        }
+    }
+}
+
+/// Somebody who is wider than a post is in the next gap before he has left this
+/// one.
+#[test]
+fn wide_people_behind_a_row_of_posts_teach_nothing() {
+    for (posts, speed) in POSTS.into_iter().zip([0.3, 0.5, 0.2].into_iter().cycle()) {
+        for size in [(3, 5), (4, 7)] {
+            let person = behind_posts(size, posts, speed);
+            assert_teaches_nothing(&format!("{size:?}, {posts:?}, {speed}"), 5, &person);
         }
     }
 }
@@ -272,6 +278,10 @@ fn gap_a_row_of_wide_posts_can_be_learned_from_equal_people() {
     let posts = (3, 5);
     let person = behind_posts((3, 5), posts, 0.3);
     assert!(is_hidden(&traffic(&spread(5, || person.clone())), &person));
+
+    // Hidden for over 3 s by a narrower post.
+    let slow = behind_posts((2, 5), (3, 4), 0.2);
+    assert!(is_hidden(&traffic(&spread(5, || slow.clone())), &slow));
 
     let mut dice = Dice::new(9);
     let slots: Vec<_> = (0..9)

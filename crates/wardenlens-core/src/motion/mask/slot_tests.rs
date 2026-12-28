@@ -188,6 +188,118 @@ fn a_track_that_begins_beside_one_that_is_still_seen_continues_it() {
 }
 
 #[test]
+fn a_track_that_begins_while_another_goes_on_is_a_chain() {
+    let clips: Vec<_> = (0..6)
+        .flat_map(|n| {
+            let place = |column| vec![block(column, 10, 2, 2); 20];
+            [
+                (n * 100, place(5)),
+                (n * 100 + 10, place(8)),
+                (n * 100 + 20, place(11)),
+            ]
+        })
+        .collect();
+    // 5 ends when 11 begins: 6 cells, too far. 8 overlaps both and joins them.
+    assert!(slot(&clips).is_empty());
+}
+
+#[test]
+fn a_track_that_begins_while_another_blinks_is_a_chain() {
+    // Each goes on after 2 empty frames, in which the next one began.
+    let blinking = |column| {
+        let mut place = vec![block(column, 10, 2, 2); 22];
+        (place[10], place[11]) = (QUIET, QUIET);
+        place
+    };
+    let clips: Vec<_> = (0..6)
+        .flat_map(|n| {
+            [(0, 11), (10, 8), (20, 5)].map(|(at, column)| (n * 100 + at, blinking(column)))
+        })
+        .collect();
+    assert!(slot(&clips).is_empty());
+}
+
+#[test]
+fn where_a_track_was_counts_and_not_where_it_is_one_frame_later() {
+    // It steps back in the frame after the other one began, 3 cells away.
+    let mut stepping = still(5, 10, 6);
+    stepping.extend(still(4, 10, 10));
+    assert!(is_chain((0, stepping), (5, still(8, 10, 10))));
+}
+
+#[test]
+fn where_a_track_was_is_its_place_in_that_very_frame() {
+    // Only then it is 3 cells away. It ends where it began: no direction.
+    let mut stepping = still(4, 10, 5);
+    stepping.extend(still(5, 10, 1));
+    stepping.extend(still(4, 10, 10));
+    assert!(is_chain((0, stepping), (5, still(8, 10, 10))));
+}
+
+#[test]
+fn the_edge_of_the_first_frame_counts_and_not_a_later_one() {
+    // It has gone on by 2 cells when the first one has ended.
+    let mut going_on = still(11, 10, 3);
+    going_on.extend(still(13, 10, 10));
+    assert!(is_chain((0, entering(8)), (4, going_on)));
+}
+
+#[test]
+fn tracks_that_began_together_and_joined_have_the_edges_of_both() {
+    // The older one is out of reach (8 cells ahead), the other one is not (5).
+    let parts = [block(14, 9, 1, 2), block(11, 10, 1, 2)];
+    let mut joined: Clip = vec![parts.iter().flat_map(CellSet::iter).collect()];
+    joined.extend(vec![block(11, 10, 4, 1); 10]);
+    assert!(is_chain((0, entering(8)), (4, joined.clone())));
+    // The same upwards: there too the one out of reach is the older one.
+    let upwards = |clip: &Clip| -> Clip {
+        let turn = |c: Cell| Cell::new(c.row(), 23 - c.column()).unwrap();
+        clip.iter()
+            .map(|cells| cells.iter().map(turn).collect())
+            .collect()
+    };
+    assert!(is_chain((0, upwards(&entering(8))), (4, upwards(&joined))));
+    // Began a frame later, it does not tell where the older one began.
+    joined.insert(0, parts[0]);
+    assert!(!is_chain((0, entering(8)), (4, joined)));
+}
+
+#[test]
+fn a_track_is_expected_further_on_from_the_next_frame() {
+    let along = |k: u8| block(5 + k, 10 + k, 2, 2);
+    let fast: Clip = (0..3).map(along).collect();
+    // 4 cells from its end across and down, and 3 from where it would be.
+    assert!(is_chain((0, fast), (3, still(11, 16, 5))));
+}
+
+#[test]
+fn two_frames_tell_no_speed() {
+    // 4 cells from its end, and 3 from where it would be if they did.
+    let clips: Vec<_> = (0..4)
+        .flat_map(|n| {
+            let short = vec![block(5, 10, 2, 2), block(6, 11, 2, 2)];
+            [(n * 100, short), (n * 100 + 2, still(10, 15, 10))]
+        })
+        .collect();
+    assert_eq!(slot(&clips), block(10, 15, 2, 2));
+}
+
+#[test]
+fn a_track_that_stayed_is_not_added_to_a_chain_that_goes_on() {
+    let clips: Vec<_> = (0..4)
+        .flat_map(|n| {
+            [
+                (0, entering(40)),
+                (4, still(11, 10, 5)),
+                (12, still(13, 10, 40)),
+            ]
+            .map(|(at, clip)| (n * 100 + at, clip))
+        })
+        .collect();
+    assert_eq!(slot(&clips).len(), 12, "all three places");
+}
+
+#[test]
 fn tracks_that_begin_together_are_no_chain() {
     let place = |column| (0, still(column, 10, 20));
     let clips: Vec<_> = (0..6)
@@ -210,9 +322,9 @@ fn a_pause_is_no_end_when_the_track_goes_on() {
     let other = vec![block(11, 10, 1, 2); 5];
     assert!(!is_chain(
         (0, there_and_back[..15].to_vec()),
-        (6, other.clone())
+        (5, other.clone())
     ));
-    assert!(is_chain((0, there_and_back[..5].to_vec()), (6, other)));
+    assert!(is_chain((0, there_and_back[..5].to_vec()), (5, other)));
 }
 
 /// Somebody who comes into view: the centre moves by half a cell.
@@ -555,27 +667,29 @@ fn naive(frames: &[CellSet]) -> BTreeSet<Cell> {
             };
             [ends(Cell::column), ends(Cell::row)]
         };
-        let (own, other) = (edges(&a[&end]), edges(&b[&begin]));
-        let is_towards = end <= b.keys().last().unwrap() + 15
-            && [0, 1].into_iter().any(|axis| {
-                let moved = last[axis] - from[axis];
-                let distance = if moved > 0.0 {
-                    other[axis].0 - own[axis].1
-                } else {
-                    own[axis].0 - other[axis].1
-                };
-                moved.abs() >= 0.499
-                    && (0..=5).contains(&distance)
-                    && (last[1 - axis] - to[1 - axis]).abs() <= 3.0
-            });
+        let is_towards = || {
+            let (own, other) = (edges(&a[&end]), edges(&b[&begin]));
+            end <= b.keys().last().unwrap() + 15
+                && [0, 1].into_iter().any(|axis| {
+                    let moved = last[axis] - from[axis];
+                    let distance = if moved > 0.0 {
+                        other[axis].0 - own[axis].1
+                    } else {
+                        own[axis].0 - other[axis].1
+                    };
+                    moved.abs() >= 0.499
+                        && (0..=5).contains(&distance)
+                        && (last[1 - axis] - to[1 - axis]).abs() <= 3.0
+                })
+        };
         if begin <= end {
             let was = a.range(..=begin).next_back().unwrap().1;
-            return far(centre(was), to) <= 3.0 || is_towards;
+            return far(centre(was), to) <= 3.0 || is_towards();
         }
         let float = |n: usize| f64::from(u32::try_from(n).unwrap());
         let ahead = float(begin - end) / float(end - start);
         let expected = [0, 1].map(|axis| last[axis] + (last[axis] - from[axis]) * ahead);
-        far(last, to) <= 3.0 || (a.len() >= 3 && far(expected, to) <= 3.0) || is_towards
+        far(last, to) <= 3.0 || (a.len() >= 3 && far(expected, to) <= 3.0) || is_towards()
     };
     let mut chains: Vec<usize> = (0..tracks.len()).collect();
     for (x, a) in tracks.iter().enumerate() {

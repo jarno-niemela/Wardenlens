@@ -103,6 +103,9 @@ impl Track {
         let later = other.first.saturating_sub(self.first);
         self.way
             .join(&other.way, u32::try_from(later).unwrap_or(u32::MAX));
+        if later == 0 {
+            self.first_edges = self.first_edges.with(other.first_edges);
+        }
         self.cells.add(&other.cells);
         self.marks.add(&other.marks);
     }
