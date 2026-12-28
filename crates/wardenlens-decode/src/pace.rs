@@ -113,6 +113,13 @@ mod tests {
         }
     }
 
+    /// The second frame comes 0.9 s late, and the others with it: the lead counts from the late one, not from the first.
+    #[test]
+    fn what_a_late_start_catches_up_is_a_lead() {
+        let marked = ahead(10, |k| if k == 0 { 0 } else { 1100 });
+        assert_eq!(marked, [7, 8, 9]);
+    }
+
     #[test]
     fn faster_than_filmed_by_more_than_a_quarter_adds_up() {
         assert_eq!(ahead(200, |k| k * 160), [0_u64; 0]);
