@@ -1,4 +1,4 @@
-//! Operating mode and the pure egress policy (ADR 0014 sections 1, 2 and 4.1). Pure: no I/O.
+//! Operating mode and the pure egress policy (ADR 0014 sections 1, 2, 4.1 and 5). Pure: no I/O.
 //!
 //! - [`Mode`]: `privacy` < `agents` < `backup` < `full`; the derived `Ord` is the nesting.
 //! - [`EgressPurpose`]: one variant per purpose of the ADR's egress inventory (rows E1 to E12 and
@@ -6,6 +6,8 @@
 //!   Wardenlens, so they have no variant.
 //! - [`decide`]: the pure policy over (mode, purpose, class of the vetted peer address). The class
 //!   comes from the one classifier, [`crate::config::bind::classify`]; there is no second one.
+//! - [`plan_change`]: the pure decision on a requested change of the mode; [`ModeStore`] is the port
+//!   that stores the mode with its audit, and [`effective_or_default`] the only source of a default.
 //! - [`Connector`]: the port the one adapter crate implements; every outbound socket goes through it.
 //!
 //! What the pure policy does not do: resolve names, check the metadata deny set of ADR 0014 4.2
@@ -17,13 +19,21 @@ use std::str::FromStr;
 
 use crate::config::bind::BindClass;
 
+mod change;
 mod connector;
+mod store;
 
+pub use change::{EgressPair, ModeChange, ModeChangeError, newly_denied, plan_change};
 pub use connector::{ApprovedAddr, Connector, EgressError, EgressRequest};
+#[cfg(any(test, feature = "test-support"))]
+pub use store::MemoryModeStore;
+pub use store::{
+    Actor, MODE_HISTORY_MAX, ModeChangeRecord, ModeStore, ModeStoreError, effective_or_default,
+};
 
 /// The operating mode. The declaration order is the nesting: a mode allows what every lower mode allows.
 ///
-/// There is no `Default`: the only default is the one `effective_or_default` of ADR 0014 section 5
+/// There is no `Default`: the only default is the one [`effective_or_default`] (ADR 0014 section 5)
 /// supplies, so there is no second, divergent default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Mode {

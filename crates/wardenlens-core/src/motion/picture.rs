@@ -1,0 +1,121 @@
+//! What a single picture says about the light: day or infrared, plain or not.
+
+use super::constants::{
+    CELL_PIXELS, CELLS, DAY_CHROMA, INFRARED_CHROMA, PLAIN_DEVIATION, PLAIN_MEAN,
+};
+use super::frame::Frame;
+use super::grid::per_cell;
+
+/// Which light the camera uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// Colour picture.
+    Day,
+    /// Grey picture, lit by the infrared lamps of the camera.
+    Infrared,
+}
+
+impl Mode {
+    /// The mode the colours of `frame` prove, or `None` between the two limits.
+    pub(super) fn of(frame: Frame<'_>) -> Option<Self> {
+        let samples = u32::try_from(frame.chroma().len()).unwrap_or(u32::MAX);
+        let distance: u32 = frame
+            .chroma()
+            .iter()
+            .map(|&value| u32::from(value.abs_diff(128)))
+            .sum();
+        // Compared as sums, so that the limits are exact.
+        if distance <= samples.saturating_mul(INFRARED_CHROMA) {
+            Some(Self::Infrared)
+        } else if distance >= samples.saturating_mul(DAY_CHROMA) {
+            Some(Self::Day)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether `frame` is nearly one grey or nearly black, as from a covered lens.
+pub(super) fn is_plain(frame: Frame<'_>) -> bool {
+    let sums = per_cell(frame.luma(), 0, |sum: u64, value| {
+        sum.saturating_add(u64::from(value))
+    });
+    let sums = sums.as_flattened();
+    let total: u64 = sums.iter().sum();
+    let squares: u64 = sums.iter().map(|sum| sum.saturating_mul(*sum)).sum();
+    // In whole numbers, so exact. With n cells of p pixels: mean = total / np,
+    // and deviation^2 = (n * squares - total^2) / (np)^2.
+    let cells = u64::from(CELLS);
+    let pixels = cells.saturating_mul(CELL_PIXELS);
+    let spread = cells
+        .saturating_mul(squares)
+        .saturating_sub(total.saturating_mul(total));
+    total < pixels.saturating_mul(PLAIN_MEAN)
+        || spread < pixels.saturating_mul(PLAIN_DEVIATION).saturating_pow(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::scene::Picture;
+
+    #[test]
+    fn the_mode_follows_the_mean_distance_of_the_colours_from_grey() {
+        // 38,400 samples: a mean of 1.0 is a sum of 38,400.
+        for (sum, expected) in [
+            (0, Some(Mode::Infrared)),
+            (38_400, Some(Mode::Infrared)),
+            (38_401, None),
+            (76_799, None),
+            (76_800, Some(Mode::Day)),
+            (38_400 * 100, Some(Mode::Day)),
+        ] {
+            let picture = Picture::flat(100).with_chroma_distance(sum);
+            assert_eq!(Mode::of(picture.frame()), expected, "{sum}");
+        }
+    }
+
+    #[test]
+    fn colours_below_grey_count_as_much_as_above() {
+        for value in [126, 130] {
+            let picture = Picture::flat(100).with_chroma(value);
+            assert_eq!(Mode::of(picture.frame()), Some(Mode::Day), "{value}");
+        }
+    }
+
+    /// The left half at one level and the right half at another: the mean lies
+    /// between them, and the deviation is half the distance.
+    fn halves(left: u8, right: u8) -> Picture {
+        let mut picture = Picture::flat(left);
+        picture.fill(160, 0, 160, 240, right);
+        picture
+    }
+
+    #[test]
+    fn a_picture_is_plain_below_a_deviation_of_5() {
+        assert!(is_plain(halves(100, 100).frame()));
+        assert!(is_plain(halves(100, 109).frame()));
+        let mut exact = halves(100, 110);
+        assert!(!is_plain(exact.frame()));
+        exact.fill(319, 239, 1, 1, 109);
+        assert!(is_plain(exact.frame()));
+    }
+
+    #[test]
+    fn a_picture_is_plain_below_a_mean_of_20() {
+        let mut exact = halves(0, 40);
+        assert!(!is_plain(exact.frame()));
+        exact.fill(319, 239, 1, 1, 39);
+        assert!(is_plain(exact.frame()));
+        assert!(!is_plain(halves(255, 0).frame()));
+    }
+
+    #[test]
+    fn detail_smaller_than_a_cell_does_not_count() {
+        let mut picture = Picture::flat(60);
+        for x in (0..320).step_by(2) {
+            picture.fill(x, 0, 1, 240, 200);
+        }
+        assert!(is_plain(picture.frame()));
+    }
+}
