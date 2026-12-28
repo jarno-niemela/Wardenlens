@@ -194,6 +194,17 @@ mod tests {
         assert!(!listener.heard_more());
     }
 
+    #[test]
+    fn a_pipe_that_cannot_be_asked_counts_as_text() {
+        let mut listener = Listener {
+            // No pipe, so the kernel refuses the question.
+            pipe: std::fs::File::open("/dev/null").unwrap().into(),
+            total: Arc::default(),
+            heard: 0,
+        };
+        assert!(listener.heard_more() && listener.heard_more());
+    }
+
     #[tokio::test]
     async fn one_mib_is_allowed_and_one_byte_more_is_a_flood() {
         let text = vec![b'x'; 1_048_577];

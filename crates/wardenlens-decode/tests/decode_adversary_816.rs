@@ -1,6 +1,7 @@
 //! Attacks on the supervisor: retimed video through a real ffmpeg, join bursts, tiny writes and two decoders at once.
 
 #![expect(
+    clippy::indexing_slicing,
     clippy::print_stderr,
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -129,45 +130,69 @@ async fn repeats_over_damaged_video_are_marked() {
     assert!(frames[..5].iter().all(|f| !f.after_gap));
 }
 
-/// Gaps of many lengths at every phase of the 200 ms grid. A run of equal pictures over 1 s must say so on each repeat; pictures
-/// after the gap must not.
-#[tokio::test]
-async fn no_long_run_of_repeats_looks_calm_at_any_phase() {
-    let Some(fake) = ffmpeg() else { return };
+/// A gap at every phase of the 200 ms grid. A run of equal pictures over 1 s must say so on each repeat; pictures after the gap must not. Returns how
+/// many such runs there were, or `None` without ffmpeg.
+async fn gap_at_every_phase(gap: u64) -> Option<usize> {
     let mut runs = 0;
-    for gap in [90_001_u64, 95_000, 117_003, 180_000, 301_234] {
-        for phase in [0_u64, 1, 4500, 8999, 9000, 9001, 13_500, 17_999] {
-            // Keyframe at picture 10, as after a loss.
-            let times: Vec<_> = (0..30_u64)
-                .map(|i| i * 9000 + if i >= 9 { phase } else { 0 } + if i >= 10 { gap } else { 0 })
-                .collect();
-            let (frames, _) = decode(&fake, &times, 100, 0..0).await;
-            let mut from = 0;
-            for k in 1..=frames.len() {
-                if k < frames.len() && frames[k].luma() == frames[from].luma() {
-                    continue;
-                }
-                if k - from >= 7 {
-                    runs += 1;
-                    assert!(
-                        frames[from + 1..k].iter().all(|f| f.after_gap),
-                        "gap {gap} phase {phase}: calm repeats in {from}..{k}"
-                    );
-                }
-                from = k;
+    let fake = ffmpeg()?;
+    for phase in [0_u64, 1, 4500, 8999, 9000, 9001, 13_500, 17_999] {
+        // Keyframe at picture 10, as after a loss.
+        let times: Vec<_> = (0..30_u64)
+            .map(|i| i * 9000 + if i >= 9 { phase } else { 0 } + if i >= 10 { gap } else { 0 })
+            .collect();
+        let (frames, _) = decode(&fake, &times, 100, 0..0).await;
+        let mut from = 0;
+        for k in 1..=frames.len() {
+            if k < frames.len() && frames[k].luma() == frames[from].luma() {
+                continue;
             }
-            let marked: Vec<_> = (0..frames.len()).filter(|&k| frames[k].after_gap).collect();
-            assert!(!marked.is_empty(), "gap {gap} phase {phase}");
-            // Frames before the gap may be marked too: ffmpeg is up to 1 s behind, so they come out after the picture beyond it was fed. After the
-            // gap nothing is.
-            let last = times[10].div_ceil(18_000);
-            assert!(
-                marked.iter().all(|&k| k as u64 <= last),
-                "gap {gap} phase {phase}: {marked:?}, not up to {last}"
-            );
+            if k - from >= 7 {
+                runs += 1;
+                assert!(
+                    frames[from + 1..k].iter().all(|f| f.after_gap),
+                    "gap {gap} phase {phase}: calm repeats in {from}..{k}"
+                );
+            }
+            from = k;
         }
+        let marked: Vec<_> = (0..frames.len()).filter(|&k| frames[k].after_gap).collect();
+        assert!(!marked.is_empty(), "gap {gap} phase {phase}");
+        // Frames before the gap may be marked too: ffmpeg is up to 1 s behind, so they come out after the picture beyond it was fed. After the
+        // gap nothing is.
+        let last = times[10].div_ceil(18_000);
+        assert!(
+            marked.iter().all(|&k| k as u64 <= last),
+            "gap {gap} phase {phase}: {marked:?}, not up to {last}"
+        );
     }
-    assert!(runs > 20, "{runs}");
+    Some(runs)
+}
+
+/// Too short for such a run, but it is marked and the marks end.
+#[tokio::test]
+async fn a_gap_of_just_over_1_s_is_marked_and_ends() {
+    for gap in [90_001, 95_000] {
+        let runs = gap_at_every_phase(gap).await;
+        assert!(runs.is_none_or(|n| n == 0), "{runs:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_long_run_of_repeats_looks_calm_after_a_gap_of_1300_ms() {
+    let runs = gap_at_every_phase(117_003).await;
+    assert!(runs.is_none_or(|n| n == 8), "{runs:?}");
+}
+
+#[tokio::test]
+async fn no_long_run_of_repeats_looks_calm_after_a_gap_of_2_s() {
+    let runs = gap_at_every_phase(180_000).await;
+    assert!(runs.is_none_or(|n| n == 8), "{runs:?}");
+}
+
+#[tokio::test]
+async fn no_long_run_of_repeats_looks_calm_after_a_gap_of_3300_ms() {
+    let runs = gap_at_every_phase(301_234).await;
+    assert!(runs.is_none_or(|n| n == 8), "{runs:?}");
 }
 
 /// The last picture before a loss lasts until the next one. If the video ends there, ffmpeg repeats it for all that time at once, and no later
