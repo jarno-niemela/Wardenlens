@@ -328,13 +328,13 @@ Cameras live in the registry, not in the TOML file, so the settings per camera a
 | #847 | 3 | the limit delays an end and never a start; the level rule after a close; blind, frozen and lost pictures; blobs. Port the tests of `spikes/software-motion/rules` |
 | #848 | 6 | columns in the registry with a migration, and CLI options, not the TOML file; also touches `index`; log every change |
 | #849 | 3, 4, 6 | add blocked by #824; `EventSource::Analysis`, refused in the catalogue; models without an entry count as without events; the close from the feed, also after `Lagged`; count drop-outs |
-| #815 | 4 | `Judged` gains `complete`; what the end of a lease does if the sources are exactly `{analysis}` |
+| #858 (new, after #815) | 4 | `Judged` gains `complete`; what the end of a lease does if the sources are exactly `{analysis}` |
 | #819 | 4 | crash window of 30 s + `hold` + 122 s for rows with source `analysis` |
 | #820, #824 | 4 | R4 with `min(2, s)` only for `{analysis}`, tested with a camera event at `high`; complete evidence |
 | #850, #852, #851, #853 | 2 | build in this order; #853 (flow) last. #851: "becomes background" means under 15 % of the frames active, not none |
 | #854 | 7 | add the visible false events after the filter, all scenes of section 2, the counts, and the decision about flow |
 | #855 | 5 | record approvals 1 to 3; needs 4 to 6; first step is CUDA in the sandbox; measure where the GPU wins |
-| #856 | 6 | add blocked by the new API ticket; flow is marked as experimental |
+| #856 | 6 | add blocked by #857 (API); flow is marked as experimental |
 | **new** | 6 | API, rules of ADR 0017 section 8: `GET /api/v1/cameras/{id}/motion-detection` (viewer), `PUT` (admin, logged), and `GET .../motion-detection/cells` (viewer): the newest cell set with its time. The server allows one a second per principal and camera, else 429 |
 
 ## Appendix A: measurements
