@@ -38,6 +38,11 @@ impl Cell {
         (usize::from(column) < COLUMNS && usize::from(row) < ROWS).then_some(Self { row, column })
     }
 
+    /// All cells in reading order.
+    pub(super) fn all() -> impl Iterator<Item = Self> {
+        (0_u8..24).flat_map(|row| (0_u8..32).map(move |column| Self { row, column }))
+    }
+
     /// The column, 0 to 31.
     pub const fn column(self) -> u8 {
         self.column
@@ -57,6 +62,9 @@ pub struct CellSet {
 }
 
 impl CellSet {
+    /// The set without cells.
+    pub(super) const EMPTY: Self = Self { rows: [0; ROWS] };
+
     /// The cells in which enough pixels changed, from the count of each.
     pub(super) fn active(changed: &PerCell<u8>) -> Self {
         let word = |row: &[u8; COLUMNS]| {
@@ -112,6 +120,13 @@ impl CellSet {
             *row |= below;
         }
         Self { rows }
+    }
+
+    /// Adds the cells of `other`.
+    pub(super) fn add(&mut self, other: &Self) {
+        for (row, more) in self.rows.iter_mut().zip(&other.rows) {
+            *row |= more;
+        }
     }
 
     /// Whether the sets share a cell.
