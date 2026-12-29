@@ -45,6 +45,8 @@
 //! [`MotionRules`] raise events instead of judging them: for a camera that has no
 //! motion events of its own, they say when a movement starts and ends (ADR 0019
 //! section 3).
+//!
+//! [`MotionSettings`] are what a user can choose per camera (ADR 0019 section 6).
 
 mod activity;
 mod analyser;
@@ -57,6 +59,7 @@ mod mask;
 mod method;
 mod picture;
 mod rules;
+mod settings;
 mod smooth;
 mod track;
 mod verdict;
@@ -74,6 +77,8 @@ mod reference_814;
 #[cfg(test)]
 mod scene;
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod track_tests;
 
 pub use activity::{Activity, KeptReport, LightStep, Report, StepCause, ValidFrame};
@@ -86,6 +91,10 @@ pub use mask::{Blocked, MASK_BYTES, MaskBytesError, MotionMask, Passing, SlotEnd
 pub use method::{Method, Order};
 pub use picture::Mode;
 pub use rules::{MotionRules, MotionSignal, NotWatching, Reports, Sensitivity, Watch};
+pub use settings::{
+    BuiltDevice, BuiltMethod, CameraMotion, ChannelFault, Detection, DetectorChoice, Fallback,
+    MotionDetect, MotionDevice, MotionMethod, MotionSettings, MotionSettingsEdit, Setting,
+};
 pub use smooth::Smooth;
 pub use track::{Blob, EndedTrack, JoinedTracks, TrackId};
 pub use verdict::{ANALYSIS_DELAY_MS, Finding, Judgement, MaskUse, MotionJudge, RaisedBy};
