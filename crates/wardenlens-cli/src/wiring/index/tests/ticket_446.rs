@@ -12,7 +12,7 @@ use wardenlens_core::auth_store::{
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord, SessionUse,
 };
 use wardenlens_core::user::{PasswordHash, Role, UserId, Username};
 use wardenlens_index::{BUSY_TIMEOUT, WriteLockHolder};
@@ -91,6 +91,14 @@ impl Fixture {
     }
 }
 
+fn usage(d: &SessionDigest) -> SessionUse {
+    SessionUse {
+        digest: d.clone(),
+        at: at(T0),
+        ends_at: at(T0 + 1),
+    }
+}
+
 fn login_insert(user: UserId, d: u8) -> LoginInsert {
     LoginInsert {
         session: SessionRecord::start(digest(d), user, at(T0 + 10), &SessionLimits::DEFAULT)
@@ -132,7 +140,6 @@ async fn every_auth_port_method_gives_up_on_a_held_lock_at_two_seconds_with_busy
     let ix = &fx.index;
     let (n, h) = (name("alice"), hash(CURRENT_HASH));
     let d = digest(1);
-    let limits = SessionLimits::DEFAULT;
     let login = login_insert(uid, 1);
     let prefs = UiPreferences::default();
     let busy = Err::<(), _>(AuthStoreError::Busy);
@@ -178,7 +185,7 @@ async fn every_auth_port_method_gives_up_on_a_held_lock_at_two_seconds_with_busy
         ("sessions find", SessionStore::find(ix, &d).await.map(drop)),
         (
             "insert_for_login",
-            SessionStore::insert_for_login(ix, &login, at(T0 + 10), &limits)
+            SessionStore::insert_for_login(ix, &login, at(T0 + 10))
                 .await
                 .map(drop),
         ),
@@ -188,15 +195,13 @@ async fn every_auth_port_method_gives_up_on_a_held_lock_at_two_seconds_with_busy
         ),
         (
             "flush_last_seen",
-            SessionStore::flush_last_seen(ix, &[(d.clone(), at(T0))])
+            SessionStore::flush_last_seen(ix, &[usage(&d)])
                 .await
                 .map(drop),
         ),
         (
             "prune_expired",
-            SessionStore::prune_expired(ix, at(T0), &limits)
-                .await
-                .map(drop),
+            SessionStore::prune_expired(ix, at(T0)).await.map(drop),
         ),
     ];
     assert_eq!(
@@ -237,12 +242,10 @@ async fn a_write_step_meeting_a_held_writer_is_busy_after_half_a_second_not_five
             "preferences" => UserStore::set_preferences(&ix, uid, &UiPreferences::default())
                 .await
                 .map(drop),
-            "insert" => {
-                SessionStore::insert_for_login(&ix, &login, at(T0 + 10), &SessionLimits::DEFAULT)
-                    .await
-                    .map(drop)
-            }
-            "flush" => SessionStore::flush_last_seen(&ix, &[(d.clone(), at(T0))]).await,
+            "insert" => SessionStore::insert_for_login(&ix, &login, at(T0 + 10))
+                .await
+                .map(drop),
+            "flush" => SessionStore::flush_last_seen(&ix, &[usage(&d)]).await,
             _ => SessionStore::delete(&ix, &d).await.map(drop),
         };
         let took = started.elapsed();
@@ -268,7 +271,7 @@ async fn a_write_step_meeting_a_held_writer_is_busy_after_half_a_second_not_five
         Ok(ChangeOutcome::Changed)
     );
     assert_eq!(
-        SessionStore::insert_for_login(&ix, &login, at(T0 + 10), &SessionLimits::DEFAULT).await,
+        SessionStore::insert_for_login(&ix, &login, at(T0 + 10)).await,
         Ok(InsertOutcome::Inserted)
     );
     assert_eq!(fx.outstanding(), 0);
@@ -314,13 +317,7 @@ async fn a_lock_freed_at_1_9_s_then_a_held_writer_ends_the_insert_in_busy_after_
     held_rx.recv().unwrap();
     let writer = fx.holder();
     let started = Instant::now();
-    let got = SessionStore::insert_for_login(
-        &fx.index,
-        &login_insert(uid, 1),
-        at(T0 + 10),
-        &SessionLimits::DEFAULT,
-    )
-    .await;
+    let got = SessionStore::insert_for_login(&fx.index, &login_insert(uid, 1), at(T0 + 10)).await;
     let took = started.elapsed();
     holder_thread.join().unwrap();
     assert_eq!(got, Err(AuthStoreError::Busy));

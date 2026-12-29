@@ -9,8 +9,8 @@
 //!   a password into an output or an error (SEC-5, SEC-6).
 //! * The hash is `wardenlens_api::hash_new_password`: the codec and the current cost a login
 //!   verifies at, so a user made here can log in and is not rehashed.
-//! * `passwd`, `disable` and `delete` delete the user's sessions in the same transaction (the
-//!   index does it). `passwd` clears nothing else; a running service sees the change within its
+//! * `passwd`, `disable`, `delete` and a `role` that changes the role delete the user's sessions in
+//!   the same transaction (the index does it). `passwd` clears nothing else; a running service sees the change within its
 //!   cache refresh (ADR 0009 section 7).
 //! * `list` prints name, role, disabled and created time, never a hash.
 //!
@@ -29,7 +29,7 @@ use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{
     InvalidPassword, InvalidUsername, MAX_PASSWORD_LEN, Role, UserRecord, Username, check_password,
 };
-use wardenlens_index::{Index, IndexError};
+use wardenlens_index::{Index, IndexError, RoleChange};
 use zeroize::Zeroizing;
 
 use super::{Context, report_error};
@@ -234,8 +234,14 @@ fn apply(
             notice(term, &format!("deleted {n}"));
         }
         Parsed::SetRole(n, role) => {
-            changed(index.set_user_role(&n, role).map_err(UserError::Index)?, &n)?;
-            notice(term, &format!("{n} is now {role}"));
+            let out = index.set_user_role(&n, role).map_err(UserError::Index)?;
+            changed(out.into(), &n)?;
+            let text = if out == RoleChange::Same {
+                format!("{n} already is {role}; nothing changed")
+            } else {
+                format!("{n} is now {role}; ended its sessions")
+            };
+            notice(term, &text);
         }
     }
     Ok(())

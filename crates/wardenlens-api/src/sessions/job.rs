@@ -218,11 +218,8 @@ where
         expected_password_changed_at: user.password_changed_at,
         revoke,
     };
-    let inserted = tokio::time::timeout(
-        STORE_STEP,
-        svc.sessions.insert_for_login(&login, at, &svc.cfg.limits),
-    )
-    .await;
+    let inserted =
+        tokio::time::timeout(STORE_STEP, svc.sessions.insert_for_login(&login, at)).await;
     match inserted {
         Ok(Ok(InsertOutcome::Inserted)) => {
             reservation.resolve(Resolution::Success);

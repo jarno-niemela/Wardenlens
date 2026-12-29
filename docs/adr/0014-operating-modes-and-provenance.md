@@ -20,6 +20,7 @@
   (the restream row), ADR 0016 (TLS provider).
 - Defers to: **ADR 0015** (#372, epic #371) for everything about Tailscale. This ADR owns only the mode rows for it.
 - Amended by ADR 0015 (#372): sections 2.1, 2.2, 3, 4.6 and 6 (the classifier gains `TailnetV6` and `Public`, the tailnet and UPnP inventory rows, the inbound peer tables A, S and L, and the `api.allow_public_bind` config row; ADR 0015 sections 3, 6, 11 and 12).
+- Amended by ADR 0020 (#876): section 5 (`PUT /api/v1/mode` needs an admin's session; no API key can change the mode).
 - Amended by ADR 0017 (#813): section 4.7 (one more pinned `Command::new`: the decoder child, which cannot open a socket; ADR 0017 section 2).
 - Amended by ADR 0019 (#845): section 4.7 (one more pinned `Command::new`: the GPU child; ADR 0019 section 5).
 

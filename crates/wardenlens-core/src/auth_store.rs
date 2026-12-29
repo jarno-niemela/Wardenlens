@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::Future;
 
 use crate::preferences::UiPreferences;
-use crate::session::{InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord};
+use crate::session::{InsertOutcome, LoginInsert, SessionDigest, SessionRecord, SessionUse};
 use crate::time::UnixMs;
 use crate::user::{MAX_USERS, PasswordHash, Role, UserId, UserRecord, Username};
 
@@ -138,8 +138,8 @@ pub trait UserStore {
 }
 
 /// User management, for the CLI on the host only (ADR 0009 section 2.6). Every change that ends
-/// a user's access (`set_password`, `disable`, `delete`) deletes that user's sessions in the same
-/// transaction.
+/// a user's access (`set_password`, `disable`, `delete`) or what they may do (`set_role`) deletes
+/// that user's sessions in the same transaction.
 pub trait UserAdmin {
     /// Creates a user.
     ///
@@ -175,7 +175,8 @@ pub trait UserAdmin {
         new: &PasswordHash,
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
 
-    /// Changes the role.
+    /// Changes the role; a change to another role ends the user's sessions (ADR 0020 section 2),
+    /// the same role again ends none.
     ///
     /// # Errors
     /// [`AuthStoreError`] when the store fails.
@@ -232,10 +233,10 @@ pub trait SessionStore {
 
     /// Inserts the login's session in one transaction conditioned on the user still being the
     /// one verified: `password_changed_at` unchanged and not disabled. Together, and only when
-    /// a row was inserted: the eviction of the oldest session past
+    /// a row was inserted: `prune_expired(now)`, the revoke of the presented
+    /// session and then the eviction of the least recently used session past
     /// [`MAX_SESSIONS_PER_USER`](crate::session::MAX_SESSIONS_PER_USER) and past
-    /// [`MAX_SESSIONS`](crate::session::MAX_SESSIONS), `prune_expired(now)` and the revoke of
-    /// the presented session. Zero rows is [`InsertOutcome::UserChanged`], not an error.
+    /// [`MAX_SESSIONS`](crate::session::MAX_SESSIONS), never of the new one. Zero rows is [`InsertOutcome::UserChanged`], not an error.
     ///
     /// # Errors
     /// [`AuthStoreError`] for any store failure (the login is then a `503`, never a counted
@@ -244,7 +245,6 @@ pub trait SessionStore {
         &self,
         login: &LoginInsert,
         now: UnixMs,
-        limits: &SessionLimits,
     ) -> impl Future<Output = Result<InsertOutcome, AuthStoreError>> + Send;
 
     /// Deletes one session (logout); `true` when it existed.
@@ -256,24 +256,24 @@ pub trait SessionStore {
         digest: &SessionDigest,
     ) -> impl Future<Output = Result<bool, AuthStoreError>> + Send;
 
-    /// Persists `last_seen` as `max(stored, given)` for each listed session (the flusher). A
-    /// session that no longer exists is skipped, never recreated.
+    /// Persists each use: the last use and the new end together, only for a session that was last
+    /// used before it and has not ended by then. A session that no longer exists is skipped,
+    /// never recreated, so a use cannot undo a logout.
     ///
     /// # Errors
     /// [`AuthStoreError`] when the store fails.
     fn flush_last_seen(
         &self,
-        seen: &[(SessionDigest, UnixMs)],
+        seen: &[SessionUse],
     ) -> impl Future<Output = Result<(), AuthStoreError>> + Send;
 
-    /// Deletes every session past its absolute or idle limit at `now`; returns how many.
+    /// Deletes every session that has ended at `now`; returns how many.
     ///
     /// # Errors
     /// [`AuthStoreError`] when the store fails.
     fn prune_expired(
         &self,
         now: UnixMs,
-        limits: &SessionLimits,
     ) -> impl Future<Output = Result<u64, AuthStoreError>> + Send;
 }
 

@@ -29,7 +29,7 @@
 //! | `clip.max_span_secs`, `clip.max_bytes`, `clip.max_fragments` | 300, 536870912, 20000 | 10-900, 16 MiB-2 GiB, 1000-100000 |
 //! | `recap.max_secs`, `recap.window_secs` | 30, 600 | 5-120, 60-3600 |
 //! | `live.max_media_streams_per_connection` | 12 | 3-12 (live, clips, recaps and downloads on one connection) |
-//! | `auth.session_idle_secs`, `auth.session_absolute_secs` | 43200, 604800 | 600-604800, 3600-2592000, idle at most absolute |
+//! | `auth.session_idle_secs`, `auth.session_absolute_secs` | 34560000, 0 (no absolute limit) | 600-34560000, 0 or 3600-34560000, idle at most a non-zero absolute; a set absolute also caps the idle default |
 //! | `ui.assets_dir` | unset (no UI) | absolute, canonical, not equal to or inside a root, the database directory or the secrets directory |
 //! | `service.environment` | `production` | `production` or `staging` |
 //! | `analysis.enabled` | `true` | the video analysis (ADR 0017 section 9); `false` opens no sub session and starts no decoder |
@@ -334,16 +334,23 @@ impl Config {
         self.web.hsts_max_age_secs
     }
 
-    /// `auth.session_idle_secs`; never above [`Self::session_absolute_secs`].
+    /// `auth.session_idle_secs`; never above a non-zero [`Self::session_absolute_secs`].
     #[must_use]
     pub const fn session_idle_secs(&self) -> u32 {
         self.web.session_idle_secs
     }
 
-    /// `auth.session_absolute_secs`.
+    /// `auth.session_absolute_secs`; 0 is "no absolute limit".
     #[must_use]
     pub const fn session_absolute_secs(&self) -> u32 {
         self.web.session_absolute_secs
+    }
+
+    /// Neither session key is set, so the defaults apply. The start of the service then ends the
+    /// sessions that the former 12 h idle default had already ended (ADR 0020 section 1).
+    #[must_use]
+    pub const fn session_limits_unset(&self) -> bool {
+        self.web.session_limits_unset
     }
 
     /// `ui.assets_dir`; `None` means the UI is disabled.
