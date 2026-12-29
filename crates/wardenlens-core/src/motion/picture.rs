@@ -1,10 +1,11 @@
 //! What a single picture says about the light: day or infrared, plain or not.
 
 use super::constants::{
-    CELL_PIXELS, CELLS, DAY_CHROMA, INFRARED_CHROMA, PLAIN_DEVIATION, PLAIN_MEAN,
+    CELL_PIXELS, CELLS, DAY_CHROMA, INFRARED_CHROMA, PLAIN_DEVIATION, PLAIN_MEAN, SPREAD_HIGH_RANK,
+    SPREAD_LOW_RANK,
 };
 use super::frame::Frame;
-use super::grid::per_cell;
+use super::grid::{PerCell, per_cell};
 
 /// Which light the camera uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,28 +36,49 @@ impl Mode {
     }
 }
 
-/// Whether `frame` is nearly one grey or nearly black, as from a covered lens.
-pub(super) fn is_plain(frame: Frame<'_>) -> bool {
-    let sums = per_cell(frame.luma(), 0, |sum: u64, value| {
-        sum.saturating_add(u64::from(value))
-    });
-    let sums = sums.as_flattened();
-    let total: u64 = sums.iter().sum();
-    let squares: u64 = sums.iter().map(|sum| sum.saturating_mul(*sum)).sum();
-    // In whole numbers, so exact. With n cells of p pixels: mean = total / np,
-    // and deviation^2 = (n * squares - total^2) / (np)^2.
-    let cells = u64::from(CELLS);
-    let pixels = cells.saturating_mul(CELL_PIXELS);
-    let spread = cells
-        .saturating_mul(squares)
-        .saturating_sub(total.saturating_mul(total));
-    total < pixels.saturating_mul(PLAIN_MEAN)
-        || spread < pixels.saturating_mul(PLAIN_DEVIATION).saturating_pow(2)
+/// The sum of the brightness of each cell: 100 times its mean, so exact.
+pub(super) struct CellSums(PerCell<u64>);
+
+impl CellSums {
+    pub(super) fn of(frame: Frame<'_>) -> Self {
+        Self(per_cell(frame.luma(), 0, |sum: u64, value| {
+            sum.saturating_add(u64::from(value))
+        }))
+    }
+
+    /// Whether the frame is nearly one grey or nearly black, as from a covered
+    /// lens.
+    pub(super) fn is_plain(&self) -> bool {
+        let sums = self.0.as_flattened();
+        let total: u64 = sums.iter().sum();
+        let squares: u64 = sums.iter().map(|sum| sum.saturating_mul(*sum)).sum();
+        // In whole numbers, so exact. With n cells of p pixels: mean = total / np,
+        // and deviation^2 = (n * squares - total^2) / (np)^2.
+        let cells = u64::from(CELLS);
+        let pixels = cells.saturating_mul(CELL_PIXELS);
+        let spread = cells
+            .saturating_mul(squares)
+            .saturating_sub(total.saturating_mul(total));
+        total < pixels.saturating_mul(PLAIN_MEAN)
+            || spread < pixels.saturating_mul(PLAIN_DEVIATION).saturating_pow(2)
+    }
+
+    /// From the 5th to the 95th percentile of the cell means, in hundredths of
+    /// a grey level: see [`Report::spread`](super::Report::spread).
+    pub(super) fn spread(&self) -> u16 {
+        let mut sums = self.0;
+        let sums = sums.as_flattened_mut();
+        let (_, &mut low, above) = sums.select_nth_unstable(SPREAD_LOW_RANK);
+        let (_, &mut high, _) = above.select_nth_unstable(SPREAD_HIGH_RANK - SPREAD_LOW_RANK - 1);
+        // At most 100 * 255.
+        u16::try_from(high.saturating_sub(low)).unwrap_or(u16::MAX)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::grid::{Cell, CellSet};
     use crate::motion::scene::Picture;
 
     #[test]
@@ -81,6 +103,10 @@ mod tests {
             let picture = Picture::flat(100).with_chroma(value);
             assert_eq!(Mode::of(picture.frame()), Some(Mode::Day), "{value}");
         }
+    }
+
+    fn is_plain(frame: Frame<'_>) -> bool {
+        CellSums::of(frame).is_plain()
     }
 
     /// The left half at one level and the right half at another: the mean lies
@@ -117,5 +143,49 @@ mod tests {
             picture.fill(x, 0, 1, 240, 200);
         }
         assert!(is_plain(picture.frame()));
+    }
+
+    /// The spread of a picture whose cells have these means, and then 100.
+    fn spread_of(means: &[u8]) -> u16 {
+        let mut picture = Picture::flat(100);
+        for (cell, &mean) in Cell::all().zip(means) {
+            picture.fill_cells(&CellSet::from_iter([cell]), mean);
+        }
+        CellSums::of(picture.frame()).spread()
+    }
+
+    #[test]
+    fn the_spread_leaves_out_38_cells_at_each_end() {
+        // 5 % of 768 are 38.4: the 39th cell from below and from above count.
+        for (dark, bright, expected) in [
+            (0, 0, 0),
+            (38, 38, 0),
+            (39, 38, 6_000),
+            (38, 39, 10_300),
+            (39, 39, 16_300),
+        ] {
+            let means = [vec![40; dark], vec![203; bright]].concat();
+            assert_eq!(spread_of(&means), expected, "{dark} {bright}");
+        }
+    }
+
+    #[test]
+    fn the_spread_reaches_from_0_to_255_levels() {
+        assert_eq!(spread_of(&[0; 768]), 0);
+        assert_eq!(spread_of(&[255; 768]), 0);
+        assert_eq!(spread_of(&[[255; 384], [0; 384]].concat()), 25_500);
+    }
+
+    #[test]
+    fn the_spread_counts_hundredths_of_a_level() {
+        let mut picture = halves(100, 105);
+        assert_eq!(CellSums::of(picture.frame()).spread(), 500);
+        // One pixel less in each cell of the right half.
+        for y in (0..240).step_by(10) {
+            for x in (160..320).step_by(10) {
+                picture.fill(x, y, 1, 1, 104);
+            }
+        }
+        assert_eq!(CellSums::of(picture.frame()).spread(), 499);
     }
 }

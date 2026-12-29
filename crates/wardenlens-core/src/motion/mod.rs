@@ -7,6 +7,10 @@
 //! frame times are inputs, and after [`MotionAnalyser::new`] nothing is
 //! allocated. The same frames and times always give the same reports.
 //!
+//! It is a [`Detector`] with the [running average](Average). How the active
+//! cells are found is up to a [`Method`]; the rest is the same for all of them
+//! and is in the [`Analyser`] (ADR 0019 section 1).
+//!
 //! A report is an [`Activity`]: a frame of the warm-up carries no cells, so it
 //! cannot be mistaken for a frame in which nothing moved.
 //!
@@ -40,30 +44,42 @@
 
 mod activity;
 mod analyser;
+mod average;
 mod background;
 mod constants;
 mod frame;
 mod grid;
 mod mask;
+mod method;
 mod picture;
+mod smooth;
 mod track;
 mod verdict;
 
 #[cfg(test)]
 mod analyser_tests;
 #[cfg(test)]
+mod detector_tests;
+#[cfg(test)]
+mod method_tests;
+#[cfg(test)]
 mod prototype_tests;
+#[cfg(test)]
+mod reference_814;
 #[cfg(test)]
 mod scene;
 #[cfg(test)]
 mod track_tests;
 
 pub use activity::{Activity, KeptReport, LightStep, Report, StepCause, ValidFrame};
-pub use analyser::MotionAnalyser;
+pub use analyser::{Analyser, Detector, MotionAnalyser, Pending};
+pub use average::Average;
 pub use constants::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 pub use frame::{Frame, FrameSizeError, FrameTime};
 pub use grid::{Cell, CellSet};
 pub use mask::{MASK_BYTES, MaskBytesError, MotionMask, SlotEnd};
+pub use method::{Method, Order};
 pub use picture::Mode;
+pub use smooth::Smooth;
 pub use track::{Blob, EndedTrack, JoinedTracks, TrackId};
 pub use verdict::{Finding, Judgement, MaskUse, MotionJudge};

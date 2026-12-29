@@ -376,6 +376,8 @@ fn a_kept_report_says_all_that_the_report_said() {
                 frame: 44,
                 mode,
                 is_plain,
+                spread: 25_500,
+                is_step_while_settling: is_plain,
                 ended: &ended,
                 activity,
             };

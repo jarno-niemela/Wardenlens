@@ -305,6 +305,8 @@ impl Player {
             frame: self.next,
             mode,
             is_plain: false,
+            spread: 0,
+            is_step_while_settling: false,
             ended: self.tracker.ended(),
             activity: Activity::Valid(frame),
         };
@@ -323,6 +325,8 @@ impl Player {
             frame: self.next,
             mode,
             is_plain: false,
+            spread: 0,
+            is_step_while_settling: false,
             ended: self.tracker.ended(),
             activity,
         };

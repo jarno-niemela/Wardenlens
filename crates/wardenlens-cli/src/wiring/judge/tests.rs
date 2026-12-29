@@ -115,6 +115,8 @@ impl Film {
             frame,
             mode: Mode::Day,
             is_plain: false,
+            spread: 0,
+            is_step_while_settling: false,
             ended: &ended,
             activity: match shot {
                 Some(_) => Activity::Valid(ValidFrame::for_test(cells, false, &blobs, &[])),
