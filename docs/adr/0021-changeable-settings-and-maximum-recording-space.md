@@ -173,11 +173,12 @@ writing, but the order stays right, and a change can be stopped at any time with
 
 The main disk's **maximum** is a wish, not a safety rule, and a disk that is mounted late must not cost video. So it waits, but not for ever:
 
-- **The clock** is monotonic. It starts when the main disk is over its maximum. It starts again when the disk is less over than at its start, or when the main maximum was changed (that only ever delays a deletion), and ends when it is no longer over. A single successful move or a scratch file that
-  the probe could write does nothing. After **10 minutes** the oldest video is deleted from the main disk.
+- **The clock** is monotonic. It starts when the main disk is over its maximum. It starts again when moves have made the disk less over than at its start, or when the main maximum was changed (that only ever delays a deletion), and ends when it is no longer over. A single successful move or a scratch file that
+  the probe could write does nothing. After **10 minutes** the oldest video is deleted from the main disk, tick after tick, down to the target.
+- **"Less over" counts only what moves achieve.** Every deletion on the main disk, quarantined files included, lowers the starting value by the same amount and does not restart the clock. Otherwise each tick of deletions would start a new wait, and a large excess would take weeks.
 - This covers every cause in the same way: missing, read-only, failing or too slow writes, no room because of other files, and an "archive returned" pass (ADR 0005 section 9) that does not finish. While that pass is pending nothing is moved, as today.
 - **After a failed move** the room made for it stays and serves the next try; the loop keeps its size as state, because free space alone does not show it. Nothing more is deleted for moves until one succeeds, except the difference if the next segment is larger. So a failing archive costs about one segment. At most three tries per tick, as today.
-- **State "cannot be used":** the last move failed and none has succeeded since. The storage thread publishes it after each tick. A fresh probe would alternate between good and bad. The forecast uses it (section 5).
+- **State "cannot be used":** the last move failed **on the archive side** (ADR 0005 section 8, item 5) and none has succeeded since. A file that cannot be read on the main disk or an index error does not count. The storage thread publishes it after each tick. A fresh probe would alternate between good and bad. The forecast uses it (section 5).
 - The **floor and the reserve do not wait**, as today. Without an archive tier (`disabled`, ADR 0013) the maximum does not wait either.
 - Quarantined files: on the main disk they go at once (step 1); on a missing archive nothing is touched.
 
@@ -221,6 +222,8 @@ The main disk's **maximum** is a wish, not a safety rule, and a disk that is mou
 | S9 8 GB in quarantine, 100 GB video, maximum 105 GB | 4 GB of video | 4 GB of quarantined files, no video | #893 |
 | S10 writes fail, scratch file works, main maximum lowered to 10 GB | forecast: all moved | forecast: 90 GB deleted there; a save after the repair is refused | #893 |
 | S11 one successful move every 9 minutes, main maximum 100 GB, 48 h | main 407 GB (round 2) | main 100 GB | #889 |
+| S12 640 GB on the main disk, its maximum lowered to 100 GB, archive missing | 632 GB after 6 h, 606 GB after 24 h (round 3) | 506 GB after 1 h, 101 GB after 3.5 h | #889 |
+| S12 the same, writes fail | 634 GB after 6 h, 615 GB after 24 h (round 3) | 512 GB after 1 h, 101 GB after 3.7 h | #889 |
 
 ## 4. Taking over values while recording
 
@@ -346,7 +349,7 @@ LAN attackers are out of scope (owner, 2026-12-22). In scope: what a login over 
 
 | threat | what stops it | what remains |
 |---|---|---|
-| Copied admin session | every stricter storage value, login lifetimes and restart need the fresh token, which a cookie does not give, however small the step | it can change the other limits or loosen storage values, so more video is kept and the shared disk gets fuller (at least 5 % stay free); logged, can be undone |
+| Copied admin session | every stricter storage value, login lifetimes and restart need the fresh token, which a cookie does not give, however small the step. Exception: residual risk 6 | it can change the other limits or loosen storage values, so more video is kept and the shared disk gets fuller (at least 5 % stay free); logged, can be undone |
 | Copied session **and** password | pass-list: no network, path, key, origin or mode | it can delete video down to 10 GB per disk, at most about 170 GB an hour; logged |
 | A value that deletes everything | smallest maximum 10 GB, at most 90 % free, preview, password, slow deletion | the admin confirms it |
 | A value that stops recording | `max_actions_per_tick` is file only; check for short segments; free space at least 5 % and 1 % on the web; reserve | other programs fill the shared main disk; the floor then deletes, as today |
@@ -393,7 +396,7 @@ No range in a CHECK: ranges change with versions, and a bad row must be readable
 | ticket | sections | change to the ticket |
 |---|---|---|
 | #900 (planner bug) | 3 (order) | archive deletions hold up the main disk; before #889 and #891 |
-| #889 | 3, 1 (two keys) | needs this ADR and #900. File keys, planner, quarantine count, the 10-minute clock, `limit` in `GET /storage`, two lines in `config check`, example config. S1 to S5 and S11 are tests, and "a looser value is safe" is a property test. ADR 0013's downstream row for `hot_max_bytes` is done by this ticket; its optional archive and `hot_retention_secs` are not |
+| #889 | 3, 1 (two keys) | needs this ADR and #900. File keys, planner, quarantine count, the 10-minute clock, `limit` in `GET /storage`, two lines in `config check`, example config. S1 to S5, S11 and S12 are tests, and "a looser value is safe" is a property test. ADR 0013's downstream row for `hot_max_bytes` is done by this ticket; its optional archive and `hot_retention_secs` are not |
 | #890 | 1, 2, 9 | `SETTINGS`, `FILE_ONLY`, overlay, table, `settings show` and `clear`. The old version refuses the index: a rollback restores the snapshot, and `show --toml` carries the values over. Login lifetimes: ranges of #877 if merged, else today's |
 | #891 | 4, 5 (direction), 7 | also blocked by #879 and #900. Both checks of the segment length are on the server here; the row-cap case is refused until #893. No forecast here: until #893 every stricter storage change is refused with `confirmation_required`, so nothing is deleted unconfirmed in between. Viewers **read**. Creates `auth_log` if #886 has not. S8: repeated saves at the present use are all refused |
 | #892 | 1, 3 (unit), 4, 7 | "still to go" and "stop and set back"; other files = used space - recordings - quarantine. Until #893 it says that a stricter value cannot be saved yet |
