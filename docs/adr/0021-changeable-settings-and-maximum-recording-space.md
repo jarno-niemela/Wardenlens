@@ -127,7 +127,7 @@ more video. ADR 0013's `state diff` must know the new tables.
 | | counted? | why |
 |---|---|---|
 | segments in the index on this disk, by the index's `bytes` | **yes** | exact, and known at every tick without looking at the disk |
-| quarantined files | **yes**, by allocated size | they are recordings, and without counting they could grow without limit. Not those whose deletion **failed**: else they would push good video out for ever. They raise an alert (`quarantine_undeletable`) |
+| quarantined files | **yes**, by allocated size | they are recordings, and without counting they could grow without limit. Not those whose deletion **failed**: else they would push good video out for ever. They raise an alert (`quarantine_undeletable`). **Any** file whose deletion failed is skipped until a rare retry, as the row cap does today, so such files never use up the actions |
 | unfinished segments (`.part`) | no | at most one per camera: about 110 MB at the reference site at 60 s, about 540 MB at 290 s, never above 1 GiB per camera. Shown in the help text |
 | the copy that a move is writing | reserved before the move | so the archive is never over, not even for a moment |
 | files without a row, a main-disk copy left after a move | no | rare; the walk at start adopts, removes or quarantines them; reported today |
@@ -149,7 +149,7 @@ it is no protection against a bad choice; the preview is. **Largest: 100 TB.** A
 |---|---|---|
 | minimum free space, emergency reserve | as today (`hot_floor`) | floor + 1 % of the disk |
 | **maximum** | `H > C` or `A > C` | `C` - 1 % of `C` |
-| age | older than `hot_max_age` | as today; see "age" below |
+| age | older than `hot_max_age` | as today |
 
 **Whichever comes first counts** means: on each disk the larger of the two demands. They are not added, because the same oldest segments meet both.
 
@@ -164,24 +164,26 @@ it is no protection against a bad choice; the preview is. **Largest: 100 TB.** A
 So a large deletion on the archive never holds up the main disk, and nothing is deleted there for moves that do not happen. The plan names the move that a deletion serves, so the executor can drop both together.
 
 **Today's planner has this fault** when `archive_min_free_percent` is raised a lot: all archive deletions come first and share the 64 actions with the moves. From 25 to 90 % at the reference site, the first move comes after 7.6 hours; a main disk with a floor of 5 % and 46 GB free is
-full after 7 hours, and recording stops. This is a **bug ticket of its own**, to be fixed before #891 lets the web change that value. Without a maximum #889 changes nothing: the plan is the one of `main` at that time, compared by a test. If the bug is fixed first, which is better, there is only one order in the code.
+full after 7 hours, and recording stops. **#900** fixes it with this order; #889 and #891 build on it, so the code has one order. Without a maximum #889 changes nothing: the plan is the one of `main` after #900, compared by a test.
+
+**Video can pass through the archive.** If more has to leave the main disk than the archive may hold, it is moved there and soon deleted, oldest first; with a clock one day ahead and an archive maximum of 10 GB, that happens to all video on the main disk but the last 10 GB. This is today's behaviour. It costs extra
+writing, but the order stays right, and a change can be stopped at any time without a hole.
 
 ### An archive that cannot be used
 
 The main disk's **maximum** is a wish, not a safety rule, and a disk that is mounted late must not cost video. So it waits, but not for ever:
 
-- **The clock** is monotonic. It starts when the main disk is over its maximum. A **successful move**, or no longer being over, resets it; nothing else does, in particular not a scratch file that the probe could write. After **10 minutes** the oldest video is deleted from the main disk.
-- This covers every cause in the same way: missing, read-only, failing writes, no room because of other files, and an "archive returned" pass (ADR 0005 section 9) that does not finish. While that pass is pending nothing is moved, as today.
-- **After a failed move** the room made for it stays and serves the next try. Nothing more is deleted for moves until one succeeds, except the difference if the next segment is larger. So at most one segment is lost to a failing archive. At most three tries per tick, as today.
+- **The clock** is monotonic. It starts when the main disk is over its maximum. It starts again when the disk is less over than at its start, or when the main maximum was changed (that only ever delays a deletion), and ends when it is no longer over. A single successful move or a scratch file that
+  the probe could write does nothing. After **10 minutes** the oldest video is deleted from the main disk.
+- This covers every cause in the same way: missing, read-only, failing or too slow writes, no room because of other files, and an "archive returned" pass (ADR 0005 section 9) that does not finish. While that pass is pending nothing is moved, as today.
+- **After a failed move** the room made for it stays and serves the next try; the loop keeps its size as state, because free space alone does not show it. Nothing more is deleted for moves until one succeeds, except the difference if the next segment is larger. So a failing archive costs about one segment. At most three tries per tick, as today.
+- **State "cannot be used":** the last move failed and none has succeeded since. The storage thread publishes it after each tick. A fresh probe would alternate between good and bad. The forecast uses it (section 5).
 - The **floor and the reserve do not wait**, as today. Without an archive tier (`disabled`, ADR 0013) the maximum does not wait either.
 - Quarantined files: on the main disk they go at once (step 1); on a missing archive nothing is touched.
 
-**Age.** A segment that is only aged moves if the archive will keep it. If the aged video together is larger than what the archive may hold (a small maximum, or a clock that jumped), age moves **nothing** and `age_paused` is shown; the main disk keeps it until its own limits ask. This rule applies
-only when a maximum is set. For the main disk's own limits there is no such rule: if they ask for more than the archive may hold, video passes through it and is deleted there. That costs extra writing in a rare case, but the oldest always goes first, and the change can be stopped at any time without a hole.
-
 ### Cases and what is shown
 
-`GET /storage` gets one `limit` per disk: `none`, `ok`, `reducing`, `waiting_for_archive`, `deleting`. The planner's own states keep their meaning: a maximum alone is never a fault.
+`GET /storage` gets one `limit` per disk: `none`, `ok`, `reducing`, `waiting_for_archive`, `deleting`. The planner's own states keep their meaning: a maximum alone is never a fault. The emergency reserve is part of the floor; no maximum can lower it.
 
 | case | what happens | archive state, main disk state | `limit` |
 |---|---|---|---|
@@ -193,18 +195,18 @@ only when a maximum is set. For the main disk's own limits there is no such rule
 | other files fill the archive (no room for one segment) | its video stays: deleting it would not help (ADR 0005 section 6, case 4) | `Full` or `BelowFloor`, `Ok` | as in the row before last |
 | the main disk's floor cannot be reached | as today; the rolling budget is at most the target of the maximum, and is cleared when a storage value changes | as today, `RollingBuffer` or `Unsatisfiable` | as above |
 
-The emergency reserve is part of the floor; no maximum can lower it.
-
 ### Why it holds
 
 - **No move puts the archive over its maximum.** Each move comes after the deletions that make it fit. While the archive is still over an old value, a move never makes it fuller. A deletion can fail, so the executor checks the running total before each move; only the storage thread writes there, so the total is exact.
 - **Nothing newer goes before something older.** Let every archive segment be older than every main-disk segment. Moves take the oldest that is left, so this stays true. While the archive works, video is deleted only there, oldest first, so it is the oldest of all. Exceptions: an archive that
   cannot be used (its older video stays), a file that cannot be moved or deleted, files adopted late or recorded with a wrong clock.
-- **No moving back and forth.** Nothing moves from archive to main disk. Each segment is moved at most once and deleted at most once.
-- **Not more than needed.** Every deletion serves one move or the archive's own target. The excess is the 1 % and less than one segment.
+- **No moving back and forth, not more than needed.** Nothing moves from archive to main disk. Every deletion serves one move or the archive's own target. The excess is the 1 % and less than one segment.
+- **A looser value is safe.** After a looser change, nothing is deleted that would have stayed without it, except to make room for new recordings, and except for less than the 1 % step of a limit plus two segments (the step then falls at another moment). Repeated changes do not add up. While the archive cannot be used, "room
+  for new recordings" can be a lot: see residual risk 6.
 
-**Model** (Python, not in the repository; 64 actions per 30 s, 22 MB segments, 5 a minute; "before" is round 1 of this ADR). It also ran 30,000 random histories with segments of different sizes, changing values, missing and failing archives and ticks of 1 to 64 actions: no violation of the first two points, and every plan ended.
-It does not model the "archive returned" pass, the rolling buffer or slow disks.
+**Model** (Python, not in the repository; 64 actions per 30 s, 22 MB segments, 5 a minute; "before" is round 1 of this ADR). It does not model the "archive returned" pass, the rolling buffer or slow disks. Random histories with segments of different sizes and changing values gave:
+12,000 with a missing or failing archive and 1 to 64 actions per tick: no violation of the first two points, every plan ended. About 1,500 with a looser change every few ticks and a working archive: never beyond the bound. About 830 of these with an archive that fails at times: beyond it in about half, but in even more of them after
+**one** change of the same size, so nothing adds up; it is residual risk 6.
 
 | scenario | before | now | test of |
 |---|---|---|---|
@@ -212,11 +214,13 @@ It does not model the "archive returned" pass, the rolling buffer or slow disks.
 | S2 main maximum 10 GB with 640 GB on it, set back after 2 h | 338 GB deleted, 0 moved by then | 167 GB deleted, 171 GB moved | #889 |
 | S3 writes fail, scratch file works, main maximum 100 GB, 72 h | main 555 GB, 472 GB of archive deleted | main 100 GB, at most one segment | #889 |
 | S4 archive back 9 minutes after the main disk went over | not run | nothing deleted from the main disk | #889 |
-| S5 clock one day ahead, archive maximum 10 GB | 80 GB deleted | nothing deleted, `age_paused` | #889 |
+| S5 looser values 3 h after the archive was away for 20 h, archive maximum 100 GB | 111 GB deleted in 6 h (round 2) | never more than without the change | #889 |
 | S6 archive missing, its maximum lowered to 10 GB | forecast 0 | forecast 1410 GB on its return | #893 |
 | S7 archive lost between preview and save | accepted | refused | #893 |
 | S8 maximum = what is used now | forecast 0, saved without a question | forecast 14 GB; asks because of the direction | #891, #893 |
 | S9 8 GB in quarantine, 100 GB video, maximum 105 GB | 4 GB of video | 4 GB of quarantined files, no video | #893 |
+| S10 writes fail, scratch file works, main maximum lowered to 10 GB | forecast: all moved | forecast: 90 GB deleted there; a save after the repair is refused | #893 |
+| S11 one successful move every 9 minutes, main maximum 100 GB, 48 h | main 407 GB (round 2) | main 100 GB | #889 |
 
 ## 4. Taking over values while recording
 
@@ -247,7 +251,9 @@ deleted is gone. The page shows "about 340 GB still to go" and "stop and set bac
 
 | stricter: preview **and** fresh check, always | looser: saved at once |
 |---|---|
-| a maximum set or lowered; a minimum free space raised; the age lowered; "back to the file value" if that is stricter than the value that applies now; a segment length that makes the row cap come before the space | everything else about storage |
+| a maximum set or lowered; a minimum free space raised; the age lowered; "back to the file value" if that is stricter than the value that applies now; a segment length that makes the row cap come before the space, or if the rate is not known yet | everything else about storage |
+
+**`0` (none) counts as larger than every maximum,** also when it is the file value: 0 to 500 GB is stricter, 500 GB to 0 is looser.
 
 A looser change needs no forecast, so `preview_busy` or `storage_unknown` cannot block it. A change with both kinds goes the strict way as a whole.
 
@@ -268,16 +274,16 @@ Example: archive maximum 500 GB, age 12 h: 0.5 + 500 / 160 = about 3.6 days. Wit
 |---|---|
 | its maximum | forecast from the index rows **as if it were back**: "when the archive returns, 1410 GB go" |
 | its minimum free space | its size is unknown. The preview says "cannot tell how much". Confirmation as always |
-| the main disk | as section 3: deleted, after 10 minutes |
+| the main disk | as section 3: deleted, after 10 minutes. The same if the archive "cannot be used" |
 
 "Cannot tell" (also after 100 rounds) is shown as such and never treated as 0. A stricter change is refused (`503 storage_unknown`) while the main disk cannot be measured, the index cannot be read or no tick has run since the start.
 It reads up to 1,000,000 rows in pages of 10,000 on a blocking thread, one at a time for the whole service (`503 preview_busy`). For login lifetimes the preview gives how many logins end, and whether this one does.
 
-**Tying the confirmation to it.** The server keeps the preview **in memory**: random id, session, view, the exact changes, and per disk: bytes, newest deleted time, archive state (available, missing, disabled). One per session, 10 minutes by the monotonic clock, gone after a restart. The save of a stricter change:
+**Tying the confirmation to it.** The server keeps the preview **in memory**: random id, session, view, the exact changes, and per disk: bytes, newest deleted time, archive state (available, cannot be used, missing, disabled; as the storage thread last published it). One per session, 10 minutes by the monotonic clock, gone after a restart. The save of a stricter change:
 
 1. needs the preview id with the **same** changes and view (else `409 confirmation_required`), and a fresh check (ADR 0020 section 5; else `403 fresh_check_required`);
 2. runs the forecast **again** and compares **each disk**. It is `409 preview_outdated`, with a new preview, if the archive state is another one, if a disk loses more than previewed + **2 GB or twice the measured ten-minute rate, whichever is larger**, if its newest deleted video is more than
-   20 minutes newer than previewed, or if a number has become "cannot tell";
+   20 minutes newer than previewed (only if the preview deleted something there), or if a number has become "cannot tell";
 3. checks view, session and role again inside the write transaction, and uses the preview up.
 
 ## 6. Restart from the web
@@ -312,7 +318,7 @@ All under `/api/v1`, sessions only (API keys never, ADR 0020 section 6), `no-sto
 | `POST /settings/preview` | admin | `{"view","set":{key: number or null}}` | `preview_id`, numbers of section 5, `needs_confirmation`, `needs_fresh_check` |
 | `PATCH /settings` | admin | the same, and optional `preview_id` | `200` with the body of `GET`; all or nothing |
 | `POST /settings/restart` | admin | `{"view"}` | `202` |
-| `GET /storage` (exists) | as today | | per disk also `max_bytes` (`null` = none), `recordings_bytes`, `quarantine_bytes`, `limit`; `age_paused` |
+| `GET /storage` (exists) | as today | | per disk also `max_bytes` (`null` = none), `recordings_bytes`, `quarantine_bytes`, `limit` |
 
 `null` = back to the file value. `value` is what the next start will use, `active` what is used now; they differ until a restart.
 
@@ -356,6 +362,8 @@ LAN attackers are out of scope (owner, 2026-12-22). In scope: what a login over 
 3. The main disk is shared: if other files grow, the floor deletes although the maximum is not reached. The page shows other files separately.
 4. A preview is a forecast. About 2 GB per disk more may go, and what happens after the save (a camera more, a lost archive) is not in it.
 5. `WARDENLENS_SUPERVISED=1` without a restart policy means that the service stays off after a click. The tooling test sees only our compose files.
+6. **A looser value can keep video on the main disk that would have been safe on the archive.** If the archive then fails for more than 10 minutes and the main disk is at its maximum, each new recording pushes out the oldest there. Model, age 12 to 17 h, archive failing 20 minutes in every hour, 3 days: 95 GB. It needs a
+   failing archive, which raises an alert, and it needs no password.
 
 ## 9. Index changes
 
@@ -370,7 +378,7 @@ No range in a CHECK: ranges change with versions, and a bad row must be readable
 ## Consequences
 
 - Easier: a maximum and most limits without a shell; every value says where it comes from; new settings need one row in `SETTINGS`.
-- Harder: two sources for one value; the planner has a second path until the bug above is fixed; `docs/deploy.md` must explain "saved over file".
+- Harder: two sources for one value; `docs/deploy.md` must explain "saved over file".
 - Not done: a maximum per camera. It needs an order between cameras and would change the proof of section 3.
 
 **Where others plug in**
@@ -384,13 +392,13 @@ No range in a CHECK: ranges change with versions, and a bad row must be readable
 
 | ticket | sections | change to the ticket |
 |---|---|---|
-| planner bug (new) | 3 (order) | archive deletions hold up the main disk; before #891, best before #889 |
-| #889 | 3, 1 (two keys) | needs only this ADR. File keys, planner, quarantine count, the 10-minute clock, `limit` in `GET /storage`, two lines in `config check`, example config. S1 to S5 are tests. ADR 0013's downstream row for `hot_max_bytes` is done by this ticket; its optional archive and `hot_retention_secs` are not |
+| #900 (planner bug) | 3 (order) | archive deletions hold up the main disk; before #889 and #891 |
+| #889 | 3, 1 (two keys) | needs this ADR and #900. File keys, planner, quarantine count, the 10-minute clock, `limit` in `GET /storage`, two lines in `config check`, example config. S1 to S5 and S11 are tests, and "a looser value is safe" is a property test. ADR 0013's downstream row for `hot_max_bytes` is done by this ticket; its optional archive and `hot_retention_secs` are not |
 | #890 | 1, 2, 9 | `SETTINGS`, `FILE_ONLY`, overlay, table, `settings show` and `clear`. The old version refuses the index: a rollback restores the snapshot, and `show --toml` carries the values over. Login lifetimes: ranges of #877 if merged, else today's |
-| #891 | 4, 5 (direction), 7 | also blocked by #879 and the planner bug. No forecast here: until #893 every stricter storage change is refused with `confirmation_required`, so nothing is deleted unconfirmed in between. Viewers **read**. Creates `auth_log` if #886 has not. S8: repeated saves at the present use are all refused |
+| #891 | 4, 5 (direction), 7 | also blocked by #879 and #900. Both checks of the segment length are on the server here; the row-cap case is refused until #893. No forecast here: until #893 every stricter storage change is refused with `confirmation_required`, so nothing is deleted unconfirmed in between. Viewers **read**. Creates `auth_log` if #886 has not. S8: repeated saves at the present use are all refused |
 | #892 | 1, 3 (unit), 4, 7 | "still to go" and "stop and set back"; other files = used space - recordings - quarantine. Until #893 it says that a stricter value cannot be saved yet |
-| #893 | 5, 7 | `forecast` in core, preview route, stored preview, the save of stricter changes, days that fit. S6 to S9 are tests |
-| #894 | 1, 7 | check for short segments, row cap (note and fresh check), number of logins that end; also blocked by #877 and #893 |
+| #893 | 5, 7 | `forecast` in core, preview route, stored preview, the save of stricter changes, days that fit. S6 to S10 are tests |
+| #894 | 1, 7 | the page only: shortest length, row-cap note, number of logins that end; also blocked by #877 and #893 |
 | #895 | 6, 7 | `WARDENLENS_SUPERVISED`, tooling test, `compose.yaml`; measures the gap on a test install |
 | #329 (ADR 0013's `state` commands) | 2, 9 | new tables in `state diff`; the staging compose file sets the variable too |
 
