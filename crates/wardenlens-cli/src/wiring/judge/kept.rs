@@ -175,6 +175,15 @@ impl Kept {
                     "the camera was removed or shows another view since the service started; nothing is filtered or saved for it until the next start"
                 );
             }
+            Err(error) if self.permission == Permission::Loading => {
+                self.home = None;
+                self.permission = Permission::Unused;
+                tracing::error!(
+                    camera = %self.camera,
+                    is_panic = error.is_panic(),
+                    "reading what is known of this camera has failed; nothing is filtered or saved for it until the next start"
+                );
+            }
             Err(error) => {
                 self.home = None;
                 tracing::error!(
@@ -239,10 +248,10 @@ impl Kept {
         let text =
             "what is learned was not saved; it is kept in memory and tried again in 5 minutes";
         if self.warned.is_some_and(is_told) {
-            tracing::debug!(camera = %self.camera, error = %error, text);
+            tracing::debug!(camera = %self.camera, error = %error, "{text}");
         } else {
             self.warned = Some(now);
-            tracing::warn!(camera = %self.camera, error = %error, text);
+            tracing::warn!(camera = %self.camera, error = %error, "{text}");
         }
     }
 

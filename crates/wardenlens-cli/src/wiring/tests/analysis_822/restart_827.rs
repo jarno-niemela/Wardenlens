@@ -13,6 +13,8 @@ use super::super::super::{Parts, analysis as service_of_analysis, storage_task};
 use super::super::events_315::Slow;
 use super::super::storage;
 use super::*;
+use crate::commands::camera::learn_again;
+use crate::terminal::testing::Scripted as Typed;
 
 /// 5 frames for each fragment: a still picture, or the plant once `moves` exists.
 const DRAWS: &str = r#"while dd bs=65536 count=1 of="$dir/chunk.$$" 2>/dev/null && [ -s "$dir/chunk.$$" ]; do
@@ -63,7 +65,7 @@ async fn wait<T>(what: impl Future<Output = T>) -> T {
     unreachable!()
 }
 
-/// One run of the service: the background is learned, then the plant moves. The last verdict that the socket tells.
+/// One run of the service: the background is learned, then the plant moves. The verdict that the socket tells.
 async fn first_verdict(site: &Site) -> String {
     let decoder = FakeDecoder::new(DRAWS);
     fs::write(decoder.path("still"), video(false)).unwrap();
@@ -117,8 +119,13 @@ async fn first_verdict(site: &Site) -> String {
             }
             tokio::time::advance(next - Instant::now()).await;
         }
-        let verdict = wait(ws.until("event")).await["event"]["verdict"].clone();
-        verdict.as_str().unwrap().to_owned()
+        // `none` comes first when a frame is outside of the mask, and is not the last word.
+        loop {
+            let told = wait(ws.until("event")).await["event"]["verdict"].clone();
+            if told != "none" {
+                break told.as_str().unwrap().to_owned();
+            }
+        }
     };
     tokio::time::resume();
     drop(release);
@@ -130,13 +137,13 @@ async fn first_verdict(site: &Site) -> String {
 }
 
 #[test]
-fn serve_filters_with_the_mask_of_the_last_run_unless_the_view_is_another_one() {
+fn serve_filters_with_the_mask_of_the_last_run_until_it_is_told_to_learn_again() {
     guarded(false, || async {
-        filters_unless_the_view_is_another_one().await;
+        filters_until_it_is_told_to_learn_again().await;
     });
 }
 
-async fn filters_unless_the_view_is_another_one() {
+async fn filters_until_it_is_told_to_learn_again() {
     let log = ThreadLog::start();
     let site = site(true);
     let mut index = Index::open(site.config.database_path()).unwrap();
@@ -159,10 +166,10 @@ async fn filters_unless_the_view_is_another_one() {
     let known = |stored: &str| log.matching(&["known at the start", stored]).len();
     assert_eq!((known("is_stored=true"), known("is_stored=false")), (1, 0));
 
-    let mut index = Index::open(site.config.database_path()).unwrap();
-    index.forget_view(&id).unwrap();
-    drop(index);
-    assert_ne!(first_verdict(&site).await, "filtered");
+    // The camera was turned.
+    let mut term = Typed::piped("");
+    learn_again(&site.config, "cam-ok", &mut term).unwrap();
+    assert_eq!(first_verdict(&site).await, "real");
     assert_eq!((known("is_stored=true"), known("is_stored=false")), (1, 1));
 }
 

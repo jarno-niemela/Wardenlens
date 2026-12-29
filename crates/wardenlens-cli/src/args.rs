@@ -453,6 +453,14 @@ pub(crate) enum CameraCommand {
     /// for a camera that offers nothing better, on a network you trust. Takes effect when the
     /// service next starts.
     Set(CameraSetArgs),
+    /// Forget what was learned of the usual motion of a camera, for example after it was turned.
+    ///
+    /// Areas drawn by hand are deleted too. The camera, its login and its recordings stay. Restart the
+    /// service afterwards: until then it filters with what it knew.
+    LearnAgain {
+        /// The camera id.
+        id: String,
+    },
     /// Remove a camera from the registry and its entries from the vault. Recordings are kept.
     Remove {
         /// The camera id.

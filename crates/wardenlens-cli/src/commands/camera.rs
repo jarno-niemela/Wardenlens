@@ -1,4 +1,4 @@
-//! `wardenlens camera discover|add|list|remove` (#67): the ONVIF driver wired into the registry.
+//! `wardenlens camera discover|add|list|set|learn-again|remove` (#67): the ONVIF driver wired into the registry.
 //!
 //! | command | what it does |
 //! |---|---|
@@ -6,6 +6,7 @@
 //! | `add` | probes a camera over ONVIF (catalogue paths if it is unreachable), stores it ([`add`]) |
 //! | `list` | id, model, Basic authentication allowed or refused, and host of every registered camera; never a login |
 //! | `set` | `--allow-basic-auth true\|false`: the per-camera Basic opt-in, in the registry row (ADR 0002 item 15) |
+//! | `learn-again` | deletes the motion mask of a camera that was turned, learned and drawn (ADR 0017); the camera stays |
 //! | `remove` | the registry row first, then the camera's vault entries; recordings are kept |
 //!
 //! A camera is stored exactly as `import agentdvr` stores one (ADR 0006): host, display name and
@@ -42,7 +43,7 @@ use wardenlens_core::catalogue::CatalogueError;
 use wardenlens_core::config::Config;
 use wardenlens_core::entry::EntryKind;
 use wardenlens_core::time::UnixMs;
-use wardenlens_index::{Index, IndexError};
+use wardenlens_index::{Index, IndexError, MaskFate};
 use wardenlens_onvif::OnvifError;
 use wardenlens_onvif::discovery::DiscoveryError;
 use wardenlens_secrets::{KeyFile, SecretsError};
@@ -201,6 +202,7 @@ fn run(
         }
         CameraCommand::List => list(&config, term),
         CameraCommand::Set(args) => set(&config, args, term),
+        CameraCommand::LearnAgain { id } => learn_again(&config, id, term),
         CameraCommand::Remove { id } => remove(&config, id, term),
     }
 }
@@ -350,6 +352,33 @@ fn set(
         } else {
             "refused"
         }
+    )
+    .map_err(CameraCmdError::Output)
+}
+
+/// `camera learn-again`: the camera shows another view. A running service can save nothing more of the old one, but filters
+/// with it until it is restarted.
+pub(crate) fn learn_again(
+    config: &Config,
+    id: &str,
+    term: &mut impl Terminal,
+) -> Result<(), CameraCmdError> {
+    let id = CameraId::new(id).map_err(CameraCmdError::Camera)?;
+    let mut index = open_existing_index(config)?.ok_or(CameraCmdError::NotFound)?;
+    let catalogue = catalogue().map_err(CameraCmdError::Catalogue)?;
+    let known = index.get_camera(&id, &catalogue);
+    known
+        .map_err(CameraCmdError::Index)?
+        .ok_or(CameraCmdError::NotFound)?;
+    let result = match index.forget_view(&id).map_err(CameraCmdError::Index)? {
+        MaskFate::Dropped => {
+            "what was learned of its usual motion and the areas drawn by hand were deleted"
+        }
+        MaskFate::Kept => "nothing was stored of its usual motion",
+    };
+    writeln!(
+        term.out(),
+        "{id}: {result}; restart the service now, because a running one filters with what it knows until then"
     )
     .map_err(CameraCmdError::Output)
 }

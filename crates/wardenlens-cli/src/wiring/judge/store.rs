@@ -16,7 +16,7 @@ use super::super::index::{RequestError, SharedIndex};
 
 /// How often a turn looks whether the events are written. The writer needs some milliseconds for a batch.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
-/// A save that did not get its turn by then is left to the next slot.
+/// Who did not get its turn by then gives up: a save is left to the next slot, a read to its next try.
 pub(super) const LONGEST_TURN: Duration = Duration::from_mins(1);
 
 /// Why a mask was not read or saved.
@@ -26,6 +26,9 @@ pub(super) enum StoreError {
     OtherView,
     #[error("events were waiting to be stored all the time")]
     EventsFirst,
+    /// It hangs in the store, or waits for the events itself.
+    #[error("another camera had the turn all the time")]
+    NoTurn,
     #[error("the service is stopping")]
     Stopping,
     #[error("the index was in use for too long")]
@@ -153,17 +156,25 @@ impl Masks {
         }
     }
 
-    /// `None` never comes: nobody closes the semaphore.
-    async fn turn(&self) -> Option<SemaphorePermit<'_>> {
-        let turn = self.one_at_a_time.acquire().await.ok();
-        while (self.has_events)() {
-            tokio::time::sleep(LOOK_AGAIN).await;
-        }
-        turn
+    /// Waits for at most [`LONGEST_TURN`] in all.
+    async fn turn(&self) -> Result<SemaphorePermit<'_>, StoreError> {
+        let mut missing = StoreError::NoTurn;
+        let turn = async {
+            // Nobody closes the semaphore, so this error never comes.
+            let turn = self.one_at_a_time.acquire().await;
+            let turn = turn.map_err(|_| StoreError::NoTurn)?;
+            missing = StoreError::EventsFirst;
+            while (self.has_events)() {
+                tokio::time::sleep(LOOK_AGAIN).await;
+            }
+            Ok(turn)
+        };
+        let turn = tokio::time::timeout(LONGEST_TURN, turn).await;
+        turn.unwrap_or(Err(missing))
     }
 
     pub(super) async fn load(&self, of: &Registration) -> Result<Stored, StoreError> {
-        let _turn = self.turn().await;
+        let _turn = self.turn().await?;
         self.store.load(of).await
     }
 
@@ -173,9 +184,7 @@ impl Masks {
         let _turn = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(StoreError::Stopping),
-            turn = tokio::time::timeout(LONGEST_TURN, self.turn()) => {
-                turn.map_err(|_| StoreError::EventsFirst)?
-            }
+            turn = self.turn() => turn?,
         };
         self.store.save(of, learned).await
     }

@@ -79,8 +79,9 @@ A line `a place with usual motion was learned` comes when a place is added; its 
 the motion events has ended` means that nothing of that camera is filtered until the next start; its events are all shown. A clean stop logs the number of
 events by verdict for each camera.
 
-**What was learned survives a restart and an update** (#827). It is in the index (`index.db`), so a backup of that file has it too. Right after a start
-there is one line per analysed camera, `usual motion known at the start`:
+**What was learned survives a restart and an update** (#827). It is in the index (`index.db`), so a backup of that file has it too. **Restore
+`index.db` and `vault.db` from the same backup**: the addresses are in `vault.db`, and what was learned belongs to the address of its time. Otherwise run
+`camera learn-again` (below) for every camera whose address changed since the backup. Right after a start there is one line per analysed camera, `usual motion known at the start`:
 
 | field | meaning |
 |---|---|
@@ -89,17 +90,30 @@ there is one line per analysed camera, `usual motion known at the start`:
 | `mask_by_day`, `mask_in_infrared` | how it is used, as in the table above |
 
 Filtering begins about 8 s after the first video of the sub stream. The time while the service is off does not count for the learning, and the clock of the
-host does not matter. What was learned is saved at most every 5 minutes and at a clean stop, so a crash loses 5 minutes of learning.
+host does not matter. What was learned is saved at the end of 5 minutes with something new, otherwise once an hour of analysed video, and at a clean stop. **A crash loses
+the learning since the last save**: up to 5 minutes of something new, and up to about an hour of counted quiet time. No learned place is lost.
 
 | warning | what to do |
 |---|---|
 | `the stored motion mask cannot be used; the camera learns again` | nothing; it comes once. The next save replaces the damaged value |
 | `the stored motion mask could not be read` | nothing if `the stored motion mask was read at last` follows. All events are shown until then |
 | `what is learned was not saved` | look for a full disk or another program that uses the index. It is tried every 5 minutes, and the line comes at most once an hour |
-| `what is learned of this camera is no longer saved`, `the camera was removed or shows another view` | an import or `camera remove` changed the camera while the service ran: restart the service |
+| `what is learned of this camera is no longer saved`, `the camera was removed or shows another view` | an import, `camera learn-again` or `camera remove` changed the camera while the service ran: restart the service |
+| `reading what is known of this camera has failed` | a bug in the service, please report it. Nothing is filtered or saved for the camera until the next start: restart the service |
 | `what was learned since the last save is lost` | nothing; the stop had no time left for it. The learning goes on from the last save |
 
-To see the reason by hand:
+**After a camera was turned** or moved to another place, what it learned belongs to the old view and could hide events in the new one for up to 30 days
+of analysed video. A restart does not clear it. Delete it, then restart the service, because the running one filters with it until then:
+
+```sh
+docker compose exec wardenlens wardenlens camera learn-again <camera id>
+docker compose restart wardenlens
+```
+
+Areas drawn by hand are deleted with it. The camera, its login, its recordings and its events stay, and it learns its usual motion again. The other
+cameras keep theirs.
+
+To see by hand why a decoder does not start:
 
 ```sh
 docker compose exec -T wardenlens wardenlens decode-child /usr/local/libexec/wardenlens/ffmpeg </dev/null

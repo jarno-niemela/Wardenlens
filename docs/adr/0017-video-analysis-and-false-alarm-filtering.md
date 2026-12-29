@@ -253,7 +253,7 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 **Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last motion and the count of the running hour with 8 bits each: 25 bytes, so
 38,400 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switch of
 section 8, a revision, and a bitmap per mode of the learned cells that are *new since an admin last looked*) have a limit of 4 KiB and their own column. Saved at most once per
-slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged,
+slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses what came after the last save: at most one slot of something new, and up to an hour of counted quiet time. Damaged,
 oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere; so does a change of its address or stream (below).
 
 **In the index (#826).** Table `motion_masks`, one row per camera: the learned value and the areas, each with its limit, and a write counter for the areas. The format version is
@@ -267,14 +267,17 @@ name, login, model or Basic setting keeps the mask. **The cost:** a camera that 
 again; the import says for which cameras (only `updated` if an earlier run was interrupted after it had dropped the mask). `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
 `registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. The host is only in the
 vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. It drops it **once more after**
-that, for a service that started in between with the old host (#827). A host in the vault that cannot be decrypted counts as another one. Not covered: a host changed
-by hand in the vault (`vault set`, `vault mv`), an import that dies between the vault and the second drop while a service started after the first, and a camera that is turned (residual risk 7).
+that, for a service that started in between with the old host (#827). It does so also when a vault write fails; if the index refuses the second drop twice, the import
+stops and names `camera learn-again`. A host in the vault that cannot be decrypted counts as another one, is replaced, and the import says so. Not covered: a host changed
+by hand in the vault (`vault set`, `vault mv`), an import that dies (not: fails) between the vault and the second drop while a service started after the first, an `index.db` that is
+restored beside a `vault.db` of another time, and a camera that is turned (residual risk 7). The way out of each is `wardenlens camera learn-again <id>`: it deletes what was learned and
+drawn and renews the `registration`, and the camera stays. A running service filters with the old mask until it is restarted, but cannot save it.
 
 **Over a restart (#827).** The judge task of a camera owns its mask. The store works beside it: the judge never waits for a read or a save.
 
 | moment | what happens |
 |---|---|
-| start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy: again after 1 s, doubling to 5 minutes |
+| start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy, or no turn within a minute (below): again after 1 s, doubling to 5 minutes, and one warning. If the read itself breaks off, nothing is filtered or saved until the next start |
 | the learned value is damaged or of an unknown version | one line in the log, the camera learns again, the next save replaces the value |
 | there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start; learning and saving go on. Until #830 this holds for every stored areas value |
 | end of a slot with `should_save` | one save. It waits until no event waits to be written, and only one camera saves at a time, so an event waits for one mask at most. After a minute it gives up |
@@ -284,8 +287,8 @@ by hand in the vault (`vault set`, `vault mv`), an import that dies between the 
 
 **The time while the service is off does not count**, whether that is a minute or a year, and the wall clock is not read at all, so a step of it changes nothing. A slot goes on with
 analysed time: the running slot is lost and starts again, the hour, the block and the 30 days after which a cell leaves go on where they were at the last save. A stored mask is
-therefore as good as on the day it was saved. What moved while nobody looked is not known; if the view of the camera was changed meanwhile, the areas have to be removed by hand
-(residual risk 7). A stored mask is used from the first valid frame, but an event needs a complete look-back of 3 s, so nothing is filtered in the first 8 s of video.
+therefore as good as on the day it was saved. What moved while nobody looked is not known; if the camera was turned meanwhile, `wardenlens camera learn-again <id>`
+deletes the old mask (residual risk 7). A stored mask is used from the first valid frame, but an event needs a complete look-back of 3 s, so nothing is filtered in the first 8 s of video.
 
 ## 5. The rules
 
@@ -579,7 +582,7 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
    frame) can look like a light change, by day too.
 6. **The lamp shows a person who then stands still** for the whole second look: he is part of the new background, and the event is filtered as a light change. When he moves, the
    camera reports again. A lens covered by something with a pattern is not a plain picture and can be filtered the same way.
-7. After a camera is turned, the old mask stays for 30 days. The user can remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
+7. After a camera is turned, the old mask stays for 30 days, over restarts too. `wardenlens camera learn-again <id>` and a restart remove it all, the areas drawn by hand included. **Nothing in the mask limits the share of the picture that is learned:** small places all
    over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore filters nothing above a quarter (section 5).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
    decoders), and 512 MiB per decoder and 256 threads for all that start together. Decoders

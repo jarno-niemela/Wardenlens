@@ -11,6 +11,8 @@ use super::super::kept::{Done, LAST_START};
 use super::super::store::{Answer, Areas, LONGEST_TURN, StoreError, Stored, stored};
 use super::*;
 
+mod adversary_827;
+
 const SLOT: Duration = Duration::from_mins(5);
 
 /// What the store did, in order. `Began` and `Ended` belong to a save.
@@ -214,6 +216,10 @@ async fn a_store_that_never_works_is_one_warning_an_hour() {
     assert_eq!(store.saved().len(), 36);
     let lines = log.matching(&["WARN", "camera=cam-a ", "in use for too long", "not saved"]);
     assert_eq!(lines.len(), 3, "{}", log.text());
+    // The sentence is the message of the line, as everywhere.
+    let message =
+        ": what is learned was not saved; it is kept in memory and tried again in 5 minutes";
+    assert_eq!(log.matching(&["WARN", message]).len(), 3, "{}", log.text());
     // What is in memory is not touched by all this.
     let mut other = Desk::new(&FakeStore::new(vec![], vec![])).await;
     other.wait(FRAME).await;
@@ -361,6 +367,35 @@ fn an_error_of_the_index_is_no_empty_mask() {
     let used = from(super::super::super::index::RequestError::Unavailable);
     let failed = from(super::super::super::index::RequestError::Failed);
     assert!(used.contains("in use") && failed.contains("did not finish"));
+}
+
+/// A read waits for its turn as long as a save, is told once, and then comes back. Meanwhile the others get the turn.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_for_the_events_gives_the_turn_back() {
+    let log = ThreadLog::start();
+    let has_events = Arc::new(AtomicBool::new(true));
+    let store = FakeStore::new(vec![], vec![]);
+    let seen = Arc::clone(&has_events);
+    let mut desk = Desk::with(&store, move || seen.load(Ordering::SeqCst)).await;
+    desk.wait(LONGEST_TURN.checked_sub(FRAME).unwrap()).await;
+    assert_eq!(log.matching(&["WARN"]).len(), 0);
+    desk.wait(FRAME * 2).await;
+    let told = || log.matching(&["WARN", "could not be read", "events were waiting"]);
+    assert_eq!(told().len(), 1, "{}", log.text());
+    // It waits for its next try, so another camera has the turn at once.
+    let masks = desk.masks.clone();
+    has_events.store(false, Ordering::SeqCst);
+    let of = registration().await;
+    let begin = Instant::now();
+    masks.save(&of, vec![1]).await.unwrap();
+    assert_eq!(begin.elapsed(), Duration::ZERO);
+    has_events.store(true, Ordering::SeqCst);
+    desk.wait(SLOT * 2).await;
+    assert_eq!(desk.kept.text(Mode::Day), "loading");
+    has_events.store(false, Ordering::SeqCst);
+    desk.wait(SLOT * 2).await;
+    assert_eq!(desk.kept.text(Mode::Day), "learning");
+    assert_eq!(log.matching(&["WARN"]).len(), 1, "{}", log.text());
 }
 
 /// The events come first. A turn that does not come within a minute is left to the next slot.
@@ -545,4 +580,27 @@ async fn a_job_that_fails_ends_the_saving() {
     desk.kept.finish(soon()).await;
     assert_eq!(store.saved().len(), 0);
     assert_eq!(log.matching(&["ERROR", "is_panic=true"]).len(), 1);
+}
+
+/// The same for the read at the start: then nothing is filtered either, and the log says so.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_fails_ends_the_filtering_too() {
+    let log = ThreadLog::start();
+    let store = FakeStore::new(vec![], vec![]);
+    let mut desk = Desk::new(&store).await;
+    // As if it had learned that since the start.
+    let home = Some((desk.masks.clone(), registration().await));
+    desk.kept = Kept::new(cam("cam-a"), learned(), home);
+    let _ = desk.kept.job().await;
+    let failure = tokio::spawn(async { panic!("synthetic") });
+    let failure: Result<Done, _> = failure.await.map(|()| Done::Loaded(None));
+    desk.kept.take(failure);
+    desk.slot(true).await;
+    assert_eq!(desk.kept.text(Mode::Day), "not_used");
+    assert!(!desk.kept.mask().area(Mode::Day).is_empty());
+    assert!(desk.kept.usable().area(Mode::Day).is_empty());
+    desk.kept.finish(soon()).await;
+    assert_eq!(store.saved().len(), 0);
+    let told = ["ERROR", "is_panic=true", "nothing is filtered or saved"];
+    assert_eq!(log.matching(&told).len(), 1, "{}", log.text());
 }
