@@ -20,7 +20,7 @@ use wardenlens_core::live::ClipLimits;
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::remote::{MemoryRemoteStatus, RemoteState};
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+    InsertOutcome, LoginInsert, SessionDigest, SessionRecord, SessionUse,
 };
 use wardenlens_core::storage::{
     SegmentCursor, SegmentListError, SegmentLister, SegmentPage, StorageSnapshot, StorageStatus,
@@ -798,7 +798,6 @@ impl SessionStore for World {
         &self,
         login: &LoginInsert,
         _now: UnixMs,
-        _limits: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
         let mut db = lock(&self.db);
         let unchanged = db.users.iter().any(|u| {
@@ -824,26 +823,19 @@ impl SessionStore for World {
     }
 
     /// `last_seen` moves forward, never back.
-    async fn flush_last_seen(
-        &self,
-        seen: &[(SessionDigest, UnixMs)],
-    ) -> Result<(), AuthStoreError> {
+    async fn flush_last_seen(&self, seen: &[SessionUse]) -> Result<(), AuthStoreError> {
         let mut db = lock(&self.db);
-        for (digest, at) in seen {
+        for usage in seen {
             for s in &mut db.sessions {
-                if s.digest.ct_eq(digest) && at.as_i64() > s.last_seen.as_i64() {
-                    s.touch(*at);
+                if s.digest.ct_eq(&usage.digest) && usage.at.as_i64() > s.last_seen.as_i64() {
+                    s.touch(usage);
                 }
             }
         }
         Ok(())
     }
 
-    async fn prune_expired(
-        &self,
-        _now: UnixMs,
-        _limits: &SessionLimits,
-    ) -> Result<u64, AuthStoreError> {
+    async fn prune_expired(&self, _now: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
 }

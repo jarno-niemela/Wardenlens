@@ -66,17 +66,16 @@ impl SessionStore for Fake {
         &self,
         _: &LoginInsert,
         _: UnixMs,
-        _: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
         Ok(InsertOutcome::UserChanged)
     }
     async fn delete(&self, _: &SessionDigest) -> Result<bool, AuthStoreError> {
         Ok(false)
     }
-    async fn flush_last_seen(&self, _: &[(SessionDigest, UnixMs)]) -> Result<(), AuthStoreError> {
+    async fn flush_last_seen(&self, _: &[SessionUse]) -> Result<(), AuthStoreError> {
         Ok(())
     }
-    async fn prune_expired(&self, _: UnixMs, _: &SessionLimits) -> Result<u64, AuthStoreError> {
+    async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
 }

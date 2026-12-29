@@ -14,11 +14,16 @@ pub const SESSION_ID_BYTES: usize = 32;
 /// Characters of a session id: 32 bytes as unpadded base64url.
 pub const SESSION_ID_CHARS: usize = 43;
 
-/// The most sessions one user has; the oldest is deleted when a ninth is created.
+/// The most sessions one user has; a ninth login deletes the least recently used one.
 pub const MAX_SESSIONS_PER_USER: usize = 8;
 
-/// The most sessions in total.
+/// The most sessions in total: [`MAX_USERS`](crate::user::MAX_USERS) times
+/// [`MAX_SESSIONS_PER_USER`] (a test pins it), so this cap never ends somebody else's session.
 pub const MAX_SESSIONS: usize = 512;
+
+/// The longest session limit, idle and absolute (400 days), and the longest cookie `Max-Age`:
+/// browsers cut a longer one (ADR 0020 section 1).
+pub const MAX_SESSION_LIMIT_SECS: u64 = 34_560_000;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -184,21 +189,25 @@ impl fmt::Debug for SessionDigest {
 /// Idle and absolute session limits were out of range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidSessionLimits {
-    /// Idle outside 600 to 604800 seconds.
+    /// Idle outside 600 to [`MAX_SESSION_LIMIT_SECS`] seconds.
     IdleOutOfRange,
-    /// Absolute outside 3600 to 2592000 seconds.
+    /// Absolute neither 0 nor within 3600 to [`MAX_SESSION_LIMIT_SECS`] seconds.
     AbsoluteOutOfRange,
-    /// Idle longer than absolute.
+    /// Idle longer than a non-zero absolute.
     IdleExceedsAbsolute,
 }
 
 impl fmt::Display for InvalidSessionLimits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::IdleOutOfRange => f.write_str("session idle limit must be 600 to 604800 seconds"),
-            Self::AbsoluteOutOfRange => {
-                f.write_str("session absolute limit must be 3600 to 2592000 seconds")
-            }
+            Self::IdleOutOfRange => write!(
+                f,
+                "session idle limit must be 600 to {MAX_SESSION_LIMIT_SECS} seconds"
+            ),
+            Self::AbsoluteOutOfRange => write!(
+                f,
+                "session absolute limit must be 0 or 3600 to {MAX_SESSION_LIMIT_SECS} seconds"
+            ),
             Self::IdleExceedsAbsolute => {
                 f.write_str("session idle limit must not exceed the absolute limit")
             }
@@ -212,33 +221,40 @@ impl std::error::Error for InvalidSessionLimits {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionLimits {
     idle: DurationMs,
-    absolute: DurationMs,
+    absolute: Option<DurationMs>,
 }
 
 impl SessionLimits {
-    /// The defaults: idle 12 h, absolute 7 days.
+    /// The defaults: idle 400 days, no absolute limit.
     pub const DEFAULT: Self = Self {
-        idle: DurationMs::from_secs(43_200),
-        absolute: DurationMs::from_secs(604_800),
+        idle: DurationMs::from_secs(MAX_SESSION_LIMIT_SECS),
+        absolute: None,
     };
 
-    /// Validates both limits in seconds.
+    /// Validates both limits in seconds; an `absolute_secs` of 0 is "no absolute limit".
     ///
     /// # Errors
     /// [`InvalidSessionLimits`] for a value outside its range, or idle above absolute.
     pub fn new(idle_secs: u64, absolute_secs: u64) -> Result<Self, InvalidSessionLimits> {
-        if !(600..=604_800).contains(&idle_secs) {
+        if !(600..=MAX_SESSION_LIMIT_SECS).contains(&idle_secs) {
             return Err(InvalidSessionLimits::IdleOutOfRange);
         }
-        if !(3600..=2_592_000).contains(&absolute_secs) {
+        let idle = DurationMs::from_secs(idle_secs);
+        if absolute_secs == 0 {
+            return Ok(Self {
+                idle,
+                absolute: None,
+            });
+        }
+        if !(3600..=MAX_SESSION_LIMIT_SECS).contains(&absolute_secs) {
             return Err(InvalidSessionLimits::AbsoluteOutOfRange);
         }
         if idle_secs > absolute_secs {
             return Err(InvalidSessionLimits::IdleExceedsAbsolute);
         }
         Ok(Self {
-            idle: DurationMs::from_secs(idle_secs),
-            absolute: DurationMs::from_secs(absolute_secs),
+            idle,
+            absolute: Some(DurationMs::from_secs(absolute_secs)),
         })
     }
 
@@ -248,11 +264,33 @@ impl SessionLimits {
         self.idle
     }
 
-    /// The absolute limit.
+    /// The absolute limit; `None` when a session has none.
     #[must_use]
-    pub const fn absolute(&self) -> DurationMs {
+    pub const fn absolute(&self) -> Option<DurationMs> {
         self.absolute
     }
+
+    /// When a session made at `created_at` ends whatever happens, in Unix milliseconds; `None`
+    /// without an absolute limit.
+    #[must_use]
+    pub fn absolute_end_ms(&self, created_at: UnixMs) -> Option<i64> {
+        self.absolute.map(|limit| plus(created_at, limit))
+    }
+
+    /// When a session ends unless it is used again: `min(last_seen + idle, created_at +
+    /// absolute)` (ADR 0020 section 1).
+    fn end(&self, created_at: UnixMs, last_seen: UnixMs) -> Result<UnixMs, WallClockError> {
+        let idle = plus(last_seen, self.idle);
+        let end = self
+            .absolute_end_ms(created_at)
+            .map_or(idle, |absolute| absolute.min(idle));
+        UnixMs::new(end)
+    }
+}
+
+fn plus(at: UnixMs, d: DurationMs) -> i64 {
+    let ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+    at.as_i64().saturating_add(ms)
 }
 
 impl Default for SessionLimits {
@@ -261,15 +299,16 @@ impl Default for SessionLimits {
     }
 }
 
-/// Why a session is over, or that it is not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionState {
-    /// Neither limit has been reached.
-    Active,
-    /// `now >= last_seen + idle`.
-    IdleExpired,
-    /// `now >= expires_at`. Wins when both hold.
-    AbsoluteExpired,
+/// One use of a session, as the store writes it: both columns move together, only forward, and
+/// only while the session still exists and has not ended (ADR 0020 section 1).
+#[derive(Debug, Clone)]
+pub struct SessionUse {
+    /// The session.
+    pub digest: SessionDigest,
+    /// When it was used: the new `last_seen`.
+    pub at: UnixMs,
+    /// When it now ends unless it is used again: the new `expires_at`.
+    pub ends_at: UnixMs,
 }
 
 /// One row of the `sessions` table.
@@ -283,48 +322,59 @@ pub struct SessionRecord {
     pub created_at: UnixMs,
     /// When a request last used it (persisted at most once a minute, so it can lag).
     pub last_seen: UnixMs,
-    /// The absolute expiry: `created_at` plus the absolute limit.
+    /// When it ends unless it is used before. The only thing that decides it: a start of the
+    /// service lowers it to what the configured limits allow.
     pub expires_at: UnixMs,
 }
 
 impl SessionRecord {
-    /// A session created at `now`, last seen then, expiring at `now` plus the absolute limit.
+    /// A session created at `now` and last seen then.
     ///
     /// # Errors
-    /// [`WallClockError`] when that instant is past the supported range (year 2099).
+    /// [`WallClockError`] when its end is past the supported range (year 2099).
     pub fn start(
         digest: SessionDigest,
         user_id: UserId,
         now: UnixMs,
         limits: &SessionLimits,
     ) -> Result<Self, WallClockError> {
-        let abs = i64::try_from(limits.absolute.as_millis()).unwrap_or(i64::MAX);
         Ok(Self {
             digest,
             user_id,
             created_at: now,
             last_seen: now,
-            expires_at: UnixMs::new(now.as_i64().saturating_add(abs))?,
+            expires_at: limits.end(now, now)?,
         })
     }
 
-    /// Whichever limit comes first ends the session, at the exact millisecond: `now` equal to
-    /// the limit is expired (ADR 0009 section 3.4).
+    /// Whether the session is over, at the exact millisecond: `now` equal to the end is ended.
     #[must_use]
-    pub fn state(&self, now: UnixMs, limits: &SessionLimits) -> SessionState {
-        if now >= self.expires_at {
-            return SessionState::AbsoluteExpired;
-        }
-        let idle = i64::try_from(limits.idle.as_millis()).unwrap_or(i64::MAX);
-        if now.as_i64() >= self.last_seen.as_i64().saturating_add(idle) {
-            return SessionState::IdleExpired;
-        }
-        SessionState::Active
+    pub fn has_ended(&self, now: UnixMs) -> bool {
+        now >= self.expires_at
     }
 
-    /// Records a use at `now`; `last_seen` only moves forward.
-    pub fn touch(&mut self, now: UnixMs) {
-        self.last_seen = self.last_seen.max(now);
+    /// The use of this session at `now`.
+    ///
+    /// # Errors
+    /// [`WallClockError`] when the new end is past the supported range (year 2099).
+    pub fn used_at(
+        &self,
+        now: UnixMs,
+        limits: &SessionLimits,
+    ) -> Result<SessionUse, WallClockError> {
+        Ok(SessionUse {
+            digest: self.digest.clone(),
+            at: now,
+            ends_at: limits.end(self.created_at, now)?,
+        })
+    }
+
+    /// Applies `usage` by the store's own rule: only forward, and never to an ended session.
+    pub fn touch(&mut self, usage: &SessionUse) {
+        if usage.at > self.last_seen && !self.has_ended(usage.at) {
+            self.last_seen = usage.at;
+            self.expires_at = usage.ends_at;
+        }
     }
 }
 

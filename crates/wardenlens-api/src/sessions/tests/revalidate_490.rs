@@ -21,7 +21,7 @@ type Setup = fn(&Harness);
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one table")]
 async fn every_standing_of_a_session_has_its_verdict() {
-    let idle = i64::try_from(SessionLimits::DEFAULT.idle().as_millis()).unwrap();
+    let idle = i64::try_from(short_limits().idle().as_millis()).unwrap();
     let cases: Vec<(&str, Setup, Result<Verdict, CheckError>)> = vec![
         ("a live session", |_| {}, Ok(Verdict::Valid)),
         (
@@ -104,9 +104,11 @@ async fn every_standing_of_a_session_has_its_verdict() {
     // The absolute limit: keep the session recently used so only it can end the session.
     let h = harness();
     let l = log_in(&h, "alice").await;
-    let expires = session_row(&h).expires_at.as_i64();
-    h.fake
-        .with(|d| d.sessions[0].last_seen = UnixMs::new(expires - 1).unwrap());
+    let expires = T0 + 604_800_000;
+    h.fake.with(|d| {
+        d.sessions[0].last_seen = UnixMs::new(expires - 1).unwrap();
+        d.sessions[0].expires_at = UnixMs::new(expires).unwrap();
+    });
     h.clock.0.store(expires - 1, Ordering::SeqCst);
     assert_eq!(
         standing(&h, &l).await,

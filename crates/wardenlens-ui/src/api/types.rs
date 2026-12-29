@@ -585,9 +585,10 @@ api_type! {
         csrf_token: Secret,
         /// `production` or `staging`.
         environment: String,
-        /// When the session goes idle-expired if unused, Unix milliseconds.
+        /// When the session ends unless it is used before, Unix milliseconds.
         idle_expires_at_ms: i64,
-        /// When the session ends whatever happens, Unix milliseconds.
+        /// When the session ends whatever happens, Unix milliseconds; without such a limit the same as
+        /// `idle_expires_at_ms`.
         absolute_expires_at_ms: i64,
         /// The UI bundle id, when the server has one.
         ui_bundle: Option<String>,

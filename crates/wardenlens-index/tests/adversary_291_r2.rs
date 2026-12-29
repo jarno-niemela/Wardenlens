@@ -24,7 +24,7 @@ use rusqlite::Connection;
 use wardenlens_core::auth_store::{AuthStoreError, ChangeOutcome, NewUser, UserAdmin, UserStore};
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord, SessionState,
+    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, UserId, Username};
@@ -92,11 +92,7 @@ fn login(user: UserId, digest: u16, now: i64, pca: i64, revoke: Option<u16>) -> 
 
 fn sign_in(idx: &mut Index, user: UserId, digest: u16, now: i64, pca: i64) {
     let r = idx
-        .insert_session_for_login(
-            &login(user, digest, now, pca, None),
-            at(now),
-            &SessionLimits::DEFAULT,
-        )
+        .insert_session_for_login(&login(user, digest, now, pca, None), at(now))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted, "digest {digest}");
 }
@@ -152,11 +148,7 @@ fn a_passwd_on_another_handle_makes_the_stale_login_insert_and_change_nothing() 
     let g = auth_gen(&f.path);
     let now = T0 + 2 * idle_ms() + 5;
     let r = server
-        .insert_session_for_login(
-            &login(alice, 9, now, T0, Some(2)),
-            at(now),
-            &SessionLimits::DEFAULT,
-        )
+        .insert_session_for_login(&login(alice, 9, now, T0, Some(2)), at(now))
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
     assert!(!has(&server, 9));
@@ -194,11 +186,7 @@ fn a_deleted_and_recreated_name_does_not_accept_a_login_for_the_old_id() {
     assert_ne!(old, new, "id reused");
     assert!(!has(&server, 1));
     let r = server
-        .insert_session_for_login(
-            &login(old, 2, T0, T0, None),
-            at(T0),
-            &SessionLimits::DEFAULT,
-        )
+        .insert_session_for_login(&login(old, 2, T0, T0, None), at(T0))
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
     assert_eq!(count(&f.path, "SELECT count(*) FROM sessions"), 0);
@@ -216,7 +204,7 @@ fn a_disable_on_another_handle_blocks_a_login_with_a_current_password_time() {
         .execute("UPDATE users SET disabled = 1 WHERE name = 'dave'", [])
         .unwrap();
     let r = server
-        .insert_session_for_login(&login(u, 1, T0, T0, None), at(T0), &SessionLimits::DEFAULT)
+        .insert_session_for_login(&login(u, 1, T0, T0, None), at(T0))
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
     assert!(!has(&server, 1));
@@ -316,7 +304,7 @@ fn a_password_change_with_a_clock_behind_still_invalidates_the_verified_time() {
     let rec = idx.find_user(u).unwrap().unwrap();
     assert_eq!(rec.password_changed_at.as_i64(), T0 + 1);
     let r = idx
-        .insert_session_for_login(&login(u, 1, T0, T0, None), at(T0), &SessionLimits::DEFAULT)
+        .insert_session_for_login(&login(u, 1, T0, T0, None), at(T0))
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
 }
@@ -324,7 +312,7 @@ fn a_password_change_with_a_clock_behind_still_invalidates_the_verified_time() {
 // ---- the index's expiry rule equals core's ----
 
 /// For a sweep of `now` around both limits, a session survives `prune_expired_sessions` exactly
-/// when core's `SessionRecord::state` says `Active`; and the login-path prune agrees.
+/// when core's `SessionRecord::has_ended` says it has not; and the login-path prune agrees.
 #[test]
 fn prune_keeps_exactly_the_sessions_core_calls_active() {
     let limits = SessionLimits::new(600, 3600).unwrap();
@@ -338,7 +326,8 @@ fn prune_keeps_exactly_the_sessions_core_calls_active() {
             user_id: UserId::new(1).unwrap(),
             created_at: at(created),
             last_seen: at(seen),
-            expires_at: at(created + abs),
+            // ADR 0020 section 1: the stored end is the nearer of the two limits.
+            expires_at: at((seen + idle).min(created + abs)),
         };
         let first = (seen + idle).min(created + abs);
         for now in [first - 2, first - 1, first, first + 1] {
@@ -354,7 +343,7 @@ fn prune_keeps_exactly_the_sessions_core_calls_active() {
                             dg(1).as_bytes().as_slice(),
                             created,
                             seen,
-                            created + abs
+                            rec.expires_at.as_i64()
                         ],
                     )
                     .unwrap();
@@ -365,13 +354,13 @@ fn prune_keeps_exactly_the_sessions_core_calls_active() {
                         revoke: None,
                     };
                     assert_eq!(
-                        idx.insert_session_for_login(&l, at(now), &limits).unwrap(),
+                        idx.insert_session_for_login(&l, at(now)).unwrap(),
                         InsertOutcome::Inserted
                     );
                 } else {
-                    idx.prune_expired_sessions(at(now), &limits).unwrap();
+                    idx.prune_expired_sessions(at(now)).unwrap();
                 }
-                let want = rec.state(at(now), &limits) == SessionState::Active;
+                let want = !rec.has_ended(at(now));
                 assert_eq!(
                     has(&idx, 1),
                     want,

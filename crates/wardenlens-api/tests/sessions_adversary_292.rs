@@ -39,7 +39,7 @@ use wardenlens_core::camera::{
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord, SessionUse,
 };
 use wardenlens_core::storage::{StorageSnapshot, StorageStatus, StorageStatusError};
 use wardenlens_core::time::{Clock, Timestamp, UnixMs};
@@ -229,7 +229,6 @@ impl SessionStore for Fake {
         &self,
         login: &LoginInsert,
         _: UnixMs,
-        _: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
         Ok(self.with(|d| {
             let ok = d.users.iter().any(|u| {
@@ -254,10 +253,10 @@ impl SessionStore for Fake {
             before != db.sessions.len()
         }))
     }
-    async fn flush_last_seen(&self, _: &[(SessionDigest, UnixMs)]) -> Result<(), AuthStoreError> {
+    async fn flush_last_seen(&self, _: &[SessionUse]) -> Result<(), AuthStoreError> {
         Ok(())
     }
-    async fn prune_expired(&self, _: UnixMs, _: &SessionLimits) -> Result<u64, AuthStoreError> {
+    async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
 }

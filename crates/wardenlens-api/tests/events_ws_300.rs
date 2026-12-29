@@ -34,7 +34,7 @@ use wardenlens_core::camera::{
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord, SessionUse,
 };
 use wardenlens_core::storage::{StorageSnapshot, StorageStatus, StorageStatusError};
 use wardenlens_core::time::{Clock, Timestamp, UnixMs};
@@ -218,7 +218,6 @@ impl SessionStore for Fake {
         &self,
         login: &LoginInsert,
         _: UnixMs,
-        _: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
         if self.fail_insert.load(Ordering::SeqCst) {
             return Err(AuthStoreError::Busy);
@@ -247,23 +246,20 @@ impl SessionStore for Fake {
         }))
     }
     /// A real write-through: `last_seen` moves forward, never back.
-    async fn flush_last_seen(
-        &self,
-        seen: &[(SessionDigest, UnixMs)],
-    ) -> Result<(), AuthStoreError> {
+    async fn flush_last_seen(&self, seen: &[SessionUse]) -> Result<(), AuthStoreError> {
         self.with(|db| {
             db.flushes = db.flushes.saturating_add(1);
-            for (dg, at) in seen {
+            for usage in seen {
                 for s in &mut db.sessions {
-                    if s.digest.ct_eq(dg) && at.as_i64() > s.last_seen.as_i64() {
-                        s.touch(*at);
+                    if s.digest.ct_eq(&usage.digest) && usage.at.as_i64() > s.last_seen.as_i64() {
+                        s.touch(usage);
                     }
                 }
             }
         });
         Ok(())
     }
-    async fn prune_expired(&self, _: UnixMs, _: &SessionLimits) -> Result<u64, AuthStoreError> {
+    async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
 }

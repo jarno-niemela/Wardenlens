@@ -21,7 +21,7 @@ use wardenlens_core::auth_store::{
 };
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+    InsertOutcome, LoginInsert, SessionDigest, SessionRecord, SessionUse,
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
@@ -129,7 +129,8 @@ impl UserAdmin for SharedIndex {
 
     async fn set_role(&self, name: &Username, role: Role) -> Result<ChangeOutcome, AuthStoreError> {
         let name = name.clone();
-        self.auth_write(move |i| i.set_user_role(&name, role)).await
+        self.auth_write(move |i| i.set_user_role(&name, role).map(ChangeOutcome::from))
+            .await
     }
 
     async fn disable(&self, name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
@@ -164,10 +165,9 @@ impl SessionStore for SharedIndex {
         &self,
         login: &LoginInsert,
         now: UnixMs,
-        limits: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
-        let (login, limits) = (login.clone(), *limits);
-        self.auth_write(move |i| i.insert_session_for_login(&login, now, &limits))
+        let login = login.clone();
+        self.auth_write(move |i| i.insert_session_for_login(&login, now))
             .await
     }
 
@@ -176,22 +176,14 @@ impl SessionStore for SharedIndex {
         self.auth_write(move |i| i.delete_session(&digest)).await
     }
 
-    async fn flush_last_seen(
-        &self,
-        seen: &[(SessionDigest, UnixMs)],
-    ) -> Result<(), AuthStoreError> {
+    async fn flush_last_seen(&self, seen: &[SessionUse]) -> Result<(), AuthStoreError> {
         let seen = seen.to_vec();
         self.auth_write(move |i| i.flush_sessions_last_seen(&seen))
             .await
     }
 
-    async fn prune_expired(
-        &self,
-        now: UnixMs,
-        limits: &SessionLimits,
-    ) -> Result<u64, AuthStoreError> {
-        let limits = *limits;
-        self.auth_write(move |i| i.prune_expired_sessions(now, &limits))
+    async fn prune_expired(&self, now: UnixMs) -> Result<u64, AuthStoreError> {
+        self.auth_write(move |i| i.prune_expired_sessions(now))
             .await
     }
 }

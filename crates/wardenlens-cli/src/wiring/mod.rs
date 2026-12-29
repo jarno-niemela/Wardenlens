@@ -664,7 +664,7 @@ fn recorder_config(config: &Config, tuning: &Tuning) -> Result<RecorderConfig, S
 }
 
 /// The settings of the session routes. The CSRF key is created on the first start and read on
-/// every start (blocking, so on the blocking pool); a failure is logged once by
+/// every start, and the session limits are applied to the stored sessions (blocking, so on the blocking pool); a failure is logged once by
 /// `sessions::prepare` and never stops the service.
 async fn session_settings(
     config: &Config,
@@ -672,8 +672,9 @@ async fn session_settings(
     bound: Option<std::net::SocketAddr>,
     tls: bool,
 ) -> Result<(SharedIndex, BackgroundIndex, sessions::Sessions), ServeError> {
+    let limits_of = config.clone();
     let (index, key) = tokio::task::spawn_blocking(move || {
-        let key = sessions::load_csrf_key(&mut index);
+        let key = sessions::start(&mut index, &limits_of, wall_now());
         (index, key)
     })
     .await
