@@ -34,6 +34,16 @@ struct Case {
     evs: Vec<(u64, Op2)>,
     /// After every deadline.
     end: u64,
+    /// From this instant on the wall clock is off by so much.
+    step: (u64, i64),
+}
+
+impl Case {
+    /// The wall time at `mono`, relative to `T0`.
+    fn wall(&self, mono: u64) -> i64 {
+        let off = if mono < self.step.0 { 0 } else { self.step.1 };
+        i64::try_from(mono).unwrap() + off
+    }
 }
 
 const VERDICTS: [Verdict; 6] = [
@@ -99,6 +109,7 @@ fn build(policy: (u64, u64, u64), raw: &[Raw], outages: &[(u16, u16)], late: boo
         max,
         evs: evs.into_iter().map(|(_, at, op)| (at, op)).collect(),
         end: t + 2 * max + 200_000,
+        step: (0, 0),
     }
 }
 
@@ -162,6 +173,7 @@ fn arb_endless() -> impl Strategy<Value = Case> {
                 max: 60_000,
                 evs,
                 end: t + 400_000,
+                step: (0, 0),
             }
         })
 }
@@ -188,14 +200,10 @@ fn arb(late: bool) -> impl Strategy<Value = Case> {
         .prop_map(move |(policy, raw, outages)| build(policy, &raw, &outages, late))
 }
 
-fn wall(mono: u64) -> i64 {
-    i64::try_from(mono).unwrap()
-}
-
-fn to_input(op: Op2, mono: u64, out: &[Transition]) -> EngineInput {
-    let at = arrival(T0 + wall(mono), mono);
+fn to_input(c: &Case, op: Op2, mono: u64, out: &[Transition]) -> EngineInput {
+    let at = arrival(T0 + c.wall(mono), mono);
     match op {
-        Op2::Base(input) => engine_input(input, wall(mono), mono),
+        Op2::Base(input) => engine_input(input, c.wall(mono), mono),
         Op2::Frame { cam } => EngineInput::Analysis {
             camera: camera(cam),
             at,
@@ -260,7 +268,7 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
         let before = now;
         now = now.max(*mono);
         let from = out.len();
-        let input = to_input(*op, *mono, &out);
+        let input = to_input(c, *op, *mono, &out);
         e.step(input, &mut out);
         assert!(out.len() - from <= 8 * e.key_count() + 8 + 2 * 22);
         if let Op2::Frame { cam } = op {
@@ -383,9 +391,10 @@ fn run_oracle(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Rec>, [u64; 3]) {
     let mut o = Oracle::new(c.hold, c.max, c.burst);
     let mut out = Vec::new();
     for (mono, op) in evs {
+        let at = (c.wall(*mono), *mono);
         match *op {
-            Op2::Base(input) => o.step(input, wall(*mono), *mono, &mut out),
-            Op2::Frame { cam } => o.frame(cam, *mono, &mut out),
+            Op2::Base(input) => o.step(input, at.0, at.1, &mut out),
+            Op2::Frame { cam } => o.frame(cam, at, &mut out),
             Op2::Judge {
                 cam,
                 kind,
@@ -393,7 +402,7 @@ fn run_oracle(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Rec>, [u64; 3]) {
                 verdict,
             } => {
                 let key = (cam, kind.event_code().unwrap());
-                o.judge(key, back, codes(verdict), *mono, &mut out);
+                o.judge(key, back, codes(verdict), at, &mut out);
             }
         }
     }
@@ -437,9 +446,14 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
     /// The engine equals the oracle, in output and in what it counted, also with frames that are
-    /// reported late; after every step no verdict hangs and nothing stays hidden without analysis.
+    /// reported late or a wall clock that steps once; after every step no verdict hangs and nothing
+    /// stays hidden without analysis.
     #[test]
-    fn the_engine_with_verdicts_equals_the_naive_oracle(c in prop_oneof![arb(false), arb(true), arb_endless()]) {
+    fn the_engine_with_verdicts_equals_the_naive_oracle(
+        mut c in prop_oneof![arb(false), arb(true), arb_endless()],
+        step in (0u64..300_000, prop_oneof![Just(0i64), -5_000i64..5_000, -86_400_000i64..86_400_000]),
+    ) {
+        c.step = step;
         let evs = with_ticks(&c, None);
         let (out, counters) = run_checked(&c, &evs);
         let (want, ignored) = run_oracle(&c, &evs);

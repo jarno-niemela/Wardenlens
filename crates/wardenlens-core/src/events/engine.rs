@@ -10,8 +10,10 @@
 //!
 //! Deadlines run on the monotonic clock (`Arrival::mono`); stored times are wall-clock. Every input
 //! first expires the deadlines at or before the engine's own clock `m = max(input.mono, last m)`,
-//! then is applied, then expires again (the two verdict inputs only move timers into the future, so
-//! they skip that), so a rule's result does not depend on when a `Tick` ran.
+//! then is applied, then expires again, so a rule's result does not depend on when a `Tick` ran. The
+//! two verdict inputs skip the second time: `Judged` can open an event too (a late `Filtered`
+//! releases the sources that a `max_open` close latched), but every timer they set, that event's
+//! included, lies after `m`.
 //!
 //! One deviation from the ADR text, in the deadline index: the ADR keys it
 //! `(deadline, camera, kind, type)` with one entry per deadline type. Here a key has **one** entry,
@@ -26,7 +28,7 @@ use super::engine_key::OpenEv;
 use super::engine_key::{BURST, KeyState};
 #[cfg(test)]
 use super::engine_rules::clamp_end;
-use super::engine_rules::{Shared, Who};
+use super::engine_rules::{Shared, Who, wall_before};
 use super::{
     Arrival, EndReason, EventId, EventKind, EventSource, EventSources, RawSignal, SignalState,
     Transition, Verdict,
@@ -316,7 +318,7 @@ impl Engine {
             EngineInput::Lost { camera, source, at } => self.lost(&camera, source, at, out),
             EngineInput::Tick(at) => {
                 let m = self.advance(at);
-                self.expire(m, out);
+                self.expire(at.wall, m, out);
             }
             EngineInput::Analysis { camera, at } => self.analysis(&camera, at, out),
             EngineInput::Judged {
@@ -363,9 +365,9 @@ impl Engine {
             return;
         }
         let m = self.advance(sig.at);
-        self.expire(m, out);
-        self.ensure_key(&sig.camera, sig.kind);
         let wall = sig.at.wall;
+        self.expire(wall, m, out);
+        self.ensure_key(&sig.camera, sig.kind);
         if let Some(k) = self
             .keys
             .get_mut(&sig.camera)
@@ -385,7 +387,7 @@ impl Engine {
             }
             sync(&mut self.deadlines, &self.shared, &sig.camera, sig.kind, k);
         }
-        self.expire(m, out);
+        self.expire(wall, m, out);
     }
 
     fn lost(
@@ -396,7 +398,7 @@ impl Engine {
         out: &mut Vec<Transition>,
     ) {
         let m = self.advance(at);
-        self.expire(m, out);
+        self.expire(at.wall, m, out);
         if let Some(kinds) = self.keys.get_mut(camera) {
             for (kind, k) in kinds.iter_mut() {
                 let who = Who {
@@ -407,12 +409,12 @@ impl Engine {
                 sync(&mut self.deadlines, &self.shared, camera, *kind, k);
             }
         }
-        self.expire(m, out);
+        self.expire(at.wall, m, out);
     }
 
     fn shutdown(&mut self, at: Arrival, out: &mut Vec<Transition>) {
         let m = self.advance(at);
-        self.expire(m, out);
+        self.expire(at.wall, m, out);
         for (camera, kinds) in &mut self.keys {
             for (kind, k) in kinds.iter_mut() {
                 let who = Who {
@@ -437,8 +439,9 @@ impl Engine {
         self.deadlines.clear();
     }
 
-    /// Fires every deadline at or before `m`, each at its own instant, in deadline order.
-    pub(super) fn expire(&mut self, m: u64, out: &mut Vec<Transition>) {
+    /// Fires every deadline at or before `m`, each at its own instant, in deadline order. `wall` is the
+    /// wall time of the input that brought the engine to `m`.
+    pub(super) fn expire(&mut self, wall: UnixMs, m: u64, out: &mut Vec<Transition>) {
         let max_open = self.shared.max_open_ms();
         while let Some((d, camera, kind)) = self.deadlines.first().cloned() {
             if d > m {
@@ -460,7 +463,8 @@ impl Engine {
                     camera: &camera,
                     kind,
                 };
-                self.shared.on_due(out, who, k, due_at, due);
+                let due_wall = wall_before(wall, m.saturating_sub(due_at));
+                self.shared.on_due(out, who, k, (due_wall, due_at), due);
             }
             sync(&mut self.deadlines, &self.shared, &camera, kind, k);
         }
