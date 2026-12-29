@@ -258,3 +258,32 @@ async fn a_flood_of_signals_neither_hides_nor_delays() {
     assert!(sent.elapsed() < Duration::from_millis(500));
     assert_eq!(world.stored(1).await.verdict().as_str(), "real");
 }
+
+/// The judge ends in the middle of a filtered event, with its analysis or by force. The event is shown, and the next
+/// ones never wait for a verdict.
+#[tokio::test(start_paused = true)]
+async fn a_judge_that_ends_leaves_nothing_hidden() {
+    for by_force in [false, true] {
+        let mut world = World::new().await;
+        world.starts();
+        world.play(&plant(10)).await;
+        assert_eq!(world.told().await.last().unwrap().2, USUAL);
+        if by_force {
+            world.judges.0[0].1.abort();
+        } else {
+            world.cameras[0].reports = None;
+        }
+        world.nothing(5_100).await;
+        assert_eq!(world.told().await, [told("updated", 1, "none", true)]);
+        world.stops();
+        world.nothing(6_000).await;
+        world.starts();
+        world.nothing(100).await;
+        let next = [
+            told("closed", 1, "none", false),
+            told("opened", 2, "none", true),
+        ];
+        assert_eq!(world.told().await, next, "{by_force}");
+        assert_eq!(world.stored(1).await.verdict().as_str(), "none");
+    }
+}
