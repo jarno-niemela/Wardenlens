@@ -14,6 +14,7 @@ pub mod entry;
 pub mod events;
 pub mod live;
 pub mod mode;
+pub mod motion;
 pub mod mp4box;
 pub mod preferences;
 pub mod recording;
