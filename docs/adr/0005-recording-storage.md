@@ -604,15 +604,38 @@ start.
    lets the HDD spin up in bounded work rather than in bursts. `hot_max_age` never deletes anything.
 
 **Archive eviction (frees the HDD) happens when** `archive.free < archive.capacity * floor`, **or** when a planned move
-would leave `archive.free - move_bytes < archive.capacity * floor`. Before such a move the planner deletes the oldest
-archive segments until `archive.free - move_bytes >= archive.capacity * (floor + 1 pp)`; deletions are planned
-**before** the move that needs the room (#44).
+would leave `archive.free - move_bytes < archive.capacity * floor`. The planner deletes the oldest archive segments
+until `archive.free - move_bytes >= archive.capacity * (floor + 1 pp)`: before each move only what that move needs, the
+rest last (next paragraph).
+
+**Order in one tick (#900).** A large deletion on the archive must not hold up the moves: they share the tick's
+actions, and the hot volume would fill meanwhile.
+
+1. Quarantined files of the hot volume, if it is below its floor.
+2. What has to leave the hot volume, oldest first, one segment at a time: delete from the archive only what **this**
+   move needs (quarantined files, then the oldest video), then move. "Needs" = until the archive keeps its floor with
+   the segment in it, or, while it is below its floor, until it is no fuller than before.
+3. The archive's own deletions down to its target, with the actions that are left.
+4. The row cap (below), with a bound of its own.
+
+- *Room stays.* When the actions run out, or a move fails, the room made for a move serves the next one: until a move
+  succeeds, only the difference to a larger segment is deleted. The loop keeps this number in memory (a restart forgets
+  it: at most one segment more).
+- *More than the archive can hold.* What the hot volume must give up beyond that moves too, and the oldest video, by
+  then perhaps just moved, is deleted from the archive: nothing newer goes before something older. The state is still
+  `archive_full`. Only a segment that would not fit an empty archive is deleted from the hot volume. Age alone never
+  causes this: aged video that the archive cannot keep stays where it is.
+- *Files that cannot be deleted* (quarantined ones too) are left out of the plan and do not count as space to win back;
+  the next file goes instead, in the same tick. They are tried again in one tick of 16, those with the fewest failures
+  first; one success frees all. After 10 ticks in which deletions of a kind (video or quarantine, per volume) only failed,
+  nothing of that kind counts as deletable until a retry works, so the hot volume falls back to case 3 below in time.
 
 **Eviction order**, always oldest first by `ended_at_ms`, ties by `id`, across cameras (every camera keeps the same
 depth of history; Phase 2 adds retention by event and age):
 
-1. Quarantined files of that volume (section 9), oldest first by the time in the name. They are not in the index and
-   not in the pure plan: the executor deletes them first whenever a volume is below its floor.
+1. Quarantined files of that volume (section 9), oldest first by the time in the name. They are not in the index. The
+   executor deletes those of the hot volume before the plan, and hands those of the archive to the planner as its
+   oldest segments.
 2. Archive segments.
 3. Hot segments, **only** as a last resort (below).
 
@@ -627,8 +650,8 @@ depth of history; Phase 2 adds retention by event and age):
    by tier only. Archive rows and files are **not touched** while the archive is unavailable.
 3. The archive is **available but cannot absorb the moves even after evicting all of its segments** (for example
    `archive.capacity * (1 - floor) < segment.bytes`, or the needed bytes exceed everything the archive could free):
-   the planner behaves as in case 2 (`Delete` of the oldest hot segments to hold the hot floor), never plans an
-   impossible move, never panics, and reports the state **`archive_full`** (exposed with `archive_unavailable`, #63).
+   the planner gives up as much hot video as in case 2, through the archive where a segment fits it (above), never plans
+   an impossible move, never panics, and reports the state **`archive_full`** (exposed with `archive_unavailable`, #63).
 4. Even deleting every segment cannot restore a floor (something else fills the volume): `PlanError::Unsatisfiable`,
    and the planner **returns it without planning any hot deletion**: deleting video that cannot restore the floor
    only loses recordings. It first checks whether `hot.free + sum(deletable hot bytes) >= target`; if not, it plans
@@ -1042,10 +1065,10 @@ until the floor, and the archive has been at its floor for a while. State at a t
    stream, i.e. about 333 oldest segments (9,482,695,106 / 28.48 MB).
 2. Archive after absorbing them: 499,796,030,400 - 9,482,695,106 = 490,313,335,294 B, **below** its floor of
    499,741,030,400. The archive target is floor + 1 pp = 499,741,030,400 + 19,989,641,216 = **519,730,671,616** B, so
-   the planner must delete 519,730,671,616 - 490,313,335,294 = **29,417,336,322** B first, which is 3.4 h of the oldest
+   the planner must delete 519,730,671,616 - 490,313,335,294 = **29,417,336,322** B, which is 3.4 h of the oldest
    archived video, about 1,033 oldest segments.
-3. Plan order: all `Delete` actions for the oldest archive segments, then `MoveToArchive` for the oldest hot segments,
-   each move following M1-M9.
+3. Plan order (#900): `MoveToArchive` for the oldest hot segments, each after the `Delete` actions it needs (about one
+   each here) and following M1-M9, then the remaining `Delete` actions for the archive's headroom.
 4. Execution: at 64 actions per tick and 30 s ticks, this catch-up takes about 22 ticks (1,033 + 333 actions), roughly
    11 minutes. In steady state the loop only handles what was recorded since the last tick: 30 s of recording is 2.5
    segments (71 MB), so one tick is a handful of actions.
@@ -1142,7 +1165,7 @@ bodies read on 2026-11-23.
 | `SegmentFiles` core port (in #44/#45's recording module or its own small ticket) | `open_segment(id)` for reading, returning a read-only handle, length and tier; implemented by `storage` (#58) with the latest probe handle, wired in `cli` (#68); **#62 uses only this port**, never a path or a root |
 | `core::mp4box` (a new small ticket, with #54) | pure bounded box-header parser (rejections listed in section 9); used by #54's golden tests and by #59's adoption walk; the writer stays in `wardenlens-mp4` |
 | #43 (core camera model) | `CameraId` is also the path component (SEC-4) and the `segments.camera_id` value; no change to the type |
-| #44 (core planner) | `Policy { hot_min_free, archive_min_free, hot_max_age }` and a fixed 1 pp headroom; actions are moves and deletes in the order of section 6 (archive deletions first, then moves), `now` is an input; hot deletes only when the archive is unavailable (an input `ArchiveState`) or a move is impossible; `PlanError` for the unsatisfiable cases, and `Unsatisfiable` is returned **without planning hot deletions** that cannot restore the floor (check `free + deletable bytes >= target` first); the unit test reproduces the worked example of section 10 to the byte, plus the proptest |
+| #44 (core planner) | `Policy { hot_min_free, archive_min_free, hot_max_age }` and a fixed 1 pp headroom; actions are moves and deletes in the order of section 6 (each move after the archive deletions it needs, #900), `now` is an input; hot deletes only when the archive is unavailable (an input `ArchiveState`) or a move is impossible; `PlanError` for the unsatisfiable cases, and `Unsatisfiable` is returned **without planning hot deletions** that cannot restore the floor (check `free + deletable bytes >= target` first); the unit test reproduces the worked example of section 10 to the byte, plus the proptest |
 | #45 (core segmenter, media clock) | the rules of section 2: target 60 s (10-**290**, so the hard maximum stays under the 600 s `CHECK`), hard maximum 2x target closed on the frame, ticks to ms rounded **up** (min 1), byte and fragment caps, `dts = max(rtp - rtp0, prev + 1)` (clamp, not accumulate), 32-bit unwrap, re-base on more than 10 s forward or about 1 s backward; `SegmentRecord { camera, started_at_ms, duration_ms, bytes, frame_count }` (`ended_at_ms` derived); also the pure `RelPath` (`new(&CameraId, started_at_ms)` and a strict `FromStr`) shared by recorder, storage and index (the API gets no path, section 11); tests from the ADR 0002 jitter patterns; the `MediaClock` is not trusted before the #55 reordering check passes |
 | #46 (Clock) | returns UTC Unix milliseconds (a newtype); the recorder uses it for `started_at_ms`; a value before the year 2000 (946,684,800,000 ms) is reported as an error the recorder holds off on, as is a value after 4,102,444,799,999 ms (year 2099); `arrival < previous` is a health warning |
 | #47 (service config) | keys `storage.hot_root`, `storage.archive_root`, `storage.hot_min_free_percent`, `storage.archive_min_free_percent` (0-90, default 25), `storage.hot_max_age` (default 12 h), `recording.segment_target_secs` (10-**290**, default 60), `storage.max_actions_per_tick` (default 64); roots must be absolute |
