@@ -14,17 +14,19 @@
     reason = "test code: helpers outside #[test] fns; panics are failures"
 )]
 
+mod decode_child;
+
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
+use decode_child::{cc, launcher};
 use wardenlens_core::live::{LiveEndReason, LiveFragment, LiveInit, LiveItem, LiveSubscription};
 use wardenlens_core::time::{MonoMs, MonotonicClock};
 use wardenlens_decode::{DECODER_ARGS, DecodeEnd, DecoderCommand, DecoderEvent, supervise};
 
 const GUARD: std::time::Duration = std::time::Duration::from_secs(60);
-const BINARY: &str = env!("CARGO_BIN_EXE_wardenlens");
 
 /// Killed and reaped on every way out of a test.
 struct Guarded(Child);
@@ -79,7 +81,7 @@ impl Lab {
         // The test runner may leave descriptors open; the launcher refuses them, so they are closed here.
         lab.script(
             "launcher",
-            &format!("for f in /proc/$$/fd/*; do n=${{f##*/}}; [ $n -gt 2 ] && [ $n -ne 255 ] && eval \"exec $n>&-\"; done\nexec '{BINARY}' \"$@\""),
+            &format!("for f in /proc/$$/fd/*; do n=${{f##*/}}; [ $n -gt 2 ] && [ $n -ne 255 ] && eval \"exec $n>&-\"; done\nexec '{}' \"$@\"", launcher().display()),
         );
         lab
     }
@@ -110,12 +112,6 @@ impl Lab {
             .join("tests/decode_child")
             .join(source);
         let to = self.path(source.trim_end_matches(".c"));
-        let cc = |from: &Path, to: &Path| {
-            Command::new("cc")
-                .args(["-static", "-O1", "-pthread", "-o"])
-                .args([to, from])
-                .output()
-        };
         // Only a compiler that cannot do this at all is a reason to skip; a mistake in `source` is a failure.
         let empty = self.path("empty.c");
         std::fs::write(&empty, "int main(void) { return 0; }\n").unwrap();
@@ -287,7 +283,10 @@ fn a_program_that_needs_another_file_is_not_executed() {
 fn an_open_descriptor_is_refused() {
     let lab = Lab::new();
     let marker = lab.script("program", "echo ran");
-    let leak = lab.script("leak", &format!("exec 7</dev/null\nexec '{BINARY}' \"$@\""));
+    let leak = lab.script(
+        "leak",
+        &format!("exec 7</dev/null\nexec '{}' \"$@\"", launcher().display()),
+    );
     let out = Command::new(leak)
         .arg("decode-child")
         .arg(marker)
