@@ -209,6 +209,38 @@ fn ends_by(to_group: bool, signal: rustix::process::Signal) {
     assert_eq!(camera["not_played"], nothing, "{text}");
 }
 
+/// The list can come from a pipe. Ctrl-C ends the wait for it, as for any program.
+#[test]
+fn a_signal_ends_the_wait_for_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&list)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let child = measure(&list, Path::new("/bin/true")).spawn().unwrap();
+    let mut child = Guarded(child);
+    // It opens once the program does.
+    let _pipe = std::fs::File::options().write(true).open(&list).unwrap();
+    let pid = rustix::process::Pid::from_child(&child.0);
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed() < GUARD, "it does not end");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(2)
+    );
+}
+
 #[test]
 fn a_real_decoder_in_the_sandbox_measures_a_minute() {
     let Some(decoder) = std::env::var_os("WARDENLENS_TEST_DECODER") else {

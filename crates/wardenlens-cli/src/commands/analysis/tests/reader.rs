@@ -178,7 +178,7 @@ fn a_long_picture_is_a_gap() {
     let init = clip().0.len();
     let one = recording(&clips(1)).len();
     let long = |ms: u32, picture: usize| {
-        let place = init + patched_at(&recording(&clips(1)), init, b"trun") + 16 + picture * 12;
+        let place = init + distance(&recording(&clips(1)), init, b"trun") + 16 + picture * 12;
         let mut file = recording(&clips(1));
         file[place..place + 4].copy_from_slice(&(ms * 90).to_be_bytes());
         assert_eq!(file.len(), one);
@@ -209,6 +209,13 @@ fn a_long_picture_is_a_gap() {
         Gop(true, 7900, 10_800, 30),
     ];
     assert_eq!(play(&long(5000, 29), 7900), expected);
+    // The gap ends where the next video begins, if that is a little earlier.
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Lost(3100, 7500, Cause::Gap),
+        Gop(true, 7500, 10_400, 30),
+    ];
+    assert_eq!(play(&long(5000, 29), 7500), expected);
     // Hours that cannot be true cost no video of the next file.
     let expected = vec![
         Gop(true, 0, 900, 10),
@@ -227,7 +234,7 @@ fn a_wrong_time_costs_one_gop() {
         let mut file = good.clone();
         let mut at = 0;
         for _ in 0..=wrong {
-            at += patched_at(&good, at, b"tfdt") + 4;
+            at += distance(&good, at, b"tfdt") + 4;
         }
         file[at + 4..at + 12].copy_from_slice(&(hours * 324_000_000).to_be_bytes());
         let dir = tempfile::tempdir().unwrap();
@@ -246,6 +253,87 @@ fn a_wrong_time_costs_one_gop() {
         // The same in the last file, where no other one says how long it is.
         assert_eq!(told(&files[..1]), expected[..4], "{wrong} {hours}");
     }
+}
+
+/// A GOP after a gap is good, though the one after it says an earlier time.
+#[test]
+fn a_time_that_goes_back_does_not_cost_the_gop_before_it() {
+    let mut gops = clips(3);
+    gops[1].0 += 60_000;
+    gops[2].0 = 0;
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "1", &recording(&gops));
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Lost(3000, 63_000, Cause::Gap),
+        Gop(true, 63_000, 65_900, 30),
+        Lost(66_000, 69_000, Cause::DamagedFile),
+    ];
+    assert_eq!(told(&[(path, 0)]), expected);
+}
+
+/// The last picture of the GOP at `at` is hours long.
+fn with_a_wrong_length(mut file: Vec<u8>, at: usize) -> Vec<u8> {
+    let last = at + distance(&file, at, b"trun") + 16 + 29 * 12;
+    file[last..last + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    file
+}
+
+/// If its length is not true either, a GOP that cannot be played ends where the next one begins.
+#[test]
+fn a_wrong_length_costs_no_other_gop() {
+    let one = recording(&clips(1)).len();
+    let mut gops = clips(3);
+    let table = patched(&recording(&gops), one, b"trun", 6, &[0x0b]);
+    gops[1].0 += 360_000_000;
+    for file in [table, recording(&gops)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "1", &with_a_wrong_length(file, one));
+        let expected = vec![
+            Gop(true, 0, 2900, 30),
+            Lost(3000, 6000, Cause::DamagedFile),
+            Gop(true, 6000, 8900, 30),
+        ];
+        assert_eq!(told(&[(path, 0)]), expected);
+    }
+    // The same of a GOP that begins in what was played.
+    let dir = tempfile::tempdir().unwrap();
+    let second = with_a_wrong_length(recording(&clips(2)), 0);
+    let files = [
+        (write(dir.path(), "1", &recording(&clips(1))), 0),
+        (write(dir.path(), "2", &second), 1000),
+    ];
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Twice(2000),
+        Lost(3000, 4000, Cause::Overlap),
+        Gop(true, 4000, 6900, 30),
+    ];
+    assert_eq!(told(&files), expected);
+}
+
+/// What follows a GOP that was left out needs a keyframe, though no time is missing.
+#[test]
+fn video_after_a_gop_that_was_left_out_needs_a_keyframe() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = recording(&clips(1)).len();
+    let second = patched(
+        &recording(&clips(2)),
+        one,
+        b"trun",
+        24,
+        &0x0101_0000_u32.to_be_bytes(),
+    );
+    let files = [
+        (write(dir.path(), "1", &recording(&clips(1))), 0),
+        (write(dir.path(), "2", &second), 0),
+    ];
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Twice(3000),
+        Lost(3000, 6000, Cause::NoKeyframe),
+    ];
+    assert_eq!(told(&files), expected);
 }
 
 /// No file of the recorder is so large. It is refused before its boxes are looked at.
@@ -277,7 +365,8 @@ fn a_file_that_was_cut_off_is_played_up_to_there() {
     }
 }
 
-fn patched_at(file: &[u8], from: usize, name: &[u8]) -> usize {
+/// How far after `from` the box is.
+fn distance(file: &[u8], from: usize, name: &[u8]) -> usize {
     file[from..].windows(4).position(|w| w == name).unwrap()
 }
 

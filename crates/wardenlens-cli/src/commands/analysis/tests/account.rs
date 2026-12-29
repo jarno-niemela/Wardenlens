@@ -325,6 +325,37 @@ fn a_new_decoder_starts_at_a_keyframe() {
     assert_eq!(assert_adds_up(&account, "keyframe"), 11_000);
 }
 
+/// The recording ends before a new decoder finds a keyframe.
+#[test]
+fn what_no_new_decoder_could_start_with_is_lost_too() {
+    let mut account = Account::new(START);
+    let taken = Taken {
+        ms: 2000,
+        late: 0,
+        early: 0,
+        end: START + 2000,
+    };
+    let session = Session {
+        next: None,
+        failure: None,
+        taken,
+        frames: 10,
+        waits: 0,
+    };
+    account.session(&session, Ending::Failed);
+    let Piece::Gop(mut last) = gop(START + 2300, false) else {
+        unreachable!()
+    };
+    last.step = 300;
+    assert!(account.pass(Piece::Gop(last)).is_none());
+    assert_eq!(assert_adds_up(&account, "last"), 4300);
+    let time = &account.json()["time_ms"];
+    assert_eq!(
+        (&time["not_played"], &time["files_late"]),
+        (&2000.into(), &300.into())
+    );
+}
+
 /// Up to a second at the end of a decoder is a frame that it kept. More is lost, and so is a video without any frame.
 #[test]
 fn what_a_decoder_keeps_is_told_from_a_second_on() {

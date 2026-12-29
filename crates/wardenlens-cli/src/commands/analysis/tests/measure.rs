@@ -250,6 +250,7 @@ fn movement_ends_with_a_pause_of_more_than_5_s() {
         let movement = &stage.json()["movement_without_a_pause"];
         assert_eq!(movement["lengths"], lengths, "{pause}");
         assert_eq!(movement["longest_s"], longest, "{pause}");
+        assert_eq!(movement["longest_bridged_s"], longest, "{pause}");
         assert_eq!(movement["as_long_as_max_open"], 0);
     }
 }
@@ -289,6 +290,55 @@ fn frames_that_say_nothing_cut_a_movement() {
         );
         assert_eq!(told("cut_by_unknown_frames"), cut, "{unknown} {calm}");
         assert_eq!(told("longest_bridged_s"), bridged, "{unknown} {calm}");
+    }
+}
+
+/// Nobody knows either what moved in a time without video, or for how long.
+#[test]
+fn lost_video_cuts_a_movement() {
+    let mut stage = Stage::new(MIDNIGHT);
+    stage.frames(200, Some(cloth()));
+    stage.at += 60_000;
+    (0..25).for_each(|_| stage.push(Activity::WarmingUp, false));
+    stage.frames(200, Some(cloth()));
+    let movement = &stage.json()["movement_without_a_pause"];
+    assert_eq!(movement["longest_s"], 39);
+    assert_eq!(movement["cut_by_unknown_frames"], 2);
+    assert_eq!(movement["longest_bridged_s"], 39);
+}
+
+/// 26 frames of each kind, 5.2 s, between two movements of 10 s.
+#[test]
+fn each_kind_of_frame_says_what_it_can_about_movement() {
+    let changed = cloth();
+    let calm =
+        |is_settling| Activity::Valid(ValidFrame::for_test(nothing(), is_settling, &[], &[]));
+    let light = Activity::LightStep(LightStep {
+        cause: StepCause::Brightness,
+        changed,
+    });
+    let all: CellSet = (0..15)
+        .flat_map(|x| (0..12).map(move |y| (2 * x, 2 * y)))
+        .flat_map(|(x, y)| place(x, y).iter().collect::<Vec<_>>())
+        .collect();
+    let wide = Activity::Valid(ValidFrame::for_test(all, false, &[], &[]));
+    // The longest one that was seen, how many were cut, and the longest one with what nobody saw.
+    for (name, activity, is_damaged, expected) in [
+        ("calm", calm(false), false, [9, 0, 9]),
+        ("damaged", calm(false), true, [9, 2, 25]),
+        ("warming up", Activity::WarmingUp, false, [9, 2, 25]),
+        ("light step", light, false, [9, 2, 25]),
+        ("settling", calm(true), false, [9, 2, 25]),
+        ("wide change", wide, false, [25, 0, 25]),
+    ] {
+        let mut stage = Stage::new(MIDNIGHT);
+        stage.frames(50, Some(cloth()));
+        (0..26).for_each(|_| stage.push(activity, is_damaged));
+        stage.frames(50, Some(cloth()));
+        let movement = &stage.json()["movement_without_a_pause"];
+        let told = ["longest_s", "cut_by_unknown_frames", "longest_bridged_s"];
+        let told = told.map(|key| movement[key].as_i64().unwrap());
+        assert_eq!(told, expected, "{name}");
     }
 }
 

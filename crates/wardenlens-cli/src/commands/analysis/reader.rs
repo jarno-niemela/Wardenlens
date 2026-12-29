@@ -247,7 +247,6 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
                 // If a wrong time were taken for true, all good video up to it would be left out.
                 warn(&segment.path, Cause::DamagedFile);
                 let ms = place.end.saturating_sub(place.start);
-                let ms = if ms > LONGEST_FILE_MS { 0 } else { ms };
                 let end = self.at.saturating_add(ms).min(place.limit);
                 self.hole(end, Cause::DamagedFile)
             } else {
