@@ -593,7 +593,7 @@ fn a_version_4_file_with_data_migrates_to_the_latest_and_a_newer_file_is_refused
     {
         let c = raw(&f);
         c.execute_batch(
-            "DROP TABLE motion_masks; DROP TABLE event_recovery; DROP TABLE event_counts; DROP TABLE events; \
+            "DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration; DROP TABLE event_recovery; DROP TABLE event_counts; DROP TABLE events; \
              DROP TRIGGER tokens_auth_ins; DROP TRIGGER tokens_auth_del; DROP TRIGGER tokens_auth_upd; \
              ALTER TABLE api_tokens DROP COLUMN role; \
              DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; DROP TABLE auth_generation; \

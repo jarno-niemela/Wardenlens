@@ -115,14 +115,25 @@ pub struct StoredCamera {
     record: CameraRecord,
     created_at: UnixMs,
     updated_at: UnixMs,
+    registration: i64,
 }
 
-/// One registration of a camera: its id and when it was registered. A camera that was removed and
-/// added again under the same id is another registration.
+/// One registration of a camera: its id and what tells it from any other camera or view under that
+/// id. It changes when the camera is removed and added again, and when its address or a stream
+/// changes ([`Index::upsert_camera`], [`Index::forget_view`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     pub(crate) camera: CameraId,
-    pub(crate) created_at: UnixMs,
+    pub(crate) number: i64,
+}
+
+/// What a change of a camera did to its stored motion mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskFate {
+    /// The mask is as it was, or there was none.
+    Kept,
+    /// The view is another one, so what was learned and what a user drew were deleted.
+    Dropped,
 }
 
 impl StoredCamera {
@@ -131,7 +142,7 @@ impl StoredCamera {
     pub fn registration(&self) -> Registration {
         Registration {
             camera: self.record.id.clone(),
-            created_at: self.created_at,
+            number: self.registration,
         }
     }
 
@@ -286,11 +297,13 @@ fn decode(
         1 => true,
         _ => return Err(corrupt("allow_basic_auth")),
     };
+    let registration = int_col(row, 8, "registration")?;
     Ok(StoredCamera {
         record: CameraRecord::new(id, model, port, StreamSet::new(main, sub))
             .with_allow_basic_auth(allow_basic_auth),
         created_at,
         updated_at,
+        registration,
     })
 }
 
@@ -302,12 +315,64 @@ fn count(db: &sql::Db, stmt: sql::ReadSql, id: Option<&str>) -> Result<i64, Inde
     r.map_err(IndexError::sqlite("count cameras"))
 }
 
+/// The id stands for another view from now on: deletes its mask and gives it another registration.
+fn renew_view(w: &sql::WriteTx<'_>, id: &str, op: &'static str) -> Result<MaskFate, IndexError> {
+    let deleted = w
+        .write(sql::DELETE_MASK, [id])
+        .map_err(IndexError::sqlite(op))?;
+    w.write(sql::RENEW_REGISTRATION, [id])
+        .map_err(IndexError::sqlite(op))?;
+    Ok(if deleted > 0 {
+        MaskFate::Dropped
+    } else {
+        MaskFate::Kept
+    })
+}
+
+/// What writing `record` does to the mask, before the row is written. A mask without a camera can be
+/// left by a tool that does not enforce foreign keys; a new camera must not get it.
+fn update_view(
+    w: &sql::WriteTx<'_>,
+    record: &CameraRecord,
+    exists: bool,
+    op: &'static str,
+) -> Result<MaskFate, IndexError> {
+    let id = record.id.as_str();
+    if !exists {
+        w.write(sql::DELETE_MASK, [id])
+            .map_err(IndexError::sqlite(op))?;
+        return Ok(MaskFate::Kept);
+    }
+    let same: i64 = sql::query_row(
+        w.read_conn(),
+        sql::SAME_STREAMS,
+        params![
+            id,
+            record.port.get(),
+            record.streams.main.as_str(),
+            record.streams.sub.as_ref().map(RtspPath::as_str)
+        ],
+        |r| r.get(0),
+    )
+    .map_err(IndexError::sqlite(op))?;
+    if same == 0 {
+        renew_view(w, id, op)
+    } else {
+        Ok(MaskFate::Kept)
+    }
+}
+
 impl Index {
     /// Registers `record`, or replaces the row of the same id (its `created_at` is kept, its
     /// `updated_at` becomes `now`). One write transaction.
     ///
     /// `catalogue` is the loaded camera catalogue: a path with a query string is stored only when
     /// the catalogue lists that query for the record's model.
+    ///
+    /// **The motion mask (ADR 0017 section 4).** When the port or a stream path of an existing camera
+    /// changes, its mask is deleted and its [`Registration`] changes in the same transaction; the
+    /// result tells. Any other change keeps both. The host is not in the index: a caller that
+    /// changes it calls [`Index::forget_view`] first.
     ///
     /// # Errors
     /// - [`IndexError::CameraPathInvalid`]: a path has an `@`, a credential parameter or another
@@ -321,8 +386,29 @@ impl Index {
         record: &CameraRecord,
         catalogue: &[CatalogueEntry],
         now: UnixMs,
-    ) -> Result<(), IndexError> {
+    ) -> Result<MaskFate, IndexError> {
         self.write_camera(record, catalogue, now, false)
+    }
+
+    /// Says that the id now stands for another camera or view, for a change that the index cannot
+    /// see: another host. Deletes the motion mask and changes the [`Registration`], in one write
+    /// transaction; the camera, its recordings and its events stay. An id that is not registered
+    /// writes nothing.
+    ///
+    /// Call it **before** the new host is stored: after a crash in between the mask is gone, and
+    /// not kept for the wrong camera.
+    ///
+    /// # Errors
+    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
+    pub fn forget_view(&mut self, id: &CameraId) -> Result<MaskFate, IndexError> {
+        let op = "forget camera view";
+        let fate = sql::write_tx_opt(&mut self.conn, op, |w| {
+            if count(w.read_conn(), sql::CAMERA_EXISTS, Some(id.as_str()))? == 0 {
+                return Ok(None);
+            }
+            renew_view(w, id.as_str(), op).map(Some)
+        })?;
+        Ok(fate.unwrap_or(MaskFate::Kept))
     }
 
     /// Registers `record` only if its id is free: the check and the write are one write
@@ -338,7 +424,7 @@ impl Index {
         catalogue: &[CatalogueEntry],
         now: UnixMs,
     ) -> Result<(), IndexError> {
-        self.write_camera(record, catalogue, now, true)
+        self.write_camera(record, catalogue, now, true).map(|_| ())
     }
 
     fn write_camera(
@@ -347,7 +433,7 @@ impl Index {
         catalogue: &[CatalogueEntry],
         now: UnixMs,
         insert_only: bool,
-    ) -> Result<(), IndexError> {
+    ) -> Result<MaskFate, IndexError> {
         let model = model_text(&record.model)?;
         let main = vet_path(
             "main_path",
@@ -378,6 +464,7 @@ impl Index {
             {
                 return Err(IndexError::TooManyCameras { max: MAX_CAMERAS });
             }
+            let fate = update_view(w, record, exists, op)?;
             w.write(
                 statement,
                 params![
@@ -394,7 +481,7 @@ impl Index {
                 Some(rusqlite::ErrorCode::ConstraintViolation) => IndexError::Constraint { op },
                 _ => IndexError::sqlite(op)(e),
             })?;
-            Ok(())
+            Ok(fate)
         })
     }
 

@@ -386,7 +386,7 @@ fn a_refused_stored_path_never_appears_in_the_error_debug_or_display() {
             .unwrap();
         for (n, p) in leaks.iter().enumerate() {
             c.execute(
-                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/plain', ?2, 1, 1, 0)",
+                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/plain', ?2, 1, 1, 0, 0)",
                 rusqlite::params![format!("cam{n}"), p],
             )
             .unwrap();

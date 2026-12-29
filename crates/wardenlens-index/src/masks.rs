@@ -2,19 +2,20 @@
 //!
 //! Two values that never touch each other: what the service **learned**, and the **areas** a user
 //! drew. Each has its own column, its own statements and its own faults, so a damaged or newer
-//! learned value leaves the areas readable. To this crate both are bytes with a size limit. **The
+//! learned value leaves the areas readable. No statement names both, but they share a row, which
+//! SQLite may rewrite as a whole. To this crate both are bytes with a size limit. **The
 //! format version is inside each value** and whoever decodes it checks it: core's `MotionMask` has it
 //! in byte 3 of the learned state.
 //!
-//! A camera without a row is normal. The mask is removed with its camera, and a write names the
-//! [`Registration`] it is for: `camera remove` and `camera add` work beside a running service, whose
-//! next save would otherwise give what it learned from the old view to the new camera.
+//! A camera without a row is normal. The mask is deleted with its camera, and when the id comes to
+//! stand for another view (`cameras`). Every read and write names the [`Registration`] it is for:
+//! `import`, `camera remove` and `camera add` work beside a running service, whose next save would
+//! otherwise give what it learned from the old view to the new one.
 
 use std::fmt;
 
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension as _, params};
-use wardenlens_core::camera::CameraId;
 use wardenlens_core::motion::MASK_BYTES;
 
 use crate::cameras::Registration;
@@ -29,13 +30,15 @@ pub const MAX_AREAS_BYTES: usize = 4 * 1024;
 
 const _: () = assert!(MASK_BYTES <= MAX_LEARNED_BYTES);
 
-/// Counts the writes of one camera's areas. The default, 0, is that of a camera whose areas were
-/// never written.
+/// Counts the writes of one camera's areas value, whoever wrote it and whatever part of it, so that a
+/// write can be refused when another came first (compare-and-swap of the whole value). **It is not
+/// the revision that a user sees**: that one is inside the value and changes only with the user's own
+/// edits (ADR 0017 section 8). The default, 0, is that of areas that were never written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AreasRevision(u64);
 
 impl AreasRevision {
-    /// The revision with this number, for example from a request.
+    /// The revision with this number.
     #[must_use]
     pub const fn new(number: u64) -> Self {
         Self(number)
@@ -98,40 +101,39 @@ fn check_size(bytes: &[u8], field: &'static str, max: usize) -> Result<(), Index
     }
 }
 
-fn check_registered(db: &sql::Db, of: &Registration, op: &'static str) -> Result<(), IndexError> {
-    let found: i64 = sql::query_row(
-        db,
-        sql::REGISTRATION_EXISTS,
-        params![of.camera.as_str(), of.created_at.as_i64()],
-        |r| r.get(0),
-    )
-    .map_err(IndexError::sqlite(op))?;
-    if found == 0 {
-        return Err(IndexError::CameraNotRegistered);
-    }
-    Ok(())
+/// The first row for a registration, or [`IndexError::CameraNotRegistered`] when it is gone.
+fn of_registration<T>(
+    db: &sql::Db,
+    statement: sql::ReadSql,
+    of: &Registration,
+    op: &'static str,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<T, IndexError> {
+    sql::query_row(db, statement, params![of.camera.as_str(), of.number], read)
+        .optional()
+        .map_err(IndexError::sqlite(op))?
+        .ok_or(IndexError::CameraNotRegistered)
 }
 
 impl Index {
-    /// What was learned for `camera`, as it was saved; `None` when nothing was.
+    /// What was learned for a camera, as it was saved; `None` when nothing was.
     ///
     /// # Errors
-    /// [`IndexError::CorruptMaskRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn learned_mask(&self, camera: &CameraId) -> Result<Option<Vec<u8>>, IndexError> {
-        let read = sql::query_row(&self.conn, sql::LEARNED_MASK, [camera.as_str()], |r| {
+    /// [`IndexError::CameraNotRegistered`], [`IndexError::CorruptMaskRow`], [`IndexError::Busy`],
+    /// [`IndexError::Sqlite`].
+    pub fn learned_mask(&self, of: &Registration) -> Result<Option<Vec<u8>>, IndexError> {
+        let op = "read learned mask";
+        of_registration(&self.conn, sql::LEARNED_MASK, of, op, |r| {
             Ok(bytes_col(r.get_ref(0)?, "learned", MAX_LEARNED_BYTES))
-        });
-        read.optional()
-            .map_err(IndexError::sqlite("read learned mask"))?
-            .unwrap_or(Ok(None))
+        })?
     }
 
-    /// Saves what was learned for a camera, whatever was saved before; its areas stay as they are.
-    /// One write transaction with one row.
+    /// Saves what was learned for a camera, whatever was saved before, also when that is damaged; its
+    /// areas stay as they are. One write transaction with one row.
     ///
     /// # Errors
     /// - [`IndexError::InvalidRecord`]: `learned` is empty or over [`MAX_LEARNED_BYTES`].
-    /// - [`IndexError::CameraNotRegistered`]: the camera is gone, or was added again since.
+    /// - [`IndexError::CameraNotRegistered`]: the camera is gone or shows another view.
     /// - [`IndexError::Busy`], [`IndexError::Sqlite`].
     pub fn save_learned_mask(
         &mut self,
@@ -141,31 +143,27 @@ impl Index {
         let op = "save learned mask";
         check_size(learned, "learned", MAX_LEARNED_BYTES)?;
         sql::write_tx(&mut self.conn, op, |w| {
-            check_registered(w.read_conn(), of, op)?;
+            of_registration(w.read_conn(), sql::REGISTRATION_EXISTS, of, op, |_| Ok(()))?;
             w.write(sql::SAVE_LEARNED_MASK, params![of.camera.as_str(), learned])
                 .map(|_| ())
                 .map_err(IndexError::sqlite(op))
         })
     }
 
-    /// The areas a user drew for `camera`; `None` when there never were any, which is
+    /// The areas a user drew for a camera; `None` when there never were any, which is
     /// [`AreasRevision::default`].
     ///
     /// # Errors
-    /// [`IndexError::CorruptMaskRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn mask_areas(&self, camera: &CameraId) -> Result<Option<MaskAreas>, IndexError> {
-        let read = sql::query_row(&self.conn, sql::MASK_AREAS, [camera.as_str()], |r| {
+    /// [`IndexError::CameraNotRegistered`], [`IndexError::CorruptMaskRow`], [`IndexError::Busy`],
+    /// [`IndexError::Sqlite`].
+    pub fn mask_areas(&self, of: &Registration) -> Result<Option<MaskAreas>, IndexError> {
+        let op = "read mask areas";
+        let (revision, bytes) = of_registration(&self.conn, sql::MASK_AREAS, of, op, |r| {
             Ok((
                 revision_col(r.get_ref(0)?),
                 bytes_col(r.get_ref(1)?, "areas", MAX_AREAS_BYTES),
             ))
-        });
-        let Some((revision, bytes)) = read
-            .optional()
-            .map_err(IndexError::sqlite("read mask areas"))?
-        else {
-            return Ok(None);
-        };
+        })?;
         let revision = revision?;
         match (bytes?, revision == AreasRevision::default()) {
             (None, true) => Ok(None),
@@ -180,9 +178,11 @@ impl Index {
     ///
     /// # Errors
     /// - [`IndexError::InvalidRecord`]: `areas` is empty or over [`MAX_AREAS_BYTES`].
-    /// - [`IndexError::CameraNotRegistered`]: the camera is gone, or was added again since.
+    /// - [`IndexError::CameraNotRegistered`]: the camera is gone or shows another view.
     /// - [`IndexError::OutdatedAreas`]: the areas have another revision, which it names.
-    /// - [`IndexError::CorruptMaskRow`]: the stored revision is no revision.
+    /// - [`IndexError::CorruptMaskRow`]: the stored revision is no revision or cannot go up. No save
+    ///   repairs that, because it could hide another edit. The way out is [`Index::forget_view`], or
+    ///   removing the camera and adding it again; both also delete what was learned.
     /// - [`IndexError::Busy`], [`IndexError::Sqlite`].
     pub fn save_mask_areas(
         &mut self,
@@ -194,13 +194,9 @@ impl Index {
         check_size(areas, "areas", MAX_AREAS_BYTES)?;
         let camera = of.camera.as_str();
         sql::write_tx(&mut self.conn, op, |w| {
-            check_registered(w.read_conn(), of, op)?;
-            let current = sql::query_row(w.read_conn(), sql::AREAS_REVISION, [camera], |r| {
+            let current = of_registration(w.read_conn(), sql::AREAS_REVISION, of, op, |r| {
                 Ok(revision_col(r.get_ref(0)?))
-            })
-            .optional()
-            .map_err(IndexError::sqlite(op))?
-            .unwrap_or(Ok(AreasRevision::default()))?;
+            })??;
             if current != expected {
                 return Err(IndexError::OutdatedAreas { current });
             }

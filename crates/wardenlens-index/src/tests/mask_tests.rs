@@ -11,7 +11,10 @@ use super::event_prune_tests::{drain_log, trace};
 use super::*;
 use crate::error::IndexError;
 use crate::migrate::MIGRATIONS;
-use crate::{AreasRevision, MAX_AREAS_BYTES, MAX_LEARNED_BYTES, MaskAreas, Registration};
+use crate::{
+    AreasRevision, CameraRecord, MAX_AREAS_BYTES, MAX_LEARNED_BYTES, MaskAreas, MaskFate,
+    Registration,
+};
 
 const NEVER: AreasRevision = AreasRevision::new(0);
 
@@ -34,11 +37,11 @@ fn with_camera() -> (Fixture, Index, Registration) {
 }
 
 fn learned(idx: &Index, id: &str) -> Option<Vec<u8>> {
-    idx.learned_mask(&cam(id)).unwrap()
+    idx.learned_mask(&registration(idx, id)).unwrap()
 }
 
 fn areas(idx: &Index, id: &str) -> Option<(Vec<u8>, u64)> {
-    idx.mask_areas(&cam(id))
+    idx.mask_areas(&registration(idx, id))
         .unwrap()
         .map(|a| (a.bytes, a.revision.get()))
 }
@@ -74,8 +77,13 @@ fn a_version_7_index_with_data_migrates_and_its_cameras_have_no_mask_yet() {
     let f = fixture();
     {
         let mut idx = Index::open_with(&f.path, &MIGRATIONS[..7], || {}).unwrap();
-        add(&mut idx, "cam1", BASE);
-        add(&mut idx, "cam2", BASE + 1);
+        idx.conn
+            .execute_batch(
+                "INSERT INTO cameras VALUES \
+                 ('cam1', 'acme/c1', 554, '/main', NULL, 1700000000000, 1700000000000, 0), \
+                 ('cam2', 'acme/c1', 554, '/main', NULL, 1700000000001, 1700000000001, 0)",
+            )
+            .unwrap();
         idx.insert(&rec("cam1", BASE, 1000, 5, 1), Tier::Hot)
             .unwrap();
         idx.conn
@@ -92,9 +100,11 @@ fn a_version_7_index_with_data_migrates_and_its_cameras_have_no_mask_yet() {
     assert_eq!(old_rows(&idx.conn), before);
     assert_eq!(rows(&idx.conn), 0);
     assert_eq!(learned(&idx, "cam1"), None);
-    assert_eq!(idx.mask_areas(&cam("cam1")).unwrap(), None);
+    assert_eq!(areas(&idx, "cam1"), None);
     // A camera from before can have a mask.
     let of = registration(&idx, "cam2");
+    assert_ne!(of.number, registration(&idx, "cam1").number);
+    assert_ne!(of.number, 0, "the migration gave it a number");
     idx.save_learned_mask(&of, b"x").unwrap();
     assert_eq!(learned(&idx, "cam2").unwrap(), b"x");
 }
@@ -119,20 +129,43 @@ fn a_build_of_version_7_refuses_a_version_8_index_and_leaves_it_alone() {
     assert_eq!(before, snapshot(f.dir.path()));
 }
 
-/// What going back to the build before needs when there is no backup: the masks are lost, the rest
-/// stays and both builds open the file.
+/// Going back without a snapshot, to a build of version 7 or of version 6 (which a system that got
+/// both in one update came from): the masks, and for 6 the verdicts, are lost and the rest stays.
+/// These are the statements of the pull request.
 #[test]
-fn without_its_table_the_index_is_one_of_version_7_again() {
-    let (f, mut idx, of) = with_camera();
-    idx.save_learned_mask(&of, b"x").unwrap();
-    drop(idx);
-    raw(&f.path)
-        .execute_batch("BEGIN; DROP TABLE motion_masks; PRAGMA user_version = 7; COMMIT;")
-        .unwrap();
-    let old = Index::open_with(&f.path, &MIGRATIONS[..7], || {}).unwrap();
-    assert_eq!(old.list_cameras(&catalogue()).unwrap().len(), 1);
-    drop(old);
-    assert_eq!(learned(&Index::open(&f.path).unwrap(), "cam1"), None);
+fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
+    let to_7 = "DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration;";
+    let to_6 = "DROP TABLE event_recovery; DROP INDEX events_filtered; DROP INDEX events_pending; \
+                ALTER TABLE events DROP COLUMN filter_reason; ALTER TABLE events DROP COLUMN verdict;";
+    for (version, statements) in [(7, to_7.to_owned()), (6, format!("{to_7} {to_6}"))] {
+        let (f, mut idx, of) = with_camera();
+        idx.save_learned_mask(&of, b"x").unwrap();
+        idx.insert(&rec("cam1", BASE, 1000, 5, 1), Tier::Hot)
+            .unwrap();
+        idx.conn
+            .execute(
+                "INSERT INTO events (camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, \
+                 updated_at_ms, verdict, filter_reason) VALUES ('cam1', 1, 1, ?1, ?1, 1, ?1, 3, 1)",
+                [BASE],
+            )
+            .unwrap();
+        drop(idx);
+        raw(&f.path)
+            .execute_batch(&format!(
+                "BEGIN; {statements} PRAGMA user_version = {version}; COMMIT;"
+            ))
+            .unwrap();
+        let old = &MIGRATIONS[..version];
+        drop(Index::open_with(&f.path, old, || {}).unwrap());
+        for table in ["cameras", "segments", "events", "event_counts"] {
+            let n: i64 = raw(&f.path)
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "{table} at {version}");
+        }
+        // And forward again.
+        assert_eq!(learned(&Index::open(&f.path).unwrap(), "cam1"), None);
+    }
 }
 
 // ---- two separate values ------------------------------------------------------------------------
@@ -213,17 +246,17 @@ fn a_damaged_value_is_a_typed_error_and_never_touches_the_other() {
         let is_named =
             |e: IndexError| matches!(e, IndexError::CorruptMaskRow { field } if field == column);
         if column == "learned" {
-            assert!(is_named(idx.learned_mask(&cam("cam1")).unwrap_err()));
+            assert!(is_named(idx.learned_mask(&of).unwrap_err()));
             assert_eq!(areas(&idx, "cam1"), Some((b"areas".to_vec(), 1)), "{label}");
             idx.save_mask_areas(&of, AreasRevision::new(1), b"edited")
                 .unwrap();
             idx.save_learned_mask(&of, b"again").unwrap();
             assert_eq!(areas(&idx, "cam1"), Some((b"edited".to_vec(), 2)));
         } else {
-            assert!(is_named(idx.mask_areas(&cam("cam1")).unwrap_err()));
+            assert!(is_named(idx.mask_areas(&of).unwrap_err()));
             assert_eq!(learned(&idx, "cam1").unwrap(), b"learned", "{label}");
             idx.save_learned_mask(&of, b"again").unwrap();
-            assert!(is_named(idx.mask_areas(&cam("cam1")).unwrap_err()));
+            assert!(is_named(idx.mask_areas(&of).unwrap_err()));
         }
         assert_eq!(learned(&idx, "cam1").unwrap(), b"again", "{label}");
     }
@@ -251,7 +284,7 @@ fn a_revision_without_areas_or_at_its_end_is_a_typed_error() {
             idx.save_mask_areas(&of, AreasRevision::new(last), b"new")
                 .unwrap_err()
         } else {
-            idx.mask_areas(&cam("cam1")).unwrap_err()
+            idx.mask_areas(&of).unwrap_err()
         };
         assert!(
             matches!(
@@ -402,7 +435,7 @@ fn an_edit_of_another_connection_makes_the_revision_outdated() {
         "{err:?}"
     );
     assert_eq!(
-        idx.mask_areas(&cam("cam1")).unwrap(),
+        idx.mask_areas(&of).unwrap(),
         Some(MaskAreas {
             bytes: b"theirs".to_vec(),
             revision: AreasRevision::new(2),
@@ -460,14 +493,14 @@ fn a_save_is_one_transaction_of_few_statements() {
     idx.save_learned_mask(&of, &vec![1; 49_152]).unwrap();
     assert_eq!(drain_log(&log), (1, 0, 5));
     idx.save_mask_areas(&of, NEVER, b"areas").unwrap();
-    assert_eq!(drain_log(&log), (1, 0, 6), "and the revision");
+    assert_eq!(drain_log(&log), (1, 0, 5));
 }
 
 // ---- the camera goes ------------------------------------------------------------------------------
 
 #[test]
 fn removing_a_camera_removes_its_mask_in_the_same_transaction_and_no_other() {
-    let (f, mut idx, of) = with_camera();
+    let (_f, mut idx, of) = with_camera();
     let other = add(&mut idx, "cam2", BASE);
     for of in [&of, &other] {
         idx.save_learned_mask(of, b"learned").unwrap();
@@ -476,9 +509,7 @@ fn removing_a_camera_removes_its_mask_in_the_same_transaction_and_no_other() {
     let log = trace(&mut idx);
     assert!(idx.remove_camera(&cam("cam1")).unwrap());
     assert_eq!(drain_log(&log).0, 1);
-    assert_eq!(rows(&raw(&f.path)), 1);
-    assert_eq!(learned(&idx, "cam1"), None);
-    assert_eq!(areas(&idx, "cam1"), None);
+    assert_eq!(rows(&idx.conn), 1);
     assert_eq!(learned(&idx, "cam2").unwrap(), b"learned");
     assert_eq!(areas(&idx, "cam2"), Some((b"areas".to_vec(), 1)));
     // Added again, it starts with nothing.
@@ -491,14 +522,16 @@ fn removing_a_camera_removes_its_mask_in_the_same_transaction_and_no_other() {
 /// A service that runs while its camera is removed, and perhaps added again under the same id,
 /// must not bring the old mask back.
 #[test]
-fn a_save_for_a_registration_that_is_gone_writes_nothing() {
+fn a_registration_that_is_gone_reads_and_writes_nothing() {
     let (_f, mut idx, of) = with_camera();
     let camera = cam("cam1");
     idx.save_learned_mask(&of, b"old").unwrap();
     idx.remove_camera(&camera).unwrap();
     for is_added_again in [false, true] {
         if is_added_again {
-            add(&mut idx, "cam1", BASE + 1);
+            // In the same millisecond as before: the time does not matter.
+            let new = add(&mut idx, "cam1", BASE);
+            assert_ne!(new, of);
         }
         let before = generation(&idx);
         let err = idx.save_learned_mask(&of, b"old").unwrap_err();
@@ -506,25 +539,230 @@ fn a_save_for_a_registration_that_is_gone_writes_nothing() {
         let err = idx.save_mask_areas(&of, NEVER, b"old").unwrap_err();
         assert!(matches!(err, IndexError::CameraNotRegistered), "{err:?}");
         assert!(!err.is_transient());
+        let err = idx.learned_mask(&of).unwrap_err();
+        assert!(matches!(err, IndexError::CameraNotRegistered), "{err:?}");
+        let err = idx.mask_areas(&of).unwrap_err();
+        assert!(matches!(err, IndexError::CameraNotRegistered), "{err:?}");
         assert_eq!(generation(&idx), before);
         assert_eq!(rows(&idx.conn), 0);
     }
 }
 
-/// Changing a camera is not removing it.
-#[test]
-fn a_changed_camera_keeps_its_mask_and_its_registration() {
-    let (_f, mut idx, of) = with_camera();
+fn record(model: &str, port: u16, main: &str, sub: Option<&str>) -> CameraRecord {
+    super::camera_tests::record("cam1", ("acme", model), port, main, sub)
+}
+
+/// `cam1` with both streams, a learned mask and areas.
+fn with_mask() -> (Fixture, Index, Registration) {
+    let (f, mut idx) = open_new();
+    idx.insert_camera(
+        &record("c1", 554, "/main", Some("/sub")),
+        &catalogue(),
+        at(BASE),
+    )
+    .unwrap();
+    let of = registration(&idx, "cam1");
     idx.save_learned_mask(&of, b"learned").unwrap();
     idx.save_mask_areas(&of, NEVER, b"areas").unwrap();
-    idx.upsert_camera(&simple("cam1"), &catalogue(), at(BASE + 5))
-        .unwrap();
-    idx.set_camera_basic_auth(&cam("cam1"), true, at(BASE + 6))
+    (f, idx, of)
+}
+
+#[test]
+fn a_changed_camera_keeps_its_mask_and_its_registration() {
+    let (_f, mut idx, of) = with_mask();
+    let changes = [
+        record("c1", 554, "/main", Some("/sub")),
+        record("c2", 554, "/main", Some("/sub")),
+        record("c2", 554, "/main", Some("/sub")).with_allow_basic_auth(true),
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        let fate = idx
+            .upsert_camera(change, &catalogue(), at(BASE + 5))
+            .unwrap();
+        assert_eq!(fate, MaskFate::Kept, "{n}");
+        let stored = idx.get_camera(&cam("cam1"), &catalogue()).unwrap().unwrap();
+        assert_eq!(stored.record(), change, "{n}");
+        assert_eq!(stored.registration(), of, "{n}");
+    }
+    idx.set_camera_basic_auth(&cam("cam1"), false, at(BASE + 6))
         .unwrap();
     assert_eq!(registration(&idx, "cam1"), of);
     assert_eq!(learned(&idx, "cam1").unwrap(), b"learned");
     assert_eq!(areas(&idx, "cam1"), Some((b"areas".to_vec(), 1)));
     idx.save_learned_mask(&of, b"more").unwrap();
+}
+
+/// Another port or path can be another view (a channel of a recorder), so the old mask would hide
+/// what happens there.
+#[test]
+fn another_port_or_path_drops_the_mask_and_ends_the_registration() {
+    for change in [
+        record("c1", 555, "/main", Some("/sub")),
+        record("c1", 554, "/main2", Some("/sub")),
+        record("c1", 554, "/main", Some("/sub2")),
+        record("c1", 554, "/main", None),
+        record("c1", 554, "/Main", Some("/sub")),
+    ] {
+        let (_f, mut idx, of) = with_mask();
+        let other = add(&mut idx, "cam2", BASE);
+        idx.save_learned_mask(&other, b"other").unwrap();
+        idx.insert(&rec("cam1", BASE, 1000, 5, 1), Tier::Hot)
+            .unwrap();
+        let log = trace(&mut idx);
+        let fate = idx
+            .upsert_camera(&change, &catalogue(), at(BASE + 5))
+            .unwrap();
+        assert_eq!(drain_log(&log).0, 1, "one transaction");
+        assert_eq!(fate, MaskFate::Dropped, "{change:?}");
+        assert_view_is_new(&mut idx, &of);
+        let stored = idx.get_camera(&cam("cam1"), &catalogue()).unwrap().unwrap();
+        assert_eq!(stored.record(), &change);
+        assert_eq!(stored.created_at(), at(BASE), "it is still that camera");
+        assert_eq!(learned(&idx, "cam2").unwrap(), b"other");
+        assert_eq!(registration(&idx, "cam2"), other);
+        // A second change has no mask to drop, but the registration changes again.
+        let of = registration(&idx, "cam1");
+        let back = record("c1", 554, "/main", Some("/sub"));
+        let fate = idx
+            .upsert_camera(&back, &catalogue(), at(BASE + 6))
+            .unwrap();
+        assert_eq!(fate, MaskFate::Kept);
+        assert_ne!(registration(&idx, "cam1"), of);
+    }
+}
+
+/// From a camera without a sub stream to one with it.
+#[test]
+fn a_new_sub_stream_drops_the_mask() {
+    let (_f, mut idx) = open_new();
+    let without = record("c1", 554, "/main", None);
+    idx.insert_camera(&without, &catalogue(), at(BASE)).unwrap();
+    let of = registration(&idx, "cam1");
+    idx.save_learned_mask(&of, b"learned").unwrap();
+    for (change, want) in [
+        (without, MaskFate::Kept),
+        (record("c1", 554, "/main", Some("/sub")), MaskFate::Dropped),
+    ] {
+        let fate = idx.upsert_camera(&change, &catalogue(), at(BASE)).unwrap();
+        assert_eq!(fate, want, "{change:?}");
+    }
+    assert_view_is_new(&mut idx, &of);
+}
+
+/// The mask is gone and the service with the old registration `of` cannot bring it back; the
+/// recordings of `cam1`, if any, stay.
+fn assert_view_is_new(idx: &mut Index, of: &Registration) {
+    assert_ne!(registration(idx, "cam1"), *of);
+    assert_eq!(learned(idx, "cam1"), None);
+    assert_eq!(areas(idx, "cam1"), None);
+    let late = idx.save_learned_mask(of, b"old view").unwrap_err();
+    assert!(matches!(late, IndexError::CameraNotRegistered), "{late:?}");
+    let late = idx.save_mask_areas(of, NEVER, b"old areas").unwrap_err();
+    assert!(matches!(late, IndexError::CameraNotRegistered), "{late:?}");
+    let old = idx.mask_areas(of).unwrap_err();
+    assert!(matches!(old, IndexError::CameraNotRegistered), "{old:?}");
+    assert_eq!(learned(idx, "cam1"), None);
+}
+
+/// The caller says that the host is another one.
+#[test]
+fn a_forgotten_view_loses_its_mask_and_its_registration_and_nothing_else() {
+    let (_f, mut idx, of) = with_mask();
+    idx.insert(&rec("cam1", BASE, 1000, 5, 1), Tier::Hot)
+        .unwrap();
+    let before = idx.get_camera(&cam("cam1"), &catalogue()).unwrap().unwrap();
+    assert_eq!(idx.forget_view(&cam("cam1")).unwrap(), MaskFate::Dropped);
+    assert_view_is_new(&mut idx, &of);
+    let after = idx.get_camera(&cam("cam1"), &catalogue()).unwrap().unwrap();
+    assert_eq!(after.record(), before.record());
+    assert_eq!(after.created_at(), before.created_at());
+    assert_eq!(after.updated_at(), before.updated_at());
+    let segments: i64 = idx
+        .conn
+        .query_row("SELECT count(*) FROM segments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(segments, 1);
+    // Again: no mask to drop, but another registration.
+    let of = registration(&idx, "cam1");
+    assert_eq!(idx.forget_view(&cam("cam1")).unwrap(), MaskFate::Kept);
+    assert_ne!(registration(&idx, "cam1"), of);
+    // A camera that is not there.
+    let written = generation(&idx);
+    assert_eq!(idx.forget_view(&cam("cam2")).unwrap(), MaskFate::Kept);
+    assert_eq!(generation(&idx), written);
+}
+
+/// The way out of a damaged revision, which no save repairs.
+#[test]
+fn a_forgotten_view_repairs_a_damaged_revision() {
+    let (_f, mut idx, of) = with_mask();
+    idx.conn
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON; UPDATE motion_masks SET areas_revision = -1; \
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    let err = idx.save_mask_areas(&of, NEVER, b"new").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            IndexError::CorruptMaskRow {
+                field: "areas_revision"
+            }
+        ),
+        "{err:?}"
+    );
+    idx.forget_view(&cam("cam1")).unwrap();
+    let of = registration(&idx, "cam1");
+    assert_eq!(idx.save_mask_areas(&of, NEVER, b"new").unwrap().get(), 1);
+}
+
+/// A tool that does not enforce foreign keys deleted the camera and left the mask. Both ways to
+/// register a camera clear it.
+#[test]
+fn a_new_camera_never_gets_a_mask_that_was_left_behind() {
+    for is_upsert in [false, true] {
+        let (_f, mut idx, _of) = with_mask();
+        idx.conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; DELETE FROM cameras; PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        assert_eq!(rows(&idx.conn), 1);
+        if is_upsert {
+            idx.upsert_camera(&simple("cam1"), &catalogue(), at(BASE))
+                .unwrap();
+        } else {
+            add(&mut idx, "cam1", BASE);
+        }
+        assert_eq!(rows(&idx.conn), 0);
+    }
+}
+
+/// What ADR 0017 says about a damaged value at the start: the index opens and only the value is
+/// refused, both with and without a log next to the file.
+#[test]
+fn an_index_with_a_value_out_of_bounds_opens_with_and_without_a_log() {
+    for has_log in [false, true] {
+        let (f, idx, _of) = with_mask();
+        drop(idx);
+        let c = raw(&f.path);
+        c.execute_batch(
+            "PRAGMA ignore_check_constraints = ON; UPDATE motion_masks SET learned = zeroblob(49153);",
+        )
+        .unwrap();
+        // While a connection is open the log stays.
+        let c = has_log.then_some(c);
+        assert_eq!(snapshot(f.dir.path()).contains_key("index.db-wal"), has_log);
+        let idx = Index::open(&f.path).unwrap_or_else(|e| panic!("log {has_log}: {e:?}"));
+        let of = registration(&idx, "cam1");
+        let err = idx.learned_mask(&of).unwrap_err();
+        assert!(matches!(
+            err,
+            IndexError::CorruptMaskRow { field: "learned" }
+        ));
+        drop(c);
+    }
 }
 
 #[test]
@@ -533,7 +771,7 @@ fn the_messages_name_the_fault_and_no_camera() {
     for (error, text) in [
         (
             IndexError::CameraNotRegistered,
-            "the camera was removed, or removed and added again; nothing was written",
+            "the camera was removed or changed since; its motion mask was not read or written",
         ),
         (
             IndexError::OutdatedAreas { current: of },

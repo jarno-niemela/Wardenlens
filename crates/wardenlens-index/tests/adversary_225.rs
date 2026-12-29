@@ -65,7 +65,7 @@ fn v3_fixture(f: &Fx, rows: &[&str]) {
     // dropped too: this is the schema of version 3.
     c.execute_batch(
         "ALTER TABLE cameras DROP COLUMN allow_basic_auth; \
-         DROP TABLE motion_masks; DROP TABLE event_recovery; DROP TABLE event_counts; DROP TABLE events; \
+         DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration; DROP TABLE event_recovery; DROP TABLE event_counts; DROP TABLE events; \
          DROP TRIGGER tokens_auth_ins; DROP TRIGGER tokens_auth_del; DROP TRIGGER tokens_auth_upd; \
          ALTER TABLE api_tokens DROP COLUMN role; \
          DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; DROP TABLE auth_generation; \
@@ -98,7 +98,7 @@ fn every_out_of_range_flag_is_corrupt_on_both_read_paths() {
             c.execute_batch("PRAGMA ignore_check_constraints = ON;")
                 .unwrap();
             c.execute(
-                "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, ?1, ?1, ?2)",
+                "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, ?1, ?1, ?2, 0)",
                 rusqlite::params![T0, bad],
             )
             .unwrap();
@@ -143,7 +143,7 @@ fn the_strict_table_refuses_a_non_integer_flag_even_with_checks_ignored() {
         .unwrap();
     for bad in ["'yes'", "1.5", "x'01'", "NULL"] {
         let r = c.execute_batch(&format!(
-            "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, {T0}, {T0}, {bad})"
+            "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, {T0}, {T0}, {bad}, 0)"
         ));
         assert!(r.is_err(), "{bad} was stored");
     }

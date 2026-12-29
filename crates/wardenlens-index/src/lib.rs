@@ -52,7 +52,7 @@ use crate::sql::Db;
 use wardenlens_fsutil::FileLock;
 
 pub use auth::store_error;
-pub use cameras::{CameraRecord, MAX_CAMERAS, Registration, StoredCamera};
+pub use cameras::{CameraRecord, MAX_CAMERAS, MaskFate, Registration, StoredCamera};
 pub use crash::CrashWindow;
 pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};

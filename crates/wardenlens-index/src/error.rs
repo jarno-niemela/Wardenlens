@@ -282,9 +282,10 @@ pub enum IndexError {
     /// A camera with this id is registered already; nothing was written (`insert_camera`).
     #[error("a camera with this id is already registered")]
     CameraExists,
-    /// The camera is not registered, or this is not the registration the caller knows: it was
-    /// removed and added again. Nothing was written.
-    #[error("the camera was removed, or removed and added again; nothing was written")]
+    /// The registration the caller knows is gone: the camera was removed, or its id now stands for
+    /// another camera or view (added again, or its address or stream changed). Nothing was read or
+    /// written.
+    #[error("the camera was removed or changed since; its motion mask was not read or written")]
     CameraNotRegistered,
     /// Somebody else wrote the areas of the motion mask since the caller read them. Nothing was
     /// written: read them again and repeat the change.

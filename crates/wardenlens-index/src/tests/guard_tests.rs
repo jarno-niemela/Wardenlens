@@ -68,6 +68,7 @@ fn tokens() -> Vec<ReadSql> {
         sql::CAMERA_EXISTS,
         sql::CAMERA_COUNT,
         sql::ORPHAN_CAMERAS,
+        sql::SAME_STREAMS,
         sql::REGISTRATION_EXISTS,
         sql::LEARNED_MASK,
         sql::MASK_AREAS,
