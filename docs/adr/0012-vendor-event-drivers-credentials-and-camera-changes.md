@@ -6,6 +6,7 @@
 - Number: `docs/adr/0012-*` did not exist on `origin/main` at `855b8ee` (0013 is #279, 0014 is #345 and 0015 is #372, all not yet
   merged; 0016 is merged), so the ticket's number is used.
 - Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources (section 5.1 here).
+- Amended by ADR 0020 (#876): section 10 (a bearer token needs the permission `manage_cameras`; vendor accounts need it for all cameras).
 - Amended by #282 (controller ruling on `docs/protocols/dahua-cgi.md` note Q4, 2026-12-21): the Dahua multipart parser tolerates a missing blank line and a missing or wrong `Content-Length`; the delimiter decides where a part ends (section 5.2 here).
 - Amends:
   - **ADR 0002 section 4** ("Do not use the cloud-password API"; "do not store the cloud password"): owner ruling 2026-11-28 and

@@ -11,6 +11,7 @@
   configuration, `api.allowed_origins`) is the login ADR, ADR 0009 (`0009-ui-authentication-roles-csrf-and-mandatory-tls.md`, proposed, #275), referred to as
   "the login ADR". ADR 0007 (#273, merged) owns the event model, the event store and the event WebSocket; ADR 0010 (merged) owns the UI build.
 - Amended by ADR 0015 (#372): section 8 (a tailnet peer is `Remote`; the class comes from the listener a connection arrived on, `remote.proxy_listen`, not from an address or a header; ADR 0015 section 4).
+- Amended by ADR 0020 (#876): sections 6 and 7 (all API keys of one user are one principal; a change of a credential wakes the re-validation, about 2 s).
 - Amended by ADR 0017 (#813): section 1 (the sub session of an analysed camera is permanent) and section 10 (a filtered or pending event gives no recap); ADR 0017 sections 1 and 7.
 
 Cameras are referred to by their ADR 0005 bitrate class, never by name (ARCH-7). Examples use `192.0.2.x`
