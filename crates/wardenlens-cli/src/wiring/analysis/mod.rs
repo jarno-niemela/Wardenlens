@@ -1,7 +1,7 @@
 //! The video analysis of `serve` (ADR 0017 sections 1, 2, 3 and 9): what moves in the sub stream of each camera.
 //!
 //! ```text
-//! sub hub --subscription--> decoder child --frames--> MotionAnalyser --reports--> ring of 10 s --> readers (#824)
+//! sub hub --subscription--> decoder child --frames--> MotionAnalyser --reports--> ring of 10 s --> readers (`wiring::judge`)
 //! ```
 //!
 //! One task per camera. It joins the sub session that live view uses too, supervises one decoder child
@@ -41,10 +41,11 @@ use wardenlens_decode::{Decoder, DecoderCommand, DecoderEvent, supervise};
 use wardenlens_ingest::CancelToken;
 
 use self::feed::Feed;
+#[cfg(not(test))]
 use self::history::Writer;
-pub(crate) use self::history::{Arrived, Reports};
+pub(crate) use self::history::{Arrived, Read, Reports};
 #[cfg(test)]
-pub(crate) use self::history::{Read, Reader};
+pub(crate) use self::history::{Reader, Writer};
 pub(crate) use self::status::State;
 use self::status::{Reason, Status};
 use super::live::SubCamera;
@@ -82,7 +83,6 @@ pub(super) struct Input {
 
 /// What the rest of the service sees of the analysis of one camera.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(test), expect(dead_code, reason = "read by the judge of #824"))]
 pub(crate) struct View {
     pub(crate) state: watch::Receiver<State>,
     pub(crate) reports: Reports,

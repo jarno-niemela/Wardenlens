@@ -16,11 +16,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::broadcast;
+use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Event, EventFeed, EventId, EventSubscribe, FeedError, Subscription, Transition,
 };
 
 use super::queue::{QueueCounters, WriteQueue};
+use super::tally::{Tally, VerdictCounts};
 
 /// The broadcast's capacity, in transitions (ADR 0007 section 6).
 pub(crate) const BROADCAST_CAPACITY: usize = 4_096;
@@ -32,6 +34,7 @@ struct Inner {
     dirty: bool,
     snapshot: Arc<[Arc<Event>]>,
     queue: WriteQueue,
+    tally: Tally,
     /// `None` once [`Hub::close`] ran: every feed then reports `Closed`.
     tx: Option<broadcast::Sender<Transition>>,
 }
@@ -58,6 +61,7 @@ impl Hub {
                 dirty: false,
                 snapshot: Arc::from(Vec::new()),
                 queue: WriteQueue::default(),
+                tally: Tally::default(),
                 tx: Some(tx),
             }),
             wake: tokio::sync::Notify::new(),
@@ -87,6 +91,7 @@ impl Hub {
                 g.open.remove(&id);
             }
             g.dirty = true;
+            g.tally.count(&t.event);
             if let Some(tx) = &g.tx {
                 // No subscriber is not an error.
                 let _ = tx.send(t.clone());
@@ -130,6 +135,12 @@ impl Hub {
 
     pub(crate) fn queue_counters(&self) -> QueueCounters {
         self.lock().queue.counters()
+    }
+
+    /// How many `motion` events of each camera closed with which verdict since the start. Late verdicts are
+    /// counted in; a pending event is not counted yet.
+    pub(crate) fn verdict_counts(&self) -> Vec<(CameraId, VerdictCounts)> {
+        self.lock().tally.counts()
     }
 
     /// The ids the open set holds, for the heartbeat.

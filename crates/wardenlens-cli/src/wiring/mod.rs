@@ -59,6 +59,7 @@ mod backoff_log;
 mod events;
 mod http;
 mod index;
+mod judge;
 mod limits;
 mod live;
 mod lock;
@@ -83,6 +84,7 @@ use wardenlens_api::{
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
 use wardenlens_core::connection::{Backoff, ConnectionState};
+use wardenlens_core::motion::MotionMask;
 use wardenlens_core::recording::{RecordingError, SegmentConfig};
 use wardenlens_core::time::Timestamp;
 use wardenlens_fsutil::RootDir;
@@ -482,7 +484,7 @@ where
     )
     .await;
     tracing::info!(cameras = %running.len(), "recording started");
-    let analysis = start_analysis(config, &running, &tuning, mono, &cancel);
+    let analysis = start_analysis((config, &tuning), &running, mono, &event_service, &cancel);
 
     let parts = (session_settings, directory, snapshots_rx);
     let ui = (config.assets_dir(), &tuning);
@@ -601,14 +603,14 @@ fn layer_routes(
     live::with_route(router, config, hubs, live_limits, stop_http)
 }
 
-/// Starts the video analysis of the cameras that started.
+/// Starts the video analysis of the cameras that started, and the judges between it and `events`.
 fn start_analysis(
-    config: &Config,
+    (config, tuning): (&Config, &Tuning),
     running: &[Running],
-    tuning: &Tuning,
     clock: InstantClock,
+    events: &events::Service,
     cancel: &CancelToken,
-) -> analysis::Service {
+) -> (analysis::Service, judge::Service) {
     let cameras = running.iter().map(|r| analysis::Input {
         id: r.id.clone(),
         sub: r.sub.as_ref().map(|(sub, _)| sub.clone()),
@@ -623,7 +625,14 @@ fn start_analysis(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         probe.extend(service.views.iter().cloned());
     }
-    service
+    // What usually moves is not stored yet: every start learns it afresh.
+    let inputs = service.views.iter().map(|(camera, view)| judge::Input {
+        camera: camera.clone(),
+        view: view.clone(),
+        mask: MotionMask::new(),
+    });
+    let judges = judge::start(inputs, events.judges());
+    (service, judges)
 }
 
 /// The live source over the cameras that started: their main hubs, and the sub sessions of those with a sub
@@ -802,7 +811,7 @@ fn build_router(
 struct Parts {
     running: Vec<Running>,
     events: events::Service,
-    analysis: analysis::Service,
+    analysis: (analysis::Service, judge::Service),
     storage: storage_task::StorageTask,
     http: JoinHandle<()>,
     stop_http: CancelToken,
@@ -824,10 +833,13 @@ async fn shut_down(
     // row. A store that is down cannot cost a recorder its final flush: no recorder waits for it.
     let events = tokio::spawn(parts.events.stop(deadline));
     // The analysis began to stop with the ingest token. Its children die with it.
-    let analysis = tokio::spawn(parts.analysis.stop(deadline));
+    let (analysis, judges) = parts.analysis;
+    let analysis = tokio::spawn(analysis.stop(deadline));
     let mut on_time = stop_all(parts.running, parts.storage, parts.http, deadline).await;
     on_time &= within(deadline, events).await.unwrap_or(false);
     on_time &= within(deadline, analysis).await.unwrap_or(false);
+    // They end by themselves: their reports and the engine are gone.
+    on_time &= judges.stop(deadline).await;
     tracing::info!(peak_connections = stats.peak(), "API connections at most");
     if on_time {
         Ok(Stopped::Clean)

@@ -26,6 +26,7 @@ mod adversary_819;
 mod bench;
 mod engine;
 mod hub;
+mod judges;
 mod maintenance;
 mod pump;
 mod queue;

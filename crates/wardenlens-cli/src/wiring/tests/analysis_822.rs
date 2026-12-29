@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use wardenlens_core::connection::ConnectionState;
+use wardenlens_core::events::{Arrival, EventSource, SourceItem};
 use wardenlens_core::live::{LiveLimits, LiveLimitsInput};
 use wardenlens_core::motion::Activity;
 use wardenlens_core::time::{MonoMs, MonotonicClock};
@@ -32,6 +33,9 @@ const RUNS: ConnectionState = ConnectionState::Streaming {
     prior: None,
 };
 const DOWN: ConnectionState = ConnectionState::INITIAL;
+
+/// The time between two frames of the analysis.
+const FRAME_TIME: Duration = Duration::from_millis(200);
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -843,6 +847,72 @@ async fn analysis_and_viewer_share_one_session_and_no_decoder_disturbs_the_camer
 #[tokio::test]
 async fn with_the_analysis_off_no_session_and_no_child_is_started() {
     record(&FakeDecoder::new("cat >/dev/null"), false).await;
+}
+
+/// `serve` joins the analysis, the judges and the engine (#824): once the camera has a result, a motion event is told as
+/// being judged. Nothing moves in the picture, so it ends as an event without a judgement.
+#[tokio::test]
+async fn an_event_of_an_analysed_camera_waits_for_its_verdict() {
+    let site = site(true);
+    let decoder = FakeDecoder::new(LOCKSTEP);
+    let (main, rx) = mpsc::unbounded_channel();
+    let (video, sub) = mpsc::unbounded_channel();
+    let mut tuning = quick();
+    tuning.analysis = decoder.tuning(Path::new("/bin/true"));
+    let probe = views(&mut tuning);
+    let input = CameraInput {
+        camera: camera_with_sub("cam-ok"),
+        source: Src::live(rx),
+        sub: Some(Src::new(Script::Frames(Some(sub))).0),
+    };
+    let (motion, source) = mpsc::unbounded_channel();
+    let (wall, mono) = (Arc::new(AtomicI64::new(now_ms())), InstantClock::new());
+    let events = events_of(mono, &wall, vec![("cam-ok", Scripted(source))]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = site.start_events(vec![input], events, tuning, listener, addr, StatvfsUsage);
+    let mut ws = Ws::connect(svc.addr, &svc.token).await;
+    ws.until("snapshot").await;
+    // Video at the pace of a camera, or it counts as a backlog, but never more than 1 s apart, which is a gap.
+    let sender = tokio::spawn(async move {
+        for n in 0.. {
+            let send = |to: &mpsc::UnboundedSender<_>| to.send(frames(n, 1, base()).remove(0));
+            if send(&main).and(send(&video)).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(980)).await;
+        }
+    });
+    eventually("a result", || async {
+        let probe = probe.lock().unwrap();
+        probe
+            .first()
+            .is_some_and(|(_, view)| *view.state.borrow() == State::Analysing)
+    })
+    .await;
+    // The first lease may still be on its way to the engine, so one event may come too early.
+    let mut verdicts = Vec::new();
+    for _ in 0..2 {
+        let at = wall.load(Ordering::SeqCst);
+        motion.send(Ok(motion_starts("cam-ok", at, &mono))).unwrap();
+        verdicts.push(ws.until("event").await["event"]["verdict"].clone());
+        let lost = SourceItem::Lost {
+            camera: CameraId::new("cam-ok").unwrap(),
+            source: EventSource::Onvif,
+            at: Arrival {
+                wall: UnixMs::new(at).unwrap(),
+                mono: mono.now(),
+            },
+        };
+        motion.send(Ok(lost)).unwrap();
+        while ws.until("event").await["change"] != "closed" {}
+        tokio::time::sleep(FRAME_TIME).await;
+    }
+    assert_eq!(verdicts[1], "pending", "{verdicts:?}");
+    sender.abort();
+    let (_, result) = svc.shutdown().await;
+    assert_eq!(result.unwrap(), Stopped::Clean);
+    decoder.assert_reaped();
 }
 
 // ---- a real decoder ----

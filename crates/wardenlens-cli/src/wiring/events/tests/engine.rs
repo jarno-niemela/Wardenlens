@@ -27,12 +27,13 @@ fn rig(policy: EnginePolicy) -> Rig {
     let hub = Arc::new(Hub::new());
     let feed = hub.subscribe().feed;
     let (tx, rx) = mpsc::channel(engine_task::INTAKE_CAPACITY);
+    let (_, judged) = mpsc::channel(1);
     let mono = InstantClock::new();
     let wall = WallClock::system();
     let task = tokio::spawn(engine_task::run(
         Engine::new(policy, eid(1)),
         Arc::clone(&hub),
-        rx,
+        (rx, judged),
         (wall, mono),
         engine_task::TICK,
     ));
