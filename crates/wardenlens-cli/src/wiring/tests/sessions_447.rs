@@ -714,3 +714,50 @@ mod tls_295 {
         svc.shutdown().await.1.unwrap();
     }
 }
+
+/// #877: a restart applies a shortened limit to the sessions that exist, and a role change on the
+/// host ends the user's session (ADR 0020 sections 1 and 2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_applies_the_limits_and_a_role_change_ends_the_session() {
+    let mut site = Site::new();
+    add_alice(&site);
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let ok = login(svc.addr, "alice", PASSWORD).await;
+    let cookie = cookie_pair(&ok);
+    let end = |r: &Reply| r.json()["idle_expires_at_ms"].as_i64().unwrap();
+    assert!(
+        ok.headers("set-cookie")[0].ends_with("Max-Age=34560000"),
+        "{}",
+        ok.head
+    );
+    let long = end(&ok);
+    svc.shutdown().await.1.unwrap();
+
+    // The same site with one more line in its config.
+    let t = site.dir.path().display().to_string();
+    site.config = Config::from_toml_str(&format!(
+        "[api]\nlisten = \"127.0.0.1:8080\"\n[auth]\nsession_idle_secs = 3600\n\
+         [storage]\nhot_root = \"{t}/hot\"\narchive_root = \"{t}/archive\"\n\
+         [recording]\nsegment_target_secs = 10\n[database]\npath = \"{t}/state/index.db\"\n\
+         [secrets]\nkey_file = \"{t}/keys/k\"\n"
+    ))
+    .unwrap();
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let get = |addr| {
+        let headers = [("Cookie", cookie.as_str())];
+        async move { request(addr, "GET", "/api/v1/session", &headers, "").await }
+    };
+    let who = get(svc.addr).await;
+    assert_eq!(who.status, 200, "{}", who.head);
+    assert_eq!(cookie_pair(&who), cookie, "the same id again");
+    assert_eq!(long - end(&who), (34_560_000 - 3600) * 1000);
+    svc.shutdown().await.1.unwrap();
+
+    Index::open(site.config.database_path())
+        .unwrap()
+        .set_user_role(&Username::parse("alice").unwrap(), Role::Viewer)
+        .unwrap();
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    assert_eq!(get(svc.addr).await.status, 401);
+    svc.shutdown().await.1.unwrap();
+}

@@ -24,16 +24,16 @@ pub const DEFAULT_HSTS_MAX_AGE_SECS: i64 = 86_400;
 pub const MAX_HSTS_MAX_AGE_SECS: i64 = 31_536_000;
 /// Smallest `auth.session_idle_secs`.
 pub const MIN_SESSION_IDLE_SECS: i64 = 600;
-/// Largest `auth.session_idle_secs` (7 days).
-pub const MAX_SESSION_IDLE_SECS: i64 = 604_800;
-/// Default `auth.session_idle_secs` (12 h).
-pub const DEFAULT_SESSION_IDLE_SECS: i64 = 43_200;
-/// Smallest `auth.session_absolute_secs`.
+/// Largest `auth.session_idle_secs` (400 days, the longest a browser keeps a cookie).
+pub const MAX_SESSION_IDLE_SECS: i64 = 34_560_000;
+/// Default `auth.session_idle_secs` (400 days), before it is capped by a set absolute limit.
+pub const DEFAULT_SESSION_IDLE_SECS: i64 = 34_560_000;
+/// Smallest `auth.session_absolute_secs` other than 0.
 pub const MIN_SESSION_ABSOLUTE_SECS: i64 = 3_600;
-/// Largest `auth.session_absolute_secs` (30 days).
-pub const MAX_SESSION_ABSOLUTE_SECS: i64 = 2_592_000;
-/// Default `auth.session_absolute_secs` (7 days).
-pub const DEFAULT_SESSION_ABSOLUTE_SECS: i64 = 604_800;
+/// Largest `auth.session_absolute_secs` (400 days).
+pub const MAX_SESSION_ABSOLUTE_SECS: i64 = 34_560_000;
+/// Default `auth.session_absolute_secs`: 0, no absolute limit.
+pub const DEFAULT_SESSION_ABSOLUTE_SECS: i64 = 0;
 
 /// Smallest `api.event_ws_max_connections` (ADR 0007 section 9).
 pub const MIN_EVENT_WS_MAX_CONNECTIONS: i64 = 1;
@@ -74,6 +74,7 @@ pub(super) struct Web {
     pub(super) hsts_max_age_secs: u32,
     pub(super) session_idle_secs: u32,
     pub(super) session_absolute_secs: u32,
+    pub(super) session_limits_unset: bool,
     pub(super) assets_dir: Option<PathBuf>,
     pub(super) environment: Environment,
     pub(super) trusted_proxies: Vec<IpNet>,
@@ -113,25 +114,9 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
         MAX_HSTS_MAX_AGE_SECS,
         DEFAULT_HSTS_MAX_AGE_SECS,
     )?;
-    let session_idle_secs = ranged(
-        auth,
-        "session_idle_secs",
-        "auth.session_idle_secs",
-        MIN_SESSION_IDLE_SECS,
-        MAX_SESSION_IDLE_SECS,
-        DEFAULT_SESSION_IDLE_SECS,
-    )?;
-    let session_absolute_secs = ranged(
-        auth,
-        "session_absolute_secs",
-        "auth.session_absolute_secs",
-        MIN_SESSION_ABSOLUTE_SECS,
-        MAX_SESSION_ABSOLUTE_SECS,
-        DEFAULT_SESSION_ABSOLUTE_SECS,
-    )?;
-    if session_idle_secs > session_absolute_secs {
-        return Err(ConfigError::SessionIdleAboveAbsolute);
-    }
+    let (session_idle_secs, session_absolute_secs) = session_limits(auth)?;
+    let session_limits_unset =
+        auth.get(SESSION_IDLE).is_none() && auth.get(SESSION_ABSOLUTE).is_none();
     let assets_dir = assets_dir(ui, ctx)?;
     let environment = environment(service)?;
     check_tls_rules(ctx.listen, tls.as_ref(), &allowed_origins)?;
@@ -150,6 +135,7 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
         hsts_max_age_secs,
         session_idle_secs,
         session_absolute_secs,
+        session_limits_unset,
         assets_dir,
         environment,
         trusted_proxies,
@@ -158,6 +144,42 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
         event_ws_per_principal,
         warnings,
     })
+}
+
+const SESSION_IDLE: &str = "session_idle_secs";
+const SESSION_ABSOLUTE: &str = "session_absolute_secs";
+
+/// `auth.session_idle_secs` and `auth.session_absolute_secs` (ADR 0020 section 1). An absolute of
+/// 0 is "no absolute limit". The idle default is `min(400 days, absolute)`, so a config that sets
+/// only the absolute limit still starts; an explicit idle above it is refused.
+fn session_limits(auth: &Table) -> Result<(u32, u32), ConfigError> {
+    let absolute = match auth.get(SESSION_ABSOLUTE) {
+        None | Some(Value::Integer(DEFAULT_SESSION_ABSOLUTE_SECS)) => 0,
+        Some(_) => ranged(
+            auth,
+            SESSION_ABSOLUTE,
+            "auth.session_absolute_secs",
+            MIN_SESSION_ABSOLUTE_SECS,
+            MAX_SESSION_ABSOLUTE_SECS,
+            DEFAULT_SESSION_ABSOLUTE_SECS,
+        )?,
+    };
+    let idle_default = match absolute {
+        0 => DEFAULT_SESSION_IDLE_SECS,
+        limit => DEFAULT_SESSION_IDLE_SECS.min(i64::from(limit)),
+    };
+    let idle = ranged(
+        auth,
+        SESSION_IDLE,
+        "auth.session_idle_secs",
+        MIN_SESSION_IDLE_SECS,
+        MAX_SESSION_IDLE_SECS,
+        idle_default,
+    )?;
+    if absolute != 0 && idle > absolute {
+        return Err(ConfigError::SessionIdleAboveAbsolute);
+    }
+    Ok((idle, absolute))
 }
 
 /// `api.event_ws_max_connections` and `api.event_ws_per_principal` (ADR 0007 section 9). The

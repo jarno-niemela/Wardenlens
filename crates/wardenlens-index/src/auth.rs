@@ -4,8 +4,8 @@
 //! The password hash is a PHC string the caller made; a session is stored by the digest the
 //! caller computed. No column holds a plaintext session id or password (a schema test checks it).
 //!
-//! Every change that ends a user's access (`set_password`, `disable`, `delete`) deletes that
-//! user's sessions in the same transaction, explicitly, so it does not depend on the foreign-key
+//! Every change that ends a user's access (`set_password`, `disable`, `delete`) or what they may
+//! do (`set_role`) deletes that user's sessions in the same transaction, explicitly, so it does not depend on the foreign-key
 //! cascade (which also exists, and has its own test).
 //!
 //! [`TokenIndex`] makes an [`Index`] the core [`UserStore`], [`UserAdmin`] and [`SessionStore`]
@@ -20,8 +20,8 @@ use wardenlens_core::auth_store::{
 };
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, MAX_SESSIONS, MAX_SESSIONS_PER_USER, SessionDigest, SessionLimits,
-    SessionRecord,
+    InsertOutcome, LoginInsert, MAX_SESSIONS, MAX_SESSIONS_PER_USER, SessionDigest, SessionRecord,
+    SessionUse,
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{MAX_USERS, PasswordHash, Role, UserId, UserRecord, Username};
@@ -109,23 +109,13 @@ fn outcome(changed: usize) -> ChangeOutcome {
     }
 }
 
-/// The idle cut-off of `now`: a session last seen at or before it is idle-expired.
-fn idle_cutoff(now: UnixMs, limits: &SessionLimits) -> i64 {
-    let idle = i64::try_from(limits.idle().as_millis()).unwrap_or(i64::MAX);
-    now.as_i64().saturating_sub(idle)
-}
-
-fn delete_expired(
+pub(crate) fn delete_ended(
     w: &sql::WriteTx<'_>,
     now: UnixMs,
-    limits: &SessionLimits,
     op: &'static str,
 ) -> Result<u64, IndexError> {
     let n = w
-        .write(
-            sql::PRUNE_EXPIRED,
-            rusqlite::params![now.as_i64(), idle_cutoff(now, limits)],
-        )
+        .write(sql::PRUNE_EXPIRED, [now.as_i64()])
         .map_err(IndexError::sqlite(op))?;
     Ok(u64::try_from(n).unwrap_or(u64::MAX))
 }
@@ -305,7 +295,8 @@ impl Index {
         Ok(out)
     }
 
-    /// Changes the role.
+    /// Changes the role. A change to another role also deletes the user's sessions, in the same
+    /// transaction (ADR 0020 section 2); the same role again keeps them.
     ///
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`].
@@ -317,6 +308,12 @@ impl Index {
         const OP: &str = "set role";
         let mut out = ChangeOutcome::NotFound;
         sql::write_tx_opt(&mut self.conn, OP, |w| {
+            // Sessions first: afterwards the old role is gone and nothing says it was another one.
+            w.write(
+                sql::DELETE_SESSIONS_FOR_NEW_ROLE,
+                rusqlite::params![name.as_str(), role.code()],
+            )
+            .map_err(IndexError::sqlite(OP))?;
             let n = w
                 .write(sql::SET_ROLE, rusqlite::params![name.as_str(), role.code()])
                 .map_err(IndexError::sqlite(OP))?;
@@ -392,7 +389,8 @@ impl Index {
     /// The login's session insert (ADR 0009 section 5.2), in one transaction: the insert while
     /// the user still has the verified `password_changed_at` and is not disabled; and, only when
     /// a row was inserted, `prune_expired(now)`, the revoke of the presented session and the
-    /// eviction past [`MAX_SESSIONS_PER_USER`] and [`MAX_SESSIONS`] (the oldest first). Zero rows
+    /// eviction past [`MAX_SESSIONS_PER_USER`] and [`MAX_SESSIONS`] (the least recently used first,
+    /// never the new one). Zero rows
     /// is [`InsertOutcome::UserChanged`] and nothing else is written.
     ///
     /// # Errors
@@ -402,12 +400,11 @@ impl Index {
         &mut self,
         login: &LoginInsert,
         now: UnixMs,
-        limits: &SessionLimits,
     ) -> Result<InsertOutcome, IndexError> {
         const OP: &str = "insert session";
         let s = &login.session;
-        let per_user = i64::try_from(MAX_SESSIONS_PER_USER).unwrap_or(i64::MAX);
-        let total = i64::try_from(MAX_SESSIONS).unwrap_or(i64::MAX);
+        // The new session is counted by the `- 1` and excluded by its digest.
+        let others = |cap: usize| i64::try_from(cap.saturating_sub(1)).unwrap_or(i64::MAX);
         let done = sql::write_tx_opt(&mut self.conn, OP, |w| {
             let n = w
                 .write(
@@ -431,7 +428,7 @@ impl Index {
                 // Rolled back: nothing evicted, pruned or revoked.
                 return Ok(None);
             }
-            delete_expired(w, now, limits, OP)?;
+            delete_ended(w, now, OP)?;
             if let Some(presented) = &login.revoke {
                 w.write(
                     sql::REVOKE_PRESENTED,
@@ -444,11 +441,18 @@ impl Index {
             }
             w.write(
                 sql::EVICT_USER_SESSIONS,
-                rusqlite::params![s.user_id.get(), per_user],
+                rusqlite::params![
+                    s.user_id.get(),
+                    others(MAX_SESSIONS_PER_USER),
+                    s.digest.as_bytes().as_slice()
+                ],
             )
             .map_err(IndexError::sqlite(OP))?;
-            w.write(sql::EVICT_ALL_SESSIONS, [total])
-                .map_err(IndexError::sqlite(OP))?;
+            w.write(
+                sql::EVICT_ALL_SESSIONS,
+                rusqlite::params![others(MAX_SESSIONS), s.digest.as_bytes().as_slice()],
+            )
+            .map_err(IndexError::sqlite(OP))?;
             Ok(Some(()))
         })?;
         Ok(if done.is_some() {
@@ -475,24 +479,26 @@ impl Index {
         Ok(existed)
     }
 
-    /// `last_seen = max(stored, given)` for each listed session, in one transaction; a session
-    /// that is gone is skipped. An empty list takes no write lock.
+    /// Stores each use (the last use and the new end), in one transaction. A session that is gone
+    /// or has ended by then, or was used later already, is left as it is. An empty list takes no
+    /// write lock.
     ///
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn flush_sessions_last_seen(
-        &mut self,
-        seen: &[(SessionDigest, UnixMs)],
-    ) -> Result<(), IndexError> {
+    pub fn flush_sessions_last_seen(&mut self, seen: &[SessionUse]) -> Result<(), IndexError> {
         const OP: &str = "flush last seen";
         if seen.is_empty() {
             return Ok(());
         }
         sql::write_tx(&mut self.conn, OP, |w| {
-            for (digest, at) in seen {
+            for usage in seen {
                 w.write(
                     sql::FLUSH_LAST_SEEN,
-                    rusqlite::params![digest.as_bytes().as_slice(), at.as_i64()],
+                    rusqlite::params![
+                        usage.digest.as_bytes().as_slice(),
+                        usage.at.as_i64(),
+                        usage.ends_at.as_i64()
+                    ],
                 )
                 .map_err(IndexError::sqlite(OP))?;
             }
@@ -500,20 +506,15 @@ impl Index {
         })
     }
 
-    /// Deletes every session past its absolute or idle limit at `now` (`now >= limit` is
-    /// expired); returns how many.
+    /// Deletes every session that has ended at `now` (`now >= expires_at`); returns how many.
     ///
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn prune_expired_sessions(
-        &mut self,
-        now: UnixMs,
-        limits: &SessionLimits,
-    ) -> Result<u64, IndexError> {
+    pub fn prune_expired_sessions(&mut self, now: UnixMs) -> Result<u64, IndexError> {
         const OP: &str = "prune sessions";
         let mut deleted = 0;
         sql::write_tx_opt(&mut self.conn, OP, |w| {
-            deleted = delete_expired(w, now, limits, OP)?;
+            deleted = delete_ended(w, now, OP)?;
             Ok((deleted > 0).then_some(()))
         })?;
         Ok(deleted)
@@ -635,10 +636,9 @@ impl SessionStore for TokenIndex {
         &self,
         login: &LoginInsert,
         now: UnixMs,
-        limits: &SessionLimits,
     ) -> impl Future<Output = Result<InsertOutcome, AuthStoreError>> + Send {
         std::future::ready(
-            self.with(|i| i.insert_session_for_login(login, now, limits))
+            self.with(|i| i.insert_session_for_login(login, now))
                 .map_err(|e| store_error(&e)),
         )
     }
@@ -655,7 +655,7 @@ impl SessionStore for TokenIndex {
 
     fn flush_last_seen(
         &self,
-        seen: &[(SessionDigest, UnixMs)],
+        seen: &[SessionUse],
     ) -> impl Future<Output = Result<(), AuthStoreError>> + Send {
         std::future::ready(
             self.with(|i| i.flush_sessions_last_seen(seen))
@@ -666,10 +666,9 @@ impl SessionStore for TokenIndex {
     fn prune_expired(
         &self,
         now: UnixMs,
-        limits: &SessionLimits,
     ) -> impl Future<Output = Result<u64, AuthStoreError>> + Send {
         std::future::ready(
-            self.with(|i| i.prune_expired_sessions(now, limits))
+            self.with(|i| i.prune_expired_sessions(now))
                 .map_err(|e| store_error(&e)),
         )
     }

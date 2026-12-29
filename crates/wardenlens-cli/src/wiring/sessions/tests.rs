@@ -3,6 +3,10 @@
 use std::path::Path;
 
 use super::*;
+use wardenlens_core::auth_store::NewUser;
+use wardenlens_core::session::{LoginInsert, SessionDigest, SessionRecord};
+use wardenlens_core::user::{PasswordHash, Role, Username};
+use wardenlens_index::WriteLockHolder;
 
 /// A config with `listen`, optional TLS files and `allowed_origins` (a TOML array body).
 fn config(listen: &str, tls: bool, origins: &str) -> Config {
@@ -133,6 +137,8 @@ fn every_failure_has_its_own_fixed_code() {
         (KeyError::Store, "auth_keys_unreadable"),
         (KeyError::Missing, "auth_keys_missing"),
         (KeyError::Limits, "session_limits_invalid"),
+        (KeyError::SessionsBusy, "sessions_busy"),
+        (KeyError::SessionsStore, "sessions_not_updated"),
         (KeyError::HasherUnavailable, "hasher_unavailable"),
     ];
     for (e, code) in all {
@@ -289,5 +295,120 @@ fn an_ipv4_mapped_address_is_judged_as_the_v4_address() {
             "http://[::1]:8080",
             "http://localhost:8080"
         ]
+    );
+}
+
+// ---- the limits on the stored sessions (#877, ADR 0020 section 1) ----
+
+const T0: i64 = 1_700_000_000_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+
+/// A loopback config with these `[auth]` lines.
+fn auth_config(auth: &str) -> Config {
+    Config::from_toml_str(&format!(
+        "[api]\nlisten = \"127.0.0.1:8080\"\n[auth]\n{auth}\n\
+         [storage]\nhot_root = \"/srv/h\"\narchive_root = \"/srv/a\"\n\
+         [database]\npath = \"/srv/s/index.db\"\n[secrets]\nkey_file = \"/srv/k/key\"\n"
+    ))
+    .unwrap()
+}
+
+fn at(since_t0: i64) -> UnixMs {
+    UnixMs::new(T0.checked_add(since_t0).unwrap()).unwrap()
+}
+
+/// An index with one session that the version before #877 wrote under its defaults: a login at
+/// `T0`, last used at `last_seen`, ending 7 days after the login.
+fn with_old_session(dir: &Path, last_seen: i64) -> (Index, SessionDigest) {
+    let mut index = open(dir);
+    let user_id = index
+        .add_user(&NewUser {
+            name: Username::parse("alice").unwrap(),
+            role: Role::Viewer,
+            password_hash: PasswordHash::new("$argon2id$synthetic").unwrap(),
+            now: at(0),
+        })
+        .unwrap();
+    let digest = SessionDigest::from_bytes([7; 32]);
+    let login = LoginInsert {
+        session: SessionRecord {
+            digest: digest.clone(),
+            user_id,
+            created_at: at(0),
+            last_seen: at(last_seen),
+            expires_at: at(7 * DAY),
+        },
+        expected_password_changed_at: at(0),
+        revoke: None,
+    };
+    index.insert_session_for_login(&login, at(0)).unwrap();
+    (index, digest)
+}
+
+/// ACCEPTANCE: what a start with each kind of config does to a session from before the update,
+/// used 13 h before the start or 11 h before it. The end afterwards, `None` for a deleted one.
+#[test]
+fn a_start_applies_the_config_to_a_session_from_before_the_update() {
+    let now = DAY;
+    let (h13, h11) = (now - 13 * HOUR, now - 11 * HOUR);
+    for (auth, last_seen, want) in [
+        ("", h11, Some(7 * DAY)),
+        ("", h13, None),
+        ("session_idle_secs = 43200", h13, None),
+        ("session_idle_secs = 43200", h11, Some(h11 + 12 * HOUR)),
+        ("session_idle_secs = 34560000", h13, Some(7 * DAY)),
+        ("session_absolute_secs = 604800", h13, Some(7 * DAY)),
+        ("session_absolute_secs = 172800", h13, Some(2 * DAY)),
+        ("session_absolute_secs = 0", h13, Some(7 * DAY)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut index, digest) = with_old_session(dir.path(), last_seen);
+        start(&mut index, &auth_config(auth), at(now).into()).unwrap();
+        let end = index.find_session(&digest).unwrap().map(|r| r.expires_at);
+        assert_eq!(end, want.map(at), "{auth} {last_seen}");
+    }
+}
+
+#[test]
+fn a_start_logs_both_limits_and_a_clock_out_of_range_removes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut index, digest) = with_old_session(dir.path(), 0);
+    let c = auth_config("session_idle_secs = 1200\nsession_absolute_secs = 7200");
+    let log = super::super::ui::tests::Capture::default();
+    crate::test_support::with_default(log.subscriber(), || {
+        start(&mut index, &c, Timestamp::from_unix_millis(0)).unwrap();
+    });
+    let text = log.text();
+    assert!(
+        text.contains("idle_secs=1200") && text.contains("absolute_secs=7200"),
+        "{text}"
+    );
+    assert!(text.contains("before the year 2000"), "{text}");
+    let row = index.find_session(&digest).unwrap().unwrap();
+    assert_eq!(row.expires_at, at(1_200_000), "lowered, not deleted");
+}
+
+/// The stored ends decide alone, so a start that could not lower them must not serve sessions.
+/// The only real time is SQLite's own busy timeout (5 s).
+#[test]
+fn a_start_that_cannot_apply_the_limits_fails_with_its_own_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut index, _) = with_old_session(dir.path(), 0);
+    let c = auth_config("");
+    start(&mut index, &c, at(1).into()).unwrap();
+    let holder = WriteLockHolder::acquire(&dir.path().join("index.db")).unwrap();
+    assert_eq!(
+        start(&mut index, &c, at(1).into()).unwrap_err(),
+        KeyError::SessionsBusy
+    );
+    drop(holder);
+    assert_eq!(
+        limits_error(&IndexError::Busy { op: "x" }),
+        KeyError::SessionsBusy
+    );
+    assert_eq!(
+        limits_error(&IndexError::PendingJournal),
+        KeyError::SessionsStore
     );
 }

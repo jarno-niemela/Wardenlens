@@ -2,6 +2,7 @@
 
 use secrecy::SecretString;
 use wardenlens_api::verify_stored;
+use wardenlens_core::session::SessionLimits;
 
 use super::*;
 
@@ -220,9 +221,8 @@ async fn a_login_inserts_a_session_and_a_changed_or_disabled_user_inserts_nothin
         expected_password_changed_at: changed,
         revoke,
     };
-    let limits = SessionLimits::DEFAULT;
     assert_eq!(
-        SessionStore::insert_for_login(&w, &login(1, t0, None), t0, &limits)
+        SessionStore::insert_for_login(&w, &login(1, t0, None), t0)
             .await
             .unwrap(),
         InsertOutcome::Inserted
@@ -231,7 +231,7 @@ async fn a_login_inserts_a_session_and_a_changed_or_disabled_user_inserts_nothin
     // The password changed since the verify.
     let later = UnixMs::new(START_UNIX_MS + 1).unwrap();
     assert_eq!(
-        SessionStore::insert_for_login(&w, &login(2, later, None), t0, &limits)
+        SessionStore::insert_for_login(&w, &login(2, later, None), t0)
             .await
             .unwrap(),
         InsertOutcome::UserChanged
@@ -239,7 +239,7 @@ async fn a_login_inserts_a_session_and_a_changed_or_disabled_user_inserts_nothin
     assert_eq!(w.session_count(), 1);
     // A login that revokes the presented session replaces it.
     assert_eq!(
-        SessionStore::insert_for_login(&w, &login(3, t0, Some(digest(1))), t0, &limits)
+        SessionStore::insert_for_login(&w, &login(3, t0, Some(digest(1))), t0)
             .await
             .unwrap(),
         InsertOutcome::Inserted
@@ -260,23 +260,27 @@ async fn last_seen_only_moves_forward_and_a_missing_session_is_not_recreated() {
     let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
     let id = UserId::new(1).unwrap();
     let t0 = UnixMs::new(START_UNIX_MS).unwrap();
-    let limits = SessionLimits::DEFAULT;
     let login = LoginInsert {
         session: session_for(id, 1),
         expected_password_changed_at: t0,
         revoke: None,
     };
-    SessionStore::insert_for_login(&w, &login, t0, &limits)
+    SessionStore::insert_for_login(&w, &login, t0)
         .await
         .unwrap();
     let ahead = UnixMs::new(START_UNIX_MS + 10_000).unwrap();
     let behind = UnixMs::new(START_UNIX_MS - 10_000).unwrap();
-    w.flush_last_seen(&[(digest(1), ahead), (digest(2), ahead)])
+    let usage = |n: u8, at: UnixMs| SessionUse {
+        digest: digest(n),
+        at,
+        ends_at: UnixMs::new(at.as_i64() + 1_000_000).unwrap(),
+    };
+    w.flush_last_seen(&[usage(1, ahead), usage(2, ahead)])
         .await
         .unwrap();
     let rec = SessionStore::find(&w, &digest(1)).await.unwrap().unwrap();
     assert_eq!(rec.last_seen, ahead);
-    w.flush_last_seen(&[(digest(1), behind)]).await.unwrap();
+    w.flush_last_seen(&[usage(1, behind)]).await.unwrap();
     assert_eq!(
         SessionStore::find(&w, &digest(1))
             .await
@@ -287,7 +291,7 @@ async fn last_seen_only_moves_forward_and_a_missing_session_is_not_recreated() {
         "never back"
     );
     assert!(SessionStore::find(&w, &digest(2)).await.unwrap().is_none());
-    assert_eq!(w.prune_expired(ahead, &limits).await.unwrap(), 0);
+    assert_eq!(w.prune_expired(ahead).await.unwrap(), 0);
 }
 
 // ---- cameras and the other ports ----
@@ -455,7 +459,7 @@ async fn failing_revalidation_fails_only_the_authenticated_lookup_and_only_while
         expected_password_changed_at: t0,
         revoke: None,
     };
-    SessionStore::insert_for_login(&w, &login, t0, &SessionLimits::DEFAULT)
+    SessionStore::insert_for_login(&w, &login, t0)
         .await
         .unwrap();
     let found = async |w: &World| SessionStore::find_authenticated(w, &digest(1)).await;

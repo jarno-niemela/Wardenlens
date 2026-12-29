@@ -13,7 +13,7 @@ use wardenlens_core::auth_store::{
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
     InsertOutcome, LoginInsert, MAX_SESSIONS, MAX_SESSIONS_PER_USER, SessionDigest, SessionLimits,
-    SessionRecord,
+    SessionRecord, SessionUse,
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::token_store::{NewToken, TokenAdmin, TokenId, TokenName, TokenStore};
@@ -53,8 +53,9 @@ fn dg(b: u8) -> SessionDigest {
     SessionDigest::from_bytes([b; 32])
 }
 
+/// 12 h and 7 days: the former defaults, now as explicit values.
 fn limits() -> SessionLimits {
-    SessionLimits::DEFAULT
+    SessionLimits::new(43_200, 604_800).unwrap()
 }
 
 fn idle_ms() -> i64 {
@@ -62,7 +63,7 @@ fn idle_ms() -> i64 {
 }
 
 fn abs_ms() -> i64 {
-    i64::try_from(limits().absolute().as_millis()).unwrap()
+    i64::try_from(limits().absolute().unwrap().as_millis()).unwrap()
 }
 
 fn login(user: UserId, digest: u8, now: i64, pca: i64, revoke: Option<u8>) -> LoginInsert {
@@ -70,6 +71,15 @@ fn login(user: UserId, digest: u8, now: i64, pca: i64, revoke: Option<u8>) -> Lo
         session: SessionRecord::start(dg(digest), user, at(now), &limits()).unwrap(),
         expected_password_changed_at: at(pca),
         revoke: revoke.map(dg),
+    }
+}
+
+/// The use of session `digest` at `now`, ending one idle period later.
+fn used(digest: u8, now: i64) -> SessionUse {
+    SessionUse {
+        digest: dg(digest),
+        at: at(now),
+        ends_at: at(now + idle_ms()),
     }
 }
 
@@ -81,7 +91,7 @@ fn add(idx: &mut Index, name: &str) -> UserId {
 /// Logs `user` in (their `password_changed_at` is `T0`), asserting the insert.
 fn sign_in(idx: &mut Index, user: UserId, digest: u8, now: i64) {
     let r = idx
-        .insert_session_for_login(&login(user, digest, now, T0, None), at(now), &limits())
+        .insert_session_for_login(&login(user, digest, now, T0, None), at(now))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
 }
@@ -486,7 +496,7 @@ fn rehash_replaces_the_hash_only_and_keeps_the_timestamp_and_every_session() {
     );
     // The login's own guarded insert, conditioned on the unchanged timestamp, still inserts.
     let r = idx
-        .insert_session_for_login(&login(a, 3, T0 + 5, T0, None), at(T0 + 5), &limits())
+        .insert_session_for_login(&login(a, 3, T0 + 5, T0, None), at(T0 + 5))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
 }
@@ -533,10 +543,19 @@ fn a_change_to_an_unknown_name_changes_and_deletes_nothing() {
 }
 
 #[test]
-fn set_role_changes_only_the_role_and_keeps_the_sessions() {
+fn set_role_changes_only_the_role_and_ends_the_sessions_of_that_user() {
     let (_f, mut idx) = open_new();
     let a = add(&mut idx, "alice");
+    let b = add(&mut idx, "bob");
     sign_in(&mut idx, a, 1, T0);
+    sign_in(&mut idx, a, 2, T0);
+    sign_in(&mut idx, b, 3, T0);
+    // The same role again is no change of rights: nobody is logged out.
+    assert_eq!(
+        idx.set_user_role(&uname("alice"), Role::Viewer).unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(n(&idx, "sessions"), 3);
     assert_eq!(
         idx.set_user_role(&uname("alice"), Role::Admin).unwrap(),
         ChangeOutcome::Changed
@@ -545,8 +564,12 @@ fn set_role_changes_only_the_role_and_keeps_the_sessions() {
     assert_eq!(u.role, Role::Admin);
     assert_eq!(u.password_changed_at, at(T0));
     assert!(!u.disabled);
-    assert!(has_session(&idx, 1));
+    assert!(!has_session(&idx, 1) && !has_session(&idx, 2));
+    assert!(has_session(&idx, 3), "another user's session stays");
+    // Down again ends them too.
+    sign_in(&mut idx, a, 4, T0);
     idx.set_user_role(&uname("alice"), Role::Viewer).unwrap();
+    assert!(!has_session(&idx, 4));
     assert_eq!(idx.find_user(a).unwrap().unwrap().role, Role::Viewer);
 }
 
@@ -566,7 +589,7 @@ fn disable_ends_the_sessions_keeps_the_row_and_blocks_a_login() {
     assert!(has_session(&idx, 2));
     // A login verified before the disable lands after it: refused.
     let r = idx
-        .insert_session_for_login(&login(a, 9, T0 + 1, T0, None), at(T0 + 1), &limits())
+        .insert_session_for_login(&login(a, 9, T0 + 1, T0, None), at(T0 + 1))
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
     assert!(!has_session(&idx, 9));
@@ -593,7 +616,7 @@ fn delete_removes_the_row_and_the_sessions_in_one_step() {
     assert_eq!((n(&idx, "users"), n(&idx, "sessions")), (1, 1));
     assert!(has_session(&idx, 3));
     let r = idx
-        .insert_session_for_login(&login(a, 9, T0, T0, None), at(T0), &limits())
+        .insert_session_for_login(&login(a, 9, T0, T0, None), at(T0))
         .unwrap();
     assert_eq!(
         r,
@@ -630,11 +653,10 @@ fn a_session_round_trips_by_digest() {
     assert_eq!(s.user_id, a);
     assert_eq!(s.created_at, at(T0 + 10));
     assert_eq!(s.last_seen, at(T0 + 10));
-    assert_eq!(s.expires_at, at(T0 + 10 + abs_ms()));
+    assert_eq!(s.expires_at, at(T0 + 10 + idle_ms()));
     assert!(idx.find_session(&dg(8)).unwrap().is_none());
     // One digest, one row: a second insert of the same digest is a constraint, not a second row.
-    let again =
-        idx.insert_session_for_login(&login(a, 7, T0 + 11, T0, None), at(T0 + 11), &limits());
+    let again = idx.insert_session_for_login(&login(a, 7, T0 + 11, T0, None), at(T0 + 11));
     assert!(
         matches!(
             again,
@@ -664,22 +686,14 @@ fn a_login_whose_user_changed_inserts_and_changes_nothing_else() {
     // The password changed after the verify (stored T0, expected T0 - 1 and T0 + 1).
     for stale in [T0 - 1, T0 + 1] {
         let r = idx
-            .insert_session_for_login(
-                &login(a, 5, T0 + 100, stale, Some(1)),
-                at(T0 + 100),
-                &limits(),
-            )
+            .insert_session_for_login(&login(a, 5, T0 + 100, stale, Some(1)), at(T0 + 100))
             .unwrap();
         assert_eq!(r, InsertOutcome::UserChanged, "expected {stale}");
     }
     // A user that does not exist.
     let ghost = UserId::new(a.get() + 40).unwrap();
     let r = idx
-        .insert_session_for_login(
-            &login(ghost, 6, T0 + 100, T0, Some(1)),
-            at(T0 + 100),
-            &limits(),
-        )
+        .insert_session_for_login(&login(ghost, 6, T0 + 100, T0, Some(1)), at(T0 + 100))
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
     assert_eq!(
@@ -711,8 +725,8 @@ fn the_ninth_session_of_a_user_evicts_the_oldest_and_no_other_users() {
     }
     assert!(has_session(&idx, 50) && has_session(&idx, 100));
     assert_eq!(n(&idx, "sessions"), 9);
-    // Eviction follows the order of creation, not a clock that stepped back: a new session
-    // stamped long before the others is not the one evicted.
+    // A clock that stepped back: the new session has the oldest `last_seen` of all and is still
+    // not the one evicted.
     sign_in(&mut idx, a, 51, T0 - 1_000_000);
     assert!(
         has_session(&idx, 51),
@@ -767,6 +781,26 @@ fn the_513th_session_evicts_the_oldest_overall() {
     assert!(idx.find_session(&second).unwrap().is_some());
 }
 
+/// The total cap follows the rule of the per-user one: the least recently used goes, never the new
+/// session. It cannot be reached with 64 users, so the rows are made directly.
+#[test]
+fn over_the_total_cap_the_least_recently_used_goes_and_never_the_new_one() {
+    let (_f, mut idx) = open_new();
+    raw_users(&idx, 70);
+    for i in 1..=MAX_SESSIONS {
+        let uid = i64::try_from((i - 1) / 8 + 1).unwrap();
+        let last_seen = if i == 300 { T0 + 1 } else { T0 + 1000 };
+        raw_session(&idx, &big(i), uid, last_seen, T0 + abs_ms());
+    }
+    let newcomer = UserId::new(70).unwrap();
+    // The clock jumped back: the new session has the oldest last use of all.
+    sign_in(&mut idx, newcomer, 200, T0);
+    assert!(has_session(&idx, 200));
+    assert!(idx.find_session(&big(300)).unwrap().is_none());
+    assert!(idx.find_session(&big(1)).unwrap().is_some());
+    assert_eq!(n(&idx, "sessions"), 512);
+}
+
 #[test]
 fn a_login_revokes_the_presented_session_and_prunes_the_expired_in_the_same_step() {
     let (_f, mut idx) = open_new();
@@ -785,13 +819,13 @@ fn a_login_revokes_the_presented_session_and_prunes_the_expired_in_the_same_step
         .unwrap();
     // Alice logs in again, presenting her old cookie.
     let r = idx
-        .insert_session_for_login(&login(a, 3, now, T0, Some(1)), at(now), &limits())
+        .insert_session_for_login(&login(a, 3, now, T0, Some(1)), at(now))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
     assert!(!has_session(&idx, 1), "the presented session was revoked");
     assert!(has_session(&idx, 3));
     assert!(!has_session(&idx, 9), "the expired one was pruned");
-    // Bob's other session (made at T0, so idle-expired at `now`) is pruned too; that is the
+    // Bob's other session (made at T0, so ended at `now`) is pruned too; that is the
     // job of the prune, and is not a side effect on a live session.
     assert!(!has_session(&idx, 2));
     // `None`: nothing is revoked.
@@ -800,11 +834,11 @@ fn a_login_revokes_the_presented_session_and_prunes_the_expired_in_the_same_step
     // A presented digest that exists nowhere is harmless; one equal to the new digest is not
     // deleted by its own login.
     let r = idx
-        .insert_session_for_login(&login(a, 5, now + 2, T0, Some(99)), at(now + 2), &limits())
+        .insert_session_for_login(&login(a, 5, now + 2, T0, Some(99)), at(now + 2))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
     let r = idx
-        .insert_session_for_login(&login(a, 6, now + 3, T0, Some(6)), at(now + 3), &limits())
+        .insert_session_for_login(&login(a, 6, now + 3, T0, Some(6)), at(now + 3))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
     assert!(has_session(&idx, 6));
@@ -817,7 +851,7 @@ fn a_login_revokes_a_live_presented_session_and_only_that_one() {
     sign_in(&mut idx, a, 1, T0);
     sign_in(&mut idx, a, 2, T0);
     let r = idx
-        .insert_session_for_login(&login(a, 3, T0 + 10, T0, Some(1)), at(T0 + 10), &limits())
+        .insert_session_for_login(&login(a, 3, T0 + 10, T0, Some(1)), at(T0 + 10))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
     assert!(
@@ -865,11 +899,7 @@ fn a_full_user_logging_in_over_a_presented_session_keeps_the_oldest() {
         sign_in(&mut idx, a, d, T0 + i64::from(d));
     }
     let r = idx
-        .insert_session_for_login(
-            &login(a, 50, T0 + 100, T0, Some(5)),
-            at(T0 + 100),
-            &limits(),
-        )
+        .insert_session_for_login(&login(a, 50, T0 + 100, T0, Some(5)), at(T0 + 100))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
     assert_eq!(n(&idx, "sessions"), 8, "7 others and the new one");
@@ -939,9 +969,7 @@ fn at_the_global_cap_a_revoked_session_makes_room_so_nothing_is_evicted() {
     let newcomer = UserId::new(70).unwrap();
     let mut l = login(newcomer, 200, T0 + 100, T0, None);
     l.revoke = Some(big(100));
-    let r = idx
-        .insert_session_for_login(&l, at(T0 + 100), &limits())
-        .unwrap();
+    let r = idx.insert_session_for_login(&l, at(T0 + 100)).unwrap();
     assert_eq!(r, InsertOutcome::Inserted);
     assert_eq!(n(&idx, "sessions"), 512);
     assert!(idx.find_session(&big(100)).unwrap().is_none());
@@ -1014,13 +1042,10 @@ fn flush_last_seen_never_moves_backwards_and_never_recreates_a_session() {
     sign_in(&mut idx, a, 1, T0 + 100);
     sign_in(&mut idx, a, 2, T0 + 100);
     let last = |idx: &Index, d: u8| idx.find_session(&dg(d)).unwrap().unwrap().last_seen;
+    let ends = |idx: &Index, d: u8| idx.find_session(&dg(d)).unwrap().unwrap().expires_at;
     let before = auth_gen(&idx);
-    idx.flush_sessions_last_seen(&[
-        (dg(1), at(T0 + 5_000)),
-        (dg(2), at(T0 + 50)),
-        (dg(77), at(T0 + 9_000)),
-    ])
-    .unwrap();
+    idx.flush_sessions_last_seen(&[used(1, T0 + 5_000), used(2, T0 + 50), used(77, T0 + 9_000)])
+        .unwrap();
     assert_eq!(last(&idx, 1), at(T0 + 5_000), "moved forward");
     assert_eq!(last(&idx, 2), at(T0 + 100), "not backwards");
     assert!(!has_session(&idx, 77), "a missing session is not recreated");
@@ -1031,16 +1056,15 @@ fn flush_last_seen_never_moves_backwards_and_never_recreates_a_session() {
         "a last_seen write moves no generation"
     );
     // Equal: unchanged. An empty list takes no write transaction.
-    idx.flush_sessions_last_seen(&[(dg(1), at(T0 + 5_000))])
-        .unwrap();
+    let mut same_moment = used(1, T0 + 5_000);
+    same_moment.ends_at = at(T0 + 6_000);
+    idx.flush_sessions_last_seen(&[same_moment]).unwrap();
     let g = index_gen(&idx);
     idx.flush_sessions_last_seen(&[]).unwrap();
     assert_eq!(index_gen(&idx), g);
-    // The expiry is untouched.
-    assert_eq!(
-        idx.find_session(&dg(1)).unwrap().unwrap().expires_at,
-        at(T0 + 100 + abs_ms())
-    );
+    // The end moves with the use, and only with it.
+    assert_eq!(ends(&idx, 1), at(T0 + 5_000 + idle_ms()));
+    assert_eq!(ends(&idx, 2), at(T0 + 100 + idle_ms()));
 }
 
 #[test]
@@ -1082,10 +1106,16 @@ fn prune_expired_uses_now_greater_or_equal_for_both_limits() {
             .execute(
                 "INSERT INTO sessions (digest, user_id, created_at_ms, last_seen_ms, expires_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![[1u8; 32].as_slice(), a.get(), created, last_seen, created + abs],
+                rusqlite::params![
+                    [1u8; 32].as_slice(),
+                    a.get(),
+                    created,
+                    last_seen,
+                    (last_seen + idle).min(created + abs)
+                ],
             )
             .unwrap();
-        let got = idx.prune_expired_sessions(at(now), &limits()).unwrap();
+        let got = idx.prune_expired_sessions(at(now)).unwrap();
         assert_eq!(got, u64::from(pruned), "{label}");
         assert_eq!(has_session(&idx, 1), !pruned, "{label}");
     }
@@ -1095,7 +1125,7 @@ fn prune_expired_uses_now_greater_or_equal_for_both_limits() {
 fn prune_expired_deletes_only_the_expired_and_counts_them() {
     let (_f, mut idx) = open_new();
     let a = add(&mut idx, "alice");
-    // Three live (fresh), two idle-expired, one absolute-expired.
+    // Three live, three ended (the end alone decides, whatever `last_seen` says).
     let now = T0 + idle_ms() + 5;
     let put = |idx: &Index, d: u8, last_seen: i64, expires: i64| {
         idx.conn
@@ -1109,11 +1139,11 @@ fn prune_expired_deletes_only_the_expired_and_counts_them() {
     for d in 1..=3 {
         put(&idx, d, now - 10, now + 10_000);
     }
-    put(&idx, 4, T0, now + 10_000);
-    put(&idx, 5, T0 + 1, now + 10_000);
+    put(&idx, 4, T0, now - 5);
+    put(&idx, 5, now, now - 1);
     put(&idx, 6, now - 10, now);
     let before = auth_gen(&idx);
-    assert_eq!(idx.prune_expired_sessions(at(now), &limits()).unwrap(), 3);
+    assert_eq!(idx.prune_expired_sessions(at(now)).unwrap(), 3);
     assert_eq!(n(&idx, "sessions"), 3);
     for d in 1..=3 {
         assert!(has_session(&idx, d), "{d}");
@@ -1124,14 +1154,11 @@ fn prune_expired_deletes_only_the_expired_and_counts_them() {
     );
     // Nothing to prune: zero, and no write transaction.
     let g = index_gen(&idx);
-    assert_eq!(idx.prune_expired_sessions(at(now), &limits()).unwrap(), 0);
+    assert_eq!(idx.prune_expired_sessions(at(now)).unwrap(), 0);
     assert_eq!(index_gen(&idx), g);
     // Through the port.
     let store = TokenIndex::new(idx);
-    assert_eq!(
-        ready(store.prune_expired(at(now + 100_000_000), &limits())),
-        Ok(3)
-    );
+    assert_eq!(ready(store.prune_expired(at(now + 100_000_000))), Ok(3));
 }
 
 // ---- the ports ----
@@ -1153,11 +1180,11 @@ fn every_user_and_session_port_method_runs_on_the_adapter() {
     assert_eq!(ready(UserStore::list(&store)).unwrap().len(), 1);
     let l = login(id, 1, T0, T0, None);
     assert_eq!(
-        ready(store.insert_for_login(&l, at(T0), &limits())),
+        ready(store.insert_for_login(&l, at(T0))),
         Ok(InsertOutcome::Inserted)
     );
     assert!(ready(SessionStore::find(&store, &dg(1))).unwrap().is_some());
-    assert_eq!(ready(store.flush_last_seen(&[(dg(1), at(T0 + 1))])), Ok(()));
+    assert_eq!(ready(store.flush_last_seen(&[used(1, T0 + 1)])), Ok(()));
     assert_eq!(
         ready(store.set_role(&alice, Role::Admin)),
         Ok(ChangeOutcome::Changed)
@@ -1572,14 +1599,16 @@ fn the_auth_generation_moves_on_every_change_that_matters_and_on_nothing_else() 
     step(&idx, &mut g, "user insert", true);
     sign_in(&mut idx, a, 1, T0);
     step(&idx, &mut g, "session insert", true);
-    idx.flush_sessions_last_seen(&[(dg(1), at(T0 + 99))])
-        .unwrap();
+    idx.flush_sessions_last_seen(&[used(1, T0 + 99)]).unwrap();
     step(&idx, &mut g, "last_seen flush", false);
     idx.set_user_preferences(a, &UiPreferences::default())
         .unwrap();
     step(&idx, &mut g, "user update (preferences)", true);
     idx.set_user_role(&uname("alice"), Role::Admin).unwrap();
     step(&idx, &mut g, "user update (role)", true);
+    // The role change ended the session (ADR 0020 section 2); a new one for the next step.
+    sign_in(&mut idx, a, 1, T0);
+    step(&idx, &mut g, "session insert again", true);
     idx.delete_session(&dg(1)).unwrap();
     step(&idx, &mut g, "session delete", true);
     idx.insert_token(&token("aaaaaaaa", 1, Role::Viewer))
@@ -1702,10 +1731,20 @@ fn the_user_lookups_search_an_index() {
 #[test]
 fn the_per_user_session_statements_use_the_user_index() {
     let (_f, idx) = populated();
-    let p = plan_text(&idx, sql::DELETE_SESSIONS_OF_USER, &[&"user1"]);
-    assert!(p.iter().any(|l| l.contains("INDEX sessions_user")), "{p:?}");
-    assert!(!p.iter().any(|l| l.starts_with("SCAN sessions")), "{p:?}");
-    let p = plan_text(&idx, sql::EVICT_USER_SESSIONS, &[&1_i64, &8_i64]);
+    let rows: [(&str, &[&dyn rusqlite::ToSql]); 2] = [
+        (sql::DELETE_SESSIONS_OF_USER, &[&"user1"]),
+        (sql::DELETE_SESSIONS_FOR_NEW_ROLE, &[&"user1", &2_i64]),
+    ];
+    for (stmt, args) in rows {
+        let p = plan_text(&idx, stmt, args);
+        assert!(p.iter().any(|l| l.contains("INDEX sessions_user")), "{p:?}");
+        assert!(!p.iter().any(|l| l.starts_with("SCAN sessions")), "{p:?}");
+    }
+    let p = plan_text(
+        &idx,
+        sql::EVICT_USER_SESSIONS,
+        &[&1_i64, &7_i64, &[0u8; 32].as_slice()],
+    );
     assert!(p.iter().any(|l| l.contains("INDEX sessions_user")), "{p:?}");
 }
 
@@ -1716,12 +1755,12 @@ fn the_per_user_session_statements_use_the_user_index() {
 //   `UserChanged` cases of `a_login_whose_user_changed_...` and `disable_ends_...`.
 // - "only when a row was inserted" (the early `return Ok(None)`): the same test, which compares
 //   the row counts and both generations before and after.
-// - per-user eviction OFFSET 8, forced off / 9: `the_ninth_session_...` (8 stay, the ninth
+// - per-user eviction OFFSET 7 of the others, forced off / 8: `the_ninth_session_...` (8 stay, the ninth
 //   evicts exactly one).
-// - global eviction OFFSET 512: `the_513th_session_...`.
+// - global eviction OFFSET 511 of the others: `the_513th_session_...`.
 // - prune inside the login, removed: `a_login_revokes_..._prunes_...` (session 9).
 // - revoke removed / `digest <> new` removed: the same test (sessions 1 and 6).
-// - idle/absolute `<=` turned `<`: `prune_expired_uses_now_greater_or_equal_...` (both `==` rows).
+// - the end's `<=` turned `<`: `prune_expired_uses_now_greater_or_equal_...` (both `==` rows).
 // - `MAX(?3, old + 1)` turned `?3`: `set_password_is_strictly_greater_...` (the same-millisecond row).
 // - DELETE_SESSIONS_OF_USER removed from set_password / disable / delete: the three tests that
 //   check the sessions with the foreign key off or on (`the_explicit_session_delete_...`).

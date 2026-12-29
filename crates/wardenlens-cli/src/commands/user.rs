@@ -9,8 +9,8 @@
 //!   a password into an output or an error (SEC-5, SEC-6).
 //! * The hash is `wardenlens_api::hash_new_password`: the codec and the current cost a login
 //!   verifies at, so a user made here can log in and is not rehashed.
-//! * `passwd`, `disable` and `delete` delete the user's sessions in the same transaction (the
-//!   index does it). `passwd` clears nothing else; a running service sees the change within its
+//! * `passwd`, `disable`, `delete` and a `role` that changes the role delete the user's sessions in
+//!   the same transaction (the index does it). `passwd` clears nothing else; a running service sees the change within its
 //!   cache refresh (ADR 0009 section 7).
 //! * `list` prints name, role, disabled and created time, never a hash.
 //!
@@ -235,7 +235,10 @@ fn apply(
         }
         Parsed::SetRole(n, role) => {
             changed(index.set_user_role(&n, role).map_err(UserError::Index)?, &n)?;
-            notice(term, &format!("{n} is now {role}"));
+            notice(
+                term,
+                &format!("{n} is now {role}; a changed role ends its sessions"),
+            );
         }
     }
     Ok(())

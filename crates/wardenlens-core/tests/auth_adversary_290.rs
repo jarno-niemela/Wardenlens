@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use proptest::prelude::*;
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InvalidSessionId, SessionDigest, SessionId, SessionLimits, SessionRecord, SessionState,
+    InvalidSessionId, SessionDigest, SessionId, SessionLimits, SessionRecord,
 };
 use wardenlens_core::throttle::{
     Commit, NameKey, PAIR_LIMIT, PEER_LIMIT, Peer, PeerKey, RESERVATION_TTL_MS, Scope, Throttle,
@@ -362,26 +362,21 @@ fn session_expiry_idle_or_absolute_at_the_exact_ms() {
         &limits,
     )
     .expect("in range");
-    assert_eq!(s.expires_at, ums(T0 + 3_600_000));
-    assert_eq!(s.state(ums(T0 + 599_999), &limits), SessionState::Active);
-    assert_eq!(
-        s.state(ums(T0 + 600_000), &limits),
-        SessionState::IdleExpired
-    );
+    // ADR 0020 section 1: the stored end is the nearer of the two limits.
+    assert_eq!(s.expires_at, ums(T0 + 600_000));
+    assert!(!s.has_ended(ums(T0 + 599_999)));
+    assert!(s.has_ended(ums(T0 + 600_000)));
     // Kept alive: idle never passes, absolute ends it at the exact ms.
     let mut now = T0;
     while now + 599_000 < T0 + 3_600_000 {
         now += 599_000;
-        s.touch(ums(now));
+        s.touch(&s.used_at(ums(now), &limits).expect("in range"));
     }
-    assert_eq!(s.state(ums(T0 + 3_599_999), &limits), SessionState::Active);
-    assert_eq!(
-        s.state(ums(T0 + 3_600_000), &limits),
-        SessionState::AbsoluteExpired
-    );
+    assert!(!s.has_ended(ums(T0 + 3_599_999)));
+    assert!(s.has_ended(ums(T0 + 3_600_000)));
     // touch never moves last_seen backwards.
     let before = s.last_seen;
-    s.touch(ums(T0));
+    s.touch(&s.used_at(ums(T0), &limits).expect("in range"));
     assert_eq!(s.last_seen, before);
 }
 
@@ -389,8 +384,9 @@ fn session_expiry_idle_or_absolute_at_the_exact_ms() {
 fn session_limits_ranges_and_order() {
     assert!(SessionLimits::new(599, 3600).is_err());
     assert!(SessionLimits::new(600, 3599).is_err());
-    assert!(SessionLimits::new(604_801, 2_592_000).is_err());
-    assert!(SessionLimits::new(604_800, 2_592_001).is_err());
+    // ADR 0020 section 1: both maxima are 400 days.
+    assert!(SessionLimits::new(34_560_001, 34_560_000).is_err());
+    assert!(SessionLimits::new(604_800, 34_560_001).is_err());
     assert!(SessionLimits::new(3601, 3600).is_err());
     assert!(SessionLimits::new(3600, 3600).is_ok());
     assert!(SessionLimits::new(604_800, 2_592_000).is_ok());

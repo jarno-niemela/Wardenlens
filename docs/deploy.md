@@ -296,6 +296,47 @@ refuses to start with it. Before `docker compose up -d` with the new image:
    in `docs/config.docker.toml` or in `compose.yaml` is not a declared and mounted secret, so the two cannot drift apart again.
 4. The port is now HTTPS: browsers and scripts that used `http://` on the published port need `https://`.
 
+## How long a login lasts
+
+A browser stays logged in while it is used at least once every 400 days, the longest time a browser keeps a cookie (ADR 0020 section 1). Two keys
+of `[auth]` shorten that; `serve` logs both at start.
+
+| key | default | range | a session ends |
+|---|---|---|---|
+| `session_idle_secs` | 34560000 (400 days) | 600 to 34560000 | when nobody used it for this long |
+| `session_absolute_secs` | 0 (none) | 0, or 3600 to 34560000 | this long after the login, also when it is used |
+
+* `session_idle_secs` must not exceed a non-zero `session_absolute_secs`. If only `session_absolute_secs` is set, it is also the idle time.
+* A shorter value works from the next start on, also for the logins that exist. A longer one counts for a login from its next use on.
+* A user has at most 8 logins. A ninth ends the one that was not used for the longest time.
+* A new password, `user disable`, `user delete` and a change with `user role` end all logins of that user. Open video ends within about 30 s.
+
+### Updating from a version with a 12 h login
+
+Before, a login ended after 12 h without use and after 7 days at the latest.
+
+* **Neither key is set:** nothing to do. Logins that still worked go on and last 400 days from their next use. A login that had already ended stays ended.
+  A device that was not used since the update can be logged out once by a later restart. That is on purpose: its 12 h are over.
+* **One or both keys are set:** they keep their meaning, also when the values are the old defaults (43200 and 604800). With only `session_idle_secs` set, the old limit of
+  7 days is gone; set `session_absolute_secs = 604800` to keep it. To get the 400 days, **start the new version once with the old lines, then remove them** and restart.
+  Without that first start, logins that had already ended can come back.
+
+### Going back a version
+
+1. Remove `session_absolute_secs = 0` and any `session_idle_secs` above 604800 or `session_absolute_secs` above 2592000 from the config. The previous version refuses to start with
+   them. It also refuses `session_absolute_secs` below 43200 without a `session_idle_secs`.
+2. Start the previous version. It reads the logins of the new one, but only its 12 h without use end them (or your `session_idle_secs`), not its 7 days: such a login can go on for up
+   to 400 days while it is used. To end them all, give every user a new password with `user passwd`.
+
+### After restoring an old index
+
+An old copy of the index brings back what was ended or changed since: logins, now with up to 400 days, old passwords, old roles, disabled or deleted users and revoked tokens. Do this **before the
+restored service starts**:
+
+1. `wardenlens user passwd <name>` for every user. This also ends the logins of that user.
+2. `wardenlens user list`: disable or delete who should not be there, and check each role.
+3. `wardenlens token list`: revoke what should not be there.
+
 ## Volumes
 
 | host (env var, default) | container | notes |
