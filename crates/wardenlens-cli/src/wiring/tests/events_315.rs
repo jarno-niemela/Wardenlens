@@ -221,7 +221,7 @@ impl Ws {
 // ---- sources the tests script -----------------------------------------------------------------
 
 /// A source the test drives by hand.
-struct Scripted(mpsc::UnboundedReceiver<Result<SourceItem, SourceError>>);
+pub(super) struct Scripted(pub(super) mpsc::UnboundedReceiver<Result<SourceItem, SourceError>>);
 
 impl EventDriver for Scripted {}
 impl EventDriver for Failing {}
@@ -234,6 +234,21 @@ impl SignalSource for Scripted {
             None => std::future::pending().await,
         }
     }
+}
+
+/// Motion that begins at `wall`, for [`Scripted`].
+pub(super) fn motion_starts(camera: &str, wall: i64, mono: &InstantClock) -> SourceItem {
+    let at = Arrival {
+        wall: wardenlens_core::time::UnixMs::new(wall).unwrap(),
+        mono: wardenlens_core::time::MonotonicClock::now(mono),
+    };
+    SourceItem::Signal(wardenlens_core::events::RawSignal::new(
+        CameraId::new(camera).unwrap(),
+        wardenlens_core::events::EventKind::Motion,
+        EventSource::Onvif,
+        wardenlens_core::events::SignalState::Active,
+        at,
+    ))
 }
 
 /// A source that fails for good at once, and one that panics: neither may touch a camera.
@@ -668,18 +683,10 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
             snapshots,
             events::Tuning::default(),
         );
-        let at = Arrival {
-            wall: wardenlens_core::time::UnixMs::new(wall.load(Ordering::SeqCst)).unwrap(),
-            mono: wardenlens_core::time::MonotonicClock::now(&mono),
-        };
-        feed.send(Ok(SourceItem::Signal(
-            wardenlens_core::events::RawSignal::new(
-                CameraId::new("cam-ev").unwrap(),
-                wardenlens_core::events::EventKind::Motion,
-                EventSource::Onvif,
-                wardenlens_core::events::SignalState::Active,
-                at,
-            ),
+        feed.send(Ok(motion_starts(
+            "cam-ev",
+            wall.load(Ordering::SeqCst),
+            &mono,
         )))
         .unwrap();
         wardenlens_core::events::EventFeed::recv(&mut watching.feed)

@@ -6,7 +6,7 @@
 - Amends: ADR 0002 "Consequences" (connection budget: section 1 here), ADR 0003 "Decision" (decoding starts on the CPU, H.265 is not analysed: sections 1 and 2),
   ADR 0004 section 8 (new crate `decode`: section 2 here), ADR 0013 section 8 (the image gains the decoder: section 2 here),
   ADR 0007 sections 1, 4, 5, 8, 9 and 12 (the verdict: sections 6 to 8 here), ADR 0014 section 4.7 (one more pinned child process: section 2 here),
-  ADR 0008 sections 1 and 10 (the sub session is permanent for an analysed camera; no recap of a filtered event: sections 1 and 7 here)
+  ADR 0008 sections 1 and 10 (the sub session of an analysed camera is held whenever the camera serves it; no recap of a filtered event: sections 1 and 7 here)
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
 - Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
 
@@ -53,10 +53,20 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
   subscriber takes no permit of ADR 0008 section 7.
 - **Connections per analysed camera: two RTSP sessions (main and sub), always, plus the event channel if the camera has one.** Before: one, and the second on demand. ADR 0002
   measured two clients per camera; a second session held for days is not measured (risk 1).
-- **The other users of the camera come first** (#822). The analysis asks for the sub stream only when the main stream has run for 10 s, and gives its lease back when the main
-  stream is lost: a camera with room for one session gives it to the recording. An attempt without video in 30 s, a refusal or a lost main stream ends the lease; the next attempt
-  is 1 minute later, doubling to 15, and 1 again after 5 minutes of video. A refused login, a wrong codec and a refused sandbox wait 15 minutes at once. When only the decoder
-  restarts, the lease is kept. A viewer never waits for any of this: he starts the sub session as before.
+- **The other users of the camera come first** (#822). So the lease is not held at every moment:
+  - The analysis asks for the sub stream only when the main stream has run for 10 s, and gives its lease back when the main stream is lost: a camera with room for one session
+    gives it to the recording. It then rests 1 minute, doubling to 15 with each loss of the main stream. Only an hour with both streams makes that rest 1 minute again: if the
+    second session is what makes the camera drop the main one, the gaps in the recording become rare.
+  - No video in 30 s, a refused session, or the third break without 5 minutes of video in between ends the lease too. The rest is 1 minute, doubling to 15, and 1 again after 5
+    minutes of video without a break.
+  - A refused login or session ends the lease **whenever it comes**, also long after the start and while the decoder waits: one attempt, not a row of them. A refused login, a wrong
+    codec, B-frames and a refused sandbox rest 15 minutes at once. A decoder that does not exist gives the lease back as well.
+  - When only the decoder restarts, the lease is kept.
+  - **The login guard of the event sources (ADR 0012 section 5.4) is not used**; it is part of the vendor drivers. The event source and the sub stream of a camera therefore count
+    refused logins apart. The sub stream adds one at once and then at most 4 an hour, and none if the password is wrong from the start, because then the main stream does not run.
+- **A viewer gets what he would get without the analysis** (#822). He never waits for a rest. If he is the first one since the linger time and the session of the analysis has no
+  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. This is one new session per linger time at
+  most, as many as viewers alone can start. After a refused login his session also tries again every few seconds until the linger time after him is over, as before this ADR.
 - **No verdict, so every event is shown:** no sub stream configured, a codec other than H.264 (H.265 included), B-frames, or a camera whose sub session is down. The analysis
   state names the cause (section 9).
 - A camera without an event channel gets no events from this ADR. The analysis judges events, it does not raise them.
@@ -428,7 +438,8 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names
-camera id and cause once per change, never an address; the same cause at most every 15 minutes for one camera, and `warming_up` only when it lasts over a minute (#822).
+camera id and cause once per change, never an address; a new reason for the same cause is a line too. The same line comes at most every 15 minutes for one camera, and
+`warming_up` only when it lasts over a minute (#822).
 
 ## 10. Evaluation
 
@@ -495,8 +506,8 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 
 ## Residual risks
 
-1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, `analysis.enabled = false` ends
-   it; the wiring task checks this on the live system.
+1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, the rests of section 1 make that rare, and
+   `analysis.enabled = false` ends it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
    whole event, is not larger than R2 allows and moves less than 4 cells. Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
    seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.

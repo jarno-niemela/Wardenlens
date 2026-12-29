@@ -1,16 +1,19 @@
 //! Whether a camera is analysed, and why not (ADR 0017 section 9), with the log line of each change.
 
 use std::fmt::Display;
+use std::mem::{Discriminant, discriminant};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::live::{LiveEndReason, LiveError};
+use wardenlens_core::live::LiveEndReason;
 use wardenlens_decode::DecodeEnd;
 
-/// The least time between two lines of a camera about the same state. A camera that comes and goes all day changes
+use super::feed::Miss;
+
+/// The least time between two lines of a camera about the same state and reason. A camera that comes and goes all day changes
 /// its state all the time.
 pub(super) const REPEAT: Duration = Duration::from_mins(15);
 
@@ -57,11 +60,9 @@ impl State {
     /// The state after a session of the decoder ended so.
     pub(super) const fn after(end: &DecodeEnd) -> Self {
         match end {
-            DecodeEnd::NoSubscription(
-                LiveError::CodecUnsupported | LiveError::BFramesUnsupported,
-            ) => Self::CodecUnsupported,
             // Not the camera: the decoder did not keep up with the video.
             DecodeEnd::InputEnded(LiveEndReason::Lagged) => Self::DecoderFailed,
+            // Why there is no subscription is said by [`Miss`].
             DecodeEnd::NoSubscription(_) | DecodeEnd::InputEnded(_) | DecodeEnd::SilentVideo => {
                 Self::SourceDown
             }
@@ -105,11 +106,12 @@ impl Status {
         }
     }
 
-    /// Changes the state, and logs it if the log does not say so yet. Call it again while the state lasts: a line
-    /// that came too early after the last one of its kind is written later. `detail` must not name an address.
-    pub(super) fn set(&self, state: State, detail: impl Display) {
+    /// Changes the state, and logs it with its reason if the log does not say so yet. Call it again while the state
+    /// lasts: a line that came too early after the last one of its kind is written later. `detail` must not name an
+    /// address.
+    pub(super) fn set(&self, state: State, reason: Reason, detail: impl Display) {
         self.set_quietly(state);
-        let Some(changes) = self.log().admit(state, Instant::now()) else {
+        let Some(changes) = self.log().admit((state, reason), Instant::now()) else {
             return;
         };
         let (camera, cause) = (&self.camera, state.as_str());
@@ -125,29 +127,49 @@ impl Status {
     }
 }
 
+/// The kind of a cause, without its details: two crashes are one reason, whatever the decoder wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reason {
+    Miss(Discriminant<Miss>),
+    End(Discriminant<DecodeEnd>),
+    Text(&'static str),
+}
+
+impl From<Miss> for Reason {
+    fn from(miss: Miss) -> Self {
+        Self::Miss(discriminant(&miss))
+    }
+}
+
+impl From<&DecodeEnd> for Reason {
+    fn from(end: &DecodeEnd) -> Self {
+        Self::End(discriminant(end))
+    }
+}
+
 /// What the log says about a camera.
 #[derive(Debug, Default)]
 struct Log {
-    /// The state in the latest line.
-    said: Option<State>,
-    /// When each state was logged last; at most one entry per state.
-    lines: Vec<(State, Instant)>,
+    /// The latest line.
+    said: Option<(State, Reason)>,
+    /// When each one was logged last. There are only as many as there are kinds of causes.
+    lines: Vec<((State, Reason), Instant)>,
     /// Changes of the state since the latest line.
     changes: u32,
 }
 
 impl Log {
-    /// Whether `state` is to be logged now, with the changes since the last line.
-    fn admit(&mut self, state: State, now: Instant) -> Option<u32> {
-        if self.said == Some(state) {
+    /// Whether `line` is to be written now, with the changes since the last one.
+    fn admit(&mut self, line: (State, Reason), now: Instant) -> Option<u32> {
+        if self.said == Some(line) {
             return None;
         }
-        match self.lines.iter_mut().find(|(s, _)| *s == state) {
+        match self.lines.iter_mut().find(|(l, _)| *l == line) {
             Some((_, at)) if now.saturating_duration_since(*at) < REPEAT => return None,
             Some((_, at)) => *at = now,
-            None => self.lines.push((state, now)),
+            None => self.lines.push((line, now)),
         }
-        self.said = Some(state);
+        self.said = Some(line);
         Some(std::mem::take(&mut self.changes))
     }
 }

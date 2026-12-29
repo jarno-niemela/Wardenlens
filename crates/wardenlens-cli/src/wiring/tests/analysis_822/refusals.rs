@@ -1,0 +1,141 @@
+//! A camera that takes the sub stream back after it has given video, and viewers beside the attempts of the analysis.
+
+use super::adversary::{Answer, Rig, crashing, rig};
+use super::*;
+
+const LOGIN: Answer = Answer::Refuse(IngestError::AuthRejected);
+const NO_ROOM: Answer = Answer::Refuse(IngestError::Rejected(453));
+
+/// Video until `breaks`, and then only `after`.
+fn breaking(breaks: u64, after: Answer) -> impl Fn(Duration) -> Answer + Send + Sync + 'static {
+    move |at| {
+        if at < secs(breaks) {
+            Answer::Video
+        } else {
+            after
+        }
+    }
+}
+
+/// The decoder works and has video. Real time, because it is a child.
+async fn refused_while_decoding(answer: Answer) {
+    let decoder = FakeDecoder::new(LOCKSTEP);
+    let mut rig = rig(&decoder.tuning(Path::new("/bin/true")), breaking(3, answer));
+    rig.bench.main.send_replace(RUNS);
+    rig.bench.until(State::WarmingUp).await;
+    eventually("a refusal", || async { !rig.opens_since(3).is_empty() }).await;
+    let refused = Instant::now();
+    eventually("the lease ends", || async { rig.bench.sub.leases() == 0 }).await;
+    let child = Path::new("/proc").join(&decoder.starts()[0]);
+    eventually("the child ends", || async { !child.exists() }).await;
+    // The hub notices a silent camera only after 10 s.
+    assert!(refused.elapsed() < secs(5), "{:?}", refused.elapsed());
+    tokio::time::sleep(secs(4)).await;
+    assert_eq!(rig.opens_since(3).len(), 1, "tried again");
+    assert_eq!(
+        (rig.bench.state(), rig.bench.is_over()),
+        (State::SourceDown, true)
+    );
+    rig.bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_refusal_while_the_decoder_runs_is_one_attempt() {
+    tokio::join!(
+        refused_while_decoding(LOGIN),
+        refused_while_decoding(NO_ROOM)
+    );
+}
+
+/// The decoder is in its wait of up to 60 s when the camera refuses.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_while_the_decoder_waits_is_one_attempt_and_then_its_rest() {
+    for (answer, rest, what) in [
+        (LOGIN, 900, "refused the login"),
+        (NO_ROOM, 60, "no room for a second session"),
+    ] {
+        for breaks in (320..390).step_by(7) {
+            let log = ThreadLog::start();
+            let rig = rig(&crashing(), breaking(breaks, answer));
+            rig.bench.main.send_replace(RUNS);
+            rig.at(breaks + 5).await;
+            let first = rig.opens_since(breaks);
+            assert_eq!((first.len(), rig.bench.sub.leases()), (1, 0));
+            assert_eq!(log.matching(&["WARN", "\"source_down\"", what]).len(), 1);
+            // The restart delay of the decoder may come on top.
+            rig.at(first[0] + rest - 1).await;
+            assert_eq!(rig.opens_since(breaks).len(), 1);
+            rig.at(first[0] + rest + 62).await;
+            assert_eq!(rig.opens_since(breaks).len(), 2);
+            rig.end().await;
+        }
+    }
+}
+
+/// Every connection gives video for some seconds. Before, that was a connection every few seconds for days.
+#[tokio::test(start_paused = true)]
+async fn a_sub_stream_that_breaks_off_all_the_time_is_left_alone_for_longer_and_longer() {
+    let log = ThreadLog::start();
+    let rig = rig(&crashing(), |at| match at.as_secs() % 8 {
+        0..5 => Answer::Video,
+        _ => Answer::Refuse(IngestError::OpenFailed),
+    });
+    rig.bench.main.send_replace(RUNS);
+    rig.at(4 * 3600).await;
+    let (first, last) = (rig.opens_since(0).len(), rig.opens_since(3 * 3600).len());
+    assert!(first - last < 3 * 60, "{first}, {last}");
+    // One lease each 15 minutes, with 3 breaks and the refused attempts between them.
+    assert!((4..=4 * 9).contains(&last), "{last}");
+    // The decoder crashes too, so the state changes all the time: each line comes at most every 15 minutes.
+    let lines = log.matching(&["WARN", "breaks off again"]).len();
+    assert!((1..=17).contains(&lines), "{lines}");
+    assert_eq!(
+        log.matching(&["WARN", "sub stream connection failed"]),
+        [""; 0]
+    );
+    rig.end().await;
+}
+
+/// How often the camera is asked from 200 s on, by a viewer who comes then and waits for `live.sub_start_secs`.
+async fn asked_for_a_viewer(with_analysis: bool, answer: Answer) -> usize {
+    let rig: Rig = rig(&crashing(), breaking(100, answer));
+    if with_analysis {
+        rig.bench.main.send_replace(RUNS);
+    }
+    rig.at(200).await;
+    let before = rig.opens_since(0).len();
+    assert_eq!(before > 0, with_analysis);
+    let viewer = rig.bench.sub.acquire().await.unwrap();
+    rig.at(208).await;
+    drop(viewer);
+    rig.at(300).await;
+    let asked = rig.opens_since(0).len() - before;
+    rig.end().await;
+    asked
+}
+
+/// After a refused login a viewer costs as many logins as without the analysis: one at once, and one every few seconds
+/// until the linger time after him is over.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_after_a_refused_login_costs_what_he_costs_without_the_analysis() {
+    let alone = asked_for_a_viewer(false, LOGIN).await;
+    assert!(alone > 1, "{alone}");
+    assert_eq!(asked_for_a_viewer(true, LOGIN).await, alone);
+}
+
+/// Each viewer who replaces the attempt of the analysis is a connection more, so only the first one of a visit may.
+#[tokio::test(start_paused = true)]
+async fn viewers_who_come_and_go_replace_an_attempt_once() {
+    let rig = rig(&crashing(), |_| Answer::Hang);
+    rig.bench.main.send_replace(RUNS);
+    rig.at(11).await;
+    assert_eq!((rig.bench.sessions(), rig.bench.sub.leases()), (1, 1));
+    for _ in 0..200 {
+        let lease = rig.bench.sub.acquire().await.unwrap();
+        assert!(lease.hub().closed_reason().is_none());
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(rig.bench.sessions(), 2);
+    rig.end().await;
+}

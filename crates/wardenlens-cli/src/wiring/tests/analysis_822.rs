@@ -9,17 +9,18 @@
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use wardenlens_core::connection::ConnectionState;
 use wardenlens_core::live::{LiveLimits, LiveLimitsInput};
 use wardenlens_core::motion::Activity;
 use wardenlens_core::time::{MonoMs, MonotonicClock};
 use wardenlens_decode::{DECODER_ARGS, DecoderCommand};
-use wardenlens_ingest::{CancelToken, SupervisorConfig};
+use wardenlens_ingest::{CancelToken, InstantClock, SupervisorConfig};
 
 use super::super::analysis::{self, Input, Read, Reader, State, View};
 use super::super::live::{Holder, SubCamera, SubSpec};
+use super::events_315::{Scripted, Ws, events_of, motion_starts};
 use super::live_302::{
     Counters, GUARD, Script, Src, base, camera_with_sub, open_viewer, read_head,
 };
@@ -267,13 +268,13 @@ fn the_end_of_the_main_supervisor_ends_the_sub_session_and_nothing_spins() {
 }
 
 /// The decoder crashes all the time here (it is `/bin/false`). That is not the fault of the camera: its session goes
-/// on, and 5 minutes of video make the next rest the shortest again.
+/// on. After a loss of the main stream only an hour with both streams makes the next rest the shortest again.
 #[tokio::test(start_paused = true)]
-async fn five_minutes_of_video_make_the_next_rest_short_whatever_the_decoder_does() {
+async fn an_hour_with_both_streams_makes_the_next_rest_short_whatever_the_decoder_does() {
     let bench = Bench::paused(Script::Endless);
     bench.main.send_replace(RUNS);
     // The restart delay of the decoder, up to 60 s, may come on top of a rest.
-    for (number, (rest, video)) in [(10, 100), (60, 100), (120, 310), (60, 0)]
+    for (number, (rest, video)) in [(10, 100), (60, 310), (120, 3700), (60, 0)]
         .into_iter()
         .enumerate()
     {
@@ -370,7 +371,11 @@ async fn a_day_of_refusals_is_a_few_lines_without_an_address() {
         "{}",
         log.text()
     );
-    assert_eq!(about("sub stream connection failed"), bench.opens());
+    assert_eq!(
+        about("sub stream connection failed"),
+        0,
+        "no viewer is there"
+    );
     assert!((95..=100).contains(&bench.opens()), "{}", bench.opens());
     for private in ["192.0.2.", "rtsp", "/stream2"] {
         assert_eq!(log.matching(&["cam-a", private]), [""; 0]);
@@ -438,7 +443,13 @@ async fn a_viewer_starts_a_session_while_the_analysis_rests() {
     assert_eq!((bench.opens(), bench.is_over(), logged()), (1, true, 0));
     let viewer = bench.sub.acquire().await.unwrap();
     settle().await;
+    // One line of the viewer and one of his refused connection.
     assert_eq!((bench.opens(), bench.is_over(), logged()), (2, false, 1));
+    assert_eq!(
+        log.matching(&["WARN", "sub stream connection failed"])
+            .len(),
+        1
+    );
     drop(viewer);
     tokio::time::sleep(secs(31)).await;
     assert_eq!((bench.is_over(), logged()), (true, 2));
@@ -447,7 +458,7 @@ async fn a_viewer_starts_a_session_while_the_analysis_rests() {
 /// The analysis may leave at any time without ending the stream of a viewer, or of one who comes right back.
 #[tokio::test(start_paused = true)]
 async fn the_analysis_leaves_a_viewer_and_his_linger_time_alone() {
-    let bench = Bench::paused(Script::Idle);
+    let bench = Bench::paused(Script::Endless);
     bench.main.send_replace(RUNS);
     tokio::time::sleep(secs(15)).await;
     let viewer = bench.sub.acquire().await.unwrap();
@@ -727,7 +738,7 @@ fn views(tuning: &mut Tuning) -> super::super::AnalysisProbe {
     probe
 }
 
-/// Records `cam-ok` with a sub stream of its own; `decoder` is what the analysis starts.
+/// Records `cam-ok` with a sub stream and an event source of its own; `decoder` is what the analysis starts.
 async fn record(decoder: &FakeDecoder, enabled: bool) {
     let log = ThreadLog::start();
     let site = site(enabled);
@@ -742,7 +753,12 @@ async fn record(decoder: &FakeDecoder, enabled: bool) {
         source: Src::live(rx),
         sub: Some(sub),
     };
-    let svc = site.start(vec![input], tuning).await;
+    let (motion, source) = mpsc::unbounded_channel();
+    let (wall, mono) = (Arc::new(AtomicI64::new(now_ms())), InstantClock::new());
+    let events = events_of(mono, &wall, vec![("cam-ok", Scripted(source))]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = site.start_events(vec![input], events, tuning, listener, addr, StatvfsUsage);
     for f in frames(0, 21, base()) {
         tx.send(f).unwrap();
     }
@@ -763,6 +779,24 @@ async fn record(decoder: &FakeDecoder, enabled: bool) {
         assert_eq!((opens(), decoder.starts().len()), (0, 0), "switched off");
         assert_eq!(*probe.lock().unwrap()[0].1.state.borrow(), State::Disabled);
     }
+    // The event is told, stored and served while the decoder does what it does.
+    let mut ws = Ws::connect(svc.addr, &svc.token).await;
+    let snapshot = ws.until("snapshot").await;
+    assert_eq!(snapshot["events"].as_array().unwrap().len(), 0);
+    let at = wall.load(Ordering::SeqCst);
+    motion.send(Ok(motion_starts("cam-ok", at, &mono))).unwrap();
+    let told = ws.until("event").await;
+    assert_eq!(
+        (&told["change"], &told["event"]["started_at"]),
+        (&"opened".into(), &at.into())
+    );
+    eventually("the event is stored", || async {
+        let (_, body) = svc.get("/api/v1/events?camera=cam-ok").await;
+        body["events"]
+            .as_array()
+            .is_some_and(|e| e.len() == 1 && e[0]["started_at"] == at)
+    })
+    .await;
     // The viewer of the same stream joins the session that is there, or starts it.
     let mut viewer = open_viewer(svc.addr, &svc.token, "?stream=sub").await;
     assert_eq!(read_head(&mut viewer).await.0, 200);
@@ -779,7 +813,7 @@ async fn record(decoder: &FakeDecoder, enabled: bool) {
     assert!(!log.text().contains("192.0.2."), "{}", log.text());
 }
 
-/// Whatever the decoder does, the camera records, its live view starts, and one sub session serves both.
+/// Whatever the decoder does, the camera records, its events come, its live view starts, and one sub session serves both.
 #[tokio::test]
 async fn analysis_and_viewer_share_one_session_and_no_decoder_disturbs_the_camera() {
     for body in [
@@ -939,3 +973,6 @@ async fn a_real_decoder_shows_what_moves() {
     assert!(reports >= 35 && valid >= 8, "{reports}, {valid}");
     assert!(moving * 2 > valid, "{moving} of {valid}");
 }
+
+mod adversary;
+mod refusals;

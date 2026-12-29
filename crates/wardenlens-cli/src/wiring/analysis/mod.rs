@@ -46,7 +46,7 @@ pub(crate) use self::history::{Arrived, Reports};
 #[cfg(test)]
 pub(crate) use self::history::{Read, Reader};
 pub(crate) use self::status::State;
-use self::status::Status;
+use self::status::{Reason, Status};
 use super::live::SubCamera;
 use super::within;
 
@@ -124,11 +124,13 @@ where
                 continue;
             }
             (_, None, _) => {
-                status.set(State::NoSubStream, "no sub stream is registered");
+                let why = "no sub stream is registered";
+                status.set(State::NoSubStream, Reason::Text(why), why);
                 continue;
             }
             (_, _, None) => {
-                status.set(State::DecoderMissing, "its launcher is not known");
+                let why = "its launcher is not known";
+                status.set(State::DecoderMissing, Reason::Text(why), why);
                 continue;
             }
             (_, Some(sub), Some(decoder)) => (sub, decoder.clone()),
@@ -189,8 +191,8 @@ where
     let is_over = tokio::select! {
         biased;
         () = cancel.cancelled() => false,
-        // Before the work, so that the work never sees a main stream that is no longer there.
-        () = feed.follow_main() => false,
+        // Before the work, so that the work never goes on with what the camera has taken back.
+        () = feed.follow() => false,
         () = &mut work => true,
         () = analyse(&mut frames, feed.status(), &feed, &reports) => false,
     };
@@ -224,10 +226,8 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
         });
         let Some((back, report)) = pushed.await.ok().flatten() else {
             // A bug, not something the camera can do. It is not tried again, so it cannot fill the log.
-            status.set(
-                State::DecoderFailed,
-                "the analysis of a frame failed; it is off until the next start",
-            );
+            let why = "the analysis of a frame failed; it is off until the next start";
+            status.set(State::DecoderFailed, Reason::Text(why), why);
             return;
         };
         analyser = back;
@@ -235,7 +235,7 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
         reports.push(Arrived { at, report });
         if !is_warm_up {
             warm_up_since = None;
-            status.set(State::Analysing, "");
+            status.set(State::Analysing, Reason::Text(""), "");
             continue;
         }
         status.set_quietly(State::WarmingUp);
@@ -245,7 +245,7 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
             } else {
                 "the video has gaps or a long delay again and again"
             };
-            status.set(State::WarmingUp, why);
+            status.set(State::WarmingUp, Reason::Text(why), why);
         }
     }
 }

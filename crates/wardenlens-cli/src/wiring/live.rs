@@ -25,7 +25,7 @@ use wardenlens_ingest::{CancelToken, InstantClock, StreamSource, SupervisorConfi
 use wardenlens_live::{HubHandle, LiveHub, LiveTee, ProducerTasks, Subscription};
 use wardenlens_recorder::FrameSource;
 
-pub(super) use self::sub::{Holder, SubCamera, SubFault, SubLease, SubSessions, SubSpec};
+pub(super) use self::sub::{Holder, SubCamera, SubFault, SubLease, SubLink, SubSessions, SubSpec};
 use super::within;
 
 /// A recorder frame source that tees every frame to live before returning it.

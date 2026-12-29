@@ -11,6 +11,7 @@ use wardenlens_core::live::{LiveEndReason, LiveError};
 use wardenlens_core::time::MonoMs;
 use wardenlens_decode::DecodeEnd;
 
+use super::feed::Miss;
 use super::history::{KEPT_REPORTS, Read};
 use super::status::REPEAT;
 use super::*;
@@ -126,8 +127,6 @@ fn every_end_of_a_decoder_has_the_cause_of_the_adr() {
         source: io::ErrorKind::Other.into(),
     };
     for (end, state) in [
-        (refused(LiveError::CodecUnsupported), "codec_unsupported"),
-        (refused(LiveError::BFramesUnsupported), "codec_unsupported"),
         (refused(LiveError::SourceUnavailable), "source_down"),
         (refused(LiveError::NoSuchCamera), "source_down"),
         (DecodeEnd::InputEnded(SourceLost), "source_down"),
@@ -159,12 +158,16 @@ async fn the_log_has_each_change_once_with_the_camera_and_the_cause() {
     let log = ThreadLog::start();
     let (status, state) = Status::new(camera(), State::SourceDown);
     for _ in 0..100 {
-        status.set(State::DecoderFailed, "it crashed");
+        status.set(
+            State::DecoderFailed,
+            Reason::Text("it crashed"),
+            "it crashed",
+        );
     }
     status.set_quietly(State::WarmingUp);
     assert_eq!(*state.borrow(), State::WarmingUp);
     for _ in 0..100 {
-        status.set(State::Analysing, "");
+        status.set(State::Analysing, Reason::Text(""), "");
     }
     assert_eq!(*state.borrow(), State::Analysing);
     let failed = log.matching(&["WARN", "camera=cam-a ", "\"decoder_failed\"", "it crashed"]);
@@ -180,9 +183,13 @@ async fn a_camera_that_comes_and_goes_does_not_flood_the_log() {
     let log = ThreadLog::start();
     let (status, _state) = Status::new(camera(), State::SourceDown);
     for _ in 0..24 * 60 {
-        status.set(State::Analysing, "");
+        status.set(State::Analysing, Reason::Text(""), "");
         tokio::time::sleep(Duration::from_secs(50)).await;
-        status.set(State::SourceDown, "the video ended");
+        status.set(
+            State::SourceDown,
+            Reason::Text("the video ended"),
+            "the video ended",
+        );
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
     let lines = log.matching(&["cam-a"]).len();
@@ -195,15 +202,45 @@ async fn a_state_that_lasts_is_logged_when_its_time_has_come() {
     let log = ThreadLog::start();
     let (status, _state) = Status::new(camera(), State::SourceDown);
     let down = || log.matching(&["\"source_down\""]).len();
-    status.set(State::SourceDown, "x");
-    status.set(State::Analysing, "");
+    status.set(State::SourceDown, Reason::Text("x"), "x");
+    status.set(State::Analysing, Reason::Text(""), "");
     assert_eq!(down(), 1);
     tokio::time::sleep(REPEAT.checked_sub(Duration::from_millis(1)).unwrap()).await;
-    status.set(State::SourceDown, "x");
+    status.set(State::SourceDown, Reason::Text("x"), "x");
     assert_eq!(down(), 1);
     tokio::time::sleep(Duration::from_millis(1)).await;
-    status.set(State::SourceDown, "x");
+    status.set(State::SourceDown, Reason::Text("x"), "x");
     assert_eq!(down(), 2);
+}
+
+/// `source_down` is a lost main stream today and a refused login tomorrow, and an operator has to do something else.
+#[tokio::test(start_paused = true)]
+async fn a_new_reason_of_the_same_state_is_logged_at_most_every_15_minutes() {
+    let log = ThreadLog::start();
+    let (status, _state) = Status::new(camera(), State::SourceDown);
+    let set = |miss: Miss| status.set(State::SourceDown, miss.into(), miss);
+    let lines = |what: &str| log.matching(&["WARN", "\"source_down\"", what]).len();
+    for _ in 0..100 {
+        set(Miss::MainLost);
+        set(Miss::LoginRefused);
+    }
+    assert_eq!(
+        (lines("main stream was lost"), lines("refused the login")),
+        (1, 1)
+    );
+    tokio::time::sleep(REPEAT).await;
+    set(Miss::MainLost);
+    set(Miss::LoginRefused);
+    assert_eq!(
+        (lines("main stream was lost"), lines("refused the login")),
+        (2, 2)
+    );
+    // Two crashes are one reason, whatever their details.
+    for code in 0..100 {
+        let end = DecodeEnd::Exited(code);
+        status.set(State::DecoderFailed, (&end).into(), &end);
+    }
+    assert_eq!(log.matching(&["\"decoder_failed\""]).len(), 1);
 }
 
 // ---- the stop ----

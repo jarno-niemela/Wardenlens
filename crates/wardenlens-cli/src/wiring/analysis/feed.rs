@@ -5,12 +5,16 @@
 //! * It asks for the sub stream only while the **main stream** runs, and for [`SETTLED`] already. A camera with
 //!   room for one session gives it to the recording. When the main stream is lost, the lease of the sub stream is
 //!   given up at once, for the same reason.
-//! * The login of the main stream is the login of the sub stream. So a wrong password is never tried here: the
-//!   main stream would not run.
-//! * After an attempt without video, and after a loss of the main stream, it gives up the lease and rests 1 minute,
-//!   doubling to 15 ([`Rest::Growing`]). If the sub stream is what makes a camera drop the main one, the recording
-//!   is left alone for longer and longer. A refused login, or video that cannot be analysed, is 15 minutes at once.
-//! * While the decoder restarts, the lease is kept: the session of the camera goes on, and only the decoder is new.
+//! * The login of the main stream is the login of the sub stream, so a password that is wrong from the start is never
+//!   tried here: the main stream would not run. It can become wrong while the main session goes on, so a refusal counts
+//!   whenever it comes ([`SubLink`]): it is one attempt, and then 15 minutes of rest. The login guard of the event
+//!   sources is not used; it is part of the vendor drivers (ADR 0017 section 1 has the consequence).
+//! * After an attempt without video, a refusal, or [`MOST_LOSSES`] breaks without steady video, it gives up the lease and
+//!   rests 1 minute, doubling to 15 ([`Rest::Growing`]), until the video was [`STEADY`]. After a loss of the main stream
+//!   it does the same, but only an hour with both streams starts that row again ([`Rest::AfterMain`]): if the second
+//!   session makes the camera drop the main one, the recording is left alone for longer and longer.
+//! * While the decoder restarts, the lease is kept: the session of the camera goes on, and only the decoder is new. A
+//!   decoder that does not exist, or may not run, is no reason to hold it.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -23,27 +27,30 @@ use wardenlens_core::live::{
     LiveEndReason, LiveError, LiveInit, LiveItem, LiveSource, LiveSubscription, Mode, Stream,
 };
 use wardenlens_decode::{DecodeEnd, DecoderCommand, Ended};
-use wardenlens_ingest::InstantClock;
-use wardenlens_live::{HubHandle, Subscription};
+use wardenlens_live::Subscription;
 
 use super::status::{State, Status};
-use crate::wiring::live::{Holder, SubCamera, SubFault, SubLease};
+use crate::wiring::live::{Holder, SubCamera, SubFault, SubLease, SubLink};
 
 /// How long the main stream must run before the sub stream is asked for.
 pub(super) const SETTLED: Duration = Duration::from_secs(10);
 /// How long one attempt waits for video: time for two or three connections.
 pub(super) const WAIT_FOR_VIDEO: Duration = Duration::from_secs(30);
-/// Video for this long, and the next rest is the shortest again.
+/// Video for this long without a break, and the next rest is the shortest again.
 pub(super) const STEADY: Duration = Duration::from_mins(5);
+/// A lease of this length, and the next rest after a loss of the main stream is the shortest again.
+pub(super) const TOGETHER: Duration = Duration::from_hours(1);
+/// After so many breaks without [`STEADY`] video the camera is left alone.
+const MOST_LOSSES: u32 = 3;
 const FIRST_REST: Duration = Duration::from_mins(1);
 /// The same as the wait after unanswered logins of the event sources (ADR 0012 section 5.4).
 pub(super) const LONGEST_REST: Duration = Duration::from_mins(15);
 /// How often a missing decoder is looked for.
 pub(super) const LOOK_FOR_DECODER: Duration = Duration::from_mins(1);
 
-/// Why an attempt gave no video.
+/// Why the camera gets its session back, and is left alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-enum Miss {
+pub(super) enum Miss {
     #[error("the main stream was lost, and the recording comes first")]
     MainLost,
     #[error("the camera refused the login of the sub stream")]
@@ -56,6 +63,8 @@ enum Miss {
     BFrames,
     #[error("no video of the sub stream within {} s", WAIT_FOR_VIDEO.as_secs())]
     Silent,
+    #[error("the sub stream breaks off again and again")]
+    Unsteady,
     #[error("the sub stream cannot be joined: {0}")]
     NotJoined(LiveError),
 }
@@ -81,21 +90,23 @@ impl From<LiveError> for Miss {
 }
 
 impl Miss {
-    const fn error(self) -> LiveError {
+    const fn state(self) -> State {
         match self {
-            Self::NotH264 => LiveError::CodecUnsupported,
-            Self::BFrames => LiveError::BFramesUnsupported,
-            Self::NotJoined(error) => error,
-            Self::MainLost | Self::LoginRefused | Self::Refused | Self::Silent => {
-                LiveError::SourceUnavailable
-            }
+            Self::NotH264 | Self::BFrames => State::CodecUnsupported,
+            Self::MainLost
+            | Self::LoginRefused
+            | Self::Refused
+            | Self::Silent
+            | Self::Unsteady
+            | Self::NotJoined(_) => State::SourceDown,
         }
     }
 
     const fn rest(self) -> Rest {
         match self {
             Self::NotH264 | Self::BFrames | Self::LoginRefused => Rest::Longest,
-            Self::MainLost | Self::Refused | Self::Silent | Self::NotJoined(_) => Rest::Growing,
+            Self::MainLost => Rest::AfterMain,
+            Self::Refused | Self::Silent | Self::Unsteady | Self::NotJoined(_) => Rest::Growing,
         }
     }
 }
@@ -103,7 +114,10 @@ impl Miss {
 /// How long the camera is left alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rest {
+    /// Longer each time, until the video was [`STEADY`].
     Growing,
+    /// Longer each time, until both streams ran [`TOGETHER`].
+    AfterMain,
     Longest,
 }
 
@@ -111,32 +125,82 @@ enum Rest {
 #[derive(Default)]
 struct Hold {
     lease: Option<SubLease>,
-    /// When the first video came with this lease.
+    held_since: Option<Instant>,
+    /// Since when the connection that is open now gives video.
     video_since: Option<Instant>,
-    /// Leases given up since the last one with [`STEADY`] video.
-    given_up: u32,
+    /// [`SubLink::videos`] at the last look.
+    videos: u32,
+    /// How often the video of this lease broke off since it was steady.
+    losses: u32,
+    /// How many rests grew already: [`Rest::Growing`] and [`Rest::AfterMain`].
+    grown: u32,
+    grown_after_main: u32,
     not_before: Option<Instant>,
 }
 
 impl Hold {
-    /// Gives up the lease, if there is one, and rests. Without one this was done already.
-    fn give_up(&mut self, rest: Rest, now: Instant) {
-        if self.lease.take().is_none() {
-            return;
+    /// Holds `lease`. It replaces the one that is held, so that session goes on.
+    fn keep(&mut self, lease: SubLease, now: Instant) {
+        if self.lease.replace(lease).is_none() {
+            self.held_since = Some(now);
+            self.losses = 0;
         }
-        let video_since = self.video_since.take();
-        if video_since.is_some_and(|since| now.saturating_duration_since(since) >= STEADY) {
-            self.given_up = 0;
+    }
+
+    /// Heeds the connection; a [`Miss`] if the lease has to go.
+    fn look(&mut self, link: SubLink, now: Instant) -> Option<Miss> {
+        self.lease.as_ref()?;
+        // The number shows a loss that was over before anybody looked.
+        if !link.video || link.videos != self.videos {
+            self.video_ended(now);
+        }
+        self.videos = link.videos;
+        if link.video {
+            self.video_since.get_or_insert(now);
+        }
+        match link.fault {
+            Some(fault) => Some(fault.into()),
+            None if self.losses >= MOST_LOSSES => Some(Miss::Unsteady),
+            None => None,
+        }
+    }
+
+    fn video_ended(&mut self, now: Instant) {
+        match self.video_since.take() {
+            Some(since) if now.saturating_duration_since(since) >= STEADY => {
+                self.losses = 0;
+                self.grown = 0;
+            }
+            Some(_) => self.losses = self.losses.saturating_add(1),
+            None => {}
+        }
+    }
+
+    /// Gives up the lease and rests. `false` if there is none: then this was done already.
+    fn release(&mut self, rest: Rest, now: Instant) -> bool {
+        if self.lease.take().is_none() {
+            return false;
+        }
+        self.video_ended(now);
+        let held_since = self.held_since.take();
+        if held_since.is_some_and(|since| now.saturating_duration_since(since) >= TOGETHER) {
+            self.grown_after_main = 0;
         }
         let rest = match rest {
-            Rest::Growing => FIRST_REST
-                .saturating_mul(2_u32.saturating_pow(self.given_up))
-                .min(LONGEST_REST),
+            Rest::Growing => longer(&mut self.grown),
+            Rest::AfterMain => longer(&mut self.grown_after_main),
             Rest::Longest => LONGEST_REST,
         };
-        self.given_up = self.given_up.saturating_add(1);
         self.not_before = now.checked_add(rest);
+        true
     }
+}
+
+/// The next rest of a growing row.
+fn longer(grown: &mut u32) -> Duration {
+    let rest = FIRST_REST.saturating_mul(2_u32.saturating_pow(*grown));
+    *grown = grown.saturating_add(1);
+    rest.min(LONGEST_REST)
 }
 
 /// The video of one camera, for one session of the decoder after the other.
@@ -149,6 +213,8 @@ pub(super) struct Feed {
     status: Status,
     /// The main stream runs, and has done so for long enough.
     main_is_settled: watch::Sender<bool>,
+    /// Tells the video that the lease is gone.
+    given_up: watch::Sender<()>,
     hold: Mutex<Hold>,
 }
 
@@ -168,6 +234,7 @@ impl Feed {
             settled,
             status,
             main_is_settled: watch::Sender::new(false),
+            given_up: watch::Sender::new(()),
             hold: Mutex::default(),
         }
     }
@@ -178,28 +245,18 @@ impl Feed {
 
     /// The video for the next session of the decoder, as soon as the camera may be asked for it.
     pub(super) async fn open(self: Arc<Self>) -> Result<Video, LiveError> {
-        self.rested().await;
-        self.decoder_exists().await;
-        // An error is impossible: `self` holds the sender.
-        let _ = self
-            .main_is_settled
-            .subscribe()
-            .wait_for(|settled| *settled)
-            .await;
-        match self.join().await {
-            Ok(inner) => {
-                self.hold().video_since.get_or_insert_with(Instant::now);
-                Ok(Video {
-                    inner,
-                    main: self.main.clone(),
-                })
-            }
-            Err(miss) => {
-                self.hold().give_up(miss.rest(), Instant::now());
-                let error = miss.error();
-                let state = State::after(&DecodeEnd::NoSubscription(error));
-                self.status.set(state, miss);
-                Err(error)
+        loop {
+            self.rested().await;
+            self.decoder_exists().await;
+            // An error is impossible: `self` holds the sender.
+            let _ = self
+                .main_is_settled
+                .subscribe()
+                .wait_for(|settled| *settled)
+                .await;
+            // The lease may have been given up while this waited.
+            if self.resting_until().is_none() {
+                return self.join().await;
             }
         }
     }
@@ -208,18 +265,32 @@ impl Feed {
     pub(super) fn ended(&self, ended: &Ended) {
         tracing::debug!(camera = %self.camera, "decoder session ended: {ended}");
         match ended.cause {
+            // `give_up` has said why.
+            DecodeEnd::NoSubscription(_) => return,
+            DecodeEnd::InputEnded(LiveEndReason::Lagged) => {}
+            DecodeEnd::InputEnded(_) if self.hold().lease.is_none() => return,
             // Nothing that goes away soon, and without a decoder the video is of no use.
-            DecodeEnd::SandboxUnavailable => self.hold().give_up(Rest::Longest, Instant::now()),
+            DecodeEnd::SandboxUnavailable => {
+                self.let_go(Rest::Longest);
+            }
             // It may be back soon; `decoder_exists` waits for it.
-            DecodeEnd::ProgramMissing => self.hold().give_up(Rest::Growing, Instant::now()),
+            DecodeEnd::ProgramMissing => {
+                self.let_go(Rest::Growing);
+            }
             _ => {}
         }
-        self.status.set(State::after(&ended.cause), ended);
+        let cause = &ended.cause;
+        self.status.set(State::after(cause), cause.into(), ended);
     }
 
-    /// Follows the main stream: lets [`open`](Self::open) go on when it has settled, and gives up the sub stream when
-    /// it is lost, also between two sessions. Never ends.
-    pub(super) async fn follow_main(&self) {
+    /// Gives the lease back when the camera needs it or does not serve it, also between two sessions of the decoder.
+    /// Never ends.
+    pub(super) async fn follow(&self) {
+        tokio::join!(self.follow_main(), self.follow_link());
+    }
+
+    /// Lets [`open`](Self::open) go on when the main stream has settled.
+    async fn follow_main(&self) {
         let mut main = self.main.clone();
         loop {
             runs(&mut main).await;
@@ -227,24 +298,56 @@ impl Feed {
                 self.main_is_settled.send_replace(true);
                 lost(&mut main).await;
                 self.main_is_settled.send_replace(false);
-                self.hold().give_up(Rest::Growing, Instant::now());
-                // Quietly: the log says already that the main stream is down.
-                self.status.set_quietly(State::SourceDown);
+                self.give_up(Miss::MainLost);
             }
         }
+    }
+
+    /// The supervisor of the sub stream tries again 2 s after a refusal, and this stops it at once.
+    async fn follow_link(&self) {
+        let mut link = self.sub.link();
+        while link.changed().await.is_ok() {
+            self.look_at_link();
+        }
+        // The service stops.
+        std::future::pending::<()>().await;
+    }
+
+    fn look_at_link(&self) {
+        let link = *self.sub.link().borrow();
+        let miss = self.hold().look(link, Instant::now());
+        if let Some(miss) = miss {
+            self.give_up(miss);
+        }
+    }
+
+    fn give_up(&self, miss: Miss) {
+        if self.let_go(miss.rest()) {
+            self.status.set(miss.state(), miss.into(), miss);
+        }
+    }
+
+    /// Gives up the lease, if there is one, and ends the video of the decoder that runs.
+    fn let_go(&self, rest: Rest) -> bool {
+        let gone = self.hold().release(rest, Instant::now());
+        if gone {
+            self.given_up.send_replace(());
+        }
+        gone
     }
 
     fn hold(&self) -> MutexGuard<'_, Hold> {
         self.hold.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn resting_until(&self) -> Option<Instant> {
+        let until = self.hold().not_before;
+        until.filter(|until| *until > Instant::now())
+    }
+
     async fn rested(&self) {
-        loop {
-            let until = self.hold().not_before;
-            match until.filter(|until| *until > Instant::now()) {
-                Some(until) => sleep_until(until).await,
-                None => return,
-            }
+        while let Some(until) = self.resting_until() {
+            sleep_until(until).await;
         }
     }
 
@@ -257,42 +360,39 @@ impl Feed {
             if !missing {
                 return;
             }
-            let ended = DecodeEnd::ProgramMissing;
-            self.status.set(State::after(&ended), ended);
+            self.let_go(Rest::Growing);
+            let end = DecodeEnd::ProgramMissing;
+            self.status.set(State::after(&end), (&end).into(), &end);
             sleep(LOOK_FOR_DECODER).await;
         }
     }
 
-    async fn join(&self) -> Result<Subscription, Miss> {
-        let (hub, mut fault) = self.lease().await;
-        let mut main = self.main.clone();
-        let faulty = async {
-            match fault.wait_for(Option::is_some).await.map(|fault| *fault) {
-                Ok(Some(fault)) => fault,
-                // The session has ended, so the hub is closed.
-                _ => std::future::pending().await,
-            }
-        };
-        let joined = LiveSource::subscribe(&hub, &self.camera, Stream::Sub, Mode::All);
-        tokio::select! {
-            biased;
-            () = lost(&mut main) => Err(Miss::MainLost),
-            fault = faulty => Err(fault.into()),
-            joined = timeout(WAIT_FOR_VIDEO, joined) => {
-                joined.map_err(|_| Miss::Silent)?.map_err(Miss::from)
-            }
-        }
-    }
-
-    /// The hub of the sub stream. The new lease replaces the one that is held, so that session goes on.
-    async fn lease(&self) -> (HubHandle<InstantClock>, watch::Receiver<Option<SubFault>>) {
+    /// Joins the session of the sub stream, or starts it.
+    async fn join(&self) -> Result<Video, LiveError> {
         let Ok(lease) = self.sub.acquire_for(Holder::Analysis).await else {
             // The service stops, which also ends whoever waits here.
             return std::future::pending().await;
         };
-        let parts = (lease.hub().clone(), lease.fault());
-        self.hold().lease = Some(lease);
-        parts
+        let hub = lease.hub().clone();
+        let mut given_up = self.given_up.subscribe();
+        self.hold().keep(lease, Instant::now());
+        // Both may have changed before there was a lease to give up.
+        if !*self.main_is_settled.borrow() {
+            self.give_up(Miss::MainLost);
+        }
+        self.look_at_link();
+        let joined = LiveSource::subscribe(&hub, &self.camera, Stream::Sub, Mode::All);
+        let miss = tokio::select! {
+            biased;
+            _ = given_up.changed() => return Err(LiveError::SourceUnavailable),
+            joined = timeout(WAIT_FOR_VIDEO, joined) => match joined {
+                Ok(Ok(inner)) => return Ok(Video { inner, given_up }),
+                Ok(Err(error)) => Miss::from(error),
+                Err(_) => Miss::Silent,
+            },
+        };
+        self.give_up(miss);
+        Err(LiveError::SourceUnavailable)
     }
 }
 
@@ -315,10 +415,10 @@ async fn lost(stream: &mut watch::Receiver<ConnectionState>) {
     let _ = stream.wait_for(|state| !is_streaming(state)).await;
 }
 
-/// The sub stream, for as long as the main stream runs.
+/// The sub stream, until the lease is given up. A viewer may hold the session longer.
 pub(super) struct Video {
     inner: Subscription,
-    main: watch::Receiver<ConnectionState>,
+    given_up: watch::Receiver<()>,
 }
 
 impl LiveSubscription for Video {
@@ -329,7 +429,7 @@ impl LiveSubscription for Video {
     async fn next(&mut self) -> LiveItem {
         tokio::select! {
             biased;
-            () = lost(&mut self.main) => LiveItem::End(LiveEndReason::SourceLost),
+            _ = self.given_up.changed() => LiveItem::End(LiveEndReason::SourceLost),
             item = LiveSubscription::next(&mut self.inner) => item,
         }
     }
