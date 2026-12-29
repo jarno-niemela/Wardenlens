@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
+use wardenlens_core::live::LiveFragment;
 use wardenlens_decode::{DECODER_ARGS, DecoderCommand, FRAME_BYTES};
 
-use super::super::{MeasureError, measure};
+use super::super::reader::{Gop, Hole, Piece};
+use super::super::{Losses, MeasureError, measure};
 use super::{START, clips, recording, write};
 
 /// A launcher that is a shell script. Written by a child process, see #697.
@@ -177,6 +179,55 @@ async fn a_lost_file_is_told_and_the_video_after_it_is_measured() {
     assert_eq!(b["not_played"], hole);
     assert_eq!(b["learning"]["frames"], json!({}));
     assert!(!report.to_string().contains("nowhere"), "{report}");
+}
+
+/// Another picture size needs a new decoder, and the background is learned again.
+#[tokio::test]
+async fn a_new_parameter_set_starts_a_new_decoder() {
+    let dir = tempfile::tempdir().unwrap();
+    let still = picture(&[]);
+    let gop = |n: u64| (n * 2000, 200, vec![still.as_slice(); 10]);
+    let first = recording(&[0, 1, 2, 3].map(gop));
+    let mut second = first.clone();
+    // The level in the avcC.
+    let avcc = first.windows(4).position(|w| w == b"avcC").unwrap();
+    second[avcc + 7] = 0x1f;
+    let files = [("1", first), ("2", second)];
+    let [one, two] = files.map(|(name, file)| write(dir.path(), name, &file));
+    let (one, two, next) = (one.display(), two.display(), START + 8000);
+    let list = format!("a {START} {one}\na {next} {two}\n");
+    let report = run(dir.path(), &list, pictures(dir.path(), "")).await;
+    let camera = report.unwrap()["cameras"][0].clone();
+    assert_eq!(camera["not_played"], json!({"count": {}, "seconds": {}}));
+    let frames = json!({"warming_up": 50, "compared": 30});
+    assert_eq!(camera["learning"]["frames"], frames);
+}
+
+/// After a failure the next decoder starts at a keyframe. The video before it is lost, and is told as one hole.
+#[test]
+fn a_new_decoder_starts_at_a_keyframe() {
+    let gop = |at: i64, is_sync: bool| {
+        let picture = LiveFragment::new(0, 0, 9000, is_sync, Vec::new().into());
+        Piece::Gop(Gop {
+            is_new: false,
+            init: Vec::new(),
+            pictures: vec![(at, picture)],
+        })
+    };
+    let mut losses = Losses {
+        broken: Some(1000),
+        ..Losses::default()
+    };
+    assert!(losses.pass(gop(3000, false)).is_none());
+    assert!(losses.pass(gop(5000, true)).is_some());
+    // Without a failure the recorder may go on with any picture.
+    assert!(losses.pass(gop(7000, false)).is_some());
+    let hole = Hole {
+        from: 1000,
+        to: 5000,
+        why: "decoder_failed",
+    };
+    assert_eq!(losses.finish(), vec![hole]);
 }
 
 /// A decoder that says nothing about its video and ends well, and one that ends at once. Neither is silent in the report.

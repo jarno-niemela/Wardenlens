@@ -65,6 +65,8 @@ struct Feed<'a> {
     lead_ms: u64,
     /// More lead, until the next frame comes.
     extra_ms: u64,
+    /// The frames when that was last decided.
+    seen: u64,
     /// The user ends the run.
     stop: &'a AtomicBool,
 }
@@ -113,21 +115,21 @@ impl Feed<'_> {
     async fn wait_for_frames(&mut self, media_ms: u64) {
         loop {
             let frames = *self.frames.borrow_and_update();
-            let shown = frames.saturating_mul(FRAME_MS);
-            let ahead = media_ms.saturating_sub(shown);
+            if frames > self.seen {
+                if self.seen < KNOWN_AFTER {
+                    let needed = self.lead_ms.saturating_add(self.extra_ms);
+                    self.lead_ms = needed.min(MOST_LEAD_MS);
+                }
+                self.extra_ms = 0;
+                self.seen = frames;
+            }
+            let ahead = media_ms.saturating_sub(frames.saturating_mul(FRAME_MS));
             if self.is_stopped() || ahead <= self.lead_ms.saturating_add(self.extra_ms) {
                 return;
             }
             // A decoder that says nothing gets the video all the same: it may not be able to decode this part.
-            match timeout(STARVED, self.frames.changed()).await {
-                Ok(_) => {
-                    if frames < KNOWN_AFTER {
-                        let needed = self.lead_ms.saturating_add(self.extra_ms);
-                        self.lead_ms = needed.min(MOST_LEAD_MS);
-                    }
-                    self.extra_ms = 0;
-                }
-                Err(_) => self.extra_ms = self.extra_ms.saturating_add(LEAD_MS),
+            if timeout(STARVED, self.frames.changed()).await.is_err() {
+                self.extra_ms = self.extra_ms.saturating_add(LEAD_MS);
             }
         }
     }
@@ -166,6 +168,7 @@ pub(super) async fn session(
         zero: None,
         lead_ms: LEAD_MS,
         extra_ms: 0,
+        seen: 0,
         stop,
     });
     // One session only: the next one would wait for a second, as for a camera.
@@ -197,5 +200,112 @@ pub(super) async fn session(
             .next
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner),
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code over small numbers; an overflow is a failing test"
+)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    fn shared() -> Shared {
+        Shared {
+            now: AtomicU64::new(0),
+            frames: watch::Sender::new(0),
+            next: Mutex::new(None),
+        }
+    }
+
+    /// 100 pictures of 200 ms.
+    fn feed<'a>(
+        shared: &'a Shared,
+        pieces: &'a mut Receiver<Piece>,
+        stop: &'a AtomicBool,
+    ) -> Feed<'a> {
+        let picture =
+            |n: u64| LiveFragment::new(0, 900 + n * 18_000, 18_000, n == 0, Vec::new().into());
+        Feed {
+            init: LiveInit::new(String::new(), Vec::new().into(), 0, 0),
+            pictures: (0..100).map(|n| (0, picture(n))).collect(),
+            pieces,
+            shared,
+            frames: shared.frames.subscribe(),
+            zero: None,
+            lead_ms: LEAD_MS,
+            extra_ms: 0,
+            seen: 0,
+            stop,
+        }
+    }
+
+    /// The next pictures: how many come at which time, in virtual milliseconds from `start`.
+    async fn times(feed: &mut Feed<'_>, start: Instant, count: usize) -> Vec<(u128, u32)> {
+        let mut times: Vec<(u128, u32)> = Vec::new();
+        for _ in 0..count {
+            assert!(matches!(feed.next().await, LiveItem::Fragment(_)));
+            let now = start.elapsed().as_millis();
+            match times.last_mut() {
+                Some((at, count)) if *at == now => *count += 1,
+                _ => times.push((now, 1)),
+            }
+        }
+        times
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_decoder_that_says_nothing_gets_a_second_of_video_per_second() {
+        let (shared, stop) = (shared(), AtomicBool::new(false));
+        let (_sender, mut pieces) = tokio::sync::mpsc::channel(1);
+        let mut feed = feed(&shared, &mut pieces, &stop);
+        // Up to 1000, 2000 and 3000 ms.
+        let expected = vec![(0, 6), (1000, 5), (2000, 5)];
+        assert_eq!(times(&mut feed, Instant::now(), 16).await, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_first_frames_needed_is_kept_up_to_2_s() {
+        let (shared, stop) = (shared(), AtomicBool::new(false));
+        let (_sender, mut pieces) = tokio::sync::mpsc::channel(1);
+        let (mut feed, start) = (feed(&shared, &mut pieces, &stop), Instant::now());
+        assert_eq!(times(&mut feed, start, 7).await, vec![(0, 6), (1000, 1)]);
+        // One frame shows up to 200 ms, and 2 s more are fed: up to 2200 ms.
+        shared.frames.send_replace(1);
+        let next = times(&mut feed, start, 6).await;
+        assert_eq!(next, vec![(1000, 5), (2000, 1)]);
+        // Not 3 s: up to 2400 ms, which has been fed. The next picture is at 2600 ms.
+        shared.frames.send_replace(2);
+        assert_eq!(times(&mut feed, start, 1).await, vec![(3000, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_frames_do_not_change_the_lead() {
+        let (shared, stop) = (shared(), AtomicBool::new(false));
+        let (_sender, mut pieces) = tokio::sync::mpsc::channel(1);
+        let (mut feed, start) = (feed(&shared, &mut pieces, &stop), Instant::now());
+        // 25 frames show 5 s: up to 6000 ms, then one picture more after a second.
+        shared.frames.send_replace(25);
+        assert_eq!(times(&mut feed, start, 32).await, vec![(0, 31), (1000, 1)]);
+        // Up to 6200 ms, which has been fed.
+        shared.frames.send_replace(26);
+        assert_eq!(times(&mut feed, start, 1).await, vec![(2000, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_it_within_a_second() {
+        let (shared, stop) = (shared(), AtomicBool::new(false));
+        let (_sender, mut pieces) = tokio::sync::mpsc::channel(1);
+        let (mut feed, start) = (feed(&shared, &mut pieces, &stop), Instant::now());
+        times(&mut feed, start, 6).await;
+        let set = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.store(true, Ordering::Relaxed);
+        };
+        let (item, ()) = tokio::join!(feed.next(), set);
+        assert!(matches!(item, LiveItem::End(LiveEndReason::Shutdown)));
+        assert_eq!(start.elapsed(), STARVED);
     }
 }

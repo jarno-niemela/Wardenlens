@@ -304,8 +304,8 @@ fn whole_boxes(source: &mut Whole<'_>) -> Result<u64, SourceError> {
     }
 }
 
-/// The pictures of a GOP. `None` unless its sample table is the one the recorder writes: length and duration of each,
-/// and no order of display.
+/// The pictures of a GOP. `None` unless its sample table is the one the recorder writes, with the length and duration of
+/// each and no order of display, and unless the pictures are all that the GOP holds.
 fn samples<'a>(gop: &'a [u8], entry: &FragmentEntry) -> Option<Vec<Sample<'a>>> {
     const FLAGS: u32 = 0x701;
     const IS_NON_SYNC: u32 = 0x0001_0000;
@@ -317,18 +317,12 @@ fn samples<'a>(gop: &'a [u8], entry: &FragmentEntry) -> Option<Vec<Sample<'a>>> 
     let trun = moof.get(usize::try_from(after_tfdt).ok()?..)?;
     let header = parse_header(trun, u64::try_from(trun.len()).ok()?).ok()?;
     let table = trun.get(8..usize::try_from(header.size()).ok()?)?;
-    let (is_trun, flags) = (&header.fourcc() == b"trun", word(table)?);
-    let count = word(table.get(4..)?)?;
-    let first = word(table.get(8..)?)?;
-    let is_ours = is_trun
-        && flags & 0x00ff_ffff == FLAGS
-        && u64::from(count) == entry.sample_count
-        && u64::from(first) == entry.moof_len.checked_add(8)?;
-    let (rows, _) = table.get(12..)?.as_chunks::<12>();
-    let mut data = mdat.get(8..)?;
-    if !is_ours || rows.len() != usize::try_from(count).ok()? {
+    if &header.fourcc() != b"trun" || word(table)? & 0x00ff_ffff != FLAGS {
         return None;
     }
+    // After the flags, the count and the place of the data.
+    let (rows, _) = table.get(12..)?.as_chunks::<12>();
+    let mut data = mdat.get(8..)?;
     let mut samples = Vec::with_capacity(rows.len());
     for [d0, d1, d2, d3, size @ .., f0, f1, f2, f3] in rows {
         let (own, rest) = data.split_at_checked(usize::try_from(word(size)?).ok()?)?;
@@ -339,5 +333,5 @@ fn samples<'a>(gop: &'a [u8], entry: &FragmentEntry) -> Option<Vec<Sample<'a>>> 
             is_sync: u32::from_be_bytes([*f0, *f1, *f2, *f3]) & IS_NON_SYNC == 0,
         });
     }
-    Some(samples)
+    data.is_empty().then_some(samples)
 }

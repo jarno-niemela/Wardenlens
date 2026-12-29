@@ -240,6 +240,72 @@ fn a_file_that_cannot_be_played_is_a_hole_with_its_cause() {
     }
 }
 
+/// The second GOP of a file, so that it needs no keyframe: a table that the recorder does not write is never guessed at.
+#[test]
+fn a_gop_with_another_table_is_a_hole() {
+    let (one, two) = (recording(&clips(1)).len(), recording(&clips(2)));
+    let mdat = one + two[one..].windows(4).position(|w| w == b"mdat").unwrap() - 4;
+    // 8 bytes at `at` in the mdat that the table does not name.
+    let longer = |at: usize| {
+        let mut file = two.clone();
+        let size = u32::try_from(two.len() - mdat + 8).unwrap();
+        file[mdat..mdat + 4].copy_from_slice(&size.to_be_bytes());
+        file.splice(at..at, [0; 8]);
+        file
+    };
+    let offset = u32::try_from(mdat - one + 16).unwrap().to_be_bytes();
+    let moved = patched(&longer(mdat + 8), one, b"trun", 12, &offset);
+    for (name, file) in [
+        ("order of display", patched(&two, one, b"trun", 6, &[0x0b])),
+        ("more at the end", longer(two.len())),
+        ("more before the first picture", moved),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "1", &file);
+        let expected = vec![Gop(true, 0, 2900, 30), Lost(3000, 6000, "damaged_file")];
+        assert_eq!(told(&[(path, 0)]), expected, "{name}");
+    }
+}
+
+/// The recorder ends a GOP at 16 MiB. A larger one than 32 MiB is not read into memory.
+#[test]
+fn a_gop_is_read_up_to_32_mib() {
+    let limit = 32 * 1024 * 1024;
+    // 5 pictures, since one has at most 8 MiB.
+    let gop = |size: usize| {
+        let sizes = [size / 5, size / 5, size / 5, size / 5, size - size / 5 * 4];
+        let pictures = sizes.map(|size| {
+            let mut picture = vec![1; size];
+            let length = u32::try_from(size - 4).unwrap();
+            picture[..4].copy_from_slice(&length.to_be_bytes());
+            picture
+        });
+        recording(&[(0, 600, pictures.iter().map(Vec::as_slice).collect())])
+    };
+    let head = gop(100).len() - clip().0.len() - 100;
+    assert_eq!(first_of_two(&gop(limit - head))[0], Gop(true, 0, 2400, 5));
+    let larger = first_of_two(&gop(limit - head + 1));
+    assert_eq!(larger[0], Lost(0, 3000, "damaged_file"));
+}
+
+/// The end of a file that was cut off can be later than the start of the next one: what it showed is not shown again.
+#[test]
+fn a_file_that_was_cut_off_late_does_not_turn_the_time_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = recording(&clips(3));
+    let first = write(dir.path(), "1", &whole[..whole.len() - 1]);
+    let second = write(dir.path(), "2", &recording(&clips(3)));
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Gop(false, 3000, 5900, 30),
+        Lost(6000, 6000, "cut_off_file"),
+        Lost(3000, 6000, "shown_twice"),
+        Gop(true, 6000, 8900, 30),
+        Gop(false, 9000, 11_900, 30),
+    ];
+    assert_eq!(told(&[(first, 0), (second, 3000)]), expected);
+}
+
 #[test]
 fn a_file_that_cannot_be_opened_is_a_hole_with_its_cause() {
     let dir = tempfile::tempdir().unwrap();
