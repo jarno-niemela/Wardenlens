@@ -15,18 +15,20 @@
 //! numbers of the frames, which the judge takes for doubt. A verdict that comes too late is refused by the engine.
 //! [`events::judges`](super::events) says what happens when one of the queues is full.
 //!
-//! **Stop.** The task ends with the reports of its camera, or with the engine.
+//! **Stop.** The task ends with the reports of its camera, or with the engine. If that happens, or if it panics, while the
+//! service runs, one warning names the camera. (The release build ends with the first panic anywhere.)
 
 mod log;
 #[cfg(test)]
 mod tests;
 
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::motion::{Activity, Judgement, MaskUse, Mode, MotionJudge, MotionMask};
 use wardenlens_core::time::{DurationMs, MonoMs};
+use wardenlens_ingest::CancelToken;
 
 use self::log::Lines;
 use super::analysis::{Arrived, Read, View};
@@ -48,16 +50,37 @@ pub(super) struct Input {
 /// The running judges.
 pub(super) struct Service(Vec<(CameraId, JoinHandle<()>)>);
 
-/// Starts a judge for each camera. `engine` is [`events::Service::judges`](super::events::Service::judges).
+/// Starts a judge for each camera. `engine` is [`events::Service::judges`](super::events::Service::judges); a judge that
+/// ends before `stop` is cancelled is reported.
 pub(super) fn start(
     cameras: impl IntoIterator<Item = Input>,
     engine: &mpsc::Sender<FromJudge>,
+    stop: &CancelToken,
 ) -> Service {
     let tasks = cameras.into_iter().map(|input| {
         let id = input.camera.clone();
-        (id, tokio::spawn(run(input, engine.clone())))
+        let work = watched(id.clone(), run(input, engine.clone()), stop.clone());
+        (id, tokio::spawn(work))
     });
     Service(tasks.collect())
+}
+
+/// Does the `work` of a judge in a task of its own, which ends with this one, and says so if it ends too early.
+async fn watched(
+    camera: CameraId,
+    work: impl Future<Output = ()> + Send + 'static,
+    stop: CancelToken,
+) {
+    let mut task = JoinSet::new();
+    task.spawn(work);
+    let is_panic = matches!(task.join_next().await, Some(Err(e)) if e.is_panic());
+    if is_panic || !stop.is_cancelled() {
+        tracing::warn!(
+            camera = %camera,
+            is_panic,
+            "the judge of the motion events has ended; all events of the camera are shown until the next start"
+        );
+    }
 }
 
 impl Service {
@@ -163,8 +186,9 @@ impl Judge {
                 camera = %self.camera,
                 mode = ?end.mode,
                 new_cells = end.newly_learned.len(),
-                ignored_cells = self.mask.area(end.mode).len(),
-                "a place with usual motion was learned; motion there is filtered from now on"
+                learned_cells = self.mask.area(end.mode).len(),
+                mask = text_of(MaskUse::of(&self.mask, end.mode)),
+                "a place with usual motion was learned"
             );
         }
         // A warm-up says nothing about the picture. Everything else is a frame that was judged.
@@ -198,10 +222,16 @@ impl Judge {
     }
 
     fn mask_use(&self) -> &'static str {
-        match self.mode.map(|mode| MaskUse::of(&self.mask, mode)) {
-            Some(MaskUse::Active) => "active",
-            Some(MaskUse::TooLarge) => "too_large",
-            _ => "learning",
-        }
+        let of = |mode| MaskUse::of(&self.mask, mode);
+        text_of(self.mode.map_or(MaskUse::Learning, of))
+    }
+}
+
+/// How a mask is used, for the log. Only an `active` one filters.
+const fn text_of(mask: MaskUse) -> &'static str {
+    match mask {
+        MaskUse::Active => "active",
+        MaskUse::TooLarge => "too_large",
+        _ => "learning",
     }
 }

@@ -52,11 +52,10 @@ fn a_light_step_keeps_the_lease() {
     assert!(matches!(out[..], [FromJudge::Analysed { .. }]), "{out:?}");
 }
 
-/// A place is announced once, when it is learned.
-#[test]
-fn learning_a_place_is_logged_once() {
+/// A place is announced once, when it is learned, with what the mask is good for from then on.
+fn assert_one_line(gust: &[Shot], mask: &str) {
     let log = ThreadLog::start();
-    let area = learn().area(Mode::Day).len();
+    let cells = learn(gust).area(Mode::Day).len();
     let lines = log.matching(&[
         "INFO",
         "camera=cam-a ",
@@ -64,9 +63,27 @@ fn learning_a_place_is_logged_once() {
     ]);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        area > 12 && lines[0].contains(&format!("new_cells=12 ignored_cells={area} ")),
+        lines[0].contains(&format!("learned_cells={cells} mask=\"{mask}\"")),
         "{lines:?}"
     );
+}
+
+#[test]
+fn a_learned_place_is_logged_once() {
+    assert_one_line(&plant(20), "active");
+}
+
+/// Seven plants together cover more than a quarter of the picture with their borders. A mask of that size hides nothing.
+#[test]
+fn a_learned_place_that_makes_the_mask_too_large_is_logged_as_that() {
+    let seven = |k: u8| {
+        (0..7_u8).map(move |n| {
+            let cells = area(2 + 7 * (n % 4) + k / 2 % 2, 1 + 7 * (n / 4), 3, 3);
+            (cells, u64::from(n))
+        })
+    };
+    let garden: Vec<Shot> = (0..12).map(|k| seven(k).collect()).collect();
+    assert_one_line(&garden, "too_large");
 }
 
 /// A camera that reports motion all day long: each judgement has its line, but only some are at `info`.
@@ -115,7 +132,7 @@ async fn a_judge_waits_for_a_full_queue_and_drops_nothing() {
         view: View { state, reports },
         mask: learned(),
     };
-    let _judges = start([input], &engine);
+    let _judges = start([input], &engine, &CancelToken::new());
     let Some(FromJudge::Join { notices, .. }) = inbox.recv().await else {
         panic!("it joins first");
     };
@@ -161,7 +178,7 @@ async fn a_judge_that_is_behind_reads_its_notices_before_the_frames() {
         view: View { state, reports },
         mask: learned(),
     };
-    let _judges = start([input], &engine);
+    let _judges = start([input], &engine, &CancelToken::new());
     let Some(FromJudge::Join { notices, .. }) = inbox.recv().await else {
         panic!("it joins first");
     };
@@ -209,6 +226,58 @@ async fn the_judges_end_with_the_reports_or_with_the_engine() {
     }
 }
 
+/// A judge that ends while the service runs is reported once, with its camera; one that ends with the service is not.
+#[tokio::test(start_paused = true)]
+async fn a_judge_that_ends_too_early_is_reported_once() {
+    for (panics, stopping, lines, text) in [
+        (false, false, 1, "is_panic=false"),
+        (true, false, 1, "is_panic=true"),
+        (true, true, 1, "is_panic=true"),
+        (false, true, 0, ""),
+    ] {
+        let log = ThreadLog::start();
+        let stop = CancelToken::new();
+        if stopping {
+            stop.cancel();
+        }
+        let work = async move { assert!(!panics, "synthetic") };
+        watched(cam("cam-a"), work, stop).await;
+        let told = log.matching(&[
+            "WARN",
+            "camera=cam-a ",
+            "judge of the motion events has ended",
+            text,
+        ]);
+        assert_eq!(told.len(), lines, "{panics} {stopping}: {}", log.text());
+    }
+}
+
+/// The same with a real judge, whose reports end.
+#[tokio::test(start_paused = true)]
+async fn a_judge_whose_analysis_ended_is_reported() {
+    for stopping in [false, true] {
+        let log = ThreadLog::start();
+        let (writer, reports) = Writer::new();
+        let (_state, state) = watch::channel(State::Analysing);
+        let input = Input {
+            camera: cam("cam-a"),
+            view: View { state, reports },
+            mask: MotionMask::new(),
+        };
+        let (engine, _inbox) = mpsc::channel(8);
+        let stop = CancelToken::new();
+        let judges = start([input], &engine, &stop);
+        tokio::time::sleep(FRAME).await;
+        assert_eq!(log.matching(&["has ended"]), [""; 0]);
+        if stopping {
+            stop.cancel();
+        }
+        drop(writer);
+        assert!(judges.stop(Instant::now() + FRAME).await);
+        assert_eq!(log.matching(&["has ended"]).len(), usize::from(!stopping));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_judge_that_overruns_the_stop_is_aborted_and_reported() {
     let service = Service::fake(true);
@@ -216,4 +285,19 @@ async fn a_judge_that_overruns_the_stop_is_aborted_and_reported() {
     assert!(!service.stop(Instant::now() + Duration::from_secs(5)).await);
     tokio::task::yield_now().await;
     assert!(probe.is_finished());
+}
+
+/// The task that is aborted takes the judge with it.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_judge_does_no_more_work() {
+    let (held, mut gone) = mpsc::channel::<()>(1);
+    let work = async move {
+        let _held = held;
+        std::future::pending::<()>().await;
+    };
+    let task = tokio::spawn(watched(cam("cam-a"), work, CancelToken::new()));
+    tokio::time::sleep(FRAME).await;
+    let service = Service(vec![(cam("cam-a"), task)]);
+    assert!(!service.stop(Instant::now() + FRAME).await);
+    assert_eq!(gone.recv().await, None);
 }
