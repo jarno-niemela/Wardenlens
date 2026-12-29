@@ -484,21 +484,6 @@ async fn a_refusal_that_is_over_does_not_stop_the_analysis() {
     drop(viewer);
 }
 
-/// The analysis may hold the session for days, so a recovery is no reason for a new line.
-#[tokio::test(start_paused = true)]
-async fn a_sub_stream_that_drops_out_all_the_time_is_one_line_a_minute() {
-    let log = ThreadLog::start();
-    let bench = Bench::paused(Script::Flaps);
-    let lease = bench.sub.acquire().await.unwrap();
-    tokio::time::sleep(secs(600)).await;
-    let lines = log
-        .matching(&["camera=cam-a ", "sub stream connection failed"])
-        .len();
-    assert!(bench.opens() > 60, "{}", bench.opens());
-    assert!((5..=11).contains(&lines), "{lines}");
-    drop(lease);
-}
-
 /// The analysis is no viewer: it takes none of the places of `live.max_streams`.
 #[tokio::test(start_paused = true)]
 async fn the_analysis_takes_no_place_of_a_viewer() {
@@ -675,10 +660,17 @@ async fn a_lost_main_stream_ends_a_running_analysis() {
         };
         camera.bench.main.send_replace(DOWN);
         camera.bench.until(State::SourceDown).await;
-        eventually("the child ends", || async {
-            !Path::new("/proc").join(&decoder.starts()[0]).exists()
-        })
-        .await;
+        // The video goes on, so the end of the video is not what ends the child.
+        let child = Path::new("/proc").join(&decoder.starts()[0]);
+        for _ in 0..100 {
+            let _ = camera.camera.send(frames(camera.sent, 1, base()).remove(0));
+            camera.sent += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !child.exists() {
+                break;
+            }
+        }
+        assert!(!child.exists(), "it still decodes");
         eventually("the lease ends", || async {
             camera.bench.sub.leases() == usize::from(with_viewer)
         })

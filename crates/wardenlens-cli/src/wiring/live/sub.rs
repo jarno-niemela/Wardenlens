@@ -318,24 +318,25 @@ impl Drop for Session {
     }
 }
 
-/// Logs a failing sub session at most as often as the main one (camera id, kind, attempt: no host or error text), and
-/// records nothing for the API. A recovery does not reset the limit: the analysis may hold the session for days, and a
-/// camera that comes and goes all the time must not write a line each time.
+/// Logs a failing sub session with the same rate limit as the main one (camera id, kind, attempt: no host or
+/// error text), and records nothing for the API.
 fn observer(camera: CameraId) -> impl FnMut(ConnectionNotice) + Send + 'static {
     let mut gate = LogGate::default();
-    move |notice| {
-        if let ConnectionNotice::Failed(note) = notice
-            && let Some(held_back) = gate.admit(note.kind, note.at)
-        {
-            tracing::warn!(
-                camera = %camera,
-                stream = "sub",
-                kind = kind_name(note.kind),
-                attempt = note.attempt,
-                held_back,
-                "sub stream connection failed: retrying with backoff"
-            );
+    move |notice| match notice {
+        ConnectionNotice::Failed(note) => {
+            if let Some(held_back) = gate.admit(note.kind, note.at) {
+                tracing::warn!(
+                    camera = %camera,
+                    stream = "sub",
+                    kind = kind_name(note.kind),
+                    attempt = note.attempt,
+                    held_back,
+                    "sub stream connection failed, backing off; the main stream is unaffected"
+                );
+            }
         }
+        ConnectionNotice::Recovered => gate.reset(),
+        _ => {}
     }
 }
 

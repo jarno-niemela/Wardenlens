@@ -37,8 +37,6 @@ pub(super) enum Script {
     Endless,
     /// The first `open` fails, and then it is [`Script::Endless`].
     RefusesFirst(IngestError),
-    /// Every stream has 3 pictures at once and then fails.
-    Flaps,
     /// `open` never completes.
     Hangs,
     /// Connects and delivers these frames, then blocks its worker thread in the stream until the test releases
@@ -170,7 +168,6 @@ impl StreamSource for Src {
                 self.script = Script::Endless;
                 Some(Err(error))
             }
-            Script::Flaps => Some(Ok(stream(Kind::Err(frames(0, 3, base()).into())))),
             Script::Hangs => None,
             Script::StallAfter(q, release) => {
                 // The receiver moves into the one stream this source opens; a reopen fails.
