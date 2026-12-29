@@ -754,6 +754,22 @@ mod tests {
         }
     }
 
+    /// What is learned is kept under the registration of the listing that started the camera (#827).
+    #[test]
+    fn a_camera_brings_its_registration_from_the_listing() {
+        let site = Site::new();
+        site.add("cam-a", true, true, None);
+        site.add("cam-b", true, true, None);
+        let set = site.camera_set(FingerprintKey::random());
+        let index = Index::open(site.config.database_path()).unwrap();
+        let catalogue = crate::commands::camera::catalogue().unwrap();
+        let listed = index.list_cameras(&catalogue).unwrap();
+        assert_eq!((set.cameras.len(), listed.len()), (2, 2));
+        for (input, stored) in set.cameras.iter().zip(&listed) {
+            assert_eq!(input.registration, Some(stored.registration()));
+        }
+    }
+
     #[test]
     fn a_camera_with_host_name_and_login_is_read() {
         let site = Site::new();

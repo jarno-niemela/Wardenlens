@@ -95,6 +95,16 @@ fn in_use() -> StoreError {
     StoreError::InUse
 }
 
+/// Any one: the fake store does not look at it.
+async fn registration() -> Registration {
+    static REGISTRATION: OnceLock<Registration> = OnceLock::new();
+    if let Some(of) = REGISTRATION.get() {
+        return of.clone();
+    }
+    let of = Base::new().registration("cam-a").await;
+    REGISTRATION.get_or_init(|| of).clone()
+}
+
 /// The keeper of one camera, and what moves before it.
 struct Desk {
     kept: Kept,
@@ -113,14 +123,7 @@ impl Desk {
     }
 
     async fn of(masks: Masks) -> Self {
-        static REGISTRATION: OnceLock<Registration> = OnceLock::new();
-        let of = if let Some(of) = REGISTRATION.get() {
-            of.clone()
-        } else {
-            let of = Base::new().registration("cam-a").await;
-            REGISTRATION.get_or_init(|| of).clone()
-        };
-        let home = Some((masks.clone(), of));
+        let home = Some((masks.clone(), registration().await));
         Self {
             kept: Kept::new(cam("cam-a"), MotionMask::new(), home),
             film: Film::default(),
@@ -266,6 +269,25 @@ async fn a_mask_that_cannot_be_read_yet_is_never_replaced() {
     desk.slot(true).await;
     desk.kept.finish(soon()).await;
     assert_eq!(store.saved().len(), 0);
+}
+
+/// Also when the camera has learned enough in memory meanwhile: what is locked is not known.
+#[tokio::test(start_paused = true)]
+async fn while_the_stored_state_is_not_known_or_of_another_view_nothing_is_filtered() {
+    for (failure, text) in [(in_use(), "loading"), (StoreError::OtherView, "not_used")] {
+        let store = FakeStore::new(vec![Err(failure)], vec![]);
+        let mut desk = Desk::new(&store).await;
+        // As if it had learned that since the start.
+        let home = Some((desk.masks.clone(), registration().await));
+        desk.kept = Kept::new(cam("cam-a"), learned(), home);
+        desk.wait(FRAME).await;
+        assert_eq!(desk.kept.text(Mode::Day), text);
+        assert!(!desk.kept.mask().area(Mode::Day).is_empty());
+        assert!(desk.kept.usable().area(Mode::Day).is_empty());
+        desk.show(true);
+        desk.kept.finish(soon()).await;
+        assert_eq!(store.saved().len(), 0, "{text}");
+    }
 }
 
 /// Damage is told once. The camera learns again, and the next save replaces the value.
