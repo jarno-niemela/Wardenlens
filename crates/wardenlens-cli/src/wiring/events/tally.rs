@@ -77,3 +77,21 @@ impl Tally {
         self.0.iter().map(of).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{T0, ev};
+    use super::*;
+
+    /// A service that runs for months remembers no more events than it needs.
+    #[test]
+    fn only_the_events_that_can_still_change_are_remembered() {
+        let mut tally = Tally::default();
+        for id in 1..=100 {
+            let end = Some((T0 + 1, wardenlens_core::events::EndReason::Stopped));
+            tally.count(&ev(id, "cam-a", T0, end));
+        }
+        let of = tally.0.values().next().unwrap();
+        assert_eq!((of.latest.len(), of.counts.none), (MOVABLE, 100));
+    }
+}

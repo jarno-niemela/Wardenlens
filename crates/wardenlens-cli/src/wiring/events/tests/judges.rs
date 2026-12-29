@@ -265,7 +265,7 @@ async fn an_event_whose_close_was_dropped_is_not_hidden_afterwards() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_judge_that_has_ended_is_forgotten_and_can_be_replaced() {
+async fn a_judge_that_has_ended_does_no_harm_and_can_be_replaced() {
     let logs = capture_logs();
     let mut r = rig();
     drop(r.join("cam-a", 1).await);
@@ -275,6 +275,30 @@ async fn a_judge_that_has_ended_is_forgotten_and_can_be_replaced() {
     r.motion(SignalState::Active).await;
     assert_eq!(drain(&mut told), [opened_at(2, 0, 0)]);
     assert!(!logs.text().contains("keep up"), "{}", logs.text());
+}
+
+/// A verdict that waits together with the signal that opens its event finds the event.
+#[tokio::test(start_paused = true)]
+async fn events_are_read_before_verdicts() {
+    let mut r = rig();
+    r.frame(0).await;
+    let judged = FromJudge::Judged {
+        camera: cam("cam-a"),
+        id: eid(1),
+        verdict: USUAL,
+    };
+    r.judges.try_send(judged).unwrap();
+    let signal = RawSignal::new(
+        cam("cam-a"),
+        EventKind::Motion,
+        EventSource::Onvif,
+        SignalState::Active,
+        arrival(T0, 0),
+    );
+    let item = Item::Source(SourceItem::Signal(signal));
+    r.intake.try_send(item).unwrap();
+    assert_eq!(r.next().await.event.verdict(), Verdict::Pending);
+    assert_eq!(r.next().await.event.verdict(), USUAL);
 }
 
 /// Without a judge the messages of nobody are waited for, and nothing spins.

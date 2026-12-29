@@ -105,10 +105,8 @@ impl Judges {
                     tracing::warn!(camera = %camera, "the judge of the motion events does not keep up; the events of the camera are shown");
                 }
             }
-            // The analysis of the camera has ended, and so has its lease.
-            Err(TrySendError::Closed(_)) => {
-                self.0.remove(camera);
-            }
+            // The judge has ended, and so has the lease of the camera.
+            Err(TrySendError::Closed(_)) => {}
         }
     }
 }

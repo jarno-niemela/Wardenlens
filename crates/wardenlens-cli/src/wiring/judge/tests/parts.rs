@@ -149,6 +149,51 @@ async fn a_judge_waits_for_a_full_queue_and_drops_nothing() {
     assert_eq!(verdicts.last(), Some(&(7, "real")), "{verdicts:?}");
 }
 
+/// A judge that is behind hears of every event before it renews the lease, or the engine would trust a judge that does not
+/// know what it has to judge.
+#[tokio::test(start_paused = true)]
+async fn a_judge_that_is_behind_reads_its_notices_before_the_frames() {
+    let (engine, mut inbox) = mpsc::channel(64);
+    let (writer, reports) = Writer::new();
+    let (_state, state) = watch::channel(State::Analysing);
+    let input = Input {
+        camera: cam("cam-a"),
+        view: View { state, reports },
+        mask: learned(),
+    };
+    let _judges = start([input], &engine);
+    let Some(FromJudge::Join { notices, .. }) = inbox.recv().await else {
+        panic!("it joins first");
+    };
+    // The look-back has a hole, so every event is `none` as soon as the judge hears of it.
+    let mut film = Film::default();
+    let mut push = |shot: Option<&Shot>| {
+        let at = MonoMs::from_millis(film.next * 200);
+        let report = film.report(shot);
+        writer.push(Arrived { at, report });
+    };
+    let still = Shot::new();
+    push(None);
+    (0..5).for_each(|_| push(Some(&still)));
+    tokio::time::sleep(FRAME).await;
+    while inbox.try_recv().is_ok() {}
+    let at = MonoMs::from_millis(1000);
+    let times = wardenlens_core::events::OpenTimes {
+        started: at,
+        opened: at,
+    };
+    for id in 1..=10 {
+        let id = EventId::new(id).unwrap();
+        notices.try_send(Notice::Opened { id, times }).unwrap();
+        push(Some(&still));
+    }
+    tokio::time::sleep(FRAME).await;
+    let messages: Vec<_> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
+    let is_verdict = |m: &FromJudge| matches!(m, FromJudge::Judged { .. });
+    let first = messages.iter().take_while(|m| is_verdict(m)).count();
+    assert!(first == 10 && messages.len() > 10, "{messages:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_judges_end_with_the_reports_or_with_the_engine() {
     for reports_end in [false, true] {
