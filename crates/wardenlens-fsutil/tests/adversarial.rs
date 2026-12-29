@@ -1,5 +1,10 @@
 //! Adversarial tests for the filesystem trust boundary (ticket #84).
-#![expect(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stderr,
+    reason = "test code"
+)]
 
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -193,7 +198,8 @@ fn statvfs_reports_read_only_mount() {
             .filter(|m| RootDir::open(Path::new(m)).is_ok())
     });
     let Some(m) = ro else {
-        // No readable read-only mount on this host: nothing to check.
+        // `scripts/docker-selftest` provides one and does not accept this message.
+        eprintln!("SKIPPED: this host has no read-only mount that can be opened");
         return;
     };
     let root = RootDir::open(Path::new(&m)).unwrap();

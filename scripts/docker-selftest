@@ -1,24 +1,110 @@
 #!/usr/bin/env bash
-# Manual check of the container runtime assumptions (#69, ADR 0005 section 11). Needs Docker and network access for the
-# first build; it is not part of scripts/gate. It builds the `selftest` image target and runs the wardenlens-fsutil test
-# executables inside it, under the container runtime's default seccomp profile (so `openat2` and `renameat2` are proved
-# allowed, `RootDir` refusing `..` and symlinks and RENAME_NOREPLACE are exercised) on a bind-mounted directory standing
-# in for the archive filesystem. Uses synthetic temporary data only.
+# Manual check of what the image needs from the container runtime and the kernel. Needs Docker, Linux 6.12 or later, and network access for the first
+# build; it is not part of scripts/gate. It builds the `selftest` image target under a name of its own and runs in it, with synthetic data only:
+#  * the wardenlens-fsutil tests (#69, ADR 0005 section 11) under the default seccomp profile, on a bind-mounted directory standing in for the archive
+#    filesystem: `openat2` and `renameat2` are allowed, `RootDir` refuses `..` and symlinks, RENAME_NOREPLACE works;
+#  * the decoder (#817, ADR 0017 section 2) as the service uid, with the read-only file system, dropped capabilities, no-new-privileges and pids_limit of
+#    compose.yaml, no network and no GPU: the owner and mode of its file, its version and licence, good and damaged video through the real
+#    `wardenlens decode-child`, the ways out of the sandbox (probe.c, sweep.c), and the refusal of root. It prints the delay of the decoder.
+# Every check prints `ok` or `FAIL`. The exit status is 0 only if all of them ran and passed: a test that skips itself fails here.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-kernel=$(uname -r)
-echo "host kernel: $kernel (openat2 needs 5.6 or later)"
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-docker build -q -f docker/Dockerfile --target selftest -t wardenlens-selftest:local . >/dev/null
-trap 'rm -rf "$tmp"; docker image rm -f wardenlens-selftest:local >/dev/null 2>&1 || true' EXIT
+decoder=/usr/local/libexec/wardenlens/ffmpeg
+echo "host kernel: $(uname -r) (openat2 needs 5.6, the decoder's sandbox 6.12)"
+version=$(sed -nE 's/^ENV FFMPEG_VERSION=([0-9.]+) .*/\1/p' docker/Dockerfile)
+pids=$(sed -nE 's/^    pids_limit: ([0-9]+)$/\1/p' compose.yaml)
+[[ -n $version && -n $pids ]] || { echo "FAIL no FFMPEG_VERSION in docker/Dockerfile or no pids_limit in compose.yaml"; exit 1; }
+
+# A name that no other image has, so that only this script's image is removed.
+image=wardenlens-selftest:run-$$-$RANDOM$RANDOM
+if docker image inspect "$image" >/dev/null 2>&1; then echo "FAIL the image $image exists already"; exit 1; fi
+tmp=$(mktemp -d); built=0
+# shellcheck disable=SC2329  # the trap calls it
+cleanup() {
+  rm -rf "$tmp"
+  if [[ $built == 1 ]]; then docker image rm "$image" >/dev/null || echo "the image $image was not removed" >&2; fi
+}
+trap cleanup EXIT
+mkdir "$tmp/fs" "$tmp/read-only"
+docker build -f docker/Dockerfile --target selftest -t "$image" . >"$tmp/build" 2>&1 || { tail -n 60 "$tmp/build"; echo "FAIL the image build"; exit 1; }
+built=1
+
 status=0
-for exe in $(docker run --rm --entrypoint /bin/ls wardenlens-selftest:local /selftest); do
-  # The tests create their files under TMPDIR: the bind mount, a real host filesystem.
-  if docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/mnt/fs -v "$tmp:/mnt/fs" \
-      --entrypoint "/selftest/$exe" wardenlens-selftest:local --quiet >"$tmp/out" 2>&1; then
-    echo "ok   $exe"
-  else
-    echo "FAIL $exe"; tail -n 20 "$tmp/out"; status=1
-  fi
-done
-exit $status
+ok()  { echo "ok   $1"; }
+bad() { echo "FAIL $1"; status=1; }
+# failed NAME: FAIL, with the end of the last output.
+failed() { bad "$1"; tail -n 60 "$tmp/out"; }
+# all_passed: how many tests passed in the last output; nothing if one failed, was ignored or printed SKIPPED (those that miss something do, and pass), or if
+# there is not exactly one summary.
+all_passed() {
+  local n
+  n=$(grep '^test result: ' "$tmp/out" | sed -nE '1!d; s/^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored; .*/\1/p')
+  [[ $(grep -c '^test result: ' "$tmp/out") == 1 ]] && ! grep -q SKIPPED "$tmp/out" && echo "$n"
+}
+
+if docker run --rm --entrypoint /bin/ls "$image" /selftest/fsutil >"$tmp/list" 2>&1 && [[ -s $tmp/list ]]; then
+  while read -r exe; do
+    # The tests create their files under TMPDIR: the bind mount, a real host filesystem. One needs a read-only mount.
+    if docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/mnt/fs -v "$tmp/fs:/mnt/fs" -v "$tmp/read-only:/mnt/read-only:ro" \
+        --entrypoint "/selftest/fsutil/$exe" "$image" --show-output >"$tmp/out" 2>&1 </dev/null \
+        && got=$(all_passed) && [[ $got -ge 1 ]]; then
+      ok "$exe ($got tests)"
+    else
+      failed "$exe"
+    fi
+  done <"$tmp/list"
+else
+  bad "the list of the fsutil tests"; cat "$tmp/list"
+fi
+
+# in_image UID COMMAND [ARGUMENT...]: runs it as the service runs in compose.yaml, without network and GPU. /work is for the tests only: they write small
+# shell scripts and execute them, which /tmp forbids. The decoder and the service's binary run from the read-only file system.
+in_image() {
+  local uid=$1 command=$2; shift 2
+  docker run --rm --user "$uid:$uid" --read-only --cap-drop ALL --security-opt no-new-privileges:true --pids-limit "$pids" --network none \
+    --tmpfs /tmp:size=16m,mode=1777 --tmpfs /work:exec,size=64m,mode=1777 -e TMPDIR=/work \
+    -e WARDENLENS_REQUIRE_DECODER=1 -e WARDENLENS_REQUIRE_SANDBOX=1 -e WARDENLENS_TEST_PROGRAMS=/selftest/programs \
+    -e WARDENLENS_TEST_LAUNCHER=/usr/local/bin/wardenlens -e "WARDENLENS_TEST_DECODER=$decoder" \
+    --entrypoint "$command" "$image" "$@" >"$tmp/out" 2>&1 </dev/null
+}
+
+# The service uid must not be able to replace the decoder: root owns the file and every directory above it, and only root may write.
+paths=(/usr /usr/local /usr/local/libexec /usr/local/libexec/wardenlens "$decoder")
+name="the decoder is a file of root that nobody else can write"
+if in_image 10001 /usr/bin/stat -c '%n %u:%g %a %F' "${paths[@]}" \
+    && [[ $(<"$tmp/out") == "$(printf '%s 0:0 755 directory\n' "${paths[@]:0:4}"; echo "$decoder 0:0 755 regular file")" ]]; then ok "$name"; else failed "$name"; fi
+
+name="the decoder is ffmpeg $version"
+if in_image 10001 "$decoder" -version && grep -qF "ffmpeg version $version Copyright" "$tmp/out"; then ok "$name"; else failed "$name"; fi
+
+name="the licence text and the source address are in the image"
+if in_image 10001 /bin/cat /usr/local/share/licenses/ffmpeg/COPYING.LGPLv2.1 /usr/local/share/licenses/ffmpeg/SOURCE \
+    && grep -qF "GNU LESSER GENERAL PUBLIC LICENSE" "$tmp/out" && grep -qE "static C library of Debian, glibc [0-9]" "$tmp/out" \
+    && grep -qxF "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" "$tmp/out"; then ok "$name"; else failed "$name"; fi
+
+# decoder_test NAME CRATE EXPECTED-FEWER [ARGUMENT...]: one test executable. It must run as many tests as its source has, less EXPECTED-FEWER, and none may
+# fail, be ignored or skip itself.
+decoder_test() {
+  local name=$1 source=crates/$2/tests/$1.rs fewer=$3 want got; shift 3
+  want=$(($(grep -cE '^#\[(tokio::)?test' "$source") - fewer))
+  if ! in_image 10001 "/selftest/decoder/$name" --show-output "$@"; then failed "$name"; return; fi
+  got=$(all_passed) || true
+  if [[ $want -lt 1 || $got != "$want" ]]; then failed "$name: not $want tests passed, none failed, ignored or skipped"
+  else ok "$name ($got tests)"; fi
+}
+decoder_test real_decoder wardenlens-decode 0
+decoder_test decode_adversary_816 wardenlens-decode 0
+decoder_test decode_adversary_816_r2 wardenlens-decode 0
+# Root in a user namespace cannot be tried in a container; real root is tried below instead.
+decoder_test decode_child_816 wardenlens-cli 1 --skip root_is_refused
+decoder_test decode_child_adversary_816 wardenlens-cli 0
+decoder_test decoder_delay wardenlens-decode 0 --include-ignored
+name="the delay was measured at 5, 15 and 25 pictures per second"
+if [[ $(grep -oE '^DELAY [0-9]+ fps' "$tmp/out" | tr '\n' ' ') == 'DELAY 5 fps DELAY 15 fps DELAY 25 fps ' ]]; then ok "$name"; grep '^DELAY' "$tmp/out"; else failed "$name"; fi
+
+name="root is refused"
+code=0; in_image 0 /usr/local/bin/wardenlens decode-child "$decoder" || code=$?
+if [[ $code == 120 ]] && grep -q '^decode-child: sandbox unavailable: .* root' "$tmp/out"; then ok "$name"; else failed "$name (exit code $code)"; fi
+
+if [[ $status == 0 ]]; then echo "selftest: PASS"; else echo "selftest: FAIL"; fi
+exit "$status"
