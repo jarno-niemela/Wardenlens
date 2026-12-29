@@ -12,7 +12,7 @@ use super::*;
 use crate::access::{Access, Head, ROUTES, Row};
 use crate::tests::{capture, captured};
 
-fn full_app(h: &Harness, table: &'static [Row]) -> Router {
+pub(super) fn full_app(h: &Harness, table: &'static [Row]) -> Router {
     crate::tests::router_with_extra(crate::Extra {
         limits: crate::LIMITS,
         ui: None,
@@ -25,11 +25,11 @@ fn leak(rows: Vec<Row>) -> &'static [Row] {
     Box::leak(rows.into_boxed_slice())
 }
 
-fn concrete(path: &str) -> &'static str {
+pub(super) fn concrete(path: &str) -> &'static str {
     Box::leak(path.replace("{id}", "x").into_boxed_str())
 }
 
-async fn to(app: &Router, r: Req) -> Response<Body> {
+pub(super) async fn to(app: &Router, r: Req) -> Response<Body> {
     app.clone().oneshot(r.build()).await.unwrap()
 }
 
@@ -482,7 +482,7 @@ fn clears_cookie(resp: &Response<Body>) -> bool {
 
 #[tokio::test]
 async fn an_expired_or_revoked_session_is_401_and_clears_the_cookie() {
-    let limits = SessionLimits::DEFAULT;
+    let limits = short_limits();
     for (what, advance_ms, revoke) in [
         (
             "idle expiry",
@@ -491,7 +491,7 @@ async fn an_expired_or_revoked_session_is_401_and_clears_the_cookie() {
         ),
         (
             "absolute expiry",
-            i64::try_from(limits.absolute().as_millis()).unwrap(),
+            i64::try_from(limits.absolute().unwrap().as_millis()).unwrap(),
             false,
         ),
         ("revoked", 0, true),
@@ -533,7 +533,7 @@ async fn one_millisecond_before_the_idle_limit_the_session_still_works() {
     let h = harness();
     let app = full_app(&h, ROUTES);
     let alice = log_in(&h, "alice").await;
-    let idle = i64::try_from(SessionLimits::DEFAULT.idle().as_millis()).unwrap();
+    let idle = i64::try_from(short_limits().idle().as_millis()).unwrap();
     h.clock.0.fetch_add(idle - 1, Ordering::SeqCst);
     let resp = to(
         &app,

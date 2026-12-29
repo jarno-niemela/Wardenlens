@@ -22,7 +22,7 @@ use wardenlens_core::auth_store::{
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionId, SessionLimits, SessionRecord,
+    InsertOutcome, LoginInsert, SessionDigest, SessionId, SessionLimits, SessionRecord, SessionUse,
 };
 use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
@@ -55,6 +55,9 @@ struct Db {
     lists: u32,
     fail_rehash: bool,
     fail_flush: bool,
+    /// The session is deleted while a use of it is on its way to the store (a logout in another
+    /// tab, a password change).
+    ended_before_flush: bool,
     flushes: u32,
     user_changed: bool,
     /// `SessionStore::find` fails with this (the event socket's re-validation, #490).
@@ -226,7 +229,6 @@ impl SessionStore for Fake {
         &self,
         login: &LoginInsert,
         _: UnixMs,
-        _: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
         if let Some(latch) = &self.latch {
             self.reached.notify_one();
@@ -258,24 +260,28 @@ impl SessionStore for Fake {
             db.sessions.len() != before
         }))
     }
-    async fn flush_last_seen(
-        &self,
-        seen: &[(SessionDigest, UnixMs)],
-    ) -> Result<(), AuthStoreError> {
+    async fn flush_last_seen(&self, seen: &[SessionUse]) -> Result<(), AuthStoreError> {
         self.with(|db| db.flushes = db.flushes.saturating_add(1));
         if self.with(|db| db.fail_flush) {
             return Err(AuthStoreError::Busy);
         }
         self.with(|db| {
-            for (d, at) in seen {
-                if let Some(s) = db.sessions.iter_mut().find(|s| s.digest.ct_eq(d)) {
-                    s.last_seen = s.last_seen.max(*at);
+            if db.ended_before_flush {
+                db.sessions.clear();
+            }
+            for usage in seen {
+                if let Some(s) = db
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.digest.ct_eq(&usage.digest))
+                {
+                    s.touch(usage);
                 }
             }
         });
         Ok(())
     }
-    async fn prune_expired(&self, _: UnixMs, _: &SessionLimits) -> Result<u64, AuthStoreError> {
+    async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
 }
@@ -297,9 +303,14 @@ struct Harness {
     csrf_key: CsrfKey,
 }
 
+/// 12 h and 7 days: the former defaults, now as explicit values.
+fn short_limits() -> SessionLimits {
+    SessionLimits::new(43_200, 604_800).unwrap()
+}
+
 fn config(tls: bool, secure: bool, env: Environment) -> SessionConfig {
     SessionConfig {
-        limits: SessionLimits::DEFAULT,
+        limits: short_limits(),
         allowed_origins: vec![
             AllowedOrigin::parse_header(ORIGIN_OK).unwrap(),
             AllowedOrigin::parse_header("http://127.0.0.1:8080").unwrap(),
@@ -478,6 +489,7 @@ fn unsafe_headers(r: Req, l: &Login) -> Req {
 mod admission;
 mod adversary_446;
 mod capabilities_570;
+mod lasting_877;
 mod layer_293;
 mod layer_293_adv_r2;
 mod live_301;
@@ -1420,7 +1432,14 @@ async fn get_session_returns_the_same_bootstrap_as_the_login() {
     let resp = send(&h, with_session(req(Method::GET, "/api/v1/session"), &l)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[CACHE_CONTROL], "no-store");
-    assert_eq!(set_cookies(&resp).len(), 0);
+    // The bootstrap renews the cookie (ADR 0020 section 1): the same id, the same attributes.
+    assert_eq!(
+        set_cookies(&resp),
+        vec![format!(
+            "{COOKIE_NAME}={}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800",
+            l.cookie_value
+        )]
+    );
     let b = json_of(resp).await;
     assert_eq!(b["user"]["role"], "admin");
     assert_eq!(b["csrf_token"], l.csrf);

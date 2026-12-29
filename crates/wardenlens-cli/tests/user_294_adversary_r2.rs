@@ -121,7 +121,7 @@ fn sign_in(site: &Site, name: &str, tag: u8) -> SessionDigest {
     };
     Index::open(&site.db())
         .unwrap()
-        .insert_session_for_login(&login, now, &SessionLimits::DEFAULT)
+        .insert_session_for_login(&login, now)
         .unwrap();
     digest
 }

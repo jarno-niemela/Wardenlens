@@ -4,6 +4,7 @@
 - Date: 2026-11-29
 - Ticket: #273 (epic #17); amended by #390 (see "Review history", Amendment #390)
 - Amended by ADR 0017 (#813): sections 1, 4, 5, 8, 9 and 12 (a `motion` event carries a verdict; new engine inputs, columns, retention rule, socket and list fields; ADR 0017 sections 6 to 8).
+- Amended by ADR 0020 (#876): section 9 (all API keys of one user are one principal; a change of a credential wakes the re-validation, about 2 s; events are filtered by the cameras of a key).
 - Amended by ADR 0019 (#845): sections 1, 2 and 3 (source `analysis`, code 8; its `Lost` can wait up to 120 s while the hourly limit is used up; its signals carry the wall time of the frame; ADR 0019 section 3).
 
 Examples use camera ids such as `cam-a` and no addresses (ARCH-7). Vendor channel names (Baichuan, ONVIF PullPoint,
