@@ -594,7 +594,7 @@ fn an_end_that_goes_out_leaves_the_frames_as_they_are() {
     let mut stage = Stage::new();
     stage.use_all_starts();
     stage.show("mw");
-    while stage.rules.is_limited() {
+    for _ in 0..700 {
         let mut fork = stage.clone();
         fork.show("m");
         if !fork.is_open() {
@@ -624,6 +624,17 @@ fn a_start_in_the_hold_joins_and_costs_nothing() {
     }
 }
 
+/// How many starts are left.
+fn starts(stage: &Stage) -> usize {
+    let mut bucket = stage.rules.bucket.clone();
+    let mut has_one = || {
+        let had = bucket.has_start(stage.rules.now);
+        bucket.take(stage.rules.now);
+        had
+    };
+    (0..20).take_while(|_| has_one()).count()
+}
+
 /// `Lost` closes at once, so the next start is a new event even within the hold
 /// of an earlier end.
 #[test]
@@ -631,16 +642,6 @@ fn a_start_after_a_loss_always_counts() {
     let mut stage = Stage::new();
     stage.rules = MotionRules::new(DurationMs::from_secs(60));
     stage.show("mmm..........mmmw");
-    let starts = |stage: &Stage| {
-        let mut bucket = stage.rules.bucket.clone();
-        (0..20)
-            .filter(|_| {
-                let had = bucket.has_start(stage.rules.now);
-                bucket.take(stage.rules.now);
-                had
-            })
-            .count()
-    };
     assert_eq!(starts(&stage), 9, "the second start joined");
     stage.show("mmm");
     assert_eq!(starts(&stage), 8);
@@ -733,6 +734,28 @@ fn a_late_close_does_not_touch_the_next_event() {
 }
 
 // ------------------------------------------------------- clocks and numbers
+
+/// A frame is analysed a little after it arrived, so its time can lie before that of
+/// the last tick, and one that comes out of order before that of the last frame.
+#[test]
+fn a_time_that_goes_back_does_not_undo_what_has_passed() {
+    let mut stage = Stage::new();
+    stage.show("mmm..........");
+    let end = stage.now;
+    stage.wait(5_000); // the hold is over, and the video is lost
+    stage.now = end + 4_000;
+    stage.show("mmm");
+    assert_eq!(starts(&stage), 8, "a new event, not the held one");
+
+    let mut stage = Stage::new();
+    stage.now = 10_000;
+    stage.show("mmm");
+    stage.now = 5_000;
+    stage.show("m");
+    stage.now = 10_700;
+    stage.wait(0);
+    assert_eq!(stage.out.len(), 1, "the newest frame is 100 ms old");
+}
 
 /// The same frames on a wall clock that jumps: only the stamps differ.
 #[test]

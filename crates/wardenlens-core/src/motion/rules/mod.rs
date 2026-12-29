@@ -262,8 +262,6 @@ impl MotionRules {
         };
         let Some(id) = open else {
             self.window = [None; WINDOW];
-            self.quiet = 0;
-            self.still = 0;
             self.close(End::Calm(ours.last_moving), out);
             self.joins_until = None;
             return;
@@ -338,11 +336,10 @@ impl MotionRules {
         out.push(MotionSignal::Active(first));
     }
 
-    /// Nothing can be said about what happens now.
+    /// Nothing can be said about what happens now. The quiet frames need no reset:
+    /// an end is due now, and the movement that could take it back resets them.
     fn lose(&mut self) {
         self.window = [None; WINDOW];
-        self.quiet = 0;
-        self.still = 0;
         if let Some(open) = &mut self.open
             && open.end.is_none()
         {

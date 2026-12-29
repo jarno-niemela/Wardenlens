@@ -102,6 +102,18 @@ fn tracks_of_one_cell_that_join_have_the_frames_of_both() {
     assert_eq!(stage.verdict(1), USUAL);
 }
 
+/// A frame in which the track is wholly outside is not one of the three.
+#[test]
+fn only_cells_inside_the_mask_count_for_usual_motion() {
+    for (column, expected) in [(9, USUAL), (10, Verdict::Pending)] {
+        let mut stage = Stage::ready(plant_mask());
+        open(&mut stage, Analysis(High));
+        stage.play(&[block(9, 12, 1, 1); 2]);
+        stage.play(&[block(column, 12, 1, 1)]);
+        assert_eq!(stage.verdict(1), expected, "{column}");
+    }
+}
+
 /// Something outside is as real or doubtful as ever.
 #[test]
 fn high_sensitivity_hides_nothing_outside_the_mask() {
@@ -230,6 +242,21 @@ fn a_blob_outside_the_mask_that_only_the_detector_sees_is_doubt() {
     for (name, sensitivity, cells, expected) in table {
         let found = with_detector(Analysis(sensitivity), sensitivity, cells);
         assert_eq!(found, expected, "{name}");
+    }
+}
+
+/// It belongs to the frame that comes next, so to the events with that frame.
+#[test]
+fn what_the_detector_sees_counts_from_its_own_frame_on() {
+    for (frames, expected) in [(15, Finding::OnlyDetector), (16, Finding::UsualMotion)] {
+        let mut stage = Stage::ready(plant_mask());
+        let mask = stage.mask.clone();
+        let person = report(0, valid(block(20, 4, 2, 5)));
+        stage.judge.observe_detector(&person, Medium, &mask);
+        stage.play(&plant(frames));
+        open(&mut stage, Analysis(Medium));
+        stage.play(&plant(3));
+        assert_eq!(stage.last(1), Some(expected), "{frames}");
     }
 }
 

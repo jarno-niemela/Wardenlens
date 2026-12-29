@@ -9,7 +9,6 @@ use super::constants::{BLIND_FRAMES, BLIND_SPREAD, CLEAR_SPREAD, FROZEN_FRAMES};
 pub(super) struct Sight {
     /// Blind frames since the last clear one.
     blind_frames: u32,
-    is_blind: bool,
     /// Pictures in a row that are equal, the first one included.
     equal: u32,
 }
@@ -18,7 +17,6 @@ impl Sight {
     /// No frame yet.
     pub(super) const NEW: Self = Self {
         blind_frames: 0,
-        is_blind: false,
         equal: 0,
     };
 
@@ -26,10 +24,8 @@ impl Sight {
     pub(super) fn observe(&mut self, report: &Report<'_>, follows: bool) {
         if report.spread < BLIND_SPREAD {
             self.blind_frames = self.blind_frames.saturating_add(1);
-            self.is_blind |= self.blind_frames >= BLIND_FRAMES;
         } else if report.spread >= CLEAR_SPREAD {
             self.blind_frames = 0;
-            self.is_blind = false;
         }
         self.equal = if report.is_repeat && follows {
             self.equal.saturating_add(1)
@@ -39,7 +35,7 @@ impl Sight {
     }
 
     pub(super) const fn is_blind(&self) -> bool {
-        self.is_blind
+        self.blind_frames >= BLIND_FRAMES
     }
 
     pub(super) const fn is_frozen(&self) -> bool {
@@ -48,7 +44,7 @@ impl Sight {
 
     /// Whether stillness in the frame just observed means that nothing moved.
     pub(super) const fn can_be_quiet(&self, spread: u16) -> bool {
-        let limit = if self.is_blind {
+        let limit = if self.is_blind() {
             CLEAR_SPREAD
         } else {
             BLIND_SPREAD
