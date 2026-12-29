@@ -15,9 +15,18 @@ use super::{Blocked, MotionMask, Passing, SlotEnd, Untrained};
 
 /// Every slot of the frames, with the mode of each frame.
 fn slots(frames: &[CellSet], mode: impl Fn(u64) -> Mode) -> Vec<SlotEnd> {
+    numbered(frames, |n| n, mode)
+}
+
+/// The same for frames with other numbers than their places.
+fn numbered(
+    frames: &[CellSet],
+    number: impl Fn(u64) -> u64,
+    mode: impl Fn(u64) -> Mode,
+) -> Vec<SlotEnd> {
     let (mut tracker, mut mask) = (Tracker::new(), MotionMask::new());
     let mut ends = Vec::new();
-    for (number, cells) in (0_u64..).zip(frames) {
+    for (number, cells) in (0_u64..).map(number).zip(frames) {
         tracker.observe(number, cells);
         let frame = ValidFrame::for_test(*cells, false, tracker.blobs(), tracker.joined());
         ends.extend(mask.observe(&Report {
@@ -88,6 +97,21 @@ fn each_way_to_pass_is_told_apart() {
         let end = slot(&in_windows(3, &clip));
         assert_eq!(told(end).0, Some(Untrained::TooLittleMotion), "{by:?}");
     }
+}
+
+/// What blocked a slot is no cause for the next one, whether the slot ended or was given up for a missing report.
+#[test]
+fn a_cause_does_not_outlive_its_slot() {
+    let nothing = (Some(Untrained::TooLittleMotion), 0, None);
+    let frames = play(2, &in_windows(5, &vec![block(8, 8, 5, 5); 5]));
+    let ends = slots(&frames, |_| Mode::Day);
+    assert_eq!(ends[0].untrained, Some(Untrained::Passing(Passing::Size)));
+    assert_eq!(told(ends[1]), nothing);
+    // Frame 600 is missing: the slot begins again there and has 1500 frames.
+    let after = |n| if n < 600 { n } else { n + 1 };
+    let ends = numbered(&frames[..2100], after, |_| Mode::Day);
+    assert_eq!(ends.len(), 1);
+    assert_eq!(told(ends[0]), nothing);
 }
 
 #[test]

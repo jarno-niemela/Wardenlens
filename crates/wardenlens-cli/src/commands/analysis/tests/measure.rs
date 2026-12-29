@@ -158,13 +158,18 @@ fn the_mask_is_told_by_day() {
         stage.windy(windy);
         stage.calm(12 - windy);
     }
+    // The same cloth, now that it is learned.
+    stage.windy(1);
     let days = stage.json()["days"].clone();
     let numbers = |key: &str| [0, 1, 2].map(|n| days[n][key].clone());
     let dates = ["2026-01-31", "2026-02-01", "2026-02-02"];
     assert_eq!(numbers("date"), dates.map(Value::from));
-    assert_eq!(numbers("analysed_hours"), [6.0, 24.0, 2.0].map(Value::from));
-    assert_eq!(numbers("slots"), [72, 288, 24].map(Value::from));
-    assert_eq!(numbers("slots_trained"), [15, 6, 0].map(Value::from));
+    assert_eq!(
+        numbers("analysed_hours"),
+        [6.0, 24.0, 2.08].map(Value::from)
+    );
+    assert_eq!(numbers("slots"), [72, 288, 25].map(Value::from));
+    assert_eq!(numbers("slots_trained"), [15, 6, 1].map(Value::from));
     let size = |learned: u32, area: u32| {
         json!({
             "day": {"learned": 0, "with_border": 0, "of": 768},
@@ -174,6 +179,26 @@ fn the_mask_is_told_by_day() {
     // 2 by 2 cells, and 4 by 4 with their border.
     let sizes = [size(0, 0), size(4, 16), size(4, 16)];
     assert_eq!(numbers("mask_cells_at_the_end"), sizes);
+    // Each time the cloth moved is an imagined event: 15 in a slot, before it is learned and after.
+    let events = [225, 90, 15].map(Value::from);
+    let [first, second, third] = numbers("imagined_events");
+    let found = [
+        &first["moved_outside"],
+        &second["moved_outside"],
+        &third["usual_motion"],
+    ];
+    assert_eq!(found.map(Clone::clone), events);
+}
+
+/// A day in which no slot ended has the mask of the day before.
+#[test]
+fn a_new_day_begins_with_the_mask_of_the_last_one() {
+    let mut stage = Stage::new(MIDNIGHT - 300_000);
+    stage.calm(1);
+    stage.frames(1, None);
+    let days = stage.json()["days"].clone();
+    assert_eq!(days[1]["slots"], 0);
+    assert_eq!(days[1]["mask_cells_at_the_end"]["day"]["learned"], 0);
 }
 
 #[test]
@@ -266,14 +291,7 @@ fn imagined_events_show_what_the_judge_would_find() {
     // An event that is not over is not counted.
     stage.frames(5, Some(cloth()));
     let found = stage.json()["days"][0]["imagined_events"].clone();
-    let count: u64 = found
-        .as_object()
-        .unwrap()
-        .values()
-        .filter_map(Value::as_u64)
-        .sum();
-    assert_eq!(count, 2, "{found}");
-    assert!(found.get("usual_motion").is_none(), "{found}");
+    assert_eq!(found, json!({"moved_outside": 2}));
 }
 
 #[test]

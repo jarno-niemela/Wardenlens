@@ -51,13 +51,18 @@ fn picture(squares: &[(usize, usize)]) -> Vec<u8> {
 
 /// The decoder of [`picture`]s: one frame out for each fragment in. `first` is shell that runs before.
 fn pictures(dir: &Path, first: &str) -> DecoderCommand {
+    pictures_with(dir, first, "")
+}
+
+/// The same with Perl that runs before each frame.
+fn pictures_with(dir: &Path, first: &str, each: &str) -> DecoderCommand {
     let init = super::clip().0.len();
     let one = recording(&[(0, 200, vec![&picture(&[])])]).len();
     let head = one - init - FRAME_BYTES;
     launcher(
         dir,
         &format!(
-            "{first}\nexec perl -e '$| = 1; read STDIN, $x, {init}; while (read(STDIN, $x, {head}) == {head}) {{ read STDIN, $x, {FRAME_BYTES}; print $x; }}'"
+            "{first}\nexec perl -e '$| = 1; read STDIN, $x, {init}; while (read(STDIN, $x, {head}) == {head}) {{ read STDIN, $x, {FRAME_BYTES}; {each} print $x; }}'"
         ),
     )
 }
@@ -222,12 +227,36 @@ fn a_new_decoder_starts_at_a_keyframe() {
     assert!(losses.pass(gop(5000, true)).is_some());
     // Without a failure the recorder may go on with any picture.
     assert!(losses.pass(gop(7000, false)).is_some());
-    let hole = Hole {
-        from: 1000,
-        to: 5000,
-        why: "decoder_failed",
-    };
-    assert_eq!(losses.finish(), vec![hole]);
+    let hole = |from, to, why| Hole { from, to, why };
+    // Other lost video ends the hole of the decoder too.
+    losses.broken = Some(8000);
+    assert!(losses.pass(Piece::Hole(hole(9000, 9500, "gap"))).is_none());
+    let expected = vec![
+        hole(1000, 5000, "decoder_failed"),
+        hole(8000, 9000, "decoder_failed"),
+        hole(9000, 9500, "gap"),
+    ];
+    assert_eq!(losses.finish(), expected);
+}
+
+/// The decoder complains about one picture, on time. The mark on the frame starts the warm-up again, as in the service.
+#[tokio::test]
+async fn damaged_video_is_told_and_starts_a_warm_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let still = picture(&[]);
+    let gop = |n: u64| (n * 2000, 200, vec![still.as_slice(); 10]);
+    let gops: Vec<_> = (0..10).map(gop).collect();
+    let path = write(dir.path(), "1", &recording(&gops));
+    let list = format!("a {START} {}\n", path.display());
+    let decoder = pictures_with(dir.path(), "", "print STDERR qq(damaged\\n) if ++$n == 40;");
+    let report = run(dir.path(), &list, decoder).await.unwrap();
+    let frames = &report["cameras"][0]["learning"]["frames"];
+    let count = |name: &str| frames[name].as_u64().unwrap();
+    // For how long the mark stays depends on how much video was fed by then.
+    assert!((1..=20).contains(&count("damaged")), "{frames}");
+    // The last frame with the mark is the first of the second warm-up.
+    assert_eq!(count("warming_up"), 49, "{frames}");
+    assert_eq!(count("damaged") + count("compared"), 51, "{frames}");
 }
 
 /// A decoder that says nothing about its video and ends well, and one that ends at once. Neither is silent in the report.

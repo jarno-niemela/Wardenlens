@@ -97,7 +97,7 @@ impl LiveSubscription for Feed<'_> {
         let zero = *self.zero.get_or_insert(picture.tfdt);
         self.wait_for_frames(picture.tfdt.saturating_sub(zero) / TICKS_PER_MS)
             .await;
-        if self.is_stopped() {
+        if self.stop.load(Ordering::Relaxed) {
             return LiveItem::End(LiveEndReason::Shutdown);
         }
         let at = u64::try_from(at).unwrap_or(0);
@@ -107,10 +107,6 @@ impl LiveSubscription for Feed<'_> {
 }
 
 impl Feed<'_> {
-    fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
     /// Until the frames are close enough behind the picture at `media_ms`.
     async fn wait_for_frames(&mut self, media_ms: u64) {
         loop {
@@ -124,7 +120,7 @@ impl Feed<'_> {
                 self.seen = frames;
             }
             let ahead = media_ms.saturating_sub(frames.saturating_mul(FRAME_MS));
-            if self.is_stopped() || ahead <= self.lead_ms.saturating_add(self.extra_ms) {
+            if ahead <= self.lead_ms.saturating_add(self.extra_ms) {
                 return;
             }
             // A decoder that says nothing gets the video all the same: it may not be able to decode this part.
