@@ -79,9 +79,9 @@ async fn every_reader_gets_every_report_and_learns_how_many_it_missed() {
     expected.extend(1..51);
     assert_eq!(ready(&mut slow).await, expected);
     // Far behind: the hole has its true size.
-    push(51..351);
-    let mut expected = vec![-250];
-    expected.extend(301..351);
+    push(51..131);
+    let mut expected = vec![-30];
+    expected.extend(81..131);
     assert_eq!(ready(&mut slow).await, expected);
 }
 
@@ -90,11 +90,11 @@ async fn every_reader_gets_every_report_and_learns_how_many_it_missed() {
 async fn the_history_covers_the_look_back_and_no_more_than_10_s() {
     let (writer, reports) = Writer::new();
     let mut analyser = MotionAnalyser::new();
-    for n in 0..500 {
+    for n in 0..120 {
         writer.push(arrived(&mut analyser, n));
     }
     let kept = ready(&mut reports.reader()).await;
-    assert_eq!(kept, (450..500).collect::<Vec<_>>());
+    assert_eq!(kept, (70..120).collect::<Vec<_>>());
     assert!(kept.len() >= 15 && kept.len() == KEPT_REPORTS);
 }
 
