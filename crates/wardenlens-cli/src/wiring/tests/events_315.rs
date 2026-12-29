@@ -483,6 +483,105 @@ async fn the_events_route_answers_with_the_store_even_with_no_sources() {
     result.unwrap();
 }
 
+/// Closed events of `cam-ev` in the index before the service starts. Start-up shows a filtered event
+/// again if it closed shortly before the newest stored time, so the last one is far from the others.
+fn seed_judged_events(site: &Site) {
+    use wardenlens_core::events::{
+        Change, Event, EventEnd, EventKind, EventParts, EventSources, FilterReason, Transition,
+        Verdict,
+    };
+    let start = now_ms().saturating_sub(3_600_000);
+    let streak = Verdict::Filtered(FilterReason::Streak);
+    let rows = [
+        (1, 0, streak),
+        (2, 1_000, Verdict::None),
+        (3, 2_000, streak),
+        (4, 3_000, Verdict::Real),
+        (5, 600_000, streak),
+    ];
+    let batch = rows.map(|(id, after, verdict)| {
+        let at = wardenlens_core::time::UnixMs::new(start.saturating_add(after)).unwrap();
+        let event = Event::new(EventParts {
+            id: EventId::new(id).unwrap(),
+            camera: CameraId::new("cam-ev").unwrap(),
+            kind: EventKind::Motion,
+            sources: EventSources::of(EventSource::Onvif),
+            started_at: at,
+            end: EventEnd::Closed {
+                at,
+                reason: EndReason::Stopped,
+            },
+            updated_at: at,
+            verdict,
+        });
+        Transition {
+            seq: id,
+            change: Change::Closed,
+            event: event.unwrap(),
+        }
+    });
+    let mut index = Index::open(site.config.database_path()).unwrap();
+    index.apply_events(&batch).unwrap();
+}
+
+/// `show` over the real index (#821): the default omits the false alarms, every choice pages to its
+/// end, and a cursor the list issued before verdicts existed (that of `all`) is refused by the
+/// default list, as is that of any other choice.
+#[tokio::test(flavor = "multi_thread")]
+async fn show_and_its_cursor_work_over_the_real_index() {
+    let site = Site::new();
+    seed_judged_events(&site);
+    let svc = start_events(
+        &site,
+        Vec::new(),
+        EventInputs::new(InstantClock::new(), Vec::<EventInput<Scripted>>::new()),
+    )
+    .await;
+    eventually("the recovery has run", || async {
+        let (_, body) = svc.get("/api/v1/events?limit=1").await;
+        body["events"][0]["id"] == 5
+    })
+    .await;
+    let choices: [(&str, &[u64]); 4] = [
+        ("", &[5, 4, 2]),
+        ("&show=shown", &[5, 4, 2]),
+        ("&show=filtered", &[3, 1]),
+        ("&show=all", &[5, 4, 3, 2, 1]),
+    ];
+    let mut cursors = Vec::new();
+    for (show, want) in choices {
+        let mut seen = Vec::new();
+        let mut next = String::new();
+        for page in 0..want.len() {
+            let (status, body) = svc
+                .get(&format!("/api/v1/events?limit=1{show}{next}"))
+                .await;
+            assert_eq!(status, 200, "{show}: {body}");
+            seen.push(body["events"][0]["id"].as_u64().unwrap());
+            match body["next_cursor"].as_str() {
+                Some(cursor) => next = format!("&cursor={cursor}"),
+                None => assert_eq!(page + 1, want.len(), "{show}"),
+            }
+            if page == 0 {
+                cursors.push(next.clone());
+            }
+        }
+        assert_eq!(seen, want, "{show}");
+    }
+    for (i, cursor) in cursors.iter().enumerate() {
+        for (j, (show, _)) in choices.iter().enumerate() {
+            let (status, _) = svc
+                .get(&format!("/api/v1/events?limit=1{show}{cursor}"))
+                .await;
+            // The first two are the same choice.
+            let want = if i.max(1) == j.max(1) { 200 } else { 400 };
+            assert_eq!(status, want, "cursor {i} with {show:?}");
+        }
+    }
+    let (_, result) = svc.shutdown().await;
+    result.unwrap();
+}
+
 // ---- the event service inside `shut_down` -----------------------------------------------------
 
 /// A store whose writes never answer, or that takes them and forgets them.

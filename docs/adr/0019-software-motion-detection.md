@@ -217,7 +217,7 @@ drop-out. An event whose only source is the analysis makes no claim about what c
   frames arrive, or is in doubt, leaves the event to become `none` as before. Such an event also closes as `filtered` when its newest frame is over 2 s old, which for all others means `none`. `pending` always becomes `none`.
 - **Does this hide a movement that was seen?** A person who walks in as the picture drops has an outside cell, of the average or of the raising method, in one of these frames, so the event is shown. A person who stays wholly inside the mask is risk 2 of ADR 0017, no more than today.
 - If the event waits for its end and video comes back, R0 to R2 judge every new valid frame and can still show it. The 5 s of warm-up are seen by nobody; the state says so.
-- **Crash window.** ADR 0017 section 6 looks for events that closed just before a crash by their end time and allows 30 s plus `hold`. Here the close can come 5 s + 120 s later still. For rows with source `analysis` the window is **30 s + `hold` + 125 s**.
+- **Crash window.** ADR 0017 section 6 looks for events that closed just before a crash by their end time and allows 30 s plus `hold`. Here the close can come 5 s + 120 s later still. For rows with source `analysis` the window is **30 s + `hold` + 127 s** (corrected by #819: a blind stretch followed by silence takes 2 s more than 125), with 60 s for `hold` as in ADR 0017.
 
 **Fail open.** If the *judge* fails, the event is shown, as in ADR 0017. If the *detector* fails, the failure itself is shown: the state with its cause (section 6) and "not watching since ..." on the Cameras page and in Recent. The video exists.
 
@@ -330,7 +330,7 @@ Cameras live in the registry, not in the TOML file, so the settings per camera a
 | #848 | 6 | columns in the registry with a migration, and CLI options, not the TOML file; also touches `index`; log every change |
 | #849 | 3, 4, 6 | add blocked by #824; `EventSource::Analysis`, refused in the catalogue; models without an entry count as without events; the close from the feed, also after `Lagged`; count drop-outs |
 | #858 (after #815) | 4 | `Judged` gains `complete`, sent when video is lost and only for the last delivered frame; what the end of a lease does if the sources are exactly `{analysis}` |
-| #819 | 4 | crash window of 30 s + `hold` + 125 s for rows with source `analysis` |
+| #819 | 4 | crash window of 30 s + `hold` + 127 s for rows with source `analysis` |
 | #820, #824 | 4 | R4 with `min(2, s)` only for `{analysis}`, tested with a camera event at `high`; doubt (a) and (b); complete evidence. Scenes: plant or clock in `E` and a person only flow sees; a person under a lamp that toggles every frame for 9 s |
 | #850, #852, #851, #853 | 2 | build in this order; #853 (flow) last. #851: "becomes background" means under 15 % of the frames active, not none |
 | #854 | 7 | add the visible false events after the filter, all scenes of section 2, the counts, and the decision about flow |

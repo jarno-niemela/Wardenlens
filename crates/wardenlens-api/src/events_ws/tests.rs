@@ -2039,21 +2039,25 @@ fn event_dtos() -> Vec<EventDto> {
                         reason,
                     },
                 };
-                let e = Event::new(EventParts {
-                    id: EventId::new(u64::try_from(i64::MAX).unwrap()).unwrap(),
-                    camera: CameraId::new(&"c".repeat(32)).unwrap(),
-                    kind,
-                    sources,
-                    started_at: UnixMs::new(1_700_000_000_000).unwrap(),
-                    end,
-                    updated_at: UnixMs::new(1_700_000_000_000).unwrap(),
-                    verdict: wardenlens_core::events::Verdict::None,
-                })
-                .unwrap();
-                out.push(EventDto::from_event(&e));
+                for (verdict, ..) in crate::tests::events_fake::VERDICTS {
+                    // Only `motion` is judged: the core refuses the rest.
+                    let e = Event::new(EventParts {
+                        id: EventId::new(u64::try_from(i64::MAX).unwrap()).unwrap(),
+                        camera: CameraId::new(&"c".repeat(32)).unwrap(),
+                        kind,
+                        sources,
+                        started_at: UnixMs::new(1_700_000_000_000).unwrap(),
+                        end,
+                        updated_at: UnixMs::new(1_700_000_000_000).unwrap(),
+                        verdict,
+                    });
+                    out.extend(e.ok().as_ref().map(EventDto::from_event));
+                }
             }
         }
     }
+    // 7 kinds with no verdict and `motion` with 6; 6 ends; 2 source sets.
+    assert_eq!(out.len(), (7 + 6) * 6 * 2);
     out
 }
 
@@ -2197,6 +2201,25 @@ fn the_schema_rejects_malformed_messages() {
         v["archive"]["path"] = json!("/srv/x");
         v
     }));
+    let event = |f: &dyn Fn(&mut Value)| {
+        let m = Outbound::Event {
+            seq: 1,
+            change: ChangeDto::Updated,
+            event: event_dtos().remove(0),
+        };
+        let mut v = serde_json::from_str::<Value>(&encode(&m).unwrap()).unwrap();
+        f(&mut v["event"]);
+        v
+    };
+    assert!(validate(&root, &root, &event(&|_| ()), "$").is_ok());
+    rows.push(("a null verdict", event(&|e| e["verdict"] = Value::Null)));
+    rows.push(("free text", event(&|e| e["filter_reason"] = json!("wind"))));
+    for field in ["verdict", "filter_reason"] {
+        let v = event(&|e| {
+            e.as_object_mut().unwrap().remove(field);
+        });
+        rows.push(("a missing verdict field", v));
+    }
     for (name, v) in rows {
         assert!(
             validate(&root, &root, &v, "$").is_err(),
@@ -2621,3 +2644,4 @@ async fn a_connect_that_cannot_get_a_fresh_poll_counts_the_timeout_and_still_con
 mod events;
 mod events_adversary_313;
 mod revalidation;
+mod verdicts;

@@ -317,3 +317,17 @@ async fn the_whole_drain_costs_one_grace_whatever_the_queue_does() {
     );
     assert_eq!(counters.lost_at_stop, 2);
 }
+
+/// A late verdict can have replaced the event's `Closed` in the queue, so dropping it after three
+/// failures would lose the end of the event.
+#[tokio::test(start_paused = true)]
+async fn a_late_verdict_is_retried_for_good_like_a_close() {
+    let r = rig(FakeStore::with(|s| s.mode = Some(Mode::Down)));
+    r.hub.publish(vec![closed(1, 1), late(2, 1)]);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(r.store.state(|s| s.calls.len()) > 5);
+    r.store.set_mode(Mode::Ok);
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(r.store.row(1), Some(late(2, 1).event));
+    assert_eq!(r.finish().await.dropped_after_retries, 0);
+}

@@ -263,6 +263,19 @@
               "null"
             ]
           },
+          "filter_reason": {
+            "description": "Why it is a false alarm; `null` unless `verdict` is `filtered`.",
+            "enum": [
+              null,
+              "usual_motion",
+              "streak",
+              "light_change"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "The event id.",
             "format": "int64",
@@ -305,6 +318,16 @@
           "truncated": {
             "description": "True when `ended_at` is not the end of the activity (any reason but `stopped`).",
             "type": "boolean"
+          },
+          "verdict": {
+            "description": "What the video analysis, or a user, thinks of the event: `none` (not judged, or in doubt), `pending` (being judged), `real` or `filtered` (a false alarm). It can change, also after the event has closed.",
+            "enum": [
+              "none",
+              "pending",
+              "real",
+              "filtered"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -315,7 +338,9 @@
           "started_at",
           "ended_at",
           "end_reason",
-          "truncated"
+          "truncated",
+          "verdict",
+          "filter_reason"
         ],
         "type": "object"
       },
@@ -1623,6 +1648,15 @@
               "format": "int32",
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Which verdicts: `shown` (the default: every event but the filtered ones), `filtered` or `all`; anything else is 400.",
+            "in": "query",
+            "name": "show",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           },
           {
