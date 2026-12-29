@@ -98,6 +98,16 @@ impl Verdict {
         }
     }
 
+    /// Whether a closed event with this verdict can have a recap (ADR 0017 section 7): not a false alarm, nor one that is
+    /// still being judged.
+    #[must_use]
+    pub const fn recap_eligible(self) -> bool {
+        match self {
+            Self::None | Self::Real => true,
+            Self::Pending | Self::Filtered(_) => false,
+        }
+    }
+
     /// The stored code of the verdict, 0 to 3.
     #[must_use]
     pub const fn code(self) -> u8 {

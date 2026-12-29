@@ -63,6 +63,7 @@ mod rule_tests;
 #[cfg(test)]
 mod stage;
 
+pub use constants::ANALYSIS_DELAY_MS;
 pub use finding::Finding;
 
 use std::collections::VecDeque;
@@ -72,9 +73,7 @@ use super::mask::MotionMask;
 use super::picture::Mode;
 use crate::events::{EventId, FRESH_MS, OpenTimes, PENDING_MS, Verdict};
 use crate::time::{DurationMs, MonoMs};
-use constants::{
-    ANALYSIS_DELAY_MS, KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS,
-};
+use constants::{KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS};
 use evidence::Evidence;
 
 const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);

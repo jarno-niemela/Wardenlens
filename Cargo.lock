@@ -3611,6 +3611,7 @@ dependencies = [
  "wardenlens-index",
  "wardenlens-ingest",
  "wardenlens-live",
+ "wardenlens-mp4",
  "wardenlens-onvif",
  "wardenlens-recorder",
  "wardenlens-secrets",

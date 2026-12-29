@@ -82,7 +82,7 @@ pub(in crate::motion) fn hits(frames: &[CellSet]) -> Vec<Hits> {
         slot.observe(number, &frame, at / 50);
         slot.end_tracks(tracker.ended(), number);
         if at + 1 == SLOT_FRAMES {
-            slots.push(slot.finish());
+            slots.push(slot.finish().hits);
         }
     }
     slots

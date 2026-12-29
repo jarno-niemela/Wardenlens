@@ -67,6 +67,22 @@ impl Verdict {
         matches!(self, Self::Filtered(_))
     }
 
+    /// Whether the server cuts a recap of an event with this verdict (ADR 0017 section 7): not of a false alarm, nor of one that
+    /// is still being judged.
+    pub const fn recap_eligible(self) -> bool {
+        matches!(self, Self::None | Self::Real)
+    }
+
+    /// The later of two verdicts on one event.
+    #[must_use]
+    pub const fn later(self, other: Self) -> Self {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+
     /// How far the judgement has come. The server only ever moves an event up this scale (ADR 0017 section 6, "Allowed
     /// changes"), so of two copies of one event the higher one is the later one, whichever way and in whichever order they came.
     const fn rank(self) -> u8 {
@@ -81,7 +97,8 @@ impl Verdict {
 
 /// Gives `event` the verdict of `other`, another copy of the same event, if that one is later.
 pub fn take_later_verdict(event: &mut EventDto, other: &EventDto) {
-    if Verdict::of(other).rank() > Verdict::of(event).rank() {
+    let held = Verdict::of(event);
+    if held.later(Verdict::of(other)) != held {
         event.verdict.clone_from(&other.verdict);
         event.filter_reason.clone_from(&other.filter_reason);
     }

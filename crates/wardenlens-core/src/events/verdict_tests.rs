@@ -67,3 +67,17 @@ fn the_allowed_changes_are_exactly_those_of_the_adr() {
         }
     }
 }
+
+#[test]
+fn only_an_event_without_a_verdict_or_a_real_one_has_a_recap() {
+    for (verdict, want) in [
+        (NONE, true),
+        (PENDING, false),
+        (REAL, true),
+        (USUAL, false),
+        (STREAK, false),
+        (LIGHT, false),
+    ] {
+        assert_eq!(verdict.recap_eligible(), want, "{verdict:?}");
+    }
+}
