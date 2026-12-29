@@ -12,7 +12,7 @@
 //! and on the way out (every row read): core's `RtspPath` rules (no `@`, no credential parameter,
 //! the character set), then the catalogue's query allow-list for the camera's model
 //! ([`wardenlens_core::catalogue::query_allowed`]). A row that fails on read is a typed error, not
-//! a panic. `remove` deletes the registry row only; segments keep their `camera_id` and are
+//! a panic. `remove` deletes the registry row and the motion mask only; segments keep their `camera_id` and are
 //! orphans, found with a `LEFT JOIN` ([`Index::orphan_camera_ids`]).
 
 use std::num::NonZeroU16;
@@ -117,7 +117,24 @@ pub struct StoredCamera {
     updated_at: UnixMs,
 }
 
+/// One registration of a camera: its id and when it was registered. A camera that was removed and
+/// added again under the same id is another registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub(crate) camera: CameraId,
+    pub(crate) created_at: UnixMs,
+}
+
 impl StoredCamera {
+    /// Which registration of the camera this row is.
+    #[must_use]
+    pub fn registration(&self) -> Registration {
+        Registration {
+            camera: self.record.id.clone(),
+            created_at: self.created_at,
+        }
+    }
+
     /// The stored fields.
     #[must_use]
     pub fn record(&self) -> &CameraRecord {
@@ -407,8 +424,8 @@ impl Index {
     }
 
     /// Removes the registry row of `id`; `true` when there was one. **Segments are not touched**:
-    /// they stay, and [`Index::orphan_camera_ids`] lists their camera. A missing id writes
-    /// nothing.
+    /// they stay, and [`Index::orphan_camera_ids`] lists their camera. Its motion mask goes in the
+    /// same statement (`ON DELETE CASCADE`). A missing id writes nothing.
     ///
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`].

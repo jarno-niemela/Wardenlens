@@ -14,6 +14,7 @@ mod event_prune_tests;
 mod event_tests;
 mod guard_tests;
 mod hygiene;
+mod mask_tests;
 mod matrix_tests;
 mod migrate_tests;
 mod model;

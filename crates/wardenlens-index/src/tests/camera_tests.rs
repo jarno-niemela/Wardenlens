@@ -19,12 +19,12 @@ use crate::error::IndexError;
 
 const T0: i64 = 1_700_000_000_000;
 
-fn at(ms: i64) -> UnixMs {
+pub(super) fn at(ms: i64) -> UnixMs {
     UnixMs::new(ms).unwrap()
 }
 
 /// A synthetic catalogue: `acme/c1` lists one query, `acme/c2` lists none.
-fn catalogue() -> Vec<CatalogueEntry> {
+pub(super) fn catalogue() -> Vec<CatalogueEntry> {
     let entry = |model: &str, paths: &str| {
         CatalogueEntry::from_toml_str(&format!(
             "vendor = \"Acme\"\nmodel = \"{model}\"\nsupport = \"community\"\n\
@@ -53,11 +53,11 @@ fn record(id: &str, model: (&str, &str), port: u16, main: &str, sub: Option<&str
     )
 }
 
-fn simple(id: &str) -> CameraRecord {
+pub(super) fn simple(id: &str) -> CameraRecord {
     record(id, ("acme", "c1"), 554, "/main", Some("/sub"))
 }
 
-fn generation(idx: &Index) -> i64 {
+pub(super) fn generation(idx: &Index) -> i64 {
     idx.conn
         .query_row("SELECT generation FROM index_meta", [], |r| r.get(0))
         .unwrap()
@@ -1283,7 +1283,7 @@ fn the_cameras_table_is_exactly_the_adr_columns_and_has_no_foreign_key() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 fn code_of(file: &str) -> String {

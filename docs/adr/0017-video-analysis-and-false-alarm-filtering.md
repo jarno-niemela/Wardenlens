@@ -256,6 +256,11 @@ section 8, a revision, and a bitmap per mode of the learned cells that are *new 
 slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged,
 oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere.
 
+**In the index (#826).** Table `motion_masks`, one row per camera: the learned value and the areas, each with its limit, and the revision of the areas, which every write of them
+raises by 1 and must name. The index reads neither value; the format version is inside each, for the learned one in byte 3. The row goes with the row of the camera (foreign key).
+`camera remove` and `camera add` work beside a running service, so a save names the camera **and when it was registered**: what was learned from the old view is refused for a camera
+that was added again under the same id.
+
 ## 5. The rules
 
 > Amended by ADR 0019 (#845): only while an event's sources are exactly `{analysis}`, R4 needs `min(2, s)` cells, `s` = the sensitivity; for every other event 2 cells, as below. For events with source `analysis`, R0 has two more cases: a blob outside `E` that only the raising method sees, and a series of light steps that raised or continued the event (ADR 0019 section 4).

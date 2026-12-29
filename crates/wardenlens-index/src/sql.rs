@@ -120,7 +120,8 @@ pub(crate) const CAMERA_EXISTS: ReadSql = ReadSql("SELECT count(*) FROM cameras 
 
 pub(crate) const CAMERA_COUNT: ReadSql = ReadSql("SELECT count(*) FROM cameras");
 
-/// Removes the registry row only: segments carry no foreign key and stay (ADR 0005 section 5).
+/// Removes the registry row and, by the foreign key of `motion_masks`, the mask of the camera.
+/// Segments carry no foreign key and stay (ADR 0005 section 5).
 pub(crate) const DELETE_CAMERA: &str = "DELETE FROM cameras WHERE id = ?1";
 
 /// The camera ids that have segments but no registry row, ?1 the row count to fetch.
@@ -128,6 +129,35 @@ pub(crate) const ORPHAN_CAMERAS: ReadSql = ReadSql(
     "SELECT DISTINCT s.camera_id FROM segments s LEFT JOIN cameras c ON c.id = s.camera_id \
     WHERE c.id IS NULL ORDER BY s.camera_id LIMIT ?1",
 );
+
+// The motion masks (ticket #826, ADR 0017 section 4). Each value has its own statements, so that
+// neither reads nor writes the other.
+
+/// ?1 id, ?2 the time of the registration.
+pub(crate) const REGISTRATION_EXISTS: ReadSql =
+    ReadSql("SELECT count(*) FROM cameras WHERE id = ?1 AND created_at_ms = ?2");
+
+/// ?1 camera.
+pub(crate) const LEARNED_MASK: ReadSql =
+    ReadSql("SELECT learned FROM motion_masks WHERE camera_id = ?1");
+
+/// ?1 camera.
+pub(crate) const MASK_AREAS: ReadSql =
+    ReadSql("SELECT areas_revision, areas FROM motion_masks WHERE camera_id = ?1");
+
+/// ?1 camera.
+pub(crate) const AREAS_REVISION: ReadSql =
+    ReadSql("SELECT areas_revision FROM motion_masks WHERE camera_id = ?1");
+
+/// ?1 camera, ?2 the learned state.
+pub(crate) const SAVE_LEARNED_MASK: &str = "INSERT INTO motion_masks (camera_id, learned) \
+    VALUES (?1, ?2) ON CONFLICT (camera_id) DO UPDATE SET learned = excluded.learned";
+
+/// ?1 camera, ?2 the new revision, ?3 the areas. The caller has compared the revision in the same
+/// transaction.
+pub(crate) const SAVE_MASK_AREAS: &str = "INSERT INTO motion_masks \
+    (camera_id, areas_revision, areas) VALUES (?1, ?2, ?3) ON CONFLICT (camera_id) DO UPDATE SET \
+    areas_revision = excluded.areas_revision, areas = excluded.areas";
 
 // The API tokens (ticket #65). Plain data access: nothing here hashes or compares a secret.
 
