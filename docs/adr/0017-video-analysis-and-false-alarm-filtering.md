@@ -69,7 +69,7 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
 
 **The build.** One Docker stage builds `ffmpeg-8.1.4.tar.xz` (sha256 `8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac`, signature by the FFmpeg release key `FCF9
 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8` checked on 2026-12-25) with the flags in Appendix A: the H.264 decoder, the MP4 reader, scaling and the `pipe` protocol, nothing
-else. The result is one static file of 6.1 MiB, LGPL-2.1-or-later, at `/usr/local/libexec/wardenlens/ffmpeg`. The Ubuntu 24.04 package was the alternative: `ffmpeg`
+else. The result is one static file of 4.6 MiB (built in the image; 6.1 MiB with the compiler of the measuring host), LGPL-2.1-or-later, at `/usr/local/libexec/wardenlens/ffmpeg`. The Ubuntu 24.04 package was the alternative: `ffmpeg`
 7:6.1.1-3ubuntu5 needs 182 packages, 382 MiB installed, is built with GPL parts, and had no entry in `noble-updates` or `noble-security` on 2026-12-25 while upstream had released
 6.1.7.
 
@@ -101,8 +101,8 @@ The call numbers are x86_64 only; any other target reports `sandbox_unavailable`
 that one core: a process of normal priority that stays on it keeps 31 % beside 65 spinning threads and 11 % beside 256, with pauses of up to 92 ms. The other cores are not
 touched, and the threads of the service may move there; on a host with one core they cannot.
 ffmpeg decoded five good clips and a damaged one to the same bytes inside and outside. Landlock ABI 6 needs Linux 6.12; Docker's default seccomp profile allows the Landlock calls
-(moby `profiles`, `seccomp/default.json`, read 2026-12-25). The sandbox was not yet run in a container: there `/proc` shows only the container, so processes of the same uid
-outside it can use up the 256. `compose.yaml` also gets a `pids_limit` (docker task). **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every
+(moby `profiles`, `seccomp/default.json`, read 2026-12-25). `scripts/docker-selftest` passed in the image on
+2026-12-28 (Linux 7.0). In a container `/proc` shows only the container, so processes of the same uid outside it can use up the 256. `compose.yaml` also gets a `pids_limit` (docker task). **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every
 event is shown.
 
 **On an ffmpeg update** the list is traced again (`strace -f`), and `scripts/docker-selftest` decodes a good and a damaged clip and runs the probe inside the sandbox of the new
@@ -119,8 +119,8 @@ image, so a missing call or a hole fails the build check. The strace test of ADR
 | restart | after every end: kill, reap, wait 1 s doubling to 60 s; back to 1 s after 60 s of frames. Dropping the handle kills and reaps |
 | gap | a marked frame starts a new warm-up, since ffmpeg repeats pictures where it has none, and repeats must not count as "nothing moved". Marked are: every frame up to the first one after a step of over 1 s, or backwards, in media or arrival time; frames of video that gained over 1 s on its arrival time (join burst, backlog after a stall), until it gains at most 0.2 s in a second; frames that come out over 1 s later than the least delay of the last 25 frames, until the delay is within 0.4 s of it (video that cannot be decoded); every frame with a delay of over 3 s; **damaged** frames, next row |
 | damaged | ffmpeg conceals a damaged slice with the last picture, on time, so no clock shows it. Its error text does (`-loglevel repeat+error`: equal messages are written too). A frame is damaged from an error on, until 1 s after the newest video fed by then. ffmpeg writes the error before the frame. When a frame was read, the service asks the kernel what waits in the pipe of stderr, so the order of the two pipes does not matter; text that came just after the frame marks it too, which is safe. A camera whose video always makes ffmpeg complain has only damaged frames: no warm-up ends, every event is shown, and the frames say `damaged`, so the state can name it. After 1 MiB of text the session starts again |
-| delay | the start of the newest fragment fed, less the media time of the frame. ffmpeg 8.0.1 has 0.3 to 1.0 s at 5 to 25 pictures per second, a value that differs from start to start, and up to 1.8 s at one. A busy host or a slow consumer adds to it; a new steady delay is normal after 25 frames, but above 3 s in all no warm-up ends and every event is shown |
-| not marked | video lost without an error: up to about a second, and up to 7 repeats (1.4 s) at the end of a longer stretch; video at up to 1.25 times its pace. Damage without an error, measured with ffmpeg 8.0.1 on a synthetic clip: one flipped bit in one picture gave no error in 28 of 60 cases, 10 bits in 49 of 60, and then the picture was wrong, not still. In 10 s of damage in every picture (26 kinds, 5 and 15 fps) at most 4 frames in a row (0.8 s) showed nothing new without a mark. A stream made on purpose of valid still pictures cannot be told from a still scene |
+| delay | the start of the newest fragment fed, less the media time of the frame. The pinned 8.1.4 has 0.20, 0.13 and 0.12 s at 5, 15 and 25 pictures per second (synthetic clip, in the image). ffmpeg 8.0.1 of a distribution has 0.3 to 1.0 s, a value that differs from start to start, and up to 1.8 s at one. A busy host or a slow consumer adds to it; a new steady delay is normal after 25 frames, but above 3 s in all no warm-up ends and every event is shown |
+| not marked | video lost without an error: up to about a second, and up to 7 repeats (1.4 s) at the end of a longer stretch; video at up to 1.25 times its pace. Damage without an error, measured with ffmpeg 8.0.1 on a synthetic clip: one flipped bit in one picture gave no error in 28 of 60 cases, 10 bits in 49 of 60, and then the picture was wrong, not still. If a camera leaves out whole slices without a gap in RTP, there is no error either, and that part of the picture can stand still (at most 8 frames, 1.6 s, seen by the adversary in round 3 of #816 with ffmpeg 8.0.1 and a synthetic clip with 4 slices per picture). In 10 s of damage in every picture (26 kinds, 5 and 15 fps) at most 4 frames in a row (0.8 s) showed nothing new without a mark. A stream made on purpose of valid still pictures cannot be told from a still scene |
 
 Tests use small fake programs. The test with a real decoder is skipped with a message when ffmpeg is absent, and fails instead when `WARDENLENS_REQUIRE_DECODER=1`.
 `scripts/docker-selftest` always runs the real file in the sandbox, in the image, without a GPU.
@@ -448,8 +448,8 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 ## Consequences
 
 - Easier: Recent shows what matters without a click; the sub stream is decoded once for everything that comes later.
-- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in one place; `docker.test.sh`
-  checks the pin.
+- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in `docker/Dockerfile` and in the
+  fixture that `docker.test.sh` compares it with, and rebuilds after a glibc advisory, since the program contains the C library (steps: `docs/deploy.md`).
 - Cost for five cameras: about 17 % of one core, about 150 MiB in the children, one more permanent camera connection each. The sub hubs of ADR 0008 now always exist.
 
 ## Residual risks
@@ -475,7 +475,9 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 7. After a camera is turned, the old mask stays for 30 days. The user can remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
    over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore refuses to filter above a share (#820).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
-   decoders), and 512 MiB per decoder and 256 threads for all that start together.
+   decoders), and 512 MiB per decoder and 256 threads for all that start together. Decoders
+   that are taken over one after another hold up to 256 more each, because each start counts the tasks that exist: about six of them can use up the `pids_limit` of 2048, and
+   then the service cannot start threads and recording can suffer.
 9. If the service is killed (`SIGKILL`), its decoders are not. Linux can tie a child only to the **thread** that started it, and such a thread of the service may end while the
    service runs. ffmpeg ends at the end of its input. A decoder that was taken over can stay, inside its sandbox, until the container stops.
 
@@ -485,7 +487,7 @@ Approvals needed before the decoder tasks start. Sizes and versions as of 2026-1
 
 | # | what | licence | size | without it |
 |---|---|---|---|---|
-| 1 | program **ffmpeg 8.1.4**, own minimal build in the image; build stage only: `make`, `nasm`, `xz-utils` from Debian | LGPL-2.1-or-later; the image carries the licence text and the source address | 6.1 MiB in the image, 11.2 MiB source download | no filtering at all |
+| 1 | program **ffmpeg 8.1.4**, own minimal build in the image; build stage only: `make`, `nasm`, `xz-utils` from Debian | LGPL-2.1-or-later; the image carries the licence text and the source address | 4.6 MiB in the image, 11.2 MiB source download | no filtering at all |
 | 2 | crate **landlock 0.4.8**, with `enumflags2` and `enumflags2_derive` 0.7.12, used by `decode` | MIT or Apache-2.0 | 72 KiB, 17 KiB (source) | the decoder could read the vault key, or a second container is needed |
 | 3 | crate **seccompiler 0.5.0**, used by `decode` | Apache-2.0 or BSD-3-Clause | 127 KiB (source) | a taken-over decoder could send UDP into the network and, through the limits of the service process, stop the recording |
 | 4 | new direct uses of crates already in the tree: `decode` uses `tokio` (`process`, `io-util`, `time`, `sync`), `rustix` (`process`, `thread`), `thiserror` and `core`; `cli` uses `decode` | as today | none | 1 cannot be connected |

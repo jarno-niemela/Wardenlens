@@ -127,7 +127,7 @@ STAGING.
 | published port | `${WARDENLENS_LAN_ADDR:-127.0.0.1}:443` to container `8080` | `${WARDENLENS_STAGING_LAN_ADDR:?}:8443` to container `8080` |
 | GPU | `deploy.resources.reservations.devices` (all, as today) | **none** (Phase 1 and 2 code does not use the GPU; sharing with a VRAM cap is Phase 3) |
 | `mem_limit`, `memswap_limit` | none (as today) | `4g`, `4g` (derivation in Decision 1, last bullet) |
-| `cpus`, `pids_limit` | none | `2.0`, `512` |
+| `cpus`, `pids_limit` | none, `2048` (ADR 0017, #817) | `2.0`, `512` |
 | `oom_score_adj` | `0` | `500` (a host OOM kills staging first) |
 | `user` | `${WARDENLENS_UID:-10001}:${WARDENLENS_GID:-10001}` | `${WARDENLENS_STAGING_UID:?}:${WARDENLENS_STAGING_GID:?}`, **`10002:10002`** in `deploy/staging/.env` (a different uid and gid; #329 asserts the resolved values differ) |
 | `restart`, `stop_grace_period`, `read_only`, `cap_drop`, `security_opt`, `tmpfs`, `ulimits`, `logging`, `healthcheck` | as the current `compose.yaml` | **identical** (a tooling test compares the two files on exactly this list) |
