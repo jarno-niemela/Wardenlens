@@ -294,6 +294,20 @@ fn imagined_events_show_what_the_judge_would_find() {
     assert_eq!(found, json!({"moved_outside": 2}));
 }
 
+/// The judge looks at an event until 400 ms after its close. What it finds then is what counts.
+#[test]
+fn an_imagined_event_waits_for_the_last_look() {
+    let mut stage = Stage::new(MIDNIGHT);
+    stage.calm(1);
+    // One frame is too little to say that something moved outside the mask. The close is at frame 50; three frames say it.
+    stage.frames(1, Some(cloth()));
+    stage.frames(49, None);
+    stage.frames(3, Some(cloth()));
+    stage.frames(20, None);
+    let found = stage.json()["days"][0]["imagined_events"].clone();
+    assert_eq!(found, json!({"moved_outside": 1}));
+}
+
 #[test]
 fn lost_video_is_told_by_cause() {
     let hole = |from, to, why| Hole { from, to, why };
