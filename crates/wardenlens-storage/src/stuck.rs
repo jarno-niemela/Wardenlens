@@ -345,4 +345,52 @@ mod tests {
         }
         assert_eq!(out(&mut s), [0; 5]);
     }
+
+    #[test]
+    fn a_file_that_is_gone_is_forgotten_but_only_by_a_complete_listing() {
+        let mut s = Stuck::<u32>::default();
+        s.record(&1, false);
+        s.record(&2, false);
+        assert_eq!(s.failed_among([1].iter(), false), HashSet::from([1]));
+        assert_eq!(s.failures.len(), 2);
+        assert_eq!(s.failed_among([1].iter(), true), HashSet::from([1]));
+        assert_eq!(s.failures.len(), 1);
+    }
+
+    #[test]
+    fn when_the_archive_comes_or_goes_every_deletion_is_tried_again() {
+        let file = Candidate::for_test(1);
+        let id = SegmentId::new(1);
+        let mut s = StuckFiles::default();
+        let fail = |s: &mut StuckFiles| {
+            s.hot.record(&id, false);
+            s.archive.record(&id, false);
+            s.hot_quarantine.record(&file, false);
+            s.archive_quarantine.record(&file, false);
+        };
+        let out = |s: &mut StuckFiles| {
+            [
+                s.hot.excluded([id].iter(), true).len(),
+                s.archive.excluded([id].iter(), true).len(),
+                s.hot_quarantine.excluded([file.clone()].iter(), true).len(),
+                s.archive_quarantine
+                    .excluded([file.clone()].iter(), true)
+                    .len(),
+            ]
+        };
+        fail(&mut s);
+        for _ in 0..5 {
+            s.end_tick();
+        }
+        s.archive_changed();
+        assert_eq!(out(&mut s), [0; 4]);
+        // The wait for the next retry starts anew.
+        fail(&mut s);
+        for _ in 0..RETRY_TICKS - 1 {
+            s.end_tick();
+        }
+        assert_eq!(out(&mut s), [1; 4]);
+        s.end_tick();
+        assert_eq!(out(&mut s), [0; 4]);
+    }
 }

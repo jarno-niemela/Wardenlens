@@ -90,7 +90,9 @@ fn while_the_archive_refuses_the_main_disk_deletes_without_asking_it() {
         ..ARCHIVE_FLOOR
     });
     w.state.lock().unwrap().locked = vec![(Tier::Archive, "cam-1")];
-    assert_eq!(w.tick().delete_failed, 60);
+    let r = w.tick();
+    assert!(r.delete_failed == 60 && r.deleted > 0, "{r:?}");
+    assert_eq!(count(&w.state, Op::Open(Tier::Archive)), 0, "{r:?}");
     let asked = count(&w.state, Op::Open(Tier::Archive));
     for _ in 0..10 {
         w.record(SEG);
@@ -179,7 +181,9 @@ fn a_move_the_archive_could_keep_is_never_replaced_by_a_deletion() {
             w.record(SEG);
             w.tick();
         }
-        assert_eq!(w.env.find("cam-1", 10).unwrap().tier, Tier::Archive);
+        for n in 10..20 {
+            assert_eq!(w.env.find("cam-1", n).unwrap().tier, Tier::Archive, "{n}");
+        }
     }
 }
 
@@ -363,6 +367,165 @@ fn a_file_that_can_neither_be_moved_nor_deleted_is_replaced_in_the_same_tick() {
     let r = w.tick();
     assert_eq!((r.unverified, r.delete_failed), (3, 3), "{r:?}");
     assert!(w.hot_free() >= 25_000, "{} {r:?}", w.hot_free());
+}
+
+#[test]
+fn newer_video_is_not_deleted_for_a_refusing_file_when_the_archive_can_take_it() {
+    // The oldest on the main disk is larger than the archive could ever hold, and refuses.
+    let env = Env::new();
+    for n in 0..10 {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    env.add("cam-9", 10, 40 * SEG, Tier::Hot);
+    for n in 11..40 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    let start = Start {
+        hot_free: 4_500,
+        arch_free: 25_500,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 40);
+    w.state.lock().unwrap().pinned = vec![(Tier::Hot, "cam-9")];
+    let r = w.tick();
+    assert_eq!(r.delete_failed, 1, "{r:?}");
+    assert_eq!(w.gone_since(11), 0, "{r:?}");
+    assert!(w.env.find("cam-1", 0).is_none(), "the archive's oldest");
+    assert!(w.hot_free() >= 5_000, "{r:?}");
+}
+
+#[test]
+fn while_writes_fail_every_other_action_is_for_the_main_disk_and_the_others_try() {
+    let mut w = World::new(&Start {
+        actions: 1,
+        hot_free: 14_000,
+        ..RAISED
+    });
+    fail_writes(&w, true);
+    for t in 0..200 {
+        if t % 2 == 0 {
+            w.record(SEG);
+        }
+        w.tick();
+    }
+    assert_eq!(w.lost, 0);
+    // The disk works again: the next try finds out.
+    w.state.lock().unwrap().fault = None;
+    let mut moved = 0;
+    for _ in 0..12 {
+        w.record(SEG);
+        moved += w.tick().moved;
+    }
+    assert!(moved >= 5, "{moved} moves");
+}
+
+#[test]
+fn segments_that_cannot_be_moved_load_the_rows_a_few_times_only() {
+    let mut w = World::new(&Start {
+        hot_free: 19_500,
+        arch_free: 300_000,
+        archive: 10,
+        actions: 64,
+        ..ARCHIVE_FLOOR
+    });
+    unreadable(&w, 10..50);
+    w.tick();
+    let loads = w.env.index.faults.lock().unwrap().loads;
+    assert!(loads <= 4, "{loads} loads");
+}
+
+#[test]
+fn failing_writes_do_not_make_refusing_files_tried_again() {
+    let mut w = World::new(&Start {
+        hot_free: 18_000,
+        ..ARCHIVE_FLOOR
+    });
+    w.state.lock().unwrap().pinned_files = (60..70)
+        .map(|n| {
+            let rel = Env::rel("cam-1", n);
+            (Tier::Hot, rel.rsplit('/').next().unwrap().to_owned())
+        })
+        .collect();
+    fail_writes(&w, true);
+    let mut failed = 0;
+    for _ in 0..60 {
+        w.record(SEG);
+        failed += w.tick().delete_failed;
+    }
+    assert_eq!(w.lost, 0);
+    // Ten files, and in one tick of 16 those with the fewest failures again.
+    assert!((10..=50).contains(&failed), "{failed} failures");
+}
+
+#[test]
+fn segments_that_cannot_be_moved_are_replaced_in_the_same_tick() {
+    let mut w = World::new(&Start {
+        hot_free: 15_000,
+        arch_free: 300_000,
+        archive: 10,
+        actions: 64,
+        ..ARCHIVE_FLOOR
+    });
+    unreadable(&w, 10..13);
+    let r = w.tick();
+    assert_eq!((r.unverified, r.deleted), (3, 0), "{r:?}");
+    assert!(w.hot_free() >= 20_000, "{} {r:?}", w.hot_free());
+}
+
+#[test]
+fn a_move_the_index_refuses_and_the_archive_cannot_keep_is_deleted_in_the_same_tick() {
+    let mut w = World::new(&Start {
+        hot: 60,
+        hot_cap: 100_000,
+        hot_free: 5_000,
+        hot_floor: 25,
+        archive: 5,
+        arch_cap: 10_000,
+        arch_free: 4_000,
+        arch_floor: 25,
+        actions: 64,
+    });
+    w.env.index.faults.lock().unwrap().set_tier = true;
+    let r = w.tick();
+    assert!(r.deleted > 0 && r.moved == 0, "{r:?}");
+}
+
+#[test]
+fn a_new_plan_makes_no_room_for_a_move_that_failed() {
+    // One write fails, and a segment that cannot be read makes the loop plan again.
+    let mut w = World::new(&Start {
+        hot_free: 15_000,
+        arch_free: 112_000,
+        actions: 64,
+        ..ARCHIVE_FLOOR
+    });
+    fail_writes(&w, false);
+    unreadable(&w, 62..63);
+    let before = w.arch_free();
+    let r = w.tick();
+    assert_eq!((r.archive_failures, r.unverified), (1, 1), "{r:?}");
+    assert!(
+        w.arch_free() <= before + 2 * SEG_U,
+        "{} {r:?}",
+        w.arch_free()
+    );
+}
+
+#[test]
+fn failing_writes_leave_room_for_one_segment_a_tick() {
+    for actions in [2, 3, 4, 8] {
+        let mut w = World::new(&Start {
+            hot_free: 18_000,
+            actions,
+            ..ARCHIVE_FLOOR
+        });
+        fail_writes(&w, true);
+        for _ in 0..80 {
+            w.record(SEG);
+            w.tick();
+        }
+        assert_eq!(w.lost, 0, "{actions} actions");
+    }
 }
 
 /// Everything at once: folders of the archive that refuse, single files that cannot be deleted on

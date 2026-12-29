@@ -28,30 +28,18 @@ const fn deletion(id: SegmentId, bytes: u64, kind: Kind) -> Step {
 }
 
 impl Candidates {
-    /// For the steps `todo` over `segments`, without what `excluded` names. Empty when `todo`
-    /// deletes nothing on the archive.
+    /// For the steps `todo` over `segments`, without what `excluded` names.
     pub(crate) fn new(
         todo: &[Step],
         segments: &[StoredSegment],
         subjects: &Subjects,
         excluded: impl Fn(SegmentId) -> bool,
     ) -> Self {
-        let (mut needed, mut passing) = (false, HashSet::new());
-        for step in todo {
-            match step.kind {
-                Kind::DeleteArchived { after_move } => {
-                    needed = true;
-                    if after_move {
-                        passing.insert(step.id);
-                    }
-                }
-                Kind::DeleteQuarantined(_) => needed = true,
-                Kind::Move { .. } | Kind::DeleteHot => {}
-            }
-        }
-        if !needed {
+        if todo.is_empty() {
             return Self::default();
         }
+        let passes = |s: &&Step| s.kind == Kind::DeleteArchived { after_move: true };
+        let passing: HashSet<SegmentId> = todo.iter().filter(passes).map(|s| s.id).collect();
         let mut queue = Vec::new();
         let mut arriving = HashMap::new();
         for s in segments {
@@ -110,4 +98,74 @@ pub(crate) fn hot_spares(
         .into_iter()
         .map(|s| deletion(s.id, s.bytes, Kind::DeleteHot))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(id, tier, time)`, 10 bytes each.
+    fn world(rows: &[(u64, Tier, i64)]) -> (Vec<StoredSegment>, Subjects) {
+        let segments: Vec<StoredSegment> = rows
+            .iter()
+            .map(|(id, tier, at)| StoredSegment {
+                id: SegmentId::new(*id),
+                tier: *tier,
+                bytes: 10,
+                ended_at: Timestamp::from_unix_millis(*at),
+            })
+            .collect();
+        let place = |s: &StoredSegment| match s.tier {
+            Tier::Hot => Place::Hot,
+            _ => Place::Archive,
+        };
+        let subjects = segments.iter().map(|s| (s.id, (place(s), s.bytes)));
+        let subjects = subjects.collect();
+        (segments, subjects)
+    }
+
+    fn ids(steps: impl IntoIterator<Item = Step>) -> Vec<u64> {
+        steps.into_iter().map(|s| s.id.as_u64()).collect()
+    }
+
+    #[test]
+    fn the_archives_oldest_come_first_and_arrivals_take_their_place() {
+        // Two rows were archived out of order: 5 and 6 are newer than 7 on the hot tier.
+        let rows = [
+            (6, Tier::Archive, 60),
+            (1, Tier::Archive, 10),
+            (5, Tier::Archive, 50),
+            (2, Tier::Archive, 20),
+            (7, Tier::Hot, 40),
+            (8, Tier::Hot, 45),
+        ];
+        let (segments, mut subjects) = world(&rows);
+        // A row that is not loaded is never a candidate.
+        subjects.remove(&SegmentId::new(6));
+        let after = Kind::DeleteArchived { after_move: true };
+        let todo = [deletion(SegmentId::new(7), 10, after)];
+        let two = |id: SegmentId| id.as_u64() == 2;
+        let mut c = Candidates::new(&todo, &segments, &subjects, two);
+        c.arrived(SegmentId::new(7), 10);
+        c.arrived(SegmentId::new(8), 10);
+        let all: Vec<Step> = std::iter::from_fn(|| c.take_oldest()).collect();
+        assert_eq!(all[1].kind, after);
+        assert_eq!(ids(all), [1, 7, 5]);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn spares_are_the_hot_rows_the_plan_leaves_alone_oldest_first() {
+        let rows = [
+            (4, Tier::Hot, 40),
+            (1, Tier::Archive, 10),
+            (3, Tier::Hot, 30),
+            (2, Tier::Hot, 20),
+            (5, Tier::Hot, 50),
+        ];
+        let (segments, _) = world(&rows);
+        let todo = [deletion(SegmentId::new(2), 10, Kind::DeleteHot)];
+        let four = |id: SegmentId| id.as_u64() == 4;
+        assert_eq!(ids(hot_spares(&todo, &segments, four)), [3, 5]);
+    }
 }

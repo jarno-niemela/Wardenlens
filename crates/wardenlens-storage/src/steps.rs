@@ -143,6 +143,13 @@ pub(crate) fn given_up_bytes(steps: &[Step]) -> u64 {
         .fold(0, |sum, s| sum.saturating_add(s.bytes))
 }
 
+/// Put the deletion `first` before `todo`, in place of that segment's move and what serves it.
+pub(crate) fn delete_before_moves(todo: &mut Vec<Step>, first: Step) {
+    let serves = |s: &Step| matches!(s.reason, Reason::Move(id, _) if id == first.id);
+    todo.retain(|s| s.id != first.id && !serves(s));
+    todo.insert(0, first);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +234,19 @@ mod tests {
     fn a_deletion_names_the_move_it_serves_or_the_archives_floor() {
         let s = steps(&planned(240, 240), &subjects(), Limits::default());
         assert_eq!(short(&s), ["a0>4", "m4", "a1>5", "m5", "a2", "a3"]);
+    }
+
+    #[test]
+    fn a_deletion_put_first_replaces_the_move_and_what_made_room_for_it() {
+        let mut s = steps(&planned(240, 240), &subjects(), Limits::default());
+        let hot = Step {
+            id: SegmentId::new(4),
+            bytes: 10,
+            kind: Kind::DeleteHot,
+            reason: Reason::OwnFloor,
+        };
+        delete_before_moves(&mut s, hot);
+        assert_eq!(short(&s), ["h4", "a1>5", "m5", "a2", "a3"]);
     }
 
     #[test]

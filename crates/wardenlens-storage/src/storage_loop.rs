@@ -23,7 +23,9 @@ use crate::mover::{Mover, Outcome, Skip};
 use crate::probe::{ArchiveProbe, Probe, ProbeResult, UnavailableCause, VolumeUsage};
 use crate::reconcile::{Mode, ReconcileReport, Reconciled, Reconciler};
 use crate::status::{self, TierRows};
-use crate::steps::{Kind, Limits, Place, Reason, Step, Subjects, given_up_bytes, steps};
+use crate::steps::{
+    Kind, Limits, Place, Reason, Step, Subjects, delete_before_moves, given_up_bytes, steps,
+};
 use crate::stuck::StuckFiles;
 
 /// The cap on segment rows (SEC-2; ADR 0005 section 6). It bounds the memory of one plan (about
@@ -254,13 +256,6 @@ struct TickState {
     archive_closed: bool,
 }
 
-/// Put the deletion `first` before `todo`, in place of that segment's move and what serves it.
-fn delete_before_moves(todo: &mut Vec<Step>, first: Step) {
-    let serves = |s: &Step| matches!(s.reason, Reason::Move(id, _) if id == first.id);
-    todo.retain(|s| s.id != first.id && !serves(s));
-    todo.insert(0, first);
-}
-
 /// One plan while it is carried out.
 struct Run<'a> {
     account: Option<ArchiveAccount>,
@@ -274,8 +269,6 @@ struct Run<'a> {
     refused: bool,
     planned_available: bool,
     max_actions: usize,
-    /// Actions of this tick before this plan.
-    at_start: usize,
     tick: &'a mut TickState,
     current: &'a mut ProbeResult,
     /// Actions of this tick.
@@ -306,12 +299,9 @@ impl Run<'_> {
             .is_none_or(|a| a.shortfall(bytes) > 0 && self.candidates.is_empty())
     }
 
-    /// Whether to plan again because something refused: only after progress, while actions are
-    /// left, and a few times per tick.
+    /// Whether to plan again because something refused: a few times per tick.
     fn may_replan(&mut self) -> bool {
-        let may = *self.executed > self.at_start
-            && *self.executed < self.max_actions
-            && self.tick.refusal_replans < MAX_REFUSAL_REPLANS;
+        let may = self.tick.refusal_replans < MAX_REFUSAL_REPLANS;
         self.tick.refusal_replans = self.tick.refusal_replans.saturating_add(u32::from(may));
         may
     }
@@ -891,8 +881,6 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         let p = self.probe.run(&self.usage, self.failures, may_clear);
         if p.failures_cleared {
             self.failures = 0;
-        }
-        if p.failures_cleared {
             self.writes = Writes::FailedLast;
         }
         let available = p.archive.is_available();
@@ -1180,7 +1168,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 }
             }
             let moves = todo.iter().any(|s| matches!(s.kind, Kind::Move { .. }));
-            if moves && self.writes == Writes::FailedLast {
+            let actions_left = *executed < self.cfg.max_actions_per_tick;
+            if (moves || hold) && actions_left && self.writes == Writes::FailedLast {
+                self.writes = Writes::TryAgain;
                 let mode = PlanMode {
                     held: true,
                     ..PlanMode::default()
@@ -1193,7 +1183,6 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     refuse_hot,
                 };
                 if let Some(first) = steps(&alone, &subjects, limits).into_iter().next() {
-                    self.writes = Writes::TryAgain;
                     delete_before_moves(&mut todo, first);
                 }
             }
@@ -1232,7 +1221,6 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 refused: false,
                 planned_available,
                 max_actions: self.cfg.max_actions_per_tick,
-                at_start: *executed,
                 tick: &mut tick,
                 current,
                 executed,
@@ -1269,6 +1257,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     if run.tick.failed.contains(&(step.id, true)) || self.returned_pending {
                         continue;
                     }
+                    if self.writes == Writes::FailedLast && *run.executed < run.max_actions {
+                        // The new plan puts a deletion on the main disk before this try.
+                        return Err(Ended::Replan);
+                    }
                     if run.shortfall(step.bytes) > 0 {
                         // Something this move counted on did not happen: a new plan has other room
                         // for it, or gives it up.
@@ -1290,7 +1282,12 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 }
             }
             match self.take_step(step, run)? {
-                Effect::Undeletable => run.hot_short = run.hot_short.saturating_add(step.bytes),
+                Effect::Undeletable => {
+                    run.hot_short = run.hot_short.saturating_add(step.bytes);
+                    if self.writes == Writes::TryAgain {
+                        self.writes = Writes::FailedLast;
+                    }
+                }
                 Effect::Unmovable => {
                     run.tick.unmovable.push(step.id);
                     run.refused = true;
