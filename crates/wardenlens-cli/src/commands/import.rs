@@ -47,7 +47,8 @@
 //!   changes, the id may stand for another camera or view: its mask is deleted, a running service
 //!   can no longer save the old one, and the row says so. For a new host this comes before the
 //!   vault writes; otherwise a crash after them would make the next run see the same host and keep
-//!   the mask. A vault without a readable host counts as a new host. Another name, login or model
+//!   the mask. It is done once more after them, for a service that started in between with the old
+//!   host. A vault without a readable host counts as a new host. Another name, login or model
 //!   keeps the mask. The dry run does not tell, because it does not open the vault.
 //! * **A run that fails midway leaves orphans.** If the registry write fails after the vault
 //!   writes of that camera (the registry refuses the row, the disk is full), the vault holds
@@ -921,25 +922,31 @@ pub(super) fn write_all(
             continue;
         }
         // Before the vault has the new host: see the module docs.
-        let mut mask = MaskFate::Kept;
-        if existing.is_some() && !is_stored_host(&vault, d)? {
-            mask = index.forget_view(&d.id).map_err(ImportError::Index)?;
+        let is_moved = existing.is_some() && !is_stored_host(&vault, d)?;
+        let mut mask = Vec::new();
+        if is_moved {
+            mask.extend(around_move(&mut index, &d.id, |_| {
+                write_vault(&mut vault, d)
+            })?);
+        } else {
+            write_vault(&mut vault, d)?;
         }
-        write_vault(&mut vault, d)?;
         let record = CameraRecord::new(
             d.id.clone(),
             r.model.clone(),
             d.port,
             StreamSet::new(d.path.clone(), None),
         );
-        let by_row = index
-            .upsert_camera(&record, catalogue, now()?)
-            .map_err(ImportError::Index)?;
+        mask.push(
+            index
+                .upsert_camera(&record, catalogue, now()?)
+                .map_err(ImportError::Index)?,
+        );
         rows.push(row(
             r,
             if existing.is_none() {
                 Status::Imported
-            } else if [mask, by_row].contains(&MaskFate::Dropped) {
+            } else if mask.contains(&MaskFate::Dropped) {
                 Status::UpdatedWithoutMask
             } else {
                 Status::Updated
@@ -949,13 +956,29 @@ pub(super) fn write_all(
     Ok(rows)
 }
 
-/// Whether the vault has the host of `d` for this camera. No host, or a value of another kind, is
-/// not that host.
+/// Drops the mask of a camera before and after `write` puts its new host into the vault. Before, because a crash in between
+/// must not keep the mask; after, because a service that started in between shows the old view and may save it.
+fn around_move(
+    index: &mut Index,
+    id: &CameraId,
+    write: impl FnOnce(&Index) -> Result<(), ImportError>,
+) -> Result<[MaskFate; 2], ImportError> {
+    let before = index.forget_view(id).map_err(ImportError::Index)?;
+    write(index)?;
+    let after = index.forget_view(id).map_err(ImportError::Index)?;
+    Ok([before, after])
+}
+
+/// Whether the vault has the host of `d` for this camera. No host, a value of another kind or one that
+/// cannot be decrypted is not that host; the import then writes a new one.
 fn is_stored_host(vault: &Vault, d: &CameraDraft) -> Result<bool, ImportError> {
     let id =
         d.id.entry_id(EntryKind::Host)
             .map_err(ImportError::Camera)?;
-    let stored = vault.get(&id).map_err(ImportError::Vault)?;
+    let stored = match vault.get(&id) {
+        Err(VaultError::CorruptEntry { .. }) => return Ok(false),
+        stored => stored.map_err(ImportError::Vault)?,
+    };
     Ok(matches!(
         stored.map(|e| e.value),
         Some(Value::Text(host)) if host.expose_secret() == d.host.expose()
@@ -1909,6 +1932,63 @@ key_file = "/srv/wl/keys/secrets.key"
         let status = import_one(&config, &d, default_model().unwrap()).unwrap();
         assert_eq!(status, Status::UpdatedWithoutMask);
         assert_mask_is_gone(&config, &old, "no host");
+    }
+
+    /// The host in the vault is damaged: the import does not stop, and repairs it.
+    #[test]
+    fn a_host_that_does_not_decrypt_counts_as_another_one_and_is_replaced() {
+        let (_dir, config, old) = masked_site();
+        let d = camera_at(AT, "First", "pass-one-1");
+        damage(&config, &d.id.entry_id(EntryKind::Host).unwrap());
+        let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+        assert_eq!(status, Status::UpdatedWithoutMask);
+        assert_mask_is_gone(&config, &old, "damaged host");
+        assert_eq!(
+            vault_values(&config, &d.id)[0].as_deref(),
+            Some("192.0.2.5")
+        );
+    }
+
+    /// Changes one byte in the sealed value of `id`. The id is in the file more than once.
+    fn damage(config: &Config, id: &wardenlens_core::entry::EntryId) {
+        let path = vault_path(config);
+        let good = std::fs::read(&path).unwrap();
+        let name = id.as_str().as_bytes();
+        let places = good.windows(name.len()).enumerate();
+        for (at, _) in places.filter(|(_, text)| *text == name) {
+            let mut bad = good.clone();
+            let Some(byte) = bad.iter_mut().skip(at).nth(name.len().saturating_add(30)) else {
+                continue;
+            };
+            *byte ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            let key = KeyFile::load(config.key_file()).unwrap();
+            let read = Vault::open(&path, key).and_then(|vault| vault.get(id));
+            if matches!(read, Err(VaultError::CorruptEntry { .. })) {
+                return;
+            }
+        }
+        panic!("the value was not found");
+    }
+
+    /// A service that starts while the vault gets the new host has read the old one. What it learns there is not kept.
+    #[test]
+    fn a_service_that_starts_during_the_move_can_save_nothing() {
+        let (_dir, config, old) = masked_site();
+        let id = CameraId::new("agentdvr-1").unwrap();
+        let mut index = Index::open(config.database_path()).unwrap();
+        let mut between = None;
+        let fates = around_move(&mut index, &id, |index| {
+            between = Some(registration(index));
+            let of = between.as_ref().unwrap();
+            assert_eq!(index.learned_mask(of).unwrap(), None, "dropped before");
+            Ok(())
+        });
+        assert_eq!(fates.unwrap(), [MaskFate::Dropped, MaskFate::Kept]);
+        for stale in [&old, &between.unwrap()] {
+            let saved = index.save_learned_mask(stale, b"old view");
+            assert!(matches!(saved, Err(IndexError::CameraNotRegistered)));
+        }
     }
 
     /// A camera that had no mask is not told to have lost one.
