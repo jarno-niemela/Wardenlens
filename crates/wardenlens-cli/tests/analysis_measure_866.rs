@@ -152,9 +152,17 @@ fn silent_decoder(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A decoder that gives nothing slows the run to the pace of the video, so it is still going when the signal comes.
+/// A decoder that gives nothing slows the run to the pace of the video, so it is still going when the signal comes: once
+/// from `kill`, and once from Ctrl-C in a terminal, which the decoder gets too.
 #[test]
 fn a_signal_ends_the_run_with_the_report_so_far() {
+    use rustix::process::Signal;
+    for (to_group, signal) in [(false, Signal::TERM), (true, Signal::INT)] {
+        ends_by(to_group, signal);
+    }
+}
+
+fn ends_by(to_group: bool, signal: rustix::process::Signal) {
     let (dir, list) = lab();
     let Some(silent) = silent_decoder(dir.path()) else {
         return;
@@ -168,7 +176,7 @@ fn a_signal_ends_the_run_with_the_report_so_far() {
         skip("the kernel has no sandbox for the decoder");
         return;
     }
-    let child = measure(&list, &silent)
+    let child = std::os::unix::process::CommandExt::process_group(&mut measure(&list, &silent), 0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -184,13 +192,21 @@ fn a_signal_ends_the_run_with_the_report_so_far() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let pid = rustix::process::Pid::from_child(&child.0);
-    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    if to_group {
+        rustix::process::kill_process_group(pid, signal).unwrap();
+    } else {
+        rustix::process::kill_process(pid, signal).unwrap();
+    }
     let mut text = String::new();
     std::io::Read::read_to_string(child.0.stdout.as_mut().unwrap(), &mut text).unwrap();
     assert_eq!(child.0.wait().unwrap().code(), Some(1));
     let report: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(report["complete"], false, "{text}");
-    assert_eq!(report["cameras"][0]["camera"], "door");
+    let camera = &report["cameras"][0];
+    assert_eq!(camera["camera"], "door");
+    // The user ended it, so no decoder has failed.
+    let nothing = json!({"count": {}, "seconds": {}});
+    assert_eq!(camera["not_played"], nothing, "{text}");
 }
 
 #[test]

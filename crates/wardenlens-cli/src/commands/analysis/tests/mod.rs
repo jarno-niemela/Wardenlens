@@ -4,6 +4,8 @@
     reason = "test code over synthetic data; an overflow is a failing test"
 )]
 
+mod account;
+mod adversary_866;
 mod input;
 mod measure;
 mod reader;

@@ -8,15 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
-use wardenlens_core::live::LiveFragment;
 use wardenlens_decode::{DECODER_ARGS, DecoderCommand, FRAME_BYTES};
 
-use super::super::reader::{Gop, Hole, Piece};
-use super::super::{Losses, MeasureError, measure};
+use super::super::input::file_list;
+use super::super::{MeasureError, measure};
 use super::{START, clips, recording, write};
 
 /// A launcher that is a shell script. Written by a child process, see #697.
-fn launcher(dir: &Path, body: &str) -> DecoderCommand {
+pub(super) fn launcher(dir: &Path, body: &str) -> DecoderCommand {
     let path = dir.join("launcher");
     let mut child = Command::new("/bin/sh")
         .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
@@ -31,13 +30,28 @@ fn launcher(dir: &Path, body: &str) -> DecoderCommand {
     DecoderCommand::new(path, "/fake/decoder").unwrap()
 }
 
-async fn run(dir: &Path, list: &str, decoder: DecoderCommand) -> Result<Value, MeasureError> {
-    let list = write(dir, "list", list.as_bytes());
-    measure(&list, decoder, Arc::new(AtomicBool::new(false))).await
+pub(super) async fn run(list: &str, decoder: DecoderCommand) -> Result<Value, MeasureError> {
+    let cameras = file_list(list.as_bytes()).unwrap();
+    let report = measure(cameras, decoder, Arc::new(AtomicBool::new(false))).await?;
+    assert_adds_up(&report);
+    Ok(report)
+}
+
+/// The rule of `account.rs`, in every run of these tests. The frames that were analysed are counted elsewhere.
+pub(super) fn assert_adds_up(report: &Value) {
+    for camera in report["cameras"].as_array().unwrap() {
+        let mut parts = camera["time_ms"].as_object().unwrap().clone();
+        let all = parts.remove("all").unwrap();
+        let sum: i64 = parts.values().map(|ms| ms.as_i64().unwrap()).sum();
+        assert_eq!(all, sum, "{report}");
+        let frames = camera["learning"]["frames"].as_object().unwrap();
+        let frames: i64 = frames.values().map(|n| n.as_i64().unwrap()).sum();
+        assert_eq!(parts["analysed"], frames * 200, "{report}");
+    }
 }
 
 /// A picture as the analysis gets it, sent as it is in place of H.264: a grey room with a dark square per place.
-fn picture(squares: &[(usize, usize)]) -> Vec<u8> {
+pub(super) fn picture(squares: &[(usize, usize)]) -> Vec<u8> {
     let mut frame = vec![128_u8; FRAME_BYTES];
     for &(left, top) in squares {
         for row in top..top + 20 {
@@ -50,12 +64,12 @@ fn picture(squares: &[(usize, usize)]) -> Vec<u8> {
 }
 
 /// The decoder of [`picture`]s: one frame out for each fragment in. `first` is shell that runs before.
-fn pictures(dir: &Path, first: &str) -> DecoderCommand {
+pub(super) fn pictures(dir: &Path, first: &str) -> DecoderCommand {
     pictures_with(dir, first, "")
 }
 
 /// The same with Perl that runs before each frame.
-fn pictures_with(dir: &Path, first: &str, each: &str) -> DecoderCommand {
+pub(super) fn pictures_with(dir: &Path, first: &str, each: &str) -> DecoderCommand {
     let init = super::clip().0.len();
     let one = recording(&[(0, 200, vec![&picture(&[])])]).len();
     let head = one - init - FRAME_BYTES;
@@ -102,9 +116,7 @@ async fn a_scene_from_the_files_to_the_report() {
         (1, 0..30) => &walk[usize::try_from(tick).unwrap()],
         _ => &calm,
     });
-    let report = run(dir.path(), &list, pictures(dir.path(), ""))
-        .await
-        .unwrap();
+    let report = run(&list, pictures(dir.path(), "")).await.unwrap();
     assert_eq!(report["complete"], true);
     assert_eq!(report["speed"]["video_s"], 40);
     let camera = &report["cameras"][0];
@@ -141,9 +153,7 @@ async fn two_slots_from_the_files_to_the_report() {
         (7, 0..30) => &walk[usize::try_from(tick).unwrap()],
         _ => &calm,
     });
-    let report = run(dir.path(), &list, pictures(dir.path(), ""))
-        .await
-        .unwrap();
+    let report = run(&list, pictures(dir.path(), "")).await.unwrap();
     let learning = &report["cameras"][0]["learning"];
     let frames = json!({"warming_up": 25, "compared": 3275});
     assert_eq!(learning["frames"], frames);
@@ -171,9 +181,7 @@ async fn a_lost_file_is_told_and_the_video_after_it_is_measured() {
         START + 40_000,
         good = good.display(),
     );
-    let report = run(dir.path(), &list, pictures(dir.path(), ""))
-        .await
-        .unwrap();
+    let report = run(&list, pictures(dir.path(), "")).await.unwrap();
     let [a, b] = [0, 1].map(|n| report["cameras"][n].clone());
     let hole = json!({"count": {"missing_file": 1}, "seconds": {"missing_file": 20}});
     assert_eq!(a["not_played"], hole);
@@ -201,42 +209,11 @@ async fn a_new_parameter_set_starts_a_new_decoder() {
     let [one, two] = files.map(|(name, file)| write(dir.path(), name, &file));
     let (one, two, next) = (one.display(), two.display(), START + 8000);
     let list = format!("a {START} {one}\na {next} {two}\n");
-    let report = run(dir.path(), &list, pictures(dir.path(), "")).await;
+    let report = run(&list, pictures(dir.path(), "")).await;
     let camera = report.unwrap()["cameras"][0].clone();
     assert_eq!(camera["not_played"], json!({"count": {}, "seconds": {}}));
     let frames = json!({"warming_up": 50, "compared": 30});
     assert_eq!(camera["learning"]["frames"], frames);
-}
-
-/// After a failure the next decoder starts at a keyframe. The video before it is lost, and is told as one hole.
-#[test]
-fn a_new_decoder_starts_at_a_keyframe() {
-    let gop = |at: i64, is_sync: bool| {
-        let picture = LiveFragment::new(0, 0, 9000, is_sync, Vec::new().into());
-        Piece::Gop(Gop {
-            is_new: false,
-            init: Vec::new(),
-            pictures: vec![(at, picture)],
-        })
-    };
-    let mut losses = Losses {
-        broken: Some(1000),
-        ..Losses::default()
-    };
-    assert!(losses.pass(gop(3000, false)).is_none());
-    assert!(losses.pass(gop(5000, true)).is_some());
-    // Without a failure the recorder may go on with any picture.
-    assert!(losses.pass(gop(7000, false)).is_some());
-    let hole = |from, to, why| Hole { from, to, why };
-    // Other lost video ends the hole of the decoder too.
-    losses.broken = Some(8000);
-    assert!(losses.pass(Piece::Hole(hole(9000, 9500, "gap"))).is_none());
-    let expected = vec![
-        hole(1000, 5000, "decoder_failed"),
-        hole(8000, 9000, "decoder_failed"),
-        hole(9000, 9500, "gap"),
-    ];
-    assert_eq!(losses.finish(), expected);
 }
 
 /// The decoder complains about one picture, on time. The mark on the frame starts the warm-up again, as in the service.
@@ -249,7 +226,7 @@ async fn damaged_video_is_told_and_starts_a_warm_up() {
     let path = write(dir.path(), "1", &recording(&gops));
     let list = format!("a {START} {}\n", path.display());
     let decoder = pictures_with(dir.path(), "", "print STDERR qq(damaged\\n) if ++$n == 40;");
-    let report = run(dir.path(), &list, decoder).await.unwrap();
+    let report = run(&list, decoder).await.unwrap();
     let frames = &report["cameras"][0]["learning"]["frames"];
     let count = |name: &str| frames[name].as_u64().unwrap();
     // For how long the mark stays depends on how much video was fed by then.
@@ -267,7 +244,7 @@ async fn video_that_the_decoder_does_not_decode_is_told() {
         let path = write(dir.path(), "1", &recording(&clips(2)));
         let list = format!("a {START} {}\n", path.display());
         let decoder = launcher(dir.path(), body);
-        let report = run(dir.path(), &list, decoder).await.unwrap();
+        let report = run(&list, decoder).await.unwrap();
         let holes = report["cameras"][0]["not_played"].clone();
         assert_eq!(holes["count"], json!({"decoder_failed": count}), "{body}");
     }
@@ -279,7 +256,7 @@ async fn a_decoder_that_cannot_run_ends_the_run() {
     let path = write(dir.path(), "1", &recording(&clips(1)));
     let list = format!("a {START} {}\n", path.display());
     let missing = DecoderCommand::new(dir.path().join("none"), "/fake/decoder").unwrap();
-    let ended = run(dir.path(), &list, missing).await;
+    let ended = run(&list, missing).await;
     assert!(matches!(ended, Err(MeasureError::Decoder(_))), "{ended:?}");
 }
 
@@ -293,12 +270,11 @@ async fn a_decoder_that_can_no_longer_run_leaves_the_report() {
     let (path, second) = (path.display(), START + 20_000);
     let list = format!("a {START} {path}\na {second} {path}\n");
     let decoder = pictures(dir.path(), r#"rm "$0""#);
-    let report = run(dir.path(), &list, decoder).await.unwrap();
+    let report = run(&list, decoder).await.unwrap();
     let holes = &report["cameras"][0]["not_played"];
     assert_eq!(report["speed"]["video_s"], 8);
     assert_eq!(holes["seconds"]["gap"], 12);
-    // 4 GOPs up to their last picture.
-    assert_eq!(holes["seconds"]["decoder_failed"], 7, "{holes}");
+    assert_eq!(holes["seconds"]["decoder_failed"], 8, "{holes}");
 }
 
 #[tokio::test]
@@ -306,9 +282,9 @@ async fn a_run_that_was_stopped_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "1", &recording(&clips(1)));
     let list = format!("a {START} {}\n", path.display());
-    let list = write(dir.path(), "list", list.as_bytes());
+    let cameras = file_list(list.as_bytes()).unwrap();
     let stop = Arc::new(AtomicBool::new(true));
-    let report = measure(&list, launcher(dir.path(), "exit 3"), stop);
+    let report = measure(cameras, launcher(dir.path(), "exit 3"), stop);
     let report = report.await.unwrap();
     assert_eq!(report["complete"], false);
     assert_eq!(report["cameras"][0]["learning"]["frames"], json!({}));
@@ -339,7 +315,7 @@ async fn a_real_decoder_keeps_up_without_a_gap() {
 a {second} {file}
 "
     );
-    let report = run(dir.path(), &list, decoder).await.unwrap();
+    let report = run(&list, decoder).await.unwrap();
     let camera = &report["cameras"][0];
     assert_eq!(camera["not_played"], json!({"count": {}, "seconds": {}}));
     let frames = &camera["learning"]["frames"];

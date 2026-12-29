@@ -43,6 +43,41 @@ struct Shared {
     frames: watch::Sender<u64>,
     /// The piece that ended the session, for the next one.
     next: Mutex<Option<Piece>>,
+    taken: Mutex<Taken>,
+    waits: AtomicU64,
+}
+
+impl Shared {
+    fn new(first: &Gop) -> Self {
+        let mut taken = Taken::default();
+        taken.add(first);
+        Self {
+            now: AtomicU64::new(0),
+            frames: watch::Sender::new(0),
+            next: Mutex::new(None),
+            taken: Mutex::new(taken),
+            waits: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The video that a session has taken over from the reader, whether the decoder got it or not.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Taken {
+    pub(super) ms: i64,
+    /// The sums of [`Gop::step`]: those later and those earlier.
+    pub(super) late: i64,
+    pub(super) early: i64,
+    pub(super) end: i64,
+}
+
+impl Taken {
+    pub(super) fn add(&mut self, gop: &Gop) {
+        self.ms = self.ms.saturating_add(gop.ms);
+        self.late = self.late.saturating_add(gop.step.max(0));
+        self.early = self.early.saturating_add(gop.step.min(0));
+        self.end = gop.end;
+    }
 }
 
 /// The arrival time of the picture that is fed.
@@ -79,7 +114,11 @@ impl LiveSubscription for Feed<'_> {
     async fn next(&mut self) -> LiveItem {
         while self.pictures.is_empty() {
             match self.pieces.recv().await {
-                Some(Piece::Gop(gop)) if !gop.is_new => self.pictures.extend(gop.pictures),
+                Some(Piece::Gop(gop)) if !gop.is_new => {
+                    let taken = self.shared.taken.lock();
+                    taken.unwrap_or_else(PoisonError::into_inner).add(&gop);
+                    self.pictures.extend(gop.pictures);
+                }
                 next => {
                     let mut place = self
                         .shared
@@ -107,7 +146,7 @@ impl LiveSubscription for Feed<'_> {
 }
 
 impl Feed<'_> {
-    /// Until the frames are close enough behind the picture at `media_ms`.
+    /// Until the frames are close enough behind the picture at `media_ms`, or the user ends the run.
     async fn wait_for_frames(&mut self, media_ms: u64) {
         loop {
             let frames = *self.frames.borrow_and_update();
@@ -120,12 +159,16 @@ impl Feed<'_> {
                 self.seen = frames;
             }
             let ahead = media_ms.saturating_sub(frames.saturating_mul(FRAME_MS));
-            if ahead <= self.lead_ms.saturating_add(self.extra_ms) {
+            let is_close = ahead <= self.lead_ms.saturating_add(self.extra_ms);
+            if is_close || self.stop.load(Ordering::Relaxed) {
                 return;
             }
             // A decoder that says nothing gets the video all the same: it may not be able to decode this part.
             if timeout(STARVED, self.frames.changed()).await.is_err() {
                 self.extra_ms = self.extra_ms.saturating_add(LEAD_MS);
+                if frames > 0 {
+                    self.shared.waits.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -137,8 +180,11 @@ pub(super) struct Session {
     pub(super) next: Option<Piece>,
     /// Why the decoder ended before its video did.
     pub(super) failure: Option<Ended>,
-    /// The arrival of the last picture that was fed.
-    pub(super) fed_until: i64,
+    pub(super) taken: Taken,
+    pub(super) frames: u64,
+    /// How often a decoder that worked gave nothing for a second of real time and was fed more. Its next frames can look
+    /// late, which starts a warm-up that the camera did not cause.
+    pub(super) waits: u64,
 }
 
 /// Decodes from `first` on as long as the video goes on without a break.
@@ -149,11 +195,7 @@ pub(super) async fn session(
     stop: &AtomicBool,
     mut on_frame: impl FnMut(&Frame),
 ) -> Session {
-    let shared = Shared {
-        now: AtomicU64::new(0),
-        frames: watch::Sender::new(0),
-        next: Mutex::new(None),
-    };
+    let shared = Shared::new(&first);
     let mut feed = Some(Feed {
         // The size and the codec string are for viewers.
         init: LiveInit::new(String::new(), first.init.into(), 0, 0),
@@ -190,7 +232,12 @@ pub(super) async fn session(
     let is_done =
         |ended: &Ended| matches!(ended.cause, DecodeEnd::InputEnded(LiveEndReason::Shutdown));
     Session {
-        fed_until: i64::try_from(shared.now.into_inner()).unwrap_or(i64::MAX),
+        frames: *shared.frames.borrow(),
+        waits: shared.waits.into_inner(),
+        taken: shared
+            .taken
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner),
         failure: ended.filter(|ended| !is_done(ended)),
         next: shared
             .next
@@ -209,11 +256,14 @@ mod tests {
     use tokio::time::Instant;
 
     fn shared() -> Shared {
-        Shared {
-            now: AtomicU64::new(0),
-            frames: watch::Sender::new(0),
-            next: Mutex::new(None),
-        }
+        Shared::new(&Gop {
+            is_new: true,
+            init: Vec::new(),
+            pictures: Vec::new(),
+            step: 0,
+            ms: 0,
+            end: 0,
+        })
     }
 
     /// 100 pictures of 200 ms.
@@ -288,6 +338,34 @@ mod tests {
         // Up to 6200 ms, which has been fed.
         shared.frames.send_replace(26);
         assert_eq!(times(&mut feed, start, 1).await, vec![(2000, 1)]);
+    }
+
+    /// Only what a decoder that had worked waited for tells of a busy computer.
+    #[tokio::test(start_paused = true)]
+    async fn waits_are_counted_after_the_first_frame() {
+        let (shared, stop) = (shared(), AtomicBool::new(false));
+        let (_sender, mut pieces) = tokio::sync::mpsc::channel(1);
+        let (mut feed, start) = (feed(&shared, &mut pieces, &stop), Instant::now());
+        times(&mut feed, start, 7).await;
+        assert_eq!(shared.waits.load(Ordering::Relaxed), 0);
+        shared.frames.send_replace(1);
+        times(&mut feed, start, 6).await;
+        assert_eq!(shared.waits.load(Ordering::Relaxed), 1);
+    }
+
+    /// The next picture is hours later: the wait is as long as the picture, and a stop ends it all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_long_wait() {
+        let (shared, stop) = (shared(), AtomicBool::new(false));
+        let (_sender, mut pieces) = tokio::sync::mpsc::channel(1);
+        let (feed, start) = (feed(&shared, &mut pieces, &stop), Instant::now());
+        let mut feed = feed;
+        let set = async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            stop.store(true, Ordering::Relaxed);
+        };
+        tokio::join!(feed.wait_for_frames(40_000_000), set);
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
     }
 
     #[tokio::test(start_paused = true)]

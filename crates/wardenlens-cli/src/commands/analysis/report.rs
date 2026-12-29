@@ -35,14 +35,13 @@ pub(super) fn share(part: u64, of: u64) -> Option<f64> {
     (of > 0).then(|| (part as f64 / of as f64 * 1000.0).round() / 1000.0)
 }
 
-/// Video that was not played, by cause. The seconds are those that are known: nobody knows how long an unreadable last
-/// file was.
+/// Video that was not played, by cause.
 pub(super) fn holes(holes: &[Hole]) -> Value {
     let (mut counts, mut lengths) = (Tally::default(), Tally::default());
     for hole in holes {
-        counts.count(hole.why);
-        let length = hole.to.saturating_sub(hole.from);
-        lengths.add(hole.why, u64::try_from(length).unwrap_or(0));
+        let why = hole.why.as_str();
+        counts.count(why);
+        lengths.add(why, u64::try_from(hole.ms()).unwrap_or(0));
     }
     let seconds = lengths.0.iter().map(|(why, ms)| (*why, ms / 1000));
     json!({"count": counts.json(), "seconds": seconds.collect::<BTreeMap<_, _>>()})

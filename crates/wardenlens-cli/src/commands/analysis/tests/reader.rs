@@ -2,16 +2,17 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use super::super::input::Segment;
-use super::super::reader::{Hole, Piece, play};
+use super::super::reader::{Cause, Hole, Piece, play};
 use super::{START, clip, clips, recording, write};
 
 /// What became of the files, in short: `(is new, first arrival, last arrival, pictures)` or the hole, times after START.
 #[derive(Debug, PartialEq, Eq)]
 enum Told {
     Gop(bool, i64, i64, usize),
-    Hole(i64, i64, &'static str),
+    Hole(i64, i64, Cause),
+    Twice(i64),
 }
-use Told::{Gop, Hole as Lost};
+use Told::{Gop, Hole as Lost, Twice};
 
 fn pieces(segments: &[Segment]) -> Vec<Piece> {
     let mut pieces = Vec::new();
@@ -38,6 +39,7 @@ fn told(files: &[(PathBuf, i64)]) -> Vec<Told> {
             gop.pictures.len(),
         ),
         Piece::Hole(Hole { from, to, why }) => Lost(from - START, to - START, why),
+        Piece::Twice(ms) => Twice(ms),
     };
     pieces(&segments).into_iter().map(tell).collect()
 }
@@ -79,8 +81,8 @@ fn a_gop_becomes_one_fragment_per_picture_with_the_same_bytes() {
 
 #[test]
 fn files_that_follow_each_other_are_one_video() {
-    // A second file that starts up to a second early or late is no gap.
-    for start in [2000, 2900, 3000, 3100, 4000] {
+    // Up to a second from the last picture, or a second early, is no gap.
+    for start in [2000, 2900, 3000, 3100, 3900] {
         let dir = tempfile::tempdir().unwrap();
         let file = recording(&clips(1));
         let files = [
@@ -101,12 +103,12 @@ fn a_gap_between_files_and_inside_one_is_told() {
     let dir = tempfile::tempdir().unwrap();
     let files = [
         (write(dir.path(), "1", &good), 0),
-        (write(dir.path(), "2", &good), 4001),
+        (write(dir.path(), "2", &good), 3901),
     ];
     let expected = vec![
         Gop(true, 0, 2900, 30),
-        Lost(3000, 4001, "gap"),
-        Gop(true, 4001, 6901, 30),
+        Lost(3000, 3901, Cause::Gap),
+        Gop(true, 3901, 6801, 30),
     ];
     assert_eq!(told(&files), expected);
 
@@ -114,7 +116,7 @@ fn a_gap_between_files_and_inside_one_is_told() {
     gops[1].0 += 60_000;
     let expected = vec![
         Gop(true, 0, 2900, 30),
-        Lost(3000, 63_000, "gap"),
+        Lost(3000, 63_000, Cause::Gap),
         Gop(true, 63_000, 65_900, 30),
     ];
     let one = [(write(dir.path(), "3", &recording(&gops)), 0)];
@@ -131,17 +133,130 @@ fn video_that_two_files_show_is_played_once_and_told() {
     let expected = vec![
         Gop(true, 0, 2900, 30),
         Gop(false, 3000, 5900, 30),
-        Lost(1000, 4000, "shown_twice"),
-        Lost(4000, 6000, "shown_twice"),
-        Lost(6000, 7000, "gap"),
+        Twice(3000),
+        Twice(2000),
+        // The rest of a GOP that began in what was played.
+        Lost(6000, 7000, Cause::Overlap),
         Gop(true, 7000, 9900, 30),
     ];
-    // The last GOP starts 1 s after the end of the first file: no gap, but not its continuation.
-    let expected: Vec<_> = expected
-        .into_iter()
-        .filter(|told| *told != Lost(6000, 7000, "gap"))
-        .collect();
     assert_eq!(told(&files), expected);
+}
+
+/// What lies before a file that cannot be played is told too, and not as the fault of that file.
+#[test]
+fn the_gap_before_a_file_that_cannot_be_played_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = write(dir.path(), "good", &recording(&clips(1)));
+    let text = write(dir.path(), "text", b"this is no video at all, only text");
+    for (path, why) in [
+        (dir.path().join("none"), Cause::MissingFile),
+        (text, Cause::DamagedFile),
+    ] {
+        let expected = vec![
+            Gop(true, 0, 2900, 30),
+            Lost(3000, 60_000, Cause::Gap),
+            Lost(60_000, 63_000, why),
+            Gop(true, 63_000, 65_900, 30),
+        ];
+        let files = [
+            (good.clone(), 0),
+            (path.clone(), 60_000),
+            (good.clone(), 63_000),
+        ];
+        assert_eq!(told(&files), expected);
+        let last = [(good.clone(), 0), (path, 60_000)];
+        assert_eq!(
+            told(&last)[1..],
+            [Lost(3000, 60_000, Cause::Gap), Lost(60_000, 60_000, why)]
+        );
+    }
+}
+
+/// The recorder writes a time without video as a long picture. It is a hole, and the rest of the GOP needs a keyframe.
+#[test]
+fn a_long_picture_is_a_gap() {
+    let init = clip().0.len();
+    let one = recording(&clips(1)).len();
+    let long = |ms: u32, picture: usize| {
+        let place = init + patched_at(&recording(&clips(1)), init, b"trun") + 16 + picture * 12;
+        let mut file = recording(&clips(1));
+        file[place..place + 4].copy_from_slice(&(ms * 90).to_be_bytes());
+        assert_eq!(file.len(), one);
+        file
+    };
+    let play = |file: &[u8], next: i64| {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (write(dir.path(), "1", file), 0),
+            (write(dir.path(), "2", &recording(&clips(1))), next),
+        ];
+        told(&files)
+    };
+    // Exactly a second is no gap for the analysis.
+    let expected = vec![Gop(true, 0, 3800, 30), Gop(false, 3900, 6800, 30)];
+    assert_eq!(play(&long(1000, 9), 3900), expected);
+    let expected = vec![
+        Gop(true, 0, 900, 10),
+        Lost(1100, 5900, Cause::Gap),
+        Lost(5900, 7900, Cause::NoKeyframe),
+        Gop(true, 7900, 10_800, 30),
+    ];
+    assert_eq!(play(&long(5000, 9), 7900), expected);
+    // The last picture of a file.
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Lost(3100, 7900, Cause::Gap),
+        Gop(true, 7900, 10_800, 30),
+    ];
+    assert_eq!(play(&long(5000, 29), 7900), expected);
+    // Hours that cannot be true cost no video of the next file.
+    let expected = vec![
+        Gop(true, 0, 900, 10),
+        Lost(1100, 3000, Cause::DamagedFile),
+        Gop(true, 3000, 5900, 30),
+    ];
+    assert_eq!(play(&long(40_000_000, 9), 3000), expected);
+}
+
+/// The time of one GOP is wrong: that GOP is lost, and nothing else.
+#[test]
+fn a_wrong_time_costs_one_gop() {
+    let good = recording(&clips(4));
+    let gop = |new: bool, at: i64| Gop(new, at, at + 2900, 30);
+    for (wrong, hours) in [(0_usize, 5_u64), (1, 5), (2, 5), (3, 5), (2, 0), (3, 0)] {
+        let mut file = good.clone();
+        let mut at = 0;
+        for _ in 0..=wrong {
+            at += patched_at(&good, at, b"tfdt") + 4;
+        }
+        file[at + 4..at + 12].copy_from_slice(&(hours * 324_000_000).to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (write(dir.path(), "1", &file), 0),
+            (write(dir.path(), "2", &recording(&clips(1))), 12_000),
+        ];
+        let wrong = i64::try_from(wrong).unwrap();
+        let expected: Vec<_> = (0..5)
+            .map(|n| match n {
+                _ if n == wrong => Lost(n * 3000, n * 3000 + 3000, Cause::DamagedFile),
+                _ => gop(n == 0 || n == wrong + 1, n * 3000),
+            })
+            .collect();
+        assert_eq!(told(&files), expected, "{wrong} {hours}");
+        // The same in the last file, where no other one says how long it is.
+        assert_eq!(told(&files[..1]), expected[..4], "{wrong} {hours}");
+    }
+}
+
+/// No file of the recorder is so large. It is refused before its boxes are looked at.
+#[test]
+fn a_file_over_1_gib_is_a_hole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "1", &recording(&clips(1)));
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(1024 * 1024 * 1024 + 1).unwrap();
+    let expected = vec![Lost(0, 0, Cause::TooLargeFile)];
+    assert_eq!(told(&[(path, 0)]), expected);
 }
 
 #[test]
@@ -152,7 +267,7 @@ fn a_file_that_was_cut_off_is_played_up_to_there() {
     for end in [one + 4, one + 8, one + 100, one + 700, whole.len() - 1] {
         let expected = vec![
             Gop(true, 0, 2900, 30),
-            Lost(3000, 6000, "cut_off_file"),
+            Lost(3000, 6000, Cause::CutOffFile),
             Gop(true, 6000, 8900, 30),
         ];
         let dir = tempfile::tempdir().unwrap();
@@ -160,6 +275,10 @@ fn a_file_that_was_cut_off_is_played_up_to_there() {
         let second = write(dir.path(), "2", &recording(&clips(1)));
         assert_eq!(told(&[(first, 0), (second, 6000)]), expected, "{end}");
     }
+}
+
+fn patched_at(file: &[u8], from: usize, name: &[u8]) -> usize {
+    file[from..].windows(4).position(|w| w == name).unwrap()
 }
 
 /// `file` with `new` in place of the first `old` after `from`.
@@ -175,52 +294,52 @@ fn patched(file: &[u8], from: usize, old: &[u8], skip: usize, new: &[u8]) -> Vec
 fn a_file_that_cannot_be_played_is_a_hole_with_its_cause() {
     let good = recording(&clips(1));
     let (init, _) = clip();
-    let cases: [(&str, Vec<u8>, &str); 11] = [
-        ("empty", vec![], "damaged_file"),
+    let cases: [(&str, Vec<u8>, Cause); 11] = [
+        ("empty", vec![], Cause::DamagedFile),
         (
             "no mp4",
             b"this is no video at all, only text".to_vec(),
-            "damaged_file",
+            Cause::DamagedFile,
         ),
         (
             "cut off in the init segment",
             init[..init.len() - 5].to_vec(),
-            "cut_off_file",
+            Cause::CutOffFile,
         ),
         (
             "cut off after the init segment",
             init.to_vec(),
-            "damaged_file",
+            Cause::DamagedFile,
         ),
         (
             "cut off in the first gop",
             good[..good.len() - 5].to_vec(),
-            "cut_off_file",
+            Cause::CutOffFile,
         ),
         (
             "another codec",
             patched(&good, 0, b"avcC", 0, b"hvcC"),
-            "unsupported_codec",
+            Cause::UnsupportedCodec,
         ),
         (
             "another clock",
             patched(&good, 0, b"mdhd", 16, &1000_u32.to_be_bytes()),
-            "unsupported_timescale",
+            Cause::UnsupportedTimescale,
         ),
         (
             "no durations",
             patched(&good, init.len(), b"trun", 6, &[6]),
-            "damaged_file",
+            Cause::DamagedFile,
         ),
         (
             "pictures after the end",
             patched(&good, init.len(), b"trun", 20, &[0x7f]),
-            "damaged_file",
+            Cause::DamagedFile,
         ),
         (
             "data elsewhere",
             patched(&good, init.len(), b"trun", 15, &[0]),
-            "damaged_file",
+            Cause::DamagedFile,
         ),
         (
             "no keyframe",
@@ -231,7 +350,7 @@ fn a_file_that_cannot_be_played_is_a_hole_with_its_cause() {
                 24,
                 &0x0101_0000_u32.to_be_bytes(),
             ),
-            "no_keyframe",
+            Cause::NoKeyframe,
         ),
     ];
     for (name, bytes, why) in cases {
@@ -262,7 +381,7 @@ fn a_gop_with_another_table_is_a_hole() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "1", &file);
-        let expected = vec![Gop(true, 0, 2900, 30), Lost(3000, 6000, "damaged_file")];
+        let expected = vec![Gop(true, 0, 2900, 30), Lost(3000, 6000, Cause::DamagedFile)];
         assert_eq!(told(&[(path, 0)]), expected, "{name}");
     }
 }
@@ -283,7 +402,7 @@ fn no_wrong_byte_loses_a_picture_silently() {
         let told = told(&[(path, 0)]);
         let pictures = told.iter().map(|piece| match piece {
             Gop(_, _, _, pictures) => *pictures,
-            Lost(..) => 0,
+            Lost(..) | Twice(_) => 0,
         });
         let is_told = told.iter().any(|piece| matches!(piece, Lost(..)));
         assert!(
@@ -311,7 +430,7 @@ fn a_gop_is_read_up_to_32_mib() {
     let head = gop(100).len() - clip().0.len() - 100;
     assert_eq!(first_of_two(&gop(limit - head))[0], Gop(true, 0, 2400, 5));
     let larger = first_of_two(&gop(limit - head + 1));
-    assert_eq!(larger[0], Lost(0, 3000, "damaged_file"));
+    assert_eq!(larger[0], Lost(0, 3000, Cause::DamagedFile));
 }
 
 /// The end of a file that was cut off can be later than the start of the next one: what it showed is not shown again.
@@ -324,8 +443,8 @@ fn a_file_that_was_cut_off_late_does_not_turn_the_time_back() {
     let expected = vec![
         Gop(true, 0, 2900, 30),
         Gop(false, 3000, 5900, 30),
-        Lost(6000, 6000, "cut_off_file"),
-        Lost(3000, 6000, "shown_twice"),
+        Lost(6000, 6000, Cause::CutOffFile),
+        Twice(3000),
         Gop(true, 6000, 8900, 30),
         Gop(false, 9000, 11_900, 30),
     ];
@@ -339,16 +458,16 @@ fn a_file_that_cannot_be_opened_is_a_hole_with_its_cause() {
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&good, &link).unwrap();
     for (path, why) in [
-        (dir.path().join("none"), "missing_file"),
-        (link, "unreadable_file"),
-        (dir.path().to_owned(), "unreadable_file"),
+        (dir.path().join("none"), Cause::MissingFile),
+        (link, Cause::UnreadableFile),
+        (dir.path().to_owned(), Cause::UnreadableFile),
     ] {
         // It is as long as the time to the next file, but no longer than a file can be.
         let near = told(&[(path.clone(), 0), (good.clone(), 5000)]);
         assert_eq!(near[0], Lost(0, 5000, why));
         let far = told(&[(path.clone(), 0), (good.clone(), 5_000_000)]);
         assert_eq!(far[0], Lost(0, 600_000, why));
-        assert_eq!(far[1], Lost(600_000, 5_000_000, "gap"));
+        assert_eq!(far[1], Lost(600_000, 5_000_000, Cause::Gap));
         // Nobody knows how long the last file was.
         assert_eq!(told(&[(path, 0)]), vec![Lost(0, 0, why)]);
     }

@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use super::super::input::{CameraFiles, InputError, Segment, file_list, read};
@@ -71,6 +72,18 @@ fn a_wrong_line_is_named_by_its_number() {
         .to_string();
     assert!(not_text.contains("not UTF-8"), "{not_text}");
     assert!(file_list(format!("{} {START} x", "n".repeat(64)).as_bytes()).is_ok());
+}
+
+/// A search through all cameras for each line would take minutes here.
+#[test]
+fn a_list_can_name_many_cameras() {
+    let mut list = String::new();
+    for n in 0..200_000 {
+        writeln!(list, "c{n} {START} x").unwrap();
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(file_list(list.as_bytes()).unwrap().len(), 200_000);
+    assert!(started.elapsed().as_secs() < 20);
 }
 
 #[test]

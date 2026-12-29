@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use wardenlens_core::live::LiveFragment;
 use wardenlens_core::mp4box::{
-    ByteSource, FragmentEntry, FragmentTable, Mp4BoxError, SourceError, fragment_table,
-    parse_header,
+    ByteSource, FragmentEntry, FragmentTable, MAX_FILE_LEN, MAX_FRAGMENTS, Mp4BoxError,
+    SourceError, fragment_table, parse_header,
 };
 use wardenlens_fsutil::open_regular_nofollow;
 use wardenlens_mp4::{Fragment, Sample, TIMESCALE};
@@ -22,28 +22,78 @@ use wardenlens_mp4::{Fragment, Sample, TIMESCALE};
 use super::input::Segment;
 
 /// A longer step than this between two pictures is a gap, as for the analysis (ADR 0017 section 2, "gap").
-const LONGEST_STEP_MS: i64 = 1000;
+pub(super) const LONGEST_STEP_MS: i64 = 1000;
 /// The longest file the storage takes. Says how much is lost with a file that cannot be read.
 const LONGEST_FILE_MS: i64 = 600_000;
 /// The recorder ends a GOP at 16 MiB.
 const MAX_GOP_BYTES: u64 = 32 * 1024 * 1024;
 const TICKS_PER_MS: i64 = 90;
+/// How long a picture before a gap is taken to be shown at most: one frame of the analysis.
+const SHOWN_TICKS: u32 = 18_000;
+/// More boxes than the table takes: a `moof` and an `mdat` per fragment, and a few others.
+const MOST_BOXES: u64 = MAX_FRAGMENTS * 3;
+
+/// Why video is not played.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// No file has it.
+    Gap,
+    MissingFile,
+    UnreadableFile,
+    DamagedFile,
+    CutOffFile,
+    TooLargeFile,
+    UnsupportedCodec,
+    UnsupportedTimescale,
+    /// The rest of a GOP after a gap: it cannot be decoded without its beginning.
+    NoKeyframe,
+    /// The rest of a GOP that begins in video which was played already.
+    Overlap,
+    DecoderFailed,
+}
+
+impl Cause {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gap => "gap",
+            Self::MissingFile => "missing_file",
+            Self::UnreadableFile => "unreadable_file",
+            Self::DamagedFile => "damaged_file",
+            Self::CutOffFile => "cut_off_file",
+            Self::TooLargeFile => "too_large_file",
+            Self::UnsupportedCodec => "unsupported_codec",
+            Self::UnsupportedTimescale => "unsupported_timescale",
+            Self::NoKeyframe => "no_keyframe",
+            Self::Overlap => "overlap",
+            Self::DecoderFailed => "decoder_failed",
+        }
+    }
+}
 
 /// Video that is not played, from `from` to `to` (wall clock, milliseconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Hole {
     pub(super) from: i64,
     pub(super) to: i64,
-    pub(super) why: &'static str,
+    pub(super) why: Cause,
 }
 
-/// One GOP, or a hole. In the order of time, but for video that is shown twice.
+impl Hole {
+    pub(super) const fn ms(&self) -> i64 {
+        self.to.saturating_sub(self.from)
+    }
+}
+
+/// The video of a camera in the order of time. Each piece begins where the one before it ended, but for [`Gop::step`].
 #[derive(Debug)]
 pub(super) enum Piece {
     Gop(Gop),
     Hole(Hole),
+    /// So many milliseconds were in an earlier file too and are left out. They take no time.
+    Twice(i64),
 }
 
+/// A GOP, or its part before a gap.
 #[derive(Debug)]
 pub(super) struct Gop {
     /// It does not continue the GOP before it.
@@ -51,14 +101,16 @@ pub(super) struct Gop {
     pub(super) init: Vec<u8>,
     /// Each with its arrival time.
     pub(super) pictures: Vec<(i64, LiveFragment)>,
+    /// How much later it begins than the piece before it ended; earlier if negative. At most [`LONGEST_STEP_MS`] either
+    /// way: files do not begin on the millisecond.
+    pub(super) step: i64,
+    /// How long it is.
+    pub(super) ms: i64,
+    /// The end of its last picture.
+    pub(super) end: i64,
 }
 
 impl Gop {
-    /// When its first picture arrived.
-    pub(super) fn start(&self) -> i64 {
-        self.pictures.first().map_or(0, |(at, _)| *at)
-    }
-
     pub(super) fn starts_with_keyframe(&self) -> bool {
         self.pictures
             .first()
@@ -70,29 +122,55 @@ impl Gop {
 pub(super) fn play(segments: &[Segment], stop: &AtomicBool, send: impl FnMut(Piece) -> bool) {
     let mut player = Player {
         send,
-        end: None,
-        latest: i64::MIN,
+        at: segments.first().map_or(0, |first| first.start),
+        latest: None,
+        arrival: i64::MIN,
         ticks: 0,
         avcc: Vec::new(),
         is_new: true,
     };
     let nexts = segments.iter().skip(1).map(|next| Some(next.start));
     for (segment, next) in segments.iter().zip(nexts.chain([None])) {
-        // How long the last file is, only the file knows.
-        let next = next.unwrap_or(segment.start);
-        let next = next.min(segment.start.saturating_add(LONGEST_FILE_MS));
         if stop.load(Ordering::Relaxed) || !player.file(segment, next) {
             return;
         }
     }
 }
 
+/// Where a GOP lies on the wall clock.
+struct Place {
+    start: i64,
+    end: i64,
+    /// Where the next GOP or file begins, or the longest file ends. No gap leads past it.
+    limit: i64,
+}
+
+impl Place {
+    /// Files overlap a little, so a second past the limit is allowed.
+    const fn is_past(&self, at: i64) -> bool {
+        at > self.limit.saturating_add(LONGEST_STEP_MS)
+    }
+}
+
+/// The media time at which a file starts. If the first GOP is later than the second, its time is wrong.
+fn first_ticks(entries: &[FragmentEntry]) -> u64 {
+    match entries {
+        [first, second, ..] if first.tfdt > second.tfdt => {
+            second.tfdt.saturating_sub(first.duration_ticks)
+        }
+        [first, ..] => first.tfdt,
+        [] => 0,
+    }
+}
+
 struct Player<F> {
     send: F,
-    /// Up to where the video is known: played, or told as a hole.
-    end: Option<i64>,
-    /// The latest arrival time.
-    latest: i64,
+    /// Every millisecond up to here is in a piece. The only place that moves it forward is a piece.
+    at: i64,
+    /// The arrival of the last picture, if that is what lies before `at`.
+    latest: Option<i64>,
+    /// The latest arrival of all. It never goes back.
+    arrival: i64,
     /// The media time of the next picture. It only goes on.
     ticks: u64,
     avcc: Vec<u8>,
@@ -100,115 +178,194 @@ struct Player<F> {
 }
 
 impl<F: FnMut(Piece) -> bool> Player<F> {
-    /// Tells a hole up to `to`; what follows does not continue what was before.
-    fn hole(&mut self, from: i64, to: i64, why: &'static str) -> bool {
+    /// Whether video from `start` on comes after a gap: as for the analysis, counted from the beginning of the last
+    /// picture.
+    fn is_gap(&self, start: i64) -> bool {
+        let is_step = |latest: i64| start.saturating_sub(latest) > LONGEST_STEP_MS;
+        self.latest.map_or(start > self.at, is_step)
+    }
+
+    /// Everything from `at` to `to` is lost; what follows does not continue what was before.
+    fn hole(&mut self, to: i64, why: Cause) -> bool {
+        let (from, to) = (self.at, to.max(self.at));
         self.is_new = true;
-        let to = to.max(from);
-        self.end = Some(to);
+        self.at = to;
+        self.latest = None;
         (self.send)(Piece::Hole(Hole { from, to, why }))
     }
 
+    /// What lies between `start` and `to` is lost, and what lies before `start` if it is a gap.
+    fn lose(&mut self, start: i64, to: i64, why: Cause) -> bool {
+        (!self.is_gap(start) || self.hole(start, Cause::Gap)) && self.hole(to, why)
+    }
+
     /// Plays one file. `next` is where the next one starts. Returns whether to go on.
-    fn file(&mut self, segment: &Segment, next: i64) -> bool {
+    fn file(&mut self, segment: &Segment, next: Option<i64>) -> bool {
+        let longest = segment.start.saturating_add(LONGEST_FILE_MS);
+        // How long a last file is, only the file knows.
+        let guess = next.map_or(segment.start, |next| next.min(longest));
         let opened = open_regular_nofollow(&segment.path).map_err(|e| {
             if e.is_not_found() {
-                "missing_file"
+                Cause::MissingFile
             } else {
-                "unreadable_file"
+                Cause::UnreadableFile
             }
         });
-        let read = opened.and_then(|(file, _)| Recording::open(file));
-        let recording = match read {
+        let recording = match opened.and_then(|(file, _)| Recording::open(file)) {
             Ok(recording) => recording,
             Err(why) => {
                 warn(&segment.path, why);
-                let from = self.end.map_or(segment.start, |end| end.max(segment.start));
-                return self.hole(from, next, why);
+                return self.lose(segment.start, guess, why);
             }
         };
         if recording.table.avcc != self.avcc {
             self.avcc.clone_from(&recording.table.avcc);
             self.is_new = true;
         }
-        let first = recording.table.fragments.first().map_or(0, |f| f.tfdt);
-        for entry in &recording.table.fragments {
-            let start = segment.start.saturating_add(to_ms(entry.tfdt, first));
-            let ticks = entry.tfdt.saturating_add(entry.duration_ticks);
-            let end = segment.start.saturating_add(to_ms(ticks, first));
-            if let Some(known) = self.end {
-                if start.saturating_add(LONGEST_STEP_MS) < known {
-                    // Two files show the same time; the earlier one counts.
-                    if !self.hole(start, end.min(known), "shown_twice") {
-                        return false;
-                    }
-                    self.end = Some(known);
-                    continue;
-                }
-                if start.saturating_sub(known) > LONGEST_STEP_MS && !self.hole(known, start, "gap")
-                {
-                    return false;
-                }
-            }
-            if self.is_new && !entry.first_sample_sync {
-                if !self.hole(start, end, "no_keyframe") {
-                    return false;
-                }
-                continue;
-            }
-            match self.gop(&recording, entry, start) {
-                Ok(true) => self.end = Some(end),
-                Ok(false) => return false,
-                Err(why) => {
+        let entries = &recording.table.fragments;
+        let base = first_ticks(entries);
+        let on_the_wall = |ticks: u64| segment.start.saturating_add(to_ms(ticks, base));
+        let nexts = entries.iter().skip(1).map(|next| on_the_wall(next.tfdt));
+        // Up to where this file has shown its video.
+        let mut own = segment.start;
+        for (entry, following) in entries.iter().zip(nexts.chain([i64::MAX])) {
+            let is_back = |start: i64| start.saturating_add(LONGEST_STEP_MS) < own;
+            // If the following GOP turns the time back, that one is wrong and says nothing about this one.
+            let following = if is_back(following) {
+                i64::MAX
+            } else {
+                following
+            };
+            let place = Place {
+                start: on_the_wall(entry.tfdt),
+                end: on_the_wall(entry.tfdt.saturating_add(entry.duration_ticks)),
+                limit: next.unwrap_or(i64::MAX).min(longest).min(following),
+            };
+            let goes_on = if is_back(place.start)
+                || (self.is_gap(place.start) && place.is_past(place.start))
+            {
+                // If a wrong time were taken for true, all good video up to it would be left out.
+                warn(&segment.path, Cause::DamagedFile);
+                let ms = place.end.saturating_sub(place.start);
+                let ms = if ms > LONGEST_FILE_MS { 0 } else { ms };
+                let end = self.at.saturating_add(ms).min(place.limit);
+                self.hole(end, Cause::DamagedFile)
+            } else {
+                own = place.end.min(place.limit).max(own);
+                self.gop(&recording, entry, &place).unwrap_or_else(|why| {
                     warn(&segment.path, why);
-                    if !self.hole(start, end, why) {
-                        return false;
-                    }
-                }
+                    self.lose(place.start, place.end.min(place.limit), why)
+                })
+            };
+            if !goes_on {
+                return false;
             }
         }
         if recording.is_cut_off {
-            warn(&segment.path, CUT_OFF);
-            let end = self.end.unwrap_or(segment.start);
-            return self.hole(end, next, CUT_OFF);
+            warn(&segment.path, Cause::CutOffFile);
+            return self.hole(guess, Cause::CutOffFile);
         }
         true
     }
 
+    /// Plays one GOP, or tells why it is not played. An error if nothing was told yet.
     fn gop(
         &mut self,
         recording: &Recording,
         entry: &FragmentEntry,
-        start: i64,
-    ) -> Result<bool, &'static str> {
+        place: &Place,
+    ) -> Result<bool, Cause> {
         let bytes = recording.gop(entry)?;
-        let mut pictures = Vec::new();
-        let mut at = 0_u64;
-        for sample in samples(&bytes, entry).ok_or(DAMAGED)? {
-            let mut fragment = Vec::with_capacity(sample.data.len().saturating_add(128));
-            Fragment::write(1, self.ticks, &[sample], &mut fragment).map_err(|_| DAMAGED)?;
-            // A file can start up to a second before the last one ended. An arrival never goes back.
-            self.latest = self.latest.max(start.saturating_add(to_ms(at, 0)));
-            let (ticks, duration) = (self.ticks, sample.duration);
-            let fragment = LiveFragment::new(0, ticks, duration, sample.is_sync, fragment.into());
-            pictures.push((self.latest, fragment));
-            at = at.saturating_add(duration.into());
-            self.ticks = ticks.saturating_add(duration.into());
+        let samples = samples(&bytes, entry).ok_or(Cause::DamagedFile)?;
+        let is_long = |sample: &Sample<'_>| to_ms(sample.duration.into(), 0) > LONGEST_STEP_MS;
+        // The time after a long picture is a gap, so it ends where the next video begins.
+        let end = if samples.iter().any(is_long) {
+            place.end.min(place.limit)
+        } else {
+            place.end
+        };
+        if place.start.saturating_add(LONGEST_STEP_MS) < self.at {
+            // Two files show the same time; the earlier one counts.
+            self.is_new = true;
+            let twice = end.min(self.at).saturating_sub(place.start);
+            return Ok((self.send)(Piece::Twice(twice))
+                && (end <= self.at || self.hole(end, Cause::Overlap)));
         }
-        let is_new = std::mem::take(&mut self.is_new);
-        Ok((self.send)(Piece::Gop(Gop {
-            is_new,
+        if self.is_gap(place.start) && !self.hole(place.start, Cause::Gap) {
+            return Ok(false);
+        }
+        let mut pictures = Vec::with_capacity(samples.len());
+        let (mut from, mut ticks) = (place.start, 0_u64);
+        for mut sample in samples {
+            let at = place.start.saturating_add(to_ms(ticks, 0));
+            ticks = ticks.saturating_add(sample.duration.into());
+            if self.is_new && pictures.is_empty() && !sample.is_sync {
+                return Ok(self.hole(end, Cause::NoKeyframe));
+            }
+            // The recorder writes a time without video as a long picture.
+            let is_long = is_long(&sample);
+            if is_long {
+                let left = place.limit.saturating_sub(at).max(1);
+                let left = u32::try_from(left.saturating_mul(TICKS_PER_MS)).unwrap_or(u32::MAX);
+                sample.duration = left.min(SHOWN_TICKS);
+            }
+            let shown = sample.duration;
+            pictures.push(self.picture(at, &sample)?);
+            if is_long {
+                let until = at.saturating_add(to_ms(shown.into(), 0));
+                let next = place.start.saturating_add(to_ms(ticks, 0));
+                if !self.played(recording, from, until, std::mem::take(&mut pictures)) {
+                    return Ok(false);
+                }
+                if place.is_past(next) {
+                    // The duration is wrong, and with it the time of all that follows.
+                    return Ok(self.hole(place.limit, Cause::DamagedFile));
+                }
+                if !self.hole(next.min(place.limit), Cause::Gap) {
+                    return Ok(false);
+                }
+                from = next;
+            }
+        }
+        Ok(pictures.is_empty() || self.played(recording, from, end, pictures))
+    }
+
+    /// The fragment of one picture, and its arrival.
+    fn picture(&mut self, at: i64, sample: &Sample<'_>) -> Result<(i64, LiveFragment), Cause> {
+        let mut bytes = Vec::with_capacity(sample.data.len().saturating_add(128));
+        Fragment::write(1, self.ticks, &[*sample], &mut bytes).map_err(|_| Cause::DamagedFile)?;
+        let (ticks, duration) = (self.ticks, sample.duration);
+        self.ticks = ticks.saturating_add(duration.into());
+        self.arrival = self.arrival.max(at);
+        let fragment = LiveFragment::new(0, ticks, duration, sample.is_sync, bytes.into());
+        Ok((self.arrival, fragment))
+    }
+
+    fn played(
+        &mut self,
+        recording: &Recording,
+        from: i64,
+        end: i64,
+        pictures: Vec<(i64, LiveFragment)>,
+    ) -> bool {
+        let step = from.saturating_sub(self.at);
+        self.at = end;
+        self.latest = Some(self.arrival);
+        (self.send)(Piece::Gop(Gop {
+            is_new: std::mem::take(&mut self.is_new),
             init: recording.init.clone(),
             pictures,
-        })))
+            step,
+            ms: end.saturating_sub(from),
+            end,
+        }))
     }
 }
 
-const DAMAGED: &str = "damaged_file";
-const CUT_OFF: &str = "cut_off_file";
-
-/// The path goes to the log of the user who named it, never into the report.
-fn warn(path: &Path, why: &'static str) {
-    tracing::warn!(path = %path.display(), why, "cannot play all of a file");
+/// The path goes to the log of the user who named it, never into the report. It is escaped: a name can hold the codes
+/// that control a terminal.
+fn warn(path: &Path, why: Cause) {
+    tracing::warn!(?path, why = why.as_str(), "cannot play all of a file");
 }
 
 fn to_ms(ticks: u64, since: u64) -> i64 {
@@ -224,25 +381,29 @@ struct Recording {
 }
 
 impl Recording {
-    fn open(file: File) -> Result<Self, &'static str> {
-        let len = file.metadata().map_err(|_| "unreadable_file")?.len();
+    fn open(file: File) -> Result<Self, Cause> {
+        let len = file.metadata().map_err(|_| Cause::UnreadableFile)?.len();
+        // The table would say so too, but only after a look at each box.
+        if len > MAX_FILE_LEN {
+            return Err(Cause::TooLargeFile);
+        }
         let mut source = Whole { file: &file, len };
-        source.len = whole_boxes(&mut source).map_err(|_| "unreadable_file")?;
+        source.len = whole_boxes(&mut source).map_err(|_| Cause::UnreadableFile)?;
         // Without one whole box it is no recording.
         let is_cut_off = source.len > 0 && source.len < len;
         let table = fragment_table(&mut source, None).map_err(|e| match e {
-            Mp4BoxError::Source(_) => "unreadable_file",
-            Mp4BoxError::MissingBox("avcC") => "unsupported_codec",
-            _ if is_cut_off => CUT_OFF,
-            _ => DAMAGED,
+            Mp4BoxError::Source(_) => Cause::UnreadableFile,
+            Mp4BoxError::MissingBox("avcC") => Cause::UnsupportedCodec,
+            _ if is_cut_off => Cause::CutOffFile,
+            _ => Cause::DamagedFile,
         })?;
         if table.timescale != TIMESCALE {
-            return Err("unsupported_timescale");
+            return Err(Cause::UnsupportedTimescale);
         }
         // The table has checked that this is at most 1 MiB.
-        let mut init = vec![0; usize::try_from(table.init_len).map_err(|_| DAMAGED)?];
+        let mut init = vec![0; usize::try_from(table.init_len).map_err(|_| Cause::DamagedFile)?];
         file.read_exact_at(&mut init, 0)
-            .map_err(|_| "unreadable_file")?;
+            .map_err(|_| Cause::UnreadableFile)?;
         Ok(Self {
             file,
             init,
@@ -251,13 +412,13 @@ impl Recording {
         })
     }
 
-    fn gop(&self, entry: &FragmentEntry) -> Result<Vec<u8>, &'static str> {
+    fn gop(&self, entry: &FragmentEntry) -> Result<Vec<u8>, Cause> {
         let len = entry.total_len().ok().filter(|len| *len <= MAX_GOP_BYTES);
         let len = len.and_then(|len| usize::try_from(len).ok());
-        let mut bytes = vec![0; len.ok_or(DAMAGED)?];
+        let mut bytes = vec![0; len.ok_or(Cause::DamagedFile)?];
         self.file
             .read_exact_at(&mut bytes, entry.offset)
-            .map_err(|_| "unreadable_file")?;
+            .map_err(|_| Cause::UnreadableFile)?;
         Ok(bytes)
     }
 }
@@ -283,7 +444,7 @@ impl ByteSource for Whole<'_> {
 /// Up to where the file has whole boxes, a `moof` only with its `mdat`. A recording that was cut off ends inside one.
 fn whole_boxes(source: &mut Whole<'_>) -> Result<u64, SourceError> {
     let (mut at, mut end) = (0_u64, 0);
-    loop {
+    for _ in 0..MOST_BOXES {
         let left = source.len.saturating_sub(at);
         let mut head = [0; 8];
         if left < 8 {
@@ -302,6 +463,7 @@ fn whole_boxes(source: &mut Whole<'_>) -> Result<u64, SourceError> {
             Err(_) => return Ok(source.len),
         }
     }
+    Ok(source.len)
 }
 
 /// The pictures of a GOP. `None` unless its sample table is the one the recorder writes, with the length and duration of

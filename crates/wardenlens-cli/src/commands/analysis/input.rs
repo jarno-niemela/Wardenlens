@@ -3,6 +3,7 @@
 //! A report shows the camera names written here and nothing else of the input, so they are taken from a pass-list
 //! that no path and no address fits into.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +73,7 @@ fn recorder_start(path: &str) -> Option<i64> {
 
 pub(super) fn file_list(bytes: &[u8]) -> Result<Vec<CameraFiles>, InputError> {
     let mut cameras: Vec<CameraFiles> = Vec::new();
+    let mut places = HashMap::new();
     for (line, text) in (1..).zip(bytes.split(|&b| b == b'\n')) {
         let wrong = |why| InputError::Line { line, why };
         let text = std::str::from_utf8(text).map_err(|_| wrong("not UTF-8"))?;
@@ -98,7 +100,8 @@ pub(super) fn file_list(bytes: &[u8]) -> Result<Vec<CameraFiles>, InputError> {
             path: PathBuf::from(path),
             start,
         };
-        match cameras.iter_mut().find(|camera| camera.name == name) {
+        let place = *places.entry(name).or_insert(cameras.len());
+        match cameras.get_mut(place) {
             Some(camera) if camera.segments.last().is_some_and(|s| s.start >= start) => {
                 return Err(wrong("the file does not start after the one before it"));
             }

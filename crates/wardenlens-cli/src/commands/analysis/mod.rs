@@ -8,6 +8,7 @@
 //!
 //! Recordings are only read, without the index and without a lock.
 
+mod account;
 mod feed;
 mod input;
 mod measure;
@@ -17,7 +18,6 @@ mod report;
 mod tests;
 
 use std::io::Write as _;
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,15 +30,16 @@ use wardenlens_core::motion::{self, FrameTime, MotionAnalyser, MotionMask, Repor
 use wardenlens_core::time::{DurationMs, UnixMs};
 use wardenlens_decode::{DecodeEnd, DecoderCommand, Ended, RelativePath};
 
+use self::account::{Account, Ending};
 use self::input::{CameraFiles, InputError, Segment};
 use self::measure::Measures;
-use self::reader::{Gop, Hole, Piece};
 use super::{Context, report_error};
 use crate::args::{AnalysisCommand, MeasureArgs};
 
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
-/// The last frame comes at most 1 s before the last picture. If there is more video after it, it was not decoded.
-const MOST_AT_THE_END_MS: i64 = 2000;
+/// Ctrl-C in a terminal ends the decoder as well, and its end can be seen before the signal. So the end of a decoder is
+/// taken for a failure only after so long without one.
+const SIGNAL_MARGIN: Duration = Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]
 enum MeasureError {
@@ -79,6 +80,8 @@ fn run(args: &MeasureArgs) -> Result<bool, MeasureError> {
         .enable_all()
         .build()
         .map_err(io("the start of the runtime"))?;
+    // Before the signals are handled: until then they end the program, also while it waits for a list from a pipe.
+    let cameras = input::file_list(&input::read(&args.files, "the file list")?)?;
     let report = runtime.block_on(async {
         let stop = Arc::new(AtomicBool::new(false));
         let (mut interrupt, mut terminate) = (
@@ -90,7 +93,7 @@ fn run(args: &MeasureArgs) -> Result<bool, MeasureError> {
             tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
             flag.store(true, Ordering::Relaxed);
         });
-        Box::pin(measure(&args.files, command, stop)).await
+        Box::pin(measure(cameras, command, stop)).await
     })?;
     let text = if args.json {
         format!("{report}\n")
@@ -104,11 +107,10 @@ fn run(args: &MeasureArgs) -> Result<bool, MeasureError> {
 }
 
 async fn measure(
-    list: &Path,
+    cameras: Vec<CameraFiles>,
     command: DecoderCommand,
     stop: Arc<AtomicBool>,
 ) -> Result<Value, MeasureError> {
-    let cameras = input::file_list(&input::read(list, "the file list")?)?;
     let mut player = Player {
         command,
         stop,
@@ -144,23 +146,25 @@ impl Player {
             let end = mask.observe(report);
             measures.observe((report, at), is_damaged, &mask, end);
         };
-        let holes = self.play(&camera.name, camera.segments, learn).await?;
-        Ok(json!({
-            "camera": camera.name,
-            "files": files,
-            "not_played": report::holes(&holes),
-            "learning": measures.json(),
-        }))
+        let account = self.play(&camera.name, camera.segments, learn).await?;
+        let mut report = account.json();
+        if let Value::Object(fields) = &mut report {
+            fields.insert("camera".to_owned(), camera.name.into());
+            fields.insert("files".to_owned(), files.into());
+            fields.insert("learning".to_owned(), measures.json());
+        }
+        Ok(report)
     }
 
     /// Plays files and gives the report of each frame to `on_report` with its arrival and
-    /// whether its video is damaged. Returns what is missing.
+    /// whether its video is damaged. Returns where the time went.
     async fn play(
         &mut self,
         name: &str,
         segments: Vec<Segment>,
         mut on_report: impl FnMut(&Report<'_>, i64, bool),
-    ) -> Result<Vec<Hole>, MeasureError> {
+    ) -> Result<Account, MeasureError> {
+        let mut account = Account::new(segments.first().map_or(0, |first| first.start));
         let (sender, mut pieces) = channel(2);
         let stop = Arc::clone(&self.stop);
         // It ends by itself when `pieces` is dropped.
@@ -169,9 +173,8 @@ impl Player {
             reader::play(&segments, &stop, send);
         });
         let mut analyser = MotionAnalyser::new();
-        let mut losses = Losses::default();
         let mut next = None;
-        loop {
+        while !self.stop.load(Ordering::Relaxed) {
             let piece = match next.take() {
                 Some(piece) => piece,
                 None => match pieces.recv().await {
@@ -179,10 +182,9 @@ impl Player {
                     None => break,
                 },
             };
-            let Some(gop) = losses.pass(piece) else {
+            let Some(gop) = account.pass(piece) else {
                 continue;
             };
-            let mut latest = gop.start();
             analyser.restart();
             let session = feed::session(&self.command, gop, &mut pieces, &self.stop, |frame| {
                 if frame.after_gap {
@@ -195,22 +197,43 @@ impl Player {
                 let media = u64::try_from(frame.media.as_millis()).unwrap_or(u64::MAX);
                 let (media, arrival) = (DurationMs::from_millis(media), frame.arrival);
                 let report = analyser.push(picture, FrameTime { media, arrival });
-                latest = i64::try_from(arrival.as_millis()).unwrap_or(i64::MAX);
-                on_report(&report, latest, frame.damaged);
+                let at = i64::try_from(arrival.as_millis()).unwrap_or(i64::MAX);
+                on_report(&report, at, frame.damaged);
                 self.frames = self.frames.saturating_add(1);
                 if self.shown.elapsed() >= PROGRESS_EVERY {
                     self.shown = Instant::now();
-                    let at = UnixMs::new(latest).map_or(String::new(), UnixMs::to_utc_text);
+                    let at = UnixMs::new(at).map_or(String::new(), UnixMs::to_utc_text);
                     let speed = speed(self.frames, self.started.elapsed());
                     tracing::info!(camera = name, at, times_real_time = speed, "measuring");
                 }
             })
             .await;
-            next = losses.session(session, latest, self.frames > 0)?;
+            if session.failure.is_some() && !self.stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(SIGNAL_MARGIN).await;
+            }
+            let ending = if self.stop.load(Ordering::Relaxed) {
+                Ending::Stopped
+            } else if session.failure.is_some() {
+                Ending::Failed
+            } else {
+                Ending::Done
+            };
+            account.session(&session, ending);
+            if let Some(ended) = session.failure.filter(|_| ending == Ending::Failed) {
+                use DecodeEnd::{Io, ProgramMissing, SandboxUnavailable};
+                // One that did run is no reason to lose the report.
+                if self.frames == 0
+                    && matches!(ended.cause, ProgramMissing | SandboxUnavailable | Io { .. })
+                {
+                    return Err(MeasureError::Decoder(ended));
+                }
+                tracing::warn!(camera = name, "a decoder session failed: {ended}");
+            }
+            next = session.next;
         }
         drop(pieces);
         reader.await.map_err(MeasureError::Reader)?;
-        Ok(losses.finish())
+        Ok(account)
     }
 
     fn speed(&self) -> Value {
@@ -220,75 +243,6 @@ impl Player {
             "elapsed_s": elapsed.as_secs(),
             "times_real_time": speed(self.frames, elapsed),
         })
-    }
-}
-
-/// What was not played: told by the reader, or not decoded.
-#[derive(Default)]
-struct Losses {
-    holes: Vec<Hole>,
-    /// From here on a decoder gave nothing. The hole ends where the next one starts.
-    broken: Option<i64>,
-    /// The last picture that a decoder got or should have got.
-    last: i64,
-}
-
-impl Losses {
-    /// Takes the next piece and returns the video that a new decoder can start with.
-    fn pass(&mut self, piece: Piece) -> Option<Gop> {
-        if let Piece::Gop(gop) = &piece {
-            self.last = gop.pictures.last().map_or(self.last, |(at, _)| *at);
-        }
-        match piece {
-            // A decoder can only start at a keyframe.
-            Piece::Gop(gop) if self.broken.is_some() && !gop.starts_with_keyframe() => None,
-            Piece::Gop(gop) => {
-                self.end_broken(gop.start());
-                Some(gop)
-            }
-            Piece::Hole(hole) => {
-                self.end_broken(hole.from);
-                self.holes.push(hole);
-                None
-            }
-        }
-    }
-
-    fn end_broken(&mut self, to: i64) {
-        if let Some(from) = self.broken.take() {
-            let (to, why) = (to.max(from), "decoder_failed");
-            self.holes.push(Hole { from, to, why });
-        }
-    }
-
-    /// Takes the end of a session whose last frame was at `latest`, and returns what comes after it. An error if no
-    /// decoder can run here at all; one that did run (`has_worked`) is no reason to lose the report.
-    fn session(
-        &mut self,
-        session: feed::Session,
-        latest: i64,
-        has_worked: bool,
-    ) -> Result<Option<Piece>, MeasureError> {
-        use DecodeEnd::{Io, ProgramMissing, SandboxUnavailable};
-        self.last = self.last.max(session.fed_until);
-        if let Some(ended) = session.failure {
-            let cannot_run = matches!(ended.cause, ProgramMissing | SandboxUnavailable | Io { .. });
-            if cannot_run && !has_worked {
-                return Err(MeasureError::Decoder(ended));
-            }
-            tracing::warn!("a decoder session failed: {ended}");
-            self.broken = Some(latest);
-        } else if session.fed_until.saturating_sub(latest) > MOST_AT_THE_END_MS {
-            tracing::warn!("the decoder gave no frames for the last video it got");
-            self.broken = Some(latest);
-            self.end_broken(session.fed_until);
-        }
-        Ok(session.next)
-    }
-
-    fn finish(mut self) -> Vec<Hole> {
-        self.end_broken(self.last);
-        self.holes
     }
 }
 

@@ -5,8 +5,8 @@
 use serde_json::{Value, json};
 use wardenlens_core::events::{EnginePolicy, EventId, OpenTimes};
 use wardenlens_core::motion::{
-    Activity, Finding, Judgement, Mode, MotionJudge, MotionMask, Passing, Report, SlotEnd,
-    Untrained,
+    ANALYSIS_DELAY_MS, Activity, CELLS, Finding, Judgement, Mode, MotionJudge, MotionMask, Passing,
+    Report, SlotEnd, Untrained,
 };
 use wardenlens_core::time::{MonoMs, UnixMs};
 
@@ -16,8 +16,10 @@ const DAY_MS: i64 = 86_400_000;
 const FRAMES_PER_HOUR: f64 = 18_000.0;
 /// How long the events are that the measurement imagines: a movement of 5 s and the hold time of the engine.
 const PROBE_MS: i64 = 10_000;
-/// The judge waits so long after the close of an event for its last frames (ADR 0017 section 5).
-const LAST_FRAMES_MS: i64 = 400;
+const FRAME_MS: i64 = 200;
+/// A movement goes on over frames that say nothing for up to this long: a damaged picture marks 1 to 2 s, and a warm-up
+/// takes 5 s.
+const BRIDGED_MS: i64 = 10_000;
 
 fn mono(at: i64) -> MonoMs {
     MonoMs::from_millis(u64::try_from(at).unwrap_or(0))
@@ -55,26 +57,101 @@ struct Day {
     probes: Tally,
 }
 
+/// What a frame says about movement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Moving,
+    Calm,
+    /// It is damaged, or was compared with no background or a new one: something may have moved or not.
+    Unknown,
+}
+
 /// Movement without a pause as long as the hold time: one event of the camera, if it reports what is seen here.
+///
+/// A frame that says nothing cuts a movement: it did not end there, but nobody saw it go on. So each length is what was
+/// seen at least, and the parts that were cut at their beginning or end are counted.
 #[derive(Debug, Default)]
 struct Movements {
+    /// The first and the last frame that moved.
     running: Option<(i64, i64)>,
+    /// It may have begun before what was seen of it.
+    is_cut: bool,
+    /// The last frame that said nothing.
+    unknown: Option<i64>,
     lengths: Tally,
     longest_ms: i64,
     reached_max_open: u32,
+    cut: u32,
+    bridged: Bridged,
+    /// The time of the frame before.
+    before: Option<i64>,
+}
+
+/// The same movements, taken to go on over short stretches of frames that say nothing.
+#[derive(Debug, Default)]
+struct Bridged {
+    running: Option<(i64, i64)>,
+    /// From when on it has been calm. Time that says nothing is not calm.
+    calm_from: i64,
+    /// The last frame before those that say nothing.
+    unknown_from: Option<i64>,
+    longest_ms: i64,
+}
+
+impl Bridged {
+    fn observe(&mut self, at: i64, before: i64, seen: Seen, hold: i64) {
+        if seen == Seen::Unknown {
+            self.unknown_from.get_or_insert(before);
+            return;
+        }
+        let unknown = self
+            .unknown_from
+            .take()
+            .map_or(0, |from| at.saturating_sub(from));
+        self.calm_from = self.calm_from.saturating_add(unknown);
+        if unknown > BRIDGED_MS || at.saturating_sub(self.calm_from) > hold {
+            self.running = None;
+        }
+        if seen == Seen::Moving {
+            let first = self.running.map_or(at, |(first, _)| first);
+            self.running = Some((first, at));
+            self.calm_from = at;
+            self.longest_ms = self.longest_ms.max(at.saturating_sub(first));
+        }
+    }
 }
 
 impl Movements {
-    fn observe(&mut self, at: i64, is_moving: bool) {
+    fn observe(&mut self, at: i64, seen: Seen) {
         let hold = i64::try_from(EnginePolicy::default().hold().as_millis()).unwrap_or(i64::MAX);
+        let before = self.before.replace(at).unwrap_or(at);
+        self.bridged.observe(at, before, seen, hold);
+        // Movement that nobody saw can have come right after the frame before.
+        let known = if seen == Seen::Unknown {
+            at.min(before.saturating_add(FRAME_MS))
+        } else {
+            at
+        };
         if self
             .running
-            .is_some_and(|(_, last)| at.saturating_sub(last) > hold)
+            .is_some_and(|(_, last)| known.saturating_sub(last) > hold)
         {
             self.finish();
         }
-        if is_moving {
-            self.running = Some((self.running.map_or(at, |(first, _)| first), at));
+        match seen {
+            Seen::Moving => {
+                if self.running.is_none() {
+                    let is_near = |unknown: i64| at.saturating_sub(unknown) <= hold;
+                    self.is_cut = self.unknown.is_some_and(is_near);
+                }
+                self.running = Some((self.running.map_or(at, |(first, _)| first), at));
+            }
+            Seen::Unknown => {
+                self.unknown = Some(at);
+                self.is_cut = true;
+                self.finish();
+            }
+            Seen::Calm => {}
         }
     }
 
@@ -82,6 +159,7 @@ impl Movements {
         let Some((first, last)) = self.running.take() else {
             return;
         };
+        self.cut = self.cut.saturating_add(self.is_cut.into());
         let length = last.saturating_sub(first);
         self.lengths.count(match length {
             ..10_000 => "under_10_s",
@@ -147,7 +225,11 @@ impl Probe {
         for judged in self.out.drain(..) {
             running.found = judged.finding;
         }
-        let is_over = running.is_closed && at.saturating_sub(running.close) >= LAST_FRAMES_MS;
+        let is_over = running.is_closed
+            && mono(at).as_millis()
+                >= mono(running.close)
+                    .as_millis()
+                    .saturating_add(ANALYSIS_DELAY_MS);
         is_over
             .then(|| self.running.take())
             .flatten()
@@ -194,16 +276,18 @@ impl Measures {
     ) {
         self.span = Some((self.span.map_or(at, |(first, _)| first), at));
         self.is_damaged |= is_damaged;
-        let (kind, is_moving) = match report.activity {
-            _ if is_damaged => ("damaged", false),
-            Activity::WarmingUp => ("warming_up", false),
-            Activity::LightStep(_) => ("light_step", false),
-            Activity::Valid(frame) if frame.is_settling() => ("settling", false),
-            Activity::Valid(frame) if frame.is_wide_change() => ("wide_change", true),
-            Activity::Valid(frame) => ("compared", !frame.blobs().is_empty()),
+        let (kind, seen) = match report.activity {
+            _ if is_damaged => ("damaged", Seen::Unknown),
+            Activity::WarmingUp => ("warming_up", Seen::Unknown),
+            Activity::LightStep(_) => ("light_step", Seen::Unknown),
+            Activity::Valid(frame) if frame.is_settling() => ("settling", Seen::Unknown),
+            Activity::Valid(frame) if frame.is_wide_change() => ("wide_change", Seen::Moving),
+            Activity::Valid(frame) if frame.blobs().is_empty() => ("compared", Seen::Calm),
+            Activity::Valid(_) => ("compared", Seen::Moving),
         };
         self.frames.count(kind);
-        self.movements.observe(at, is_moving);
+        self.movements.observe(at, seen);
+        let is_moving = seen == Seen::Moving;
         let found = self.probe.observe((report, at), mask, is_moving);
 
         self.turn_page(at);
@@ -301,6 +385,8 @@ impl Measures {
                 "lengths": self.movements.lengths.json(),
                 "longest_s": self.movements.longest_ms / 1000,
                 "as_long_as_max_open": self.movements.reached_max_open,
+                "cut_by_unknown_frames": self.movements.cut,
+                "longest_bridged_s": self.movements.bridged.longest_ms / 1000,
             },
             "days": days.collect::<Vec<_>>(),
         })
@@ -312,6 +398,6 @@ fn hours(frames: f64) -> f64 {
 }
 
 fn mask_size(mask: &MotionMask) -> Value {
-    let size = |mode| json!({"learned": mask.learned(mode).len(), "with_border": mask.area(mode).len(), "of": 768});
+    let size = |mode| json!({"learned": mask.learned(mode).len(), "with_border": mask.area(mode).len(), "of": CELLS});
     json!({"day": size(Mode::Day), "infrared": size(Mode::Infrared)})
 }

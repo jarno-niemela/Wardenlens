@@ -94,6 +94,16 @@ pub(crate) enum AnalysisCommand {
     /// were gone through, 1 when it was stopped or could not run, 2 for wrong arguments. Video that could not be played
     /// is in the report under `not_played` and does not change the exit code.
     ///
+    /// `time ms` says where all the time went, from the start of the first file to the end of the last one. `files late`,
+    /// `files early` and `decoder ends` are the sums of differences of at most a second each, at the borders of files
+    /// and the ends of decoders. Video that two files have is measured once and is under `shown twice`.
+    ///
+    /// A movement can be `size`, `centre movement` and `swelling` at once; the report names the first of these that is
+    /// true. The lengths of movements are what was seen at least: `cut by unknown frames` counts those that had damaged
+    /// frames or a warm-up right before or after them, and `longest bridged s` is the longest one if movement went on in
+    /// up to 10 s of such frames. A high number of `waits for the decoder` means that this computer was too busy, which
+    /// can add warm-ups.
+    ///
     /// Cameras are measured one after another, and all decoders of a process share the last CPU it may use. To measure several at
     /// once, give each camera its own list and run one process per CPU:
     /// `taskset -c 2 wardenlens analysis measure --files camera-1.list --json > camera-1.json`

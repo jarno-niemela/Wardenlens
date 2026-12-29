@@ -4,7 +4,7 @@ use wardenlens_core::motion::{
 };
 
 use super::super::measure::Measures;
-use super::super::reader::Hole;
+use super::super::reader::{Cause, Hole};
 use super::super::report;
 
 /// 2026-01-31T00:00:00Z.
@@ -25,7 +25,7 @@ fn cloth() -> CellSet {
     place(10, 10)
 }
 
-fn place(column: u8, row: u8) -> CellSet {
+pub(super) fn place(column: u8, row: u8) -> CellSet {
     use wardenlens_core::motion::Cell;
     let cells = [(0, 0), (1, 0), (0, 1), (1, 1)];
     let cell = |(x, y): (u8, u8)| Cell::new(column + x, row + y).unwrap();
@@ -254,6 +254,44 @@ fn movement_ends_with_a_pause_of_more_than_5_s() {
     }
 }
 
+/// Frames that say nothing neither end a movement nor prove one: what was seen is told, and that it was cut.
+#[test]
+fn frames_that_say_nothing_cut_a_movement() {
+    // Movement of 40 s, this many frames that say nothing, `calm` frames before and after them, and movement again.
+    for (unknown, calm, cut, bridged) in [
+        (1, 0, 2, 80),
+        (49, 0, 2, 89),
+        // Over 10 s nobody can say anything.
+        (50, 0, 2, 39),
+        (25, 10, 2, 88),
+        // The calm frames alone are a pause of over 5 s.
+        (25, 13, 2, 39),
+        (25, 24, 2, 39),
+        (25, 25, 0, 39),
+        (0, 0, 0, 79),
+    ] {
+        let mut stage = Stage::new(MIDNIGHT);
+        for part in 0..2 {
+            stage.frames(200, Some(cloth()));
+            if part == 0 {
+                stage.frames(calm, None);
+                (0..unknown).for_each(|_| stage.push(Activity::WarmingUp, false));
+                stage.frames(calm, None);
+            }
+        }
+        let movement = stage.json()["movement_without_a_pause"].clone();
+        let is_one = unknown == 0;
+        let told = |name: &str| movement[name].as_i64().unwrap();
+        assert_eq!(
+            told("longest_s"),
+            if is_one { 79 } else { 39 },
+            "{unknown} {calm}"
+        );
+        assert_eq!(told("cut_by_unknown_frames"), cut, "{unknown} {calm}");
+        assert_eq!(told("longest_bridged_s"), bridged, "{unknown} {calm}");
+    }
+}
+
 #[test]
 fn movement_is_sorted_by_its_length() {
     for (frames, name, reached) in [
@@ -312,9 +350,9 @@ fn an_imagined_event_waits_for_the_last_look() {
 fn lost_video_is_told_by_cause() {
     let hole = |from, to, why| Hole { from, to, why };
     let holes = [
-        hole(0, 1500, "gap"),
-        hole(5000, 8600, "gap"),
-        hole(9, 9, "missing_file"),
+        hole(0, 1500, Cause::Gap),
+        hole(5000, 8600, Cause::Gap),
+        hole(9, 9, Cause::MissingFile),
     ];
     let expected = json!({
         "count": {"gap": 2, "missing_file": 1},
@@ -352,6 +390,6 @@ fn the_text_has_every_value_of_the_document() {
     assert_eq!(lines, expected);
 }
 
-fn nothing() -> CellSet {
+pub(super) fn nothing() -> CellSet {
     std::iter::empty().collect()
 }
