@@ -12,7 +12,7 @@
 //!
 //! # What later parts get from here
 //!
-//! * **Learned mask (section 4):** the mode of each frame. Compared from report
+//! * **Learned mask ([`MotionMask`], section 4):** the mode of each frame. Compared from report
 //!   to report it shows every mode change, also one in a warm-up or over a gap,
 //!   which is no [`StepCause::ModeChange`]. Which frames count as analysed time
 //!   ([`Activity::Valid`]) and which do not train ([`ValidFrame::is_settling`]);
@@ -31,7 +31,10 @@
 //! it needs to continue tracks. The mask and the rules keep different things for
 //! different times (a slot of 300 s, a look-back of 3 s), so each accumulates
 //! its own per [`TrackId`] and adds two together when a [`JoinedTracks`] says so.
-//! Slots, passing tracks, chains, masks and verdicts are not here either.
+//!
+//! [`MotionMask`] is the first of them. It learns from the reports in which
+//! places the picture usually moves (ADR 0017 section 4). The verdicts are not
+//! here.
 
 mod activity;
 mod analyser;
@@ -39,6 +42,7 @@ mod background;
 mod constants;
 mod frame;
 mod grid;
+mod mask;
 mod picture;
 mod track;
 
@@ -56,5 +60,6 @@ pub use analyser::MotionAnalyser;
 pub use constants::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 pub use frame::{Frame, FrameSizeError, FrameTime};
 pub use grid::{Cell, CellSet};
+pub use mask::{MASK_BYTES, MaskBytesError, MotionMask, SlotEnd};
 pub use picture::Mode;
 pub use track::{Blob, EndedTrack, JoinedTracks, TrackId};

@@ -37,6 +37,13 @@ pub(super) fn clamp_end(end_ms: i64, start: UnixMs) -> UnixMs {
     UnixMs::new(e).unwrap_or(start)
 }
 
+/// The wall time `ms` before `wall`, on the clock that shows `wall`; saturates at the smallest
+/// `UnixMs`.
+pub(super) fn wall_before(wall: UnixMs, ms: u64) -> UnixMs {
+    let ms = i64::try_from(ms).unwrap_or(i64::MAX);
+    UnixMs::new(wall.as_i64().saturating_sub(ms)).unwrap_or(UnixMs::MIN)
+}
+
 impl Shared {
     pub(super) fn max_open_ms(&self) -> u64 {
         self.policy.max_open().as_millis()
@@ -139,13 +146,14 @@ impl Shared {
         }
     }
 
-    /// Handles the key's earliest deadline `due` (at instant `d`).
+    /// Handles the key's earliest deadline `due`, at instant `d`, which is `wall` on the wall clock of
+    /// the input that fires it.
     pub(super) fn on_due(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
-        d: u64,
+        (wall, d): (UnixMs, u64),
         due: DueKind,
     ) {
         let hold = self.hold_ms();
@@ -167,7 +175,7 @@ impl Shared {
                     .saturating_add(i64::try_from(self.max_open_ms()).unwrap_or(i64::MAX));
                 self.close(out, who, k, end, EndReason::MaxDuration, d);
                 // A filtered event does not silence its sources (ADR 0017 section 6).
-                self.latched_by_last(out, who, k, newly, d);
+                self.latched_by_last(out, who, k, newly, (wall, d));
                 self.counters.latches_set = self
                     .counters
                     .latches_set
