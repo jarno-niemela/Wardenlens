@@ -68,10 +68,10 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
   - **The login guard of the event sources (ADR 0012 section 5.4) is not used**; it is part of the vendor drivers. The event source and the sub stream of a camera therefore count
     refused logins apart. The sub stream adds one at once and then at most 4 an hour, and none if the password is wrong from the start, because then the main stream does not run.
 - **A viewer gets what he would get without the analysis** (#822). He never waits for a rest. If he is the first one since the linger time and the session of the analysis has no
-  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. **One limit:**
-  a connection that has gone silent without an error counts as one with video until the idle timeout of 10 s, and who comes in that time joins it: he sees the last pictures, and
-  the new connection comes up to about 12 s later. This is one new session per linger time at
-  most, as many as viewers alone can start. After a refused login his session also tries again every few seconds until the linger time after him is over, as before this ADR.
+  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. This is one new
+  session per linger time at most, as many as viewers alone can start. After a refused login his session also tries again every few seconds until the linger time after him is
+  over, as before this ADR. **One limit:** a connection that has gone silent without an error counts as one with video until the idle timeout of 10 s, and who comes in that time
+  joins it: he sees the last pictures, and the new connection comes up to about 12 s later.
 - **No verdict, so every event is shown:** no sub stream configured, a codec other than H.264 (H.265 included), B-frames, or a camera whose sub session is down. The analysis
   state names the cause (section 9).
 - A camera without an event channel gets no events from this ADR. The analysis judges events, it does not raise them.
