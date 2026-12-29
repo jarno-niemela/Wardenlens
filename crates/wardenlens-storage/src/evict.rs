@@ -42,6 +42,17 @@ impl Candidate {
         Some((self.camera.clone(), path.started_at()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(second: u8) -> Self {
+        Self {
+            day: "2026-01-01".to_owned(),
+            time: format!("0000{second:02}-000"),
+            camera: "cam-1".to_owned(),
+            suffix: 0,
+            name: format!("0000{second:02}-000.mp4"),
+        }
+    }
+
     fn comps(&self) -> [&str; 4] {
         [QUARANTINE_DIR, &self.camera, &self.day, &self.name]
     }
@@ -343,5 +354,17 @@ mod tests {
                 "capacity 0 is unusable, not below a floor"
             );
         }
+    }
+
+    #[test]
+    fn what_cannot_be_deleted_does_not_count_as_space_the_quarantine_can_give() {
+        let (bad, good) = (Candidate::for_test(1), Candidate::for_test(2));
+        let sized = SizedQuarantine {
+            files: vec![(bad.clone(), 40), (good.clone(), 7)],
+            total: 47,
+            incomplete: false,
+        };
+        let sized = sized.without(&HashSet::from([bad]));
+        assert_eq!((sized.files, sized.total), (vec![(good, 7)], 7));
     }
 }

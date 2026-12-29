@@ -219,4 +219,44 @@ mod tests {
             assert!(out(&s, 90..95).is_empty(), "{k}");
         }
     }
+
+    #[test]
+    fn a_tick_with_a_deletion_that_worked_is_no_tick_of_failures_only() {
+        let mut s = Stuck::default();
+        s.record(&0, false);
+        s.record(&100, true);
+        s.end_tick();
+        for k in 1..10 {
+            s.record(&k, false);
+            s.end_tick();
+        }
+        assert_eq!(out(&s, 90..95), Vec::<u32>::new());
+        s.record(&10, false);
+        s.end_tick();
+        assert_eq!(out(&s, 90..95).len(), 5);
+    }
+
+    #[test]
+    fn every_kind_of_file_has_its_own_retry() {
+        let file = Candidate::for_test(1);
+        let mut s = StuckFiles::default();
+        let id = SegmentId::new(1);
+        s.hot.record(&id, false);
+        s.archive.record(&id, false);
+        s.hot_quarantine.record(&file, false);
+        s.archive_quarantine.record(&file, false);
+        let out = |s: &StuckFiles| {
+            [
+                s.hot.excluded([id].iter()).len(),
+                s.archive.excluded([id].iter()).len(),
+                s.hot_quarantine.excluded([file.clone()].iter()).len(),
+                s.archive_quarantine.excluded([file.clone()].iter()).len(),
+            ]
+        };
+        assert_eq!(out(&s), [1; 4]);
+        for _ in 0..RETRY_TICKS {
+            s.end_tick();
+        }
+        assert_eq!(out(&s), [0; 4]);
+    }
 }

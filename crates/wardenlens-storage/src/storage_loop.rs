@@ -1,6 +1,6 @@
 //! `StorageLoop::tick`: probe, plan, execute, re-probe after each action, at most N actions.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -225,6 +225,38 @@ struct TickState {
     archive_quarantine: Option<ArchiveQuarantine>,
     /// The observer has been told about the archive's quarantine.
     announced: bool,
+}
+
+/// One plan while it is carried out.
+struct Run<'a> {
+    account: Option<ArchiveAccount>,
+    /// What this plan has moved into the archive.
+    arrived: HashSet<SegmentId>,
+    /// Bytes of hot video left.
+    hot_left: u64,
+    planned_available: bool,
+    tick: &'a mut TickState,
+    current: &'a mut ProbeResult,
+    /// Actions of this tick.
+    executed: &'a mut usize,
+    report: &'a mut TickReport,
+}
+
+impl Run<'_> {
+    fn shortfall(&self, bytes: u64) -> u64 {
+        self.account.map_or(0, |a| a.shortfall(bytes))
+    }
+
+    /// Whether a deletion on the archive still has its reason, after what the steps before it did.
+    fn still_due(&self, reason: Reason) -> bool {
+        match reason {
+            Reason::Move(id, bytes) => {
+                !self.tick.failed.contains(&(id, true)) && self.shortfall(bytes) > 0
+            }
+            Reason::WaitingMoves => true,
+            Reason::OwnFloor => self.account.is_some_and(|a| a.own_excess_due()),
+        }
+    }
 }
 
 /// How the steps of a plan ended.
@@ -1068,17 +1100,18 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             };
             report.hot_alert = needs_hot_alert(planned.hot, planned.archive, reserve_unreachable);
             report.archive_full = planned.archive == ArchiveStatus::Full;
-            let mut hot_left = hot_total;
-            let done = self.execute_steps(
-                &todo,
+            let mut run = Run {
                 account,
-                &mut tick,
-                &mut hot_left,
+                arrived: HashSet::new(),
+                hot_left: hot_total,
+                planned_available,
+                tick: &mut tick,
                 current,
                 executed,
                 report,
-            );
-            self.hot_after_last_tick = Some(hot_left);
+            };
+            let done = self.execute_steps(&todo, &mut run);
+            self.hot_after_last_tick = Some(run.hot_left);
             match done {
                 Executed::Replan => {}
                 Executed::Done => return Ok(()),
@@ -1090,128 +1123,117 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         }
     }
 
-    /// Carry out `todo`, probing again after every action. `account` is stepped with what really
-    /// happened: a deletion that is no longer needed (the move it serves failed, or an earlier
-    /// failed move left its room) is left out, and so is a move for which the room could not be made.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the parts of one tick, split off its loop"
-    )]
-    fn execute_steps(
-        &mut self,
-        todo: &[Step],
-        mut account: Option<ArchiveAccount>,
-        tick: &mut TickState,
-        hot_left: &mut u64,
-        current: &mut ProbeResult,
-        executed: &mut usize,
-        report: &mut TickReport,
-    ) -> Executed {
-        let planned_available = current.archive.is_available();
-        let at_start = *executed;
-        let mut arrived: HashSet<SegmentId> = HashSet::new();
+    /// Carry out `todo`, probing again after every action. The account of `run` is stepped with what
+    /// really happened, and each step is judged by it: a deletion that is not needed (the move it
+    /// serves failed, or an earlier failed move left its room) waits, and is the first to go when the
+    /// next one is due, so that nothing goes before something older. A move for which the room could
+    /// not be made is left out.
+    fn execute_steps(&mut self, todo: &[Step], run: &mut Run<'_>) -> Executed {
+        let at_start = *run.executed;
+        let mut waiting: VecDeque<Step> = VecDeque::new();
         for (at, step) in todo.iter().enumerate() {
-            if tick.failed.contains(&(step.id, step.kind == Kind::Move))
-                || !self.still_due(step, account.as_ref(), &tick.failed, &arrived)
-            {
+            let is_move = step.kind == Kind::Move;
+            if run.tick.failed.contains(&(step.id, is_move)) {
                 continue;
             }
-            if step.kind == Kind::Move && account.is_some_and(|a| a.shortfall(step.bytes) > 0) {
-                if *executed > at_start {
-                    // Something this move counted on did not happen: a plan from here on has other
-                    // room for it. Only after progress, so this ends.
-                    return Executed::Replan;
-                }
-                report.skipped = report.skipped.saturating_add(1);
-                continue;
-            }
-            if *executed >= self.cfg.max_actions_per_tick {
-                report.truncated = true;
-                break;
-            }
-            if let Kind::DeleteQuarantined(_) = step.kind
-                && !tick.announced
-            {
-                tick.announced = true;
-                let left = self.cfg.max_actions_per_tick.saturating_sub(*executed);
-                let files = todo.iter().skip(at).take(left);
-                let files = files.filter(|s| matches!(s.kind, Kind::DeleteQuarantined(_)));
-                self.observer
-                    .quarantine_eviction(Tier::Archive, files.count());
-            }
-            *executed = executed.saturating_add(1);
-            let effect = self.execute_step(step, tick, current, report);
-            let worked = matches!(effect, Effect::Done | Effect::MovedIn);
-            match step.kind {
-                Kind::Move | Kind::DeleteHot if worked => {
-                    *hot_left = hot_left.saturating_sub(step.bytes);
-                }
-                // Its id is only good for this plan; the file itself is not tried again.
-                Kind::DeleteQuarantined(_) => {}
-                kind if !worked => {
-                    tick.failed.insert((step.id, kind == Kind::Move));
-                }
-                _ => {}
-            }
-            if let Some(account) = &mut account {
-                match (effect, step.kind, step.reason) {
-                    (Effect::MovedIn, _, _) => {
-                        account.moved_in(step.bytes);
-                        arrived.insert(step.id);
+            let ended = match step.kind {
+                // The archive just came back: the pass of section 9 runs before any move.
+                Kind::Move if self.returned_pending => None,
+                Kind::Move if run.shortfall(step.bytes) > 0 => {
+                    if *run.executed > at_start {
+                        // Something this move counted on did not happen: a plan from here on has
+                        // other room for it. Only after progress, so this ends.
+                        return Executed::Replan;
                     }
-                    (Effect::Done, Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_), r) => {
-                        if r == Reason::OwnFloor {
-                            account.deleted(step.bytes);
-                        } else {
-                            account.deleted_for_move(step.bytes);
-                        }
-                    }
-                    _ => {}
+                    run.report.skipped = run.report.skipped.saturating_add(1);
+                    None
                 }
-                self.room_made = account.room_made();
-            }
-            // Re-probe after every action.
-            *current = self.probe_now(false);
-            if current.hot.is_err() {
-                return Executed::HotProbeFailed;
-            }
-            if current.archive.is_available() != planned_available && tick.replans < MAX_REPLANS {
-                tick.replans = tick.replans.saturating_add(1);
-                report.replans = tick.replans;
-                return Executed::Replan;
-            }
-            if effect == Effect::Undeletable {
-                // Another file goes instead. Each such plan has cost an action, so this ends.
-                return Executed::Replan;
+                Kind::Move | Kind::DeleteHot => self.take_step(step, run),
+                // Its move failed: it is still on the hot tier.
+                Kind::DeleteArchived { after_move: true } if !run.arrived.contains(&step.id) => {
+                    None
+                }
+                Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_) => {
+                    waiting.push_back(*step);
+                    let mut ended = None;
+                    while ended.is_none()
+                        && run.still_due(step.reason)
+                        && let Some(oldest) = waiting.pop_front()
+                    {
+                        self.announce(todo.get(at..).unwrap_or_default(), &oldest, run);
+                        let reason = step.reason;
+                        ended = self.take_step(&Step { reason, ..oldest }, run);
+                    }
+                    ended
+                }
+            };
+            if let Some(ended) = ended {
+                return ended;
             }
         }
         Executed::Done
     }
 
-    /// Whether `step` still has its reason, after what the steps before it did.
-    fn still_due(
-        &self,
-        step: &Step,
-        account: Option<&ArchiveAccount>,
-        failed: &HashSet<(SegmentId, bool)>,
-        arrived: &HashSet<SegmentId>,
-    ) -> bool {
-        // The archive just came back: the pass of section 9 runs before any move.
-        let no_moves = self.returned_pending;
-        match step.kind {
-            Kind::Move => !no_moves,
-            Kind::DeleteHot => true,
-            Kind::DeleteArchived { after_move: true } if !arrived.contains(&step.id) => false,
-            Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_) => {
-                account.is_some_and(|a| match step.reason {
-                    Reason::Move(id, bytes) => {
-                        !no_moves && !failed.contains(&(id, true)) && a.shortfall(bytes) > 0
-                    }
-                    Reason::WaitingMoves => !no_moves,
-                    Reason::OwnFloor => a.own_excess_due(),
-                })
-            }
+    /// Tell the observer once a tick, before the first file of the archive's quarantine goes.
+    fn announce(&self, rest: &[Step], first: &Step, run: &mut Run<'_>) {
+        let left = self.cfg.max_actions_per_tick.saturating_sub(*run.executed);
+        if run.tick.announced || left == 0 || !matches!(first.kind, Kind::DeleteQuarantined(_)) {
+            return;
         }
+        run.tick.announced = true;
+        let files = rest.iter().take(left);
+        let files = files.filter(|s| matches!(s.kind, Kind::DeleteQuarantined(_)));
+        self.observer
+            .quarantine_eviction(Tier::Archive, files.count());
+    }
+
+    /// Carry out one step, if an action is left, and probe again. Returns how the plan ends, if it
+    /// does.
+    fn take_step(&mut self, step: &Step, run: &mut Run<'_>) -> Option<Executed> {
+        if *run.executed >= self.cfg.max_actions_per_tick {
+            run.report.truncated = true;
+            return Some(Executed::Done);
+        }
+        *run.executed = run.executed.saturating_add(1);
+        let effect = self.execute_step(step, run.tick, run.current, run.report);
+        match step.kind {
+            // Its id is only good for this plan; the file itself is not tried again.
+            Kind::DeleteQuarantined(_) => {}
+            kind if matches!(effect, Effect::None | Effect::Undeletable) => {
+                run.tick.failed.insert((step.id, kind == Kind::Move));
+            }
+            Kind::Move | Kind::DeleteHot => {
+                run.hot_left = run.hot_left.saturating_sub(step.bytes);
+            }
+            Kind::DeleteArchived { .. } => {}
+        }
+        if let Some(account) = &mut run.account {
+            match (effect, step.kind, step.reason) {
+                (Effect::MovedIn, _, _) => {
+                    account.moved_in(step.bytes);
+                    run.arrived.insert(step.id);
+                }
+                (Effect::Done, Kind::Move | Kind::DeleteHot, _)
+                | (Effect::None | Effect::Undeletable, _, _) => {}
+                (Effect::Done, _, Reason::OwnFloor) => account.deleted(step.bytes),
+                (Effect::Done, _, _) => account.deleted_for_move(step.bytes),
+            }
+            self.room_made = account.room_made();
+        }
+        // Re-probe after every action.
+        *run.current = self.probe_now(false);
+        if run.current.hot.is_err() {
+            return Some(Executed::HotProbeFailed);
+        }
+        if run.current.archive.is_available() != run.planned_available
+            && run.tick.replans < MAX_REPLANS
+        {
+            run.tick.replans = run.tick.replans.saturating_add(1);
+            run.report.replans = run.tick.replans;
+            return Some(Executed::Replan);
+        }
+        // Another file goes instead. Each such plan has cost an action, so this ends.
+        (effect == Effect::Undeletable).then_some(Executed::Replan)
     }
 
     /// One action. A file that could not be deleted is remembered.

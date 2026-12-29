@@ -151,6 +151,55 @@ fn room_made_earlier_that_other_files_took_is_made_again() {
 }
 
 #[test]
+fn an_archive_exactly_at_its_floor_is_not_below_it() {
+    let segs = archive_and_hot(4, 5);
+    let p = plan(&input(vol(1000, 250), vol(1000, 250), &segs)).unwrap();
+    assert_eq!(p.actions, []);
+    // Two moves of 10 leave exactly the floor; that is no reason to make headroom.
+    let p = plan(&input(vol(1000, 249), vol(1000, 270), &segs)).unwrap();
+    assert_eq!(p.actions, [mv(4), mv(5)]);
+}
+
+#[test]
+fn what_passes_through_goes_before_newer_video_that_was_already_archived() {
+    // The archive's two segments are newer than everything on the hot volume.
+    let mut segs = archive_and_hot(0, 8);
+    segs.extend([seg(8, Tier::Archive, 10), seg(9, Tier::Archive, 10)]);
+    let p = plan(&input(vol(1000, 210), vol(1000, 260), &segs)).unwrap();
+    assert_eq!(p.kept_moves, 3);
+    let want = [
+        mv(0),
+        del(0),
+        mv(1),
+        del(1),
+        mv(2),
+        del(2),
+        mv(3),
+        del(3),
+        mv(4),
+    ];
+    assert_eq!(p.actions, want);
+}
+
+#[test]
+fn a_reserve_that_only_undeletable_video_could_restore_is_out_of_reach() {
+    let segs = archive_and_hot(0, 5);
+    let mut pin = input(vol(1000, 255), vol(1000, 260), &segs);
+    pin.archive = ArchiveState::Unavailable;
+    pin.policy.emergency_reserve_bytes = 290;
+    let stuck = Carried {
+        undeletable: [0, 1, 2].map(SegmentId::new).into(),
+        ..Carried::default()
+    };
+    assert!(!plan(&pin).unwrap().reserve_floor_unreachable);
+    assert!(
+        plan_carried(&pin, &stuck)
+            .unwrap()
+            .reserve_floor_unreachable
+    );
+}
+
+#[test]
 fn what_cannot_be_deleted_is_not_chosen_and_gives_no_space() {
     let segs = archive_and_hot(4, 5);
     let carried = |ids: &[u64]| Carried {

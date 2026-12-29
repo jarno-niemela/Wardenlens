@@ -58,6 +58,15 @@ impl World {
     }
 
     fn over(env: Env, s: &Start, next: i64) -> Self {
+        Self::over_with(env, s, next, |cfg| cfg)
+    }
+
+    fn over_with(
+        env: Env,
+        s: &Start,
+        next: i64,
+        change: impl FnOnce(crate::StorageConfig) -> crate::StorageConfig,
+    ) -> Self {
         // Other files take the rest of each disk.
         for (root, cap, free) in [
             (&env.hot, s.hot_cap, s.hot_free),
@@ -77,7 +86,7 @@ impl World {
         cfg.policy.archive_min_free = MinFreePercent::new(s.arch_floor).unwrap();
         let state = Shared::default();
         let shared = state.clone();
-        let (lp, _) = Storage::open_with(cfg, env.index.clone(), env.usage.clone(), |fs| {
+        let (lp, _) = Storage::open_with(change(cfg), env.index.clone(), env.usage.clone(), |fs| {
             FaultFs::new(fs, shared)
         })
         .unwrap();
@@ -115,6 +124,14 @@ impl World {
 
     fn archived(&self) -> u64 {
         self.env.index.bytes_by_tier().unwrap().archive.segments
+    }
+
+    /// The numbers of the segments in the archive.
+    fn archived_numbers(&self) -> BTreeSet<i64> {
+        let rows = self.env.rows_of("cam-1").into_iter();
+        rows.filter(|r| r.tier == Tier::Archive)
+            .map(|r| (r.record.started_at_ms.as_i64() - T0) / 60_000)
+            .collect()
     }
 
     /// Whether every archived segment is older than every one on the main disk, and nothing was
@@ -605,7 +622,8 @@ impl Dice {
 }
 
 /// Random disks, floors, segment sizes and actions per tick; in every second world the archive also
-/// goes away and fails now and then. Rules that must hold in every tick: what is archived is older
+/// goes away and fails now and then. Rules that must hold in every tick: the archive deletes its
+/// oldest first; what is archived is older
 /// than what is not, the archive never gets fuller below its floor, and with a sound archive
 /// nothing goes before something older. At the end both floors hold.
 #[test]
@@ -664,7 +682,14 @@ fn random_histories_keep_the_order_and_the_floors() {
             let before = w.arch_free();
             let video = w.env.index.bytes_by_tier().unwrap().archive.bytes;
             cramped |= before + video < floor + 2_000;
+            let archived = w.archived_numbers();
             let r = w.tick();
+            let kept = w.archived_numbers();
+            let gone = archived.difference(&kept).max();
+            assert!(
+                gone.is_none_or(|g| archived.intersection(&kept).all(|k| g < k)),
+                "world {number} tick {t}: {gone:?} was deleted before older archived video"
+            );
             if sound {
                 assert!(
                     w.arch_free() >= floor.min(before),
@@ -707,4 +732,231 @@ fn random_histories_keep_the_order_and_the_floors() {
         passed_through > 0,
         "no world moved more than its archive keeps"
     );
+}
+
+/// Segments `0..archived` in the archive, one more per entry of `hot` (its size) on the main disk.
+fn small_world(archived: i64, hot: &[usize], start: &Start) -> World {
+    let env = Env::new();
+    for n in 0..archived {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    let mut next = archived;
+    for bytes in hot {
+        env.add("cam-1", next, *bytes, Tier::Hot);
+        next += 1;
+    }
+    World::over(env, start, next)
+}
+
+/// 100 kB each, floors 5 % (main disk) and 25 % (archive).
+const SMALL: Start = Start {
+    hot: 0,
+    hot_cap: 100_000,
+    hot_free: 4_500,
+    hot_floor: 5,
+    archive: 0,
+    arch_cap: 100_000,
+    arch_free: 25_000,
+    arch_floor: 25,
+    actions: 64,
+};
+
+#[test]
+fn a_failed_move_leaves_no_hole_in_the_archive() {
+    // The archive is far below its floor. The first of two moves fails, so the second one uses its
+    // room, and the archive's own deletions go on with the oldest that is left. 4 actions: the
+    // tick ends before they are through.
+    for actions in 1..12 {
+        let mut w = small_world(
+            20,
+            &[SEG; 5],
+            &Start {
+                arch_free: 10_000,
+                actions,
+                ..SMALL
+            },
+        );
+        w.state.lock().unwrap().fault = Some(Fault::once(Op::CreatePart, 1));
+        let r = w.tick();
+        let left: Vec<bool> = (0..20).map(|n| w.env.find("cam-1", n).is_some()).collect();
+        assert!(
+            left.is_sorted(),
+            "{actions} actions: a hole in {left:?} {r:?}"
+        );
+    }
+}
+
+#[test]
+fn moves_that_fail_do_not_make_an_archive_at_its_floor_delete_for_its_headroom() {
+    let mut w = small_world(20, &[SEG; 5], &SMALL);
+    w.state.lock().unwrap().fault = Some(Fault {
+        sticky: true,
+        ..Fault::once(Op::CreatePart, 1)
+    });
+    let r = w.tick();
+    assert_eq!((r.archive_failures, r.deleted), (2, 1), "{r:?}");
+}
+
+#[test]
+fn a_move_that_failed_is_not_tried_again_by_the_next_plan_of_the_tick() {
+    // Segment 1 of the archive cannot be deleted. The first move fails, the second succeeds, and
+    // then the archive's own deletions meet segment 1: that makes a new plan. The first move is
+    // still due, but not in this tick, and so nothing is deleted for it either.
+    let env = Env::new();
+    env.add("cam-1", 0, 2 * SEG, Tier::Archive);
+    env.add("cam-9", 1, SEG, Tier::Archive);
+    for n in 2..20 {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    env.add("cam-1", 20, 2 * SEG, Tier::Hot);
+    env.add("cam-1", 21, SEG, Tier::Hot);
+    env.add("cam-1", 22, SEG, Tier::Hot);
+    let start = Start {
+        hot_free: 3_500,
+        arch_free: 24_500,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 23);
+    {
+        let mut s = w.state.lock().unwrap();
+        s.pinned = vec![(Tier::Archive, "cam-9")];
+        s.fault = Some(Fault::once(Op::CreatePart, 1));
+    }
+    let r = w.tick();
+    assert_eq!(
+        (r.archive_failures, r.moved, r.delete_failed),
+        (1, 1, 1),
+        "{r:?}"
+    );
+    assert_eq!(w.env.find("cam-1", 20).unwrap().tier, Tier::Hot);
+    assert_eq!(r.deleted, 1, "{r:?}");
+}
+
+#[test]
+fn no_move_runs_when_the_room_for_it_could_not_be_made() {
+    // Below its floor, so each move needs room; the index refuses every deletion.
+    let start = Start {
+        arch_free: 10_000,
+        ..SMALL
+    };
+    let mut w = small_world(20, &[SEG; 5], &start);
+    w.env.index.faults.lock().unwrap().delete = true;
+    let r = w.tick();
+    assert_eq!((r.moved, r.deleted), (0, 0), "{r:?}");
+    assert!(r.index_errors > 0 && r.skipped > 0, "{r:?}");
+}
+
+#[test]
+fn what_the_archive_deleted_for_its_own_floor_is_no_room_for_moves() {
+    let mut w = World::new(&Start {
+        actions: 2,
+        ..RAISED
+    });
+    assert_eq!(w.tick().deleted, 2);
+    let before = w.arch_free();
+    for _ in 0..3 {
+        w.record(SEG);
+    }
+    let r = w.tick();
+    assert_eq!((r.moved, r.deleted), (1, 1), "{r:?}");
+    assert!(w.arch_free() >= before);
+}
+
+#[test]
+fn a_segment_whose_copy_was_already_in_the_archive_uses_up_no_room() {
+    let env = Env::new();
+    for n in 0..20 {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    // Its file is in the archive already; only the row is behind.
+    env.row("cam-1", 20, SEG, Tier::Hot);
+    put(
+        &env.arch,
+        &Env::rel("cam-1", 20),
+        &super::support::pattern(SEG),
+    );
+    env.add("cam-1", 21, SEG, Tier::Hot);
+    env.add("cam-1", 22, SEG, Tier::Hot);
+    let mut w = World::over(env, &SMALL, 23);
+    let r = w.tick();
+    // One deletion for the move, one for the headroom.
+    assert_eq!((r.rolled_forward, r.moved, r.deleted), (1, 1, 2), "{r:?}");
+}
+
+#[test]
+fn while_the_returned_pass_is_unfinished_the_main_disk_still_goes_first() {
+    let env = Env::new();
+    for n in 0..20 {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    for n in 20..25 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    let start = Start {
+        arch_free: 10_000,
+        actions: 3,
+        ..SMALL
+    };
+    // The pass may look at one entry only: it never finishes.
+    let mut w = World::over_with(env, &start, 25, |cfg| cfg.with_walk_max_entries(1));
+    w.lp.set_initial_archive_state(false);
+    let r = w.tick();
+    assert!(r.archive_returned && r.moved == 0, "{r:?}");
+    let on_hot = |w: &World| w.env.index.bytes_by_tier().unwrap().hot.segments;
+    let before = on_hot(&w);
+    let r = w.tick();
+    assert_eq!((r.deleted, before - on_hot(&w)), (3, 2), "{r:?}");
+    assert!(w.hot_free() >= 5_000);
+}
+
+struct Told(std::sync::Arc<std::sync::Mutex<Vec<(Tier, usize)>>>);
+impl crate::Observer for Told {
+    fn quarantine_eviction(&self, tier: Tier, files: usize) {
+        self.0.lock().unwrap().push((tier, files));
+    }
+}
+
+/// 12 quarantined files in an archive below its floor.
+fn quarantine_world(start: &Start) -> World {
+    let env = Env::new();
+    for n in 0..5 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    quarantine(&env.arch, 12);
+    World::over(env, start, 5)
+}
+
+#[test]
+fn the_archives_quarantine_is_announced_once_a_tick() {
+    let start = Start {
+        arch_free: 10_000,
+        hot_free: 50_000,
+        actions: 3,
+        ..SMALL
+    };
+    let mut w = quarantine_world(&start);
+    let told = Told(std::sync::Arc::default());
+    let seen = told.0.clone();
+    w.lp.set_observer(Box::new(told));
+    assert_eq!(w.tick().quarantine_evicted, 3);
+    assert_eq!(*seen.lock().unwrap(), [(Tier::Archive, 3)]);
+}
+
+#[test]
+fn no_quarantined_file_is_deleted_from_an_archive_that_went_away() {
+    let start = Start {
+        arch_free: 10_000,
+        hot_free: 3_500,
+        ..SMALL
+    };
+    let mut w = quarantine_world(&start);
+    // There for the plan; gone after the first action; back after the second (the hot volume's
+    // own deletion); gone again after the third, when no new plan is made any more.
+    let script = [true, false, true].into_iter().chain([false; 40]);
+    w.env.usage.arch_script.lock().unwrap().extend(script);
+    let r = w.tick();
+    assert_eq!(r.replans, crate::MAX_REPLANS, "{r:?}");
+    assert_eq!(r.quarantine_evicted, 2, "{r:?}");
+    assert_eq!(Env::quarantined(&w.env.arch).len(), 10);
+    assert!(r.skipped > 0);
 }
