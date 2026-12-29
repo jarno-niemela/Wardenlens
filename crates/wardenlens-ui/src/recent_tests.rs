@@ -22,6 +22,8 @@ fn ev(id: u64, camera: &str, kind: &str, start: i64, end: Option<i64>) -> EventD
         ended_at: end,
         end_reason: end.map(|_| "stopped".to_owned()),
         truncated: false,
+        verdict: None,
+        filter_reason: None,
     }
 }
 
@@ -48,6 +50,7 @@ fn filter(camera: Option<&str>, kind: Option<&str>, range: Range) -> Filter {
         camera: camera.map(str::to_owned),
         kind: kind.map(str::to_owned),
         range,
+        show: Show::Shown,
     }
 }
 
@@ -777,6 +780,7 @@ fn the_server_span_limit_is_exact_and_the_card_cap_holds_exactly_that_many() {
         kind: Some("person".to_owned()),
         from_ms: Some(NOON - span),
         to_ms: Some(NOON),
+        show: Show::Shown,
     };
     assert!(
         kind_query(MAX_KIND_SPAN_MS).checked().is_some(),
@@ -1349,7 +1353,7 @@ fn only_a_reconnect_or_the_first_snapshot_defers_a_requery() {
             "synced {synced}, requery {requery}"
         );
     }
-    // A filter change drops a deferred requery and the base it would have saved.
+    // A clear drops a deferred requery and the base it would have saved (a filter change keeps the requery: `restart`).
     let mut feed = Feed::default();
     feed.mark_synced();
     feed.apply_snapshot(&q, vec![], true);
@@ -1506,4 +1510,1635 @@ fn requery_for_counts_back_the_slack_or_an_hour_and_never_vanishes() {
         day.requery_for(Some(4_102_444_800_000 + DAY), true, later)
             .is_none()
     );
+}
+
+/// Tests of the false alarms in the Recent list (#823, ADR 0017 section 7).
+mod filtered {
+
+    use super::*;
+
+    const NOON: i64 = 1_768_478_400_000;
+    const SEC: i64 = 1_000;
+
+    fn ev(id: u64, start: i64, end: Option<i64>, verdict: &str) -> EventDto {
+        EventDto {
+            id,
+            camera: "cam-1".to_owned(),
+            kind: "motion".to_owned(),
+            sources: vec!["onvif".to_owned()],
+            started_at: start,
+            ended_at: end,
+            end_reason: end.map(|_| "stopped".to_owned()),
+            truncated: false,
+            verdict: Some(verdict.to_owned()),
+            filter_reason: (verdict == "filtered").then(|| "usual_motion".to_owned()),
+        }
+    }
+
+    fn before_noon(secs: i64) -> i64 {
+        NOON.saturating_sub(secs.saturating_mul(SEC))
+    }
+
+    /// A closed event `ago` seconds before noon.
+    fn closed(id: u64, ago: i64, verdict: &str) -> EventDto {
+        let start = before_noon(ago);
+        ev(id, start, Some(start.saturating_add(SEC)), verdict)
+    }
+
+    /// An open event `ago` seconds before noon.
+    fn open(id: u64, ago: i64, verdict: &str) -> EventDto {
+        ev(id, before_noon(ago), None, verdict)
+    }
+
+    fn page(events: Vec<EventDto>, next: Option<&str>) -> EventList {
+        EventList {
+            events,
+            next_cursor: next.map(str::to_owned),
+        }
+    }
+
+    fn query(show: Show) -> Query {
+        Query::new(&Filter::default().with_show(show), NOON).expect("query")
+    }
+
+    /// A feed that shows `show`, whose first page was `events`, with a synced socket.
+    fn feed(show: Show, events: Vec<EventDto>, next: Option<&str>) -> (Feed, Query) {
+        let q = query(show);
+        let mut feed = Feed::default();
+        feed.restart(show);
+        feed.mark_synced();
+        feed.first_page(page(events, next));
+        (feed, q)
+    }
+
+    fn ids(feed: &Feed) -> Vec<u64> {
+        feed.cards().iter().map(|e| e.id).collect()
+    }
+
+    fn verdicts(feed: &Feed) -> Vec<(u64, &str)> {
+        feed.cards()
+            .iter()
+            .map(|e| (e.id, e.verdict.as_deref().unwrap_or_default()))
+            .collect()
+    }
+
+    // ---- the request ----
+
+    #[test]
+    fn the_list_asks_for_filtered_events_only_with_the_switch_and_a_requery_always() {
+        let show = |q: &Query, cursor| {
+            q.pairs(cursor)
+                .into_iter()
+                .filter(|(name, _)| *name == "show")
+                .map(|(_, value)| value)
+                .collect::<Vec<_>>()
+        };
+        let (off, on) = (query(Show::Shown), query(Show::All));
+        for cursor in [None, Some("c")] {
+            // Every page repeats the choice of the first: a cursor is bound to it.
+            assert_eq!(show(&off, cursor), Vec::<String>::new());
+            assert_eq!(show(&on, cursor), ["all"]);
+        }
+        for q in [&off, &on] {
+            let requery = q.requery_from(Some(NOON), NOON).expect("requery");
+            assert_eq!(show(&requery, None), ["all"]);
+            assert_eq!(show(&requery, Some("c")), ["all"]);
+        }
+    }
+
+    #[test]
+    fn the_switch_is_off_at_first_and_survives_the_other_filters() {
+        let f = Filter::default();
+        assert_eq!(f.show(), Show::Shown);
+        let on = f
+            .with_show(Show::All)
+            .with_camera(Some("cam-1"))
+            .with_range(Range::Last7d)
+            .with_kind(Some("motion"));
+        assert_eq!(on.show(), Show::All);
+        assert_eq!((on.camera(), on.kind()), (Some("cam-1"), Some("motion")));
+        assert_eq!(on.with_show(Show::Shown).show(), Show::Shown);
+    }
+
+    // ---- what is a card ----
+
+    /// Every way an event reaches the list, with the switch off and on, for every kind of verdict.
+    #[test]
+    fn a_filtered_event_is_a_card_only_with_the_switch_whichever_way_it_comes() {
+        type Bring = fn(&mut Feed, &Query, EventDto);
+        type Change = fn(&mut EventDto);
+        let ways: [(&str, Bring); 5] = [
+            ("first page", |f, _, e| f.first_page(page(vec![e], None))),
+            ("next page", |f, _, e| f.append(page(vec![e], None))),
+            ("requery", |f, _, e| {
+                f.merge(vec![e]);
+            }),
+            ("snapshot", |f, q, e| {
+                f.apply_snapshot(q, vec![e], false);
+            }),
+            ("live", |f, q, e| {
+                f.apply_live(q, e);
+            }),
+        ];
+        for (way, bring) in ways {
+            for (verdict, off) in [
+                ("filtered", false),
+                ("none", true),
+                ("real", true),
+                ("something_new", true),
+            ] {
+                for (show, want) in [(Show::Shown, off), (Show::All, true)] {
+                    let (mut f, q) = feed(show, vec![], None);
+                    bring(&mut f, &q, open(1, 5, verdict));
+                    assert_eq!(!f.cards().is_empty(), want, "{way} {verdict} {show:?}");
+                }
+            }
+            // A server from before the verdicts, and a reason this page does not know.
+            let changes: [Change; 3] = [
+                |e| e.verdict = None,
+                |e| e.filter_reason = Some("new_reason".to_owned()),
+                |e| e.filter_reason = None,
+            ];
+            for change in changes {
+                let (mut f, q) = feed(Show::Shown, vec![], None);
+                let mut e = open(1, 5, "filtered");
+                change(&mut e);
+                bring(&mut f, &q, e);
+                assert_eq!(ids(&f), [1], "{way}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_event_leaves_when_it_is_filtered_and_comes_back_at_its_place() {
+        for end in [None, Some(NOON - 19 * SEC)] {
+            let at = |verdict: &str| ev(2, NOON - 20 * SEC, end, verdict);
+            for back in ["none", "real"] {
+                let (mut f, q) = feed(
+                    Show::Shown,
+                    vec![closed(3, 10, "none"), at("pending"), closed(1, 30, "none")],
+                    None,
+                );
+                assert_eq!(ids(&f), [3, 2, 1], "a pending event of the list is shown");
+                assert!(f.apply_live(&q, at("filtered")));
+                assert_eq!(ids(&f), [3, 1]);
+                assert!(!f.apply_live(&q, at("filtered")), "nothing to change");
+                assert!(f.apply_live(&q, at(back)));
+                assert_eq!(verdicts(&f), [(3, "none"), (2, back), (1, "none")]);
+            }
+        }
+    }
+
+    /// The oldest card leaves and comes back while pages remain: no page to come has it.
+    #[test]
+    fn an_event_from_a_page_that_was_read_comes_back_although_it_was_the_oldest_card() {
+        let (mut f, q) = feed(
+            Show::Shown,
+            vec![closed(3, 10, "none"), closed(2, 20, "pending")],
+            Some("more"),
+        );
+        f.apply_live(&q, closed(2, 20, "filtered"));
+        assert_eq!(ids(&f), [3]);
+        assert!(f.apply_live(&q, closed(2, 20, "none")));
+        assert_eq!(ids(&f), [3, 2]);
+        // The same when no card is left at all.
+        let (mut f, q) = feed(Show::Shown, vec![closed(2, 20, "pending")], Some("more"));
+        f.apply_live(&q, closed(2, 20, "filtered"));
+        assert_eq!(f.cards(), []);
+        assert!(
+            !f.apply_live(&q, closed(1, 21, "none")),
+            "a later page has it"
+        );
+        assert!(f.apply_live(&q, closed(2, 20, "real")));
+        assert_eq!(ids(&f), [2]);
+        // And after a second page the end of the pages is that page's.
+        f.append(page(vec![closed(5, 40, "pending")], Some("more")));
+        f.apply_live(&q, closed(5, 40, "filtered"));
+        assert!(f.apply_live(&q, closed(5, 40, "none")));
+        assert_eq!(ids(&f), [2, 1, 5], "that page should have had 1 too");
+        // A new load starts from its own pages.
+        f.restart(Show::Shown);
+        f.first_page(page(vec![closed(9, 5, "none")], Some("more")));
+        assert!(!f.apply_live(&q, closed(8, 30, "none")));
+    }
+
+    /// The socket tells before the store has written: a page read then still says what was true before.
+    #[test]
+    fn a_list_answer_never_takes_back_what_the_socket_told() {
+        type Bring = fn(&mut Feed, EventDto);
+        let ways: [Bring; 3] = [
+            |f, e| f.first_page(page(vec![e], None)),
+            |f, e| f.append(page(vec![e], None)),
+            |f, e| {
+                f.merge(vec![e]);
+            },
+        ];
+        for bring in ways {
+            let (mut f, q) = feed(Show::Shown, vec![closed(1, 20, "pending")], None);
+            f.apply_live(&q, closed(1, 20, "filtered"));
+            bring(&mut f, closed(1, 20, "pending"));
+            assert_eq!(f.cards(), [], "it was filtered");
+            bring(&mut f, open(1, 20, "pending"));
+            assert_eq!(f.cards(), [], "an older copy still");
+            f.apply_live(&q, closed(1, 20, "real"));
+            bring(&mut f, closed(1, 20, "filtered"));
+            assert_eq!(verdicts(&f), [(1, "real")]);
+            // Over a filter change as well.
+            f.apply_live(&q, closed(2, 10, "filtered"));
+            f.restart(Show::Shown);
+            bring(&mut f, closed(2, 10, "pending"));
+            assert_eq!(f.cards(), []);
+            f.restart(Show::All);
+            bring(&mut f, closed(2, 10, "pending"));
+            assert_eq!(verdicts(&f), [(2, "filtered")]);
+        }
+    }
+
+    /// An event that is not in the list when its verdict comes: its page, read before that, must not show it as it was.
+    #[test]
+    fn a_verdict_for_an_event_that_is_not_listed_yet_is_applied_when_its_page_comes() {
+        for told in [open(1, 60, "filtered"), closed(1, 60, "filtered")] {
+            let (mut f, q) = feed(Show::Shown, vec![closed(2, 10, "none")], Some("more"));
+            assert!(!f.apply_live(&q, told));
+            f.append(page(vec![open(1, 60, "pending")], None));
+            assert_eq!(ids(&f), [2]);
+        }
+        // A closed copy on the page gets the later verdict of a remembered close too.
+        let (mut f, q) = feed(Show::Shown, vec![closed(2, 10, "none")], Some("more"));
+        f.apply_live(&q, closed(1, 60, "real"));
+        f.append(page(vec![closed(1, 60, "pending")], None));
+        assert_eq!(verdicts(&f), [(2, "none"), (1, "real")]);
+        // And one that another filter kept out.
+        let (mut f, _) = feed(Show::Shown, vec![], None);
+        let other = Query::new(&Filter::default().with_camera(Some("cam-9")), NOON).expect("query");
+        f.apply_live(&other, closed(1, 60, "filtered"));
+        f.restart(Show::Shown);
+        f.first_page(page(vec![closed(1, 60, "pending")], None));
+        assert_eq!(f.cards(), []);
+    }
+
+    #[test]
+    fn the_remembered_verdicts_are_bounded_and_the_oldest_goes_first() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        let total = u64::try_from(MAX_JUDGED).expect("small") + 1;
+        for id in 1..=total {
+            f.apply_live(&q, closed(id, 60, "filtered"));
+            // Told twice, remembered once.
+            f.apply_live(&q, closed(id, 60, "filtered"));
+        }
+        f.merge((1..=total).map(|id| closed(id, 60, "pending")).collect());
+        assert_eq!(ids(&f), [1]);
+        // One that is told again is the newest.
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        for id in (1..total).chain([1, total]) {
+            f.apply_live(&q, closed(id, 60, "filtered"));
+        }
+        f.merge((1..=total).map(|id| closed(id, 60, "pending")).collect());
+        assert_eq!(ids(&f), [2]);
+    }
+
+    #[test]
+    fn a_late_verdict_never_reopens_and_a_late_close_never_takes_back_a_verdict() {
+        let (mut f, q) = feed(Show::All, vec![closed(1, 20, "pending")], None);
+        f.apply_live(&q, open(1, 20, "filtered"));
+        assert_eq!(verdicts(&f), [(1, "filtered")]);
+        assert!(f.cards()[0].ended_at.is_some());
+        let (mut f, q) = feed(Show::All, vec![open(1, 20, "real")], None);
+        f.apply_live(&q, closed(1, 20, "pending"));
+        assert_eq!(verdicts(&f), [(1, "real")]);
+        assert!(f.cards()[0].ended_at.is_some());
+    }
+
+    // ---- the caps and the empty list ----
+
+    #[test]
+    fn hidden_events_use_up_no_card() {
+        let mut f = Feed::default();
+        let max = i64::try_from(MAX_CARDS).expect("small");
+        // Newer than every other event, so they would push those out.
+        let hidden = (0..50).map(|i| closed(10_000 + i, 1, "filtered"));
+        let shown = (1..=max).map(|i| closed(u64::try_from(i).expect("small"), 100 + i, "none"));
+        f.merge(hidden.chain(shown).collect());
+        assert_eq!((f.cards().len(), f.is_cut()), (MAX_CARDS, false));
+        f.merge(vec![closed(20_000, 5_000, "filtered")]);
+        assert!(!f.is_cut());
+        f.merge(vec![closed(20_001, 5_000, "none")]);
+        assert!(f.is_cut(), "one that is shown does count");
+    }
+
+    #[test]
+    fn an_empty_list_with_pages_to_come_is_loading_and_not_empty() {
+        let (mut f, q) = feed(Show::Shown, vec![closed(1, 20, "pending")], Some("more"));
+        assert_eq!(Notice::over(Load::Ready, &f, false), Notice::None);
+        f.apply_live(&q, closed(1, 20, "filtered"));
+        assert!(f.can_load_more(), "the page goes on reading");
+        assert_eq!(Notice::over(Load::Ready, &f, false), Notice::Loading);
+        // That page failed: the page says so at the button.
+        assert_eq!(Notice::over(Load::Ready, &f, true), Notice::None);
+        f.append(page(vec![], None));
+        for failed in [false, true] {
+            assert_eq!(Notice::over(Load::Ready, &f, failed), Notice::Empty);
+            assert_eq!(Notice::over(Load::Failed, &f, failed), Notice::Failed);
+            assert_eq!(Notice::over(Load::Loading, &f, failed), Notice::Loading);
+        }
+    }
+
+    // ---- the wait for a verdict ----
+
+    #[test]
+    fn a_live_event_waits_for_its_verdict_and_then_shows_as_it_is() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        assert_eq!(PENDING_WAIT_MS, 1_500);
+        assert_eq!(f.take_live(&q, open(1, 5, "pending")), Some(1));
+        assert_eq!(f.cards(), []);
+        // News of it while it is still being judged neither shows it nor starts another wait, wherever it comes from.
+        assert_eq!(f.take_live(&q, open(1, 5, "pending")), None);
+        f.merge(vec![open(1, 5, "pending")]);
+        f.first_page(page(vec![open(1, 5, "pending")], None));
+        assert_eq!(f.cards(), []);
+        assert!(f.reveal(&q, 1));
+        assert_eq!(verdicts(&f), [(1, "pending")]);
+        assert!(!f.reveal(&q, 1), "once");
+        // Shown now: later news does not hide it again.
+        assert_eq!(f.take_live(&q, closed(1, 5, "pending")), None);
+        assert_eq!(ids(&f), [1]);
+    }
+
+    #[test]
+    fn a_verdict_ends_the_wait_at_once() {
+        for (verdict, want) in [("real", vec![1]), ("none", vec![1]), ("filtered", vec![])] {
+            let (mut f, q) = feed(Show::Shown, vec![], None);
+            f.take_live(&q, open(1, 5, "pending"));
+            assert_eq!(f.take_live(&q, open(1, 5, verdict)), None);
+            assert_eq!(ids(&f), want, "{verdict}");
+            assert!(!f.reveal(&q, 1), "the timer finds nothing to do");
+            assert_eq!(ids(&f), want, "{verdict}");
+        }
+        // Without a verdict to wait for there is no wait.
+        for verdict in ["none", "real", "something_new"] {
+            let (mut f, q) = feed(Show::Shown, vec![], None);
+            assert_eq!(f.take_live(&q, open(1, 5, verdict)), None);
+            assert_eq!(ids(&f), [1]);
+        }
+    }
+
+    #[test]
+    fn a_close_during_the_wait_is_not_lost() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.take_live(&q, open(1, 5, "pending"));
+        f.take_live(&q, closed(1, 5, "pending"));
+        f.merge(vec![open(1, 5, "pending")]);
+        f.reveal(&q, 1);
+        assert!(f.cards()[0].ended_at.is_some());
+    }
+
+    /// A resync ends the waits: what the snapshot omits has closed meanwhile, and only a requery knows how.
+    #[test]
+    fn a_waiting_event_that_the_snapshot_omits_leads_to_a_requery() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.take_live(&q, open(1, 5, "pending"));
+        assert!(f.apply_snapshot(&q, vec![], false));
+        assert_eq!(ids(&f), [1]);
+        // One that the snapshot has goes by the snapshot's verdict.
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.take_live(&q, open(1, 5, "pending"));
+        assert!(!f.apply_snapshot(&q, vec![open(1, 5, "filtered")], false));
+        assert_eq!(f.cards(), []);
+    }
+
+    #[test]
+    fn a_wait_goes_on_over_a_filter_change_and_ends_by_the_new_filter() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.take_live(&q, open(1, 5, "pending"));
+        f.restart(Show::Shown);
+        f.first_page(page(vec![], None));
+        let other = Query::new(&Filter::default().with_camera(Some("cam-9")), NOON).expect("query");
+        let mut elsewhere = f.clone();
+        assert!(!elsewhere.reveal(&other, 1));
+        assert_eq!(elsewhere.cards(), []);
+        assert!(f.reveal(&q, 1));
+        assert_eq!(ids(&f), [1]);
+    }
+
+    #[test]
+    fn past_the_cap_of_waiting_events_one_more_is_shown_at_once() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        let max = u64::try_from(MAX_WAITING).expect("small");
+        for id in 1..=max {
+            assert_eq!(f.take_live(&q, open(id, 5, "pending")), Some(id));
+        }
+        assert_eq!(f.cards(), []);
+        assert_eq!(f.take_live(&q, open(max + 1, 5, "pending")), None);
+        assert_eq!(ids(&f), [max + 1]);
+    }
+
+    /// An event that was judged leaves its place among the waiting, and one that another filter kept out while it was being
+    /// judged is not taken for one that is known.
+    #[test]
+    fn a_wait_that_ended_makes_room_and_a_pending_event_of_another_filter_is_not_known() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        let max = u64::try_from(MAX_WAITING).expect("small");
+        for id in 1..=max {
+            f.take_live(&q, open(id, 5, "pending"));
+            f.take_live(&q, open(id, 5, "filtered"));
+        }
+        assert_eq!(f.take_live(&q, open(max + 1, 5, "pending")), Some(max + 1));
+        let other = Query::new(&Filter::default().with_camera(Some("cam-9")), NOON).expect("query");
+        assert_eq!(f.take_live(&other, open(max + 2, 5, "pending")), None);
+        assert_eq!(f.take_live(&q, open(max + 2, 5, "pending")), Some(max + 2));
+    }
+
+    /// A snapshot can add a card that is older than the pages read; its close is for the card, not for a page to come.
+    #[test]
+    fn a_card_older_than_the_pages_read_closes_and_leaves_like_any_other() {
+        let start = || {
+            let (mut f, q) = feed(Show::Shown, vec![closed(9, 10, "none")], Some("more"));
+            f.apply_snapshot(&q, vec![open(1, 60, "pending")], false);
+            assert_eq!(ids(&f), [9, 1]);
+            (f, q)
+        };
+        let (mut f, q) = start();
+        assert!(f.apply_live(&q, closed(1, 60, "pending")));
+        assert!(f.cards()[1].ended_at.is_some());
+        let (mut f, q) = start();
+        assert!(f.apply_live(&q, open(1, 60, "filtered")));
+        assert_eq!(ids(&f), [9]);
+    }
+
+    #[test]
+    fn a_remembered_close_does_not_take_back_the_verdict_of_the_page() {
+        let (mut f, q) = feed(Show::Shown, vec![closed(9, 10, "none")], Some("more"));
+        f.apply_live(&q, closed(1, 60, "pending"));
+        f.append(page(vec![open(1, 60, "real")], None));
+        assert_eq!(verdicts(&f), [(9, "none"), (1, "real")]);
+        assert!(f.cards()[1].ended_at.is_some());
+    }
+
+    // ---- a page that leaves out what the socket has told ----
+
+    /// Another copy of `e` with this verdict.
+    fn judged(e: &EventDto, verdict: &str) -> EventDto {
+        ev(e.id, e.started_at, e.ended_at, verdict)
+    }
+
+    /// The page was read while event 5 was a false alarm, so it leaves it out; the socket then says it is none, and only then the
+    /// page arrives.
+    #[test]
+    fn a_page_on_its_way_does_not_lose_an_event_that_stops_being_a_false_alarm() {
+        for told in [closed(5, 60, "filtered"), open(5, 60, "filtered")] {
+            for verdict in ["none", "real"] {
+                for next in [None, Some("more")] {
+                    let (mut f, q) = feed(Show::Shown, vec![closed(9, 10, "none")], Some("c"));
+                    f.apply_live(&q, told.clone());
+                    f.apply_live(&q, judged(&told, verdict));
+                    assert_eq!(ids(&f), [9], "its page is still to come");
+                    f.append(page(vec![closed(1, 90, "none")], next));
+                    assert_eq!(
+                        verdicts(&f),
+                        [(9, "none"), (5, verdict), (1, "none")],
+                        "{told:?} {next:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The list is loaded again before the store has the verdict that a card already shows.
+    #[test]
+    fn a_late_first_page_never_takes_back_the_verdict_of_a_card() {
+        let e = closed(5, 60, "filtered");
+        for show in [Show::Shown, Show::All] {
+            for verdict in ["none", "real"] {
+                let (mut f, q) = feed(Show::All, vec![e.clone()], None);
+                f.apply_live(&q, judged(&e, verdict));
+                f.restart(show);
+                f.apply_live(&query(show), closed(9, 10, "none"));
+                let late = if show == Show::All {
+                    vec![e.clone()]
+                } else {
+                    vec![]
+                };
+                f.first_page(page(late, None));
+                assert_eq!(verdicts(&f), [(9, "none"), (5, verdict)], "{show:?}");
+            }
+        }
+        // The other direction: a known false alarm does not come back as one that is being checked.
+        for show in [Show::Shown, Show::All] {
+            let pending = closed(5, 60, "pending");
+            let (mut f, q) = feed(Show::All, vec![pending.clone()], None);
+            f.apply_live(&q, e.clone());
+            f.restart(show);
+            f.first_page(page(vec![pending], None));
+            let want: &[(u64, &str)] = if show == Show::All {
+                &[(5, "filtered")]
+            } else {
+                &[]
+            };
+            assert_eq!(verdicts(&f), want, "{show:?}");
+        }
+    }
+
+    /// An open event's verdict that came with the snapshot counts as told too.
+    #[test]
+    fn a_late_first_page_never_takes_back_a_verdict_of_the_snapshot() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.apply_snapshot(&q, vec![open(5, 60, "real"), open(6, 50, "filtered")], true);
+        assert_eq!(ids(&f), [5]);
+        f.restart(Show::Shown);
+        f.apply_live(&q, closed(9, 10, "none"));
+        f.first_page(page(vec![open(6, 50, "pending")], None));
+        assert_eq!(verdicts(&f), [(9, "none"), (5, "real")]);
+    }
+
+    /// When the video analysis stops, the server turns every false alarm of a camera that it still holds to none at once.
+    #[test]
+    fn a_burst_of_verdicts_while_a_page_is_on_its_way_loses_no_event() {
+        let burst: Vec<EventDto> = (1..=300_u32)
+            .map(|n| open(u64::from(n), 1_000 - i64::from(n), "filtered"))
+            .collect();
+        for first in [false, true] {
+            let (mut f, q) = feed(
+                Show::Shown,
+                vec![closed(900, 10, "none")],
+                (!first).then_some("c"),
+            );
+            for e in &burst {
+                f.apply_live(&q, e.clone());
+            }
+            if first {
+                f.restart(Show::Shown);
+            }
+            for e in &burst {
+                f.apply_live(&q, judged(e, "none"));
+            }
+            if first {
+                f.first_page(page(vec![closed(900, 10, "none")], None));
+            } else {
+                f.append(page(vec![closed(800, 2_000, "none")], None));
+            }
+            let shown: BTreeSet<u64> = ids(&f).into_iter().collect();
+            assert!(
+                burst.iter().all(|e| shown.contains(&e.id)),
+                "first page: {first}, {} cards",
+                shown.len()
+            );
+        }
+    }
+
+    /// Only what belongs on the pages read: not what a page to come brings, another filter keeps out, is a false alarm, is being
+    /// checked, or is over by the socket without a word how.
+    #[test]
+    fn a_page_is_completed_only_with_what_belongs_on_it() {
+        let q = query(Show::Shown).clone();
+        let q = Query {
+            camera: Some("cam-1".to_owned()),
+            ..q
+        };
+        let load = |told: &EventDto, next: Option<&str>| {
+            let mut f = Feed::default();
+            f.restart(Show::Shown);
+            f.mark_synced();
+            f.first_page(page(vec![closed(2, 20, "none")], Some("c")));
+            f.apply_snapshot(&q, vec![], false);
+            f.apply_live(&q, told.clone());
+            f.append(page(vec![closed(1, 90, "none")], next));
+            (ids(&f), f.take_look_again(), f.take_look_again())
+        };
+        let ended = |e: EventDto, end: i64| EventDto {
+            ended_at: Some(end),
+            ..e
+        };
+        let elsewhere = EventDto {
+            camera: "cam-2".to_owned(),
+            ..closed(5, 60, "none")
+        };
+        let from = q.from_ms.expect("a range");
+        let day = DAY / SEC;
+        assert_eq!(
+            load(&closed(5, 60, "none"), Some("d")),
+            (vec![2, 5, 1], true, false)
+        );
+        // The last event of the pages read is a bound: older ones come with the next page, if there is one.
+        assert_eq!(
+            load(&closed(5, 91, "none"), Some("d")),
+            (vec![2, 1], false, false)
+        );
+        assert_eq!(
+            load(&closed(5, 91, "none"), None),
+            (vec![2, 1, 5], true, false)
+        );
+        assert_eq!(load(&elsewhere, None), (vec![2, 1], false, false));
+        for (end, want) in [(from, vec![2, 1, 5]), (from - 1, vec![2, 1])] {
+            let old = ended(open(5, day + 60, "none"), end);
+            assert_eq!(load(&old, None).0, want);
+        }
+        for verdict in ["filtered", "pending"] {
+            assert_eq!(
+                load(&closed(5, 60, verdict), None),
+                (vec![2, 1], false, false)
+            );
+        }
+        // It closed in a gap: the snapshot after it does not name it.
+        let mut f = Feed::default();
+        f.first_page(page(vec![closed(2, 20, "none")], Some("c")));
+        f.apply_snapshot(&q, vec![open(5, 60, "none")], false);
+        f.restart(Show::Shown);
+        f.asks(&q);
+        f.apply_snapshot(&q, vec![], true);
+        f.first_page(page(vec![closed(2, 20, "none")], None));
+        assert_eq!(ids(&f), [2]);
+    }
+
+    /// With the switch on, a false alarm that the list leaves out was deleted: it is not added.
+    #[test]
+    fn a_false_alarm_that_a_page_leaves_out_is_not_added() {
+        let (mut f, q) = feed(Show::All, vec![], None);
+        f.apply_live(&q, closed(5, 60, "filtered"));
+        f.restart(Show::All);
+        f.asks(&q);
+        f.first_page(page(vec![], None));
+        assert_eq!(f.cards(), []);
+        assert!(!f.take_look_again());
+    }
+
+    /// Of several messages about an event the added card has the close and the latest verdict, whichever came last.
+    #[test]
+    fn an_added_event_is_all_that_was_told_of_it() {
+        for told in [
+            [open(5, 60, "real"), closed(5, 60, "none")],
+            [closed(5, 60, "none"), open(5, 60, "real")],
+        ] {
+            let (mut f, q) = feed(Show::Shown, vec![closed(9, 10, "none")], Some("c"));
+            for e in told {
+                f.apply_live(&q, e);
+            }
+            f.append(page(vec![], None));
+            assert_eq!(verdicts(&f), [(9, "none"), (5, "real")]);
+            assert!(f.cards()[1].ended_at.is_some());
+        }
+    }
+
+    /// Without a query it is not known whether the event belongs to the list: a requery that reaches it looks.
+    #[test]
+    fn a_page_without_a_known_query_leads_to_a_requery_instead() {
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.apply_live(&q, closed(5, 600, "real"));
+        f.restart(Show::Shown);
+        f.first_page(page(vec![closed(9, 10, "none")], None));
+        assert_eq!(ids(&f), [9]);
+        assert!(f.take_deferred_requery() && f.take_look_again());
+        assert_eq!(f.take_requery_base(), Some(before_noon(10)));
+        assert!(f.begin_repeat());
+        assert_eq!(f.take_requery_base(), Some(before_noon(600)));
+    }
+
+    /// The memory can hold an event that the server has deleted since. It comes back for some seconds at most, and once.
+    #[test]
+    fn an_added_event_that_the_server_does_not_list_goes_again() {
+        let e = closed(5, 600, "real");
+        let load = || {
+            let (mut f, q) = feed(Show::Shown, vec![], None);
+            f.apply_live(&q, e.clone());
+            f.restart(Show::Shown);
+            f.asks(&q);
+            f.first_page(page(vec![closed(9, 10, "none")], None));
+            assert_eq!(ids(&f), [9, 5]);
+            assert!(f.take_look_again() && f.has_unlisted());
+            (f, q)
+        };
+        // The requery that is planned reaches it.
+        let (mut f, q) = load();
+        assert!(f.begin_repeat());
+        let lookback = f.requery_lookback();
+        let base = f.take_requery_base();
+        assert_eq!((base, lookback), (Some(before_noon(600)), false));
+        let r = q.requery_for(base, lookback, NOON).expect("requery");
+        // A requery that runs earlier can still be ahead of the store: it does not decide.
+        let early = f.deletable_in(Pass::First);
+        f.drop_deleted(&r, &early, &BTreeSet::from([9]));
+        assert_eq!((ids(&f), f.has_unlisted()), (vec![9, 5], true));
+        let due = f.deletable_in(Pass::Repeat);
+        f.drop_deleted(&r, &due, &BTreeSet::from([9]));
+        assert_eq!((ids(&f), f.has_unlisted()), (vec![9], false));
+        f.restart(Show::Shown);
+        f.asks(&q);
+        f.first_page(page(vec![closed(9, 10, "none")], None));
+        assert_eq!((ids(&f), f.take_look_again()), (vec![9], false));
+
+        // Listed: it stays, and no later requery takes it.
+        let (mut f, _) = load();
+        let due = f.deletable_in(Pass::Repeat);
+        f.drop_deleted(&r, &due, &BTreeSet::from([5, 9]));
+        assert_eq!((ids(&f), f.has_unlisted()), (vec![9, 5], false));
+        let later = f.deletable_in(Pass::Repeat);
+        f.drop_deleted(&r, &later, &BTreeSet::from([9]));
+        assert_eq!(ids(&f), [9, 5]);
+
+        // Told again while the requery runs, or open on the socket: the server has it.
+        let (mut f, q) = load();
+        let due = f.deletable_in(Pass::Repeat);
+        f.apply_live(&q, e.clone());
+        f.drop_deleted(&r, &due, &BTreeSet::from([9]));
+        assert_eq!((ids(&f), f.has_unlisted()), (vec![9, 5], false));
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.apply_snapshot(&q, vec![open(5, 600, "real")], false);
+        f.restart(Show::Shown);
+        f.asks(&q);
+        f.first_page(page(vec![closed(9, 10, "none")], None));
+        let due = f.deletable_in(Pass::Repeat);
+        f.drop_deleted(&r, &due, &BTreeSet::from([9]));
+        assert_eq!(ids(&f), [9, 5]);
+    }
+
+    /// The store writes in the order the socket told. So an event that is not listed is deleted only if one is listed that began
+    /// long after it ended; without one the store can be behind, for hours if its disk is full.
+    #[test]
+    fn an_added_event_is_dropped_only_when_the_store_is_past_it() {
+        let slack = REQUERY_SLACK_MS / SEC;
+        let hour = MAX_EVENT_DURATION_MS / SEC;
+        let verdict_of = |added: &EventDto, later: Option<EventDto>, listed: bool| {
+            let (mut f, q) = feed(Show::Shown, vec![], None);
+            f.apply_snapshot(&q, vec![open(5, 9_000, "real")], false);
+            f.apply_live(&q, added.clone());
+            f.restart(Show::Shown);
+            f.asks(&q);
+            f.first_page(page(vec![], None));
+            assert_eq!(ids(&f), [5]);
+            // The socket no longer says it is open.
+            f.apply_snapshot(&q, vec![], true);
+            let due = f.deletable_in(Pass::Repeat);
+            let found = later.iter().filter(|_| listed).map(|e| e.id).collect();
+            f.merge(later.into_iter().collect());
+            f.drop_deleted(&q, &due, &found);
+            let shown = f.cards().iter().any(|c| c.id == 5);
+            assert_eq!(
+                f.has_unlisted(),
+                shown,
+                "still looked for while it is shown"
+            );
+            shown
+        };
+        // It ended 8,999 s before noon.
+        let e = closed(5, 9_000, "real");
+        assert!(verdict_of(&e, None, true), "nothing listed proves nothing");
+        for (ago, kept) in [(8_999, true), (8_999 - slack, true), (8_998 - slack, false)] {
+            assert_eq!(
+                verdict_of(&e, Some(closed(6, ago, "none")), true),
+                kept,
+                "{ago}"
+            );
+            // A false alarm is no card, but the store has it.
+            assert_eq!(
+                verdict_of(&e, Some(closed(6, ago, "filtered")), true),
+                kept,
+                "{ago}"
+            );
+        }
+        assert!(
+            verdict_of(&e, Some(closed(6, 10, "none")), false),
+            "told, but not listed"
+        );
+        // The newest that is listed decides.
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.apply_live(&q, e.clone());
+        f.restart(Show::Shown);
+        f.asks(&q);
+        f.first_page(page(
+            vec![closed(4, 9_100, "none"), closed(6, 10, "none")],
+            None,
+        ));
+        let due = f.deletable_in(Pass::Repeat);
+        f.drop_deleted(&q, &due, &BTreeSet::from([4, 6]));
+        assert_eq!(ids(&f), [6, 4]);
+        // How long an event lasted that closed unheard is not known: the longest there is.
+        let unheard = open(5, 9_000, "real");
+        for (ago, kept) in [(9_000 - hour - slack, true), (8_999 - hour - slack, false)] {
+            assert_eq!(
+                verdict_of(&unheard, Some(closed(6, ago, "none")), true),
+                kept,
+                "{ago}"
+            );
+        }
+    }
+
+    /// When an event comes that can prove it, the look is due again, once for each. An event that a page listed needs no look.
+    #[test]
+    fn a_new_event_long_after_an_added_one_makes_the_look_due_again() {
+        let slack = REQUERY_SLACK_MS / SEC;
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.apply_live(&q, closed(5, 600, "real"));
+        f.apply_live(&q, closed(4, 700, "real"));
+        f.restart(Show::Shown);
+        f.asks(&q);
+        f.first_page(page(vec![closed(1, 9_000, "none")], None));
+        assert!(f.take_look_again() && f.begin_repeat());
+        assert_eq!(f.take_requery_base(), Some(before_noon(700)));
+        f.apply_live(&q, open(6, 699 - slack, "none"));
+        assert!(!f.take_look_again(), "too soon after both");
+        for new in [open(7, 698 - slack, "none"), open(8, 10, "pending")] {
+            f.apply_live(&q, new.clone());
+            assert!(f.take_look_again(), "{new:?}");
+            assert!(f.begin_repeat());
+            assert_eq!(f.take_requery_base(), Some(before_noon(700)), "{new:?}");
+            f.apply_live(&q, new.clone());
+            f.apply_live(&q, judged(&new, "real"));
+            assert!(!f.take_look_again(), "it is not new any more");
+        }
+        f.stop_looking();
+        f.apply_live(&q, open(9, 5, "none"));
+        assert!(!f.has_unlisted() && !f.take_look_again());
+        assert_eq!(ids(&f), [9, 8, 7, 6, 5, 4, 1]);
+    }
+
+    /// The repeat that looks for added events: planned at once, or after the requery that runs; and an older plan gives way, as it
+    /// could come too soon.
+    #[test]
+    fn the_look_for_added_events_is_planned_once_and_never_too_soon() {
+        let mut r = Requeries::default();
+        let first = r.plan_repeat().expect("planned");
+        let second = r.plan_repeat().expect("planned");
+        assert!(!r.is_newest(first) && r.is_newest(second));
+        for pass in [Pass::First, Pass::Repeat] {
+            assert!(r.start(pass));
+            assert_eq!(r.plan_repeat(), None);
+            let AfterRequery::RepeatLater(number) = r.ended(false) else {
+                panic!("the repeat is planned when the requery has ended");
+            };
+            assert!(r.is_newest(number) && !r.is_newest(second));
+            assert!(r.start(Pass::Repeat));
+            assert_eq!(r.ended(true), AfterRequery::Nothing);
+        }
+    }
+
+    /// A server that was set back to an older store gives the ids out again: what was told of the old event says nothing of the new.
+    #[test]
+    fn what_was_told_is_for_the_same_event_only() {
+        let old = closed(5, 600, "filtered");
+        let same = |verdict| judged(&old, verdict);
+        let other_time = closed(5, 60, "pending");
+        let other_camera = EventDto {
+            camera: "cam-2".to_owned(),
+            ..same("pending")
+        };
+        for (new, shown) in [
+            (same("pending"), false),
+            (other_time, true),
+            (other_camera, true),
+        ] {
+            let (mut f, q) = feed(Show::Shown, vec![], None);
+            f.apply_live(&q, old.clone());
+            f.merge(vec![new.clone()]);
+            assert_eq!(!f.cards().is_empty(), shown, "{new:?}");
+            // The live one waits like any other that is being checked.
+            let (mut f, q) = feed(Show::Shown, vec![], None);
+            f.apply_live(&q, old.clone());
+            assert_eq!(f.take_live(&q, new.clone()).is_some(), shown, "{new:?}");
+            // The new one's own verdict takes the old one's place.
+            f.apply_live(&q, judged(&new, "real"));
+            f.restart(Show::Shown);
+            f.asks(&q);
+            f.first_page(page(vec![], None));
+            assert_eq!(f.cards().len(), usize::from(q.matches_live(&new)));
+        }
+        // The memory holds one of the two, the one told last, with its own verdict.
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.apply_live(&q, closed(5, 600, "real"));
+        f.restart(Show::Shown);
+        f.apply_live(&q, closed(5, 60, "filtered"));
+        f.restart(Show::Shown);
+        f.first_page(page(vec![closed(5, 60, "pending")], None));
+        assert_eq!(f.cards(), []);
+        // Nor does the close of the old one end the new one.
+        let (mut f, q) = feed(Show::Shown, vec![closed(9, 10, "none")], Some("c"));
+        f.apply_live(&q, closed(5, 600, "pending"));
+        f.append(page(vec![open(5, 60, "none")], None));
+        assert_eq!(f.cards()[1].ended_at, None);
+    }
+
+    // ---- how far back ----
+
+    /// Motion of an event that waited 40 s for its place stops at once; it closes after the longest hold (60 s), and its verdict
+    /// changes at the last moment (30 s later). The page was read just before that.
+    #[test]
+    fn a_requery_without_lookback_reaches_an_event_whose_verdict_came_at_the_last_moment() {
+        assert_eq!(REQUERY_SLACK_MS, 130_000);
+        let (mut f, q) = feed(Show::Shown, vec![closed(9, 0, "none")], None);
+        let base = f.take_requery_base();
+        let r = q.requery_for(base, false, NOON).expect("requery");
+        let ended = |ago: i64| {
+            let end = before_noon(ago);
+            ev(1, end - SEC, Some(end), "none")
+        };
+        assert!(r.spans(&ended(130)));
+        assert!(!r.spans(&ended(131)));
+    }
+
+    /// What the socket told of an event's end stays told: no page that was read before it shows the event as ongoing, whatever its
+    /// verdict and however often the list is loaded.
+    #[test]
+    fn a_late_page_never_reopens_an_event_that_the_socket_closed() {
+        for verdict in ["pending", "none", "real"] {
+            for further in [false, true] {
+                let (mut f, q) = feed(Show::Shown, vec![open(5, 60, verdict)], None);
+                let end = closed(5, 60, verdict);
+                f.apply_live(&q, end.clone());
+                for _ in 0..2 {
+                    f.restart(Show::Shown);
+                    f.asks(&q);
+                    let late = page(vec![open(5, 60, verdict)], None);
+                    if further {
+                        f.first_page(page(vec![closed(9, 10, "none")], Some("c")));
+                        f.append(late);
+                    } else {
+                        f.first_page(late);
+                    }
+                    assert_eq!(f.cards().last(), Some(&end), "{verdict} {further}");
+                }
+            }
+        }
+    }
+
+    /// The same for an event that was no card when the socket closed it: another filter kept it out, or it was a false alarm.
+    #[test]
+    fn a_close_told_while_the_event_was_no_card_is_kept_for_the_next_load() {
+        for verdict in ["pending", "none", "filtered"] {
+            for camera in ["cam-1", "cam-2"] {
+                let of = |e: EventDto| EventDto {
+                    camera: camera.to_owned(),
+                    ..e
+                };
+                let mut f = Feed::default();
+                f.restart(Show::Shown);
+                f.mark_synced();
+                let q = Query {
+                    camera: Some("cam-1".to_owned()),
+                    ..query(Show::Shown)
+                };
+                f.first_page(page(vec![], None));
+                f.apply_live(&q, of(open(5, 60, verdict)));
+                let end = of(closed(5, 60, verdict));
+                f.apply_live(&q, end.clone());
+                f.restart(Show::All);
+                f.asks(&query(Show::All));
+                f.first_page(page(vec![of(open(5, 60, verdict))], None));
+                f.reveal(&query(Show::All), 5);
+                assert_eq!(f.cards(), [end], "{verdict} {camera}");
+            }
+        }
+    }
+
+    /// An id that a restored server gives out again: the new event is listed beside the old card, which is not changed.
+    #[test]
+    fn a_reused_id_hides_no_event_behind_a_card_or_a_waiting_one() {
+        let old = closed(5, 600, "real");
+        let new = open(5, 60, "none");
+        let elsewhere = EventDto {
+            camera: "cam-2".to_owned(),
+            ..old.clone()
+        };
+        for new in [new, elsewhere] {
+            let (mut f, q) = feed(Show::Shown, vec![old.clone()], None);
+            f.apply_live(&q, new.clone());
+            assert_eq!(f.cards().len(), 2, "{new:?}");
+            assert!(f.cards().contains(&old) && f.cards().contains(&new));
+        }
+        // Being judged, it waits like any other; and a waiting one is not taken for it.
+        let (mut f, q) = feed(Show::Shown, vec![old.clone()], None);
+        let checked = open(5, 60, "pending");
+        assert_eq!(f.take_live(&q, checked.clone()), Some(5));
+        assert_eq!(f.cards(), std::slice::from_ref(&old));
+        let newest = open(5, 30, "pending");
+        assert_eq!(f.take_live(&q, newest.clone()), Some(5));
+        f.apply_live(&q, judged(&newest, "real"));
+        assert_eq!(f.cards(), [judged(&newest, "real"), old.clone()]);
+        assert!(f.reveal(&q, 5));
+        assert_eq!(f.cards(), [judged(&newest, "real"), checked, old]);
+        // The memory adds the new one although the old one is a card.
+        let (mut f, q) = feed(Show::Shown, vec![], None);
+        f.apply_live(&q, open(5, 60, "none"));
+        f.restart(Show::Shown);
+        f.asks(&q);
+        f.first_page(page(vec![closed(5, 600, "real")], None));
+        assert_eq!(f.cards().len(), 2);
+    }
+
+    /// The requery owed after a gap goes over to the next load when the filter changes before the page it waited for; and a repeat
+    /// that comes due while a page is on its way follows the page.
+    #[test]
+    fn a_requery_that_is_owed_survives_a_filter_change_and_a_page_on_its_way() {
+        let (mut f, q) = feed(Show::Shown, vec![closed(1, 60, "none")], None);
+        f.restart(Show::Shown);
+        f.apply_snapshot(&q, vec![], true);
+        for _ in 0..2 {
+            f.restart(Show::All);
+        }
+        f.first_page(page(vec![closed(1, 60, "none")], None));
+        assert!(f.take_deferred_requery() && !f.take_deferred_requery());
+        assert_eq!(f.take_requery_base(), Some(before_noon(60)));
+        // Without a gap nothing is owed.
+        f.restart(Show::Shown);
+        f.first_page(page(vec![], None));
+        assert!(!f.take_deferred_requery());
+
+        f.restart(Show::Shown);
+        assert!(!f.begin_repeat());
+        f.first_page(page(vec![], None));
+        assert!(f.take_deferred_requery());
+    }
+
+    // ---- what the server deleted ----
+
+    #[test]
+    fn a_complete_requery_takes_out_the_filtered_events_it_does_not_list() {
+        let hour = 3_600;
+        let (mut f, q) = feed(
+            Show::All,
+            vec![
+                open(9, 1, "pending"),
+                closed(8, 10, "filtered"),
+                closed(7, 20, "filtered"),
+                closed(6, 30, "pending"),
+                open(5, 40, "pending"),
+                closed(4, 50, "none"),
+                closed(3, 60, "real"),
+                closed(2, 2 * hour, "filtered"),
+            ],
+            None,
+        );
+        // 9 is open on the socket, 5 is not (it closed in the gap).
+        f.apply_snapshot(&q, vec![open(9, 1, "pending")], true);
+        let deletable = f.deletable();
+        assert_eq!(deletable, BTreeSet::from([8, 7, 6, 5, 2]));
+        let requery = q
+            .requery_for(Some(NOON - SEC), true, NOON)
+            .expect("requery");
+        // 8 is listed. Meanwhile 6 turned out to be real.
+        f.apply_live(&q, closed(6, 30, "real"));
+        f.drop_deleted(&requery, &deletable, &BTreeSet::from([8]));
+        // 7 and 5 are gone; 2 is older than what the requery asked for, 4 and 3 are not the kind the server deletes that way.
+        assert_eq!(ids(&f), [9, 8, 6, 4, 3, 2]);
+        // An event that came during the requery is not in its answer and stays.
+        f.apply_live(&q, closed(10, 0, "filtered"));
+        f.drop_deleted(&requery, &deletable, &BTreeSet::from([8]));
+        assert_eq!(ids(&f)[0], 10);
+    }
+
+    #[test]
+    fn an_event_after_the_end_of_the_requery_is_not_missing_from_it() {
+        let filter = Filter::default()
+            .with_kind(Some("motion"))
+            .with_show(Show::All);
+        let q = Query::new(&filter, NOON).expect("query");
+        let requery = q.requery_from(Some(NOON), NOON).expect("requery");
+        let to = requery.to_ms.expect("a kind has an end");
+        let mut f = Feed::default();
+        f.restart(Show::All);
+        f.merge(vec![
+            ev(1, to - 1, Some(to), "filtered"),
+            ev(2, to, Some(to + 1), "filtered"),
+        ]);
+        let deletable = f.deletable();
+        f.drop_deleted(&requery, &deletable, &BTreeSet::new());
+        assert_eq!(ids(&f), [2]);
+    }
+
+    // ---- the repeat of a requery ----
+
+    #[test]
+    fn a_requery_after_a_gap_is_repeated_once() {
+        let mut r = Requeries::default();
+        r.missed();
+        assert!(r.start(Pass::First));
+        let AfterRequery::RepeatLater(number) = r.ended(false) else {
+            panic!("not repeated");
+        };
+        assert!(r.is_newest(number));
+        assert!(r.start(Pass::Repeat));
+        // Whatever it finds.
+        assert_eq!(r.ended(true), AfterRequery::Nothing);
+    }
+
+    #[test]
+    fn a_requery_without_a_gap_is_repeated_only_if_a_verdict_can_still_change() {
+        let mut r = Requeries::default();
+        assert!(r.start(Pass::First));
+        assert_eq!(r.ended(false), AfterRequery::Nothing);
+        assert!(r.start(Pass::First));
+        assert!(matches!(r.ended(true), AfterRequery::RepeatLater(_)));
+        for (verdict, want) in [
+            ("pending", true),
+            ("filtered", true),
+            ("none", false),
+            ("real", false),
+        ] {
+            assert_eq!(
+                unsettled(&[closed(2, 9, "none"), closed(1, 10, verdict)]),
+                want,
+                "{verdict}"
+            );
+        }
+        assert!(!unsettled(&[]));
+    }
+
+    #[test]
+    fn requeries_run_one_at_a_time_and_only_the_last_plans_the_repeat() {
+        let mut r = Requeries::default();
+        r.missed();
+        assert!(r.start(Pass::First));
+        assert!(!r.start(Pass::First) && !r.start(Pass::First));
+        assert_eq!(r.ended(true), AfterRequery::RunAgain, "one for both");
+        assert!(r.start(Pass::First));
+        let AfterRequery::RepeatLater(first) = r.ended(false) else {
+            panic!("the repeat was forgotten");
+        };
+        // Another gap before the repeat is due: its own repeat replaces it.
+        r.missed();
+        assert!(r.start(Pass::First));
+        let AfterRequery::RepeatLater(second) = r.ended(false) else {
+            panic!("not repeated");
+        };
+        assert!(!r.is_newest(first) && r.is_newest(second));
+    }
+
+    #[test]
+    fn the_repeat_counts_from_the_oldest_base_kept_for_it() {
+        let start = || feed(Show::Shown, vec![closed(1, 5, "none")], None).0;
+        // Nothing kept: from the newest card, as ever.
+        let mut f = start();
+        assert!(f.begin_repeat());
+        assert_eq!(
+            (f.requery_lookback(), f.take_requery_base()),
+            (false, Some(NOON - 5 * SEC))
+        );
+        // Two kept: the older one, with the lookback of either.
+        let mut f = start();
+        f.keep_repeat_base(Some(NOON - 100 * SEC), true);
+        f.keep_repeat_base(Some(NOON - 50 * SEC), false);
+        assert!(f.begin_repeat());
+        assert_eq!(
+            (f.requery_lookback(), f.take_requery_base()),
+            (true, Some(NOON - 100 * SEC))
+        );
+        assert!(f.begin_repeat());
+        assert_eq!(f.take_requery_base(), Some(NOON - 5 * SEC), "used once");
+        // The filter's start.
+        let mut f = start();
+        f.keep_repeat_base(None, false);
+        assert!(f.begin_repeat());
+        assert_eq!(f.take_requery_base(), None);
+        // A new load: its first page is read later than the requery was, and until it is here nothing is repeated.
+        let mut f = start();
+        f.keep_repeat_base(Some(NOON - 100 * SEC), true);
+        f.restart(Show::Shown);
+        assert!(!f.begin_repeat());
+        f.first_page(page(vec![closed(1, 5, "none")], None));
+        assert!(f.begin_repeat());
+        assert_eq!(f.take_requery_base(), Some(NOON - 5 * SEC));
+    }
+
+    /// The case the repeat is for (the last review of #821): an event is judged real just before the page reconnects. The snapshot
+    /// covers the change but leaves the closed event out, and the list has not been written yet.
+    #[test]
+    fn a_verdict_just_before_the_snapshot_is_found_by_the_repeat() {
+        let (mut f, q) = feed(Show::Shown, vec![closed(1, 60, "none")], None);
+        assert!(f.apply_snapshot(&q, vec![], true));
+        let lookback = f.requery_lookback();
+        let base = f.take_requery_base();
+        let first = q.requery_for(base, lookback, NOON).expect("requery");
+        f.merge(vec![closed(2, 30, "filtered"), closed(1, 60, "none")]);
+        f.keep_repeat_base(base, lookback);
+        assert_eq!(ids(&f), [1]);
+        assert!(f.begin_repeat());
+        let lookback = f.requery_lookback();
+        let second = q.requery_for(f.take_requery_base(), lookback, NOON);
+        assert_eq!(second, Some(first), "the same span again");
+        f.merge(vec![closed(2, 30, "none"), closed(1, 60, "none")]);
+        assert_eq!(ids(&f), [2, 1]);
+    }
+
+    // ---- a refused cursor ----
+
+    /// Once after each thing the user does, whatever is answered in between: pages that were read do not count as such.
+    #[test]
+    fn a_refused_cursor_reads_the_list_again_once() {
+        let refused = ApiError::Status(400);
+        let mut rereads = Rereads::default();
+        assert_eq!(rereads.page_failed(&refused), PageFailure::ReadAgain);
+        for _ in 0..3 {
+            assert_eq!(rereads.page_failed(&refused), PageFailure::Say);
+        }
+        rereads.user_acted();
+        assert_eq!(rereads.page_failed(&refused), PageFailure::ReadAgain);
+        assert_eq!(rereads.page_failed(&refused), PageFailure::Say);
+        rereads.user_acted();
+        for error in [
+            ApiError::Status(500),
+            ApiError::Status(503),
+            ApiError::Unauthenticated,
+            ApiError::Decode,
+        ] {
+            assert_eq!(rereads.page_failed(&error), PageFailure::Say);
+        }
+        assert_eq!(
+            rereads.page_failed(&refused),
+            PageFailure::ReadAgain,
+            "another failure does not use it up"
+        );
+    }
+
+    // ---- every order ----
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod orders {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// What the server knows of an event, one state per change, and how many of them its list has.
+        struct Row {
+            states: Vec<EventDto>,
+            listed: usize,
+        }
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            Open(bool),
+            Close(usize),
+            Judge(usize, u8),
+            /// The list catches up with everything.
+            Write,
+            Reveal(usize),
+            Gap,
+            Resync,
+            /// Asks for the next page.
+            NextPage,
+            /// Asks for the first page of a new load, with the switch the other way.
+            Switch,
+            /// The server reads the list for the request that is on its way.
+            Read,
+            /// The answer to it arrives.
+            Deliver,
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                4 => any::<bool>().prop_map(Op::Open),
+                3 => (0usize..12).prop_map(Op::Close),
+                6 => (0usize..12, 0u8..3).prop_map(|(i, v)| Op::Judge(i, v)),
+                2 => Just(Op::Write),
+                2 => (0usize..12).prop_map(Op::Reveal),
+                1 => Just(Op::Gap),
+                2 => Just(Op::Resync),
+                2 => Just(Op::NextPage),
+                1 => Just(Op::Switch),
+                4 => Just(Op::Read),
+                3 => Just(Op::Deliver),
+            ]
+        }
+
+        /// Only what happens while the socket is up.
+        fn op_without_a_gap() -> impl Strategy<Value = Op> {
+            op().prop_filter("a gap leads to a requery", |op| {
+                !matches!(op, Op::Gap | Op::Resync)
+            })
+        }
+
+        /// A page that was asked for: with which cursor, and the answer once the server has read it.
+        struct Request {
+            cursor: Option<String>,
+            answer: Option<EventList>,
+        }
+
+        struct World {
+            rows: Vec<Row>,
+            feed: Feed,
+            q: Query,
+            connected: bool,
+            /// At most one, as on the page: a load drops the request of the one before.
+            on_its_way: Option<Request>,
+        }
+
+        const PAGE: usize = 3;
+
+        /// The id of the event in row `i`.
+        fn id_of(i: usize) -> u64 {
+            u64::try_from(i).expect("small").saturating_add(1)
+        }
+
+        impl World {
+            fn list(&self, q: &Query, after: Option<&str>) -> EventList {
+                let after = after.map(|c| {
+                    let (at, id) = c.split_once('/').expect("cursor");
+                    (
+                        at.parse::<i64>().expect("at"),
+                        id.parse::<u64>().expect("id"),
+                    )
+                });
+                let mut rows: Vec<EventDto> = self
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.states[..r.listed].last().cloned())
+                    .filter(|e| q.spans(e))
+                    .filter(|e| q.show == Show::All || e.verdict.as_deref() != Some("filtered"))
+                    .filter(|e| after.is_none_or(|end| (e.started_at, e.id) < end))
+                    .collect();
+                rows.sort_by_key(|e| std::cmp::Reverse((e.started_at, e.id)));
+                let more = rows.len() > PAGE;
+                rows.truncate(PAGE);
+                let next = rows
+                    .last()
+                    .filter(|_| more)
+                    .map(|e| format!("{}/{}", e.started_at, e.id));
+                EventList {
+                    events: rows,
+                    next_cursor: next,
+                }
+            }
+
+            fn load(&mut self, show: Show) {
+                self.q = Query {
+                    show,
+                    to_ms: None,
+                    ..self.q.clone()
+                };
+                self.feed.restart(show);
+                self.feed.asks(&self.q);
+                self.on_its_way = Some(Request {
+                    cursor: None,
+                    answer: None,
+                });
+            }
+
+            fn read(&mut self) {
+                if let Some(mut request) = self.on_its_way.take() {
+                    if request.answer.is_none() {
+                        request.answer = Some(self.list(&self.q, request.cursor.as_deref()));
+                    }
+                    self.on_its_way = Some(request);
+                }
+            }
+
+            fn deliver(&mut self) {
+                let read = self.on_its_way.take_if(|r| r.answer.is_some());
+                let Some(Request {
+                    cursor,
+                    answer: Some(answer),
+                }) = read
+                else {
+                    return;
+                };
+                if cursor.is_some() {
+                    self.feed.append(answer);
+                    return;
+                }
+                self.feed.first_page(answer);
+                let deferred = self.feed.take_deferred_requery();
+                if self.feed.open_unconfirmed() || deferred {
+                    self.requery();
+                }
+            }
+
+            /// What is on its way arrives, the waits are over and every page is read.
+            fn come_to_rest(&mut self) {
+                for i in 0..self.rows.len() {
+                    self.run(&Op::Reveal(i));
+                }
+                while self.on_its_way.is_some() || self.feed.next().is_some() {
+                    self.run(&Op::NextPage);
+                    self.read();
+                    self.deliver();
+                }
+            }
+
+            /// What the server knows and would show, newest first.
+            fn want(&self) -> Vec<EventDto> {
+                self.rows
+                    .iter()
+                    .rev()
+                    .filter_map(|r| r.states.last().cloned())
+                    .filter(|e| {
+                        self.q.show == Show::All || e.verdict.as_deref() != Some("filtered")
+                    })
+                    .collect()
+            }
+
+            /// The page as it stands when its first page and the snapshot have come.
+            fn start() -> Self {
+                let mut w = Self {
+                    rows: Vec::new(),
+                    feed: Feed::default(),
+                    q: query(Show::Shown),
+                    connected: false,
+                    on_its_way: None,
+                };
+                w.load(Show::Shown);
+                w.read();
+                w.deliver();
+                w.snapshot(false);
+                w
+            }
+
+            fn requery(&mut self) {
+                let lookback = self.feed.requery_lookback();
+                let base = self.feed.take_requery_base();
+                let deletable = self.feed.deletable();
+                let r = self.q.requery_for(base, lookback, NOON).expect("requery");
+                let (mut cursor, mut found) = (None, BTreeSet::new());
+                loop {
+                    let list = self.list(&r, cursor.as_deref());
+                    found.extend(list.events.iter().map(|e| e.id));
+                    self.feed.merge(list.events);
+                    cursor = list.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                self.feed.keep_repeat_base(base, lookback);
+                self.feed.requery_complete();
+                self.feed.drop_deleted(&r, &deletable, &found);
+            }
+
+            fn change(&mut self, i: usize, change: impl Fn(&EventDto) -> Option<EventDto>) {
+                let Some(row) = self.rows.get_mut(i) else {
+                    return;
+                };
+                let Some(new) = row.states.last().and_then(change) else {
+                    return;
+                };
+                row.states.push(new.clone());
+                if self.connected {
+                    self.feed.apply_live(&self.q, new);
+                }
+            }
+
+            fn snapshot(&mut self, gap: bool) {
+                self.connected = true;
+                let open = self
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.states.last().cloned())
+                    .filter(|e| e.ended_at.is_none())
+                    .collect();
+                if self.feed.apply_snapshot(&self.q, open, gap) {
+                    self.requery();
+                }
+            }
+
+            fn run(&mut self, op: &Op) {
+                match *op {
+                    Op::Open(judged) => {
+                        let id = id_of(self.rows.len());
+                        let start = NOON
+                            .saturating_add(i64::try_from(id).expect("small").saturating_mul(SEC));
+                        let e = ev(id, start, None, if judged { "pending" } else { "none" });
+                        self.rows.push(Row {
+                            states: Vec::new(),
+                            // The store has a new event at once here; only its changes come late.
+                            listed: 1,
+                        });
+                        let row = self.rows.last_mut().expect("pushed");
+                        row.states.push(e.clone());
+                        if self.connected {
+                            self.feed.apply_live(&self.q, e);
+                        }
+                    }
+                    Op::Close(i) => self.change(i, |e| {
+                        e.ended_at.is_none().then(|| EventDto {
+                            ended_at: Some(e.started_at.saturating_add(SEC)),
+                            end_reason: Some("stopped".to_owned()),
+                            ..e.clone()
+                        })
+                    }),
+                    Op::Judge(i, to) => self.change(i, |e| {
+                        let to = ["filtered", "none", "real"][usize::from(to)];
+                        let allowed = matches!(
+                            (e.verdict.as_deref(), to),
+                            (Some("pending"), _)
+                                | (Some("none"), "real")
+                                | (Some("filtered"), "none" | "real")
+                        );
+                        allowed.then(|| EventDto {
+                            verdict: Some(to.to_owned()),
+                            filter_reason: (to == "filtered").then(|| "streak".to_owned()),
+                            ..e.clone()
+                        })
+                    }),
+                    Op::Write => {
+                        for row in &mut self.rows {
+                            row.listed = row.states.len();
+                        }
+                    }
+                    Op::Reveal(i) => {
+                        let id = id_of(i);
+                        self.feed.reveal(&self.q, id);
+                    }
+                    Op::Gap => self.connected = false,
+                    Op::Resync => self.snapshot(true),
+                    Op::NextPage => {
+                        if self.on_its_way.is_none() {
+                            self.on_its_way = self.feed.next().map(|cursor| Request {
+                                cursor: Some(cursor.to_owned()),
+                                answer: None,
+                            });
+                        }
+                    }
+                    Op::Read => self.read(),
+                    Op::Deliver => self.deliver(),
+                    Op::Switch => {
+                        let show = match self.q.show {
+                            Show::Shown => Show::All,
+                            Show::All => Show::Shown,
+                        };
+                        self.load(show);
+                    }
+                }
+            }
+        }
+
+        /// Runs `ops`, brings the socket back, lets the store catch up and the repeat run, and compares the list with the server's.
+        fn with_a_gap_at_the_end(ops: &[Op]) -> Result<(), TestCaseError> {
+            let mut w = World::start();
+            for op in ops {
+                w.run(op);
+                if w.q.show == Show::Shown {
+                    prop_assert!(w.feed.cards().iter().all(|c| !Verdict::of(c).is_filtered()));
+                }
+            }
+            w.read();
+            w.deliver();
+            w.run(&Op::Resync);
+            w.run(&Op::Write);
+            prop_assert!(w.feed.begin_repeat());
+            w.requery();
+            w.come_to_rest();
+            prop_assert_eq!(w.feed.cards(), &w.want()[..]);
+            Ok(())
+        }
+
+        /// Runs `ops` and compares the list, with ends and verdicts, with the server's. Nothing at the end heals a miss:
+        /// no gap, no requery, and the store is as late as it was.
+        fn without_a_gap(ops: &[Op]) -> Result<(), TestCaseError> {
+            let mut w = World::start();
+            for op in ops {
+                w.run(op);
+            }
+            w.come_to_rest();
+            prop_assert_eq!(w.feed.cards(), &w.want()[..]);
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            /// Whatever the order of changes, late writes, gaps, pages and switches: once the socket is back, the store has caught
+            /// up, the repeat has run, the waits are over and every page is read, the list is what the server would show, as it is
+            /// now, without a reload.
+            #[test]
+            fn in_every_order_the_list_ends_as_the_server_would_show_it(
+                ops in proptest::collection::vec(op(), 0..60),
+            ) {
+                with_a_gap_at_the_end(&ops)?;
+            }
+
+            /// While the socket is up, no late answer hides an event or brings one back.
+            #[test]
+            fn without_a_gap_the_list_is_right_although_every_answer_can_be_late(
+                ops in proptest::collection::vec(op_without_a_gap(), 0..60),
+            ) {
+                without_a_gap(&ops)?;
+            }
+        }
+
+        /// The orders that made the first drafts of the list fail, as the property test found them.
+        #[test]
+        fn the_orders_that_failed_once() {
+            let switch = [Op::Switch, Op::Read, Op::Deliver];
+            let five_switches = switch.iter().cycle().take(15).cloned();
+            let mut first = switch.to_vec();
+            first.push(Op::Open(false));
+            first.extend(five_switches);
+            first.extend([Op::Open(true), Op::Judge(1, 0)]);
+            let mut second = vec![Op::Open(false), Op::Open(true)];
+            second.extend(switch.clone());
+            second.push(Op::Judge(1, 0));
+            let third = vec![
+                Op::Open(false),
+                Op::Open(false),
+                Op::Open(true),
+                Op::Open(false),
+                Op::Close(2),
+                Op::Write,
+                Op::Resync,
+            ];
+            let fourth = vec![
+                Op::Open(false),
+                Op::Open(true),
+                Op::Judge(1, 0),
+                Op::Judge(1, 1),
+            ];
+            for ops in [first, second, third, fourth] {
+                with_a_gap_at_the_end(&ops).expect("the list of the server");
+            }
+        }
+    }
 }

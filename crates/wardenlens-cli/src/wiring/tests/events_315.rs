@@ -567,21 +567,25 @@ async fn show_and_its_cursor_work_over_the_real_index() {
     for (show, want) in choices {
         let mut seen = Vec::new();
         let mut next = String::new();
+        let mut ended = false;
         for page in 0..want.len() {
             let (status, body) = svc
                 .get(&format!("/api/v1/events?limit=1{show}{next}"))
                 .await;
             assert_eq!(status, 200, "{show}: {body}");
             seen.push(body["events"][0]["id"].as_u64().unwrap());
-            match body["next_cursor"].as_str() {
-                Some(cursor) => next = format!("&cursor={cursor}"),
-                None => assert_eq!(page + 1, want.len(), "{show}"),
+            if let Some(cursor) = body["next_cursor"].as_str() {
+                next = format!("&cursor={cursor}");
+            } else {
+                assert_eq!(page + 1, want.len(), "{show}");
+                ended = body["next_cursor"].is_null();
             }
             if page == 0 {
                 cursors.push(next.clone());
             }
         }
         assert_eq!(seen, want, "{show}");
+        assert!(ended, "{show}: the last page has no cursor");
     }
     for (i, cursor) in cursors.iter().enumerate() {
         for (j, (show, _)) in choices.iter().enumerate() {

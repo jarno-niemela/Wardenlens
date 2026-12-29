@@ -390,6 +390,11 @@ pub const LIST_EVENTS: Op = Op {
             required: false,
         },
         QueryParam {
+            name: "show",
+            kind: QueryKind::String,
+            required: false,
+        },
+        QueryParam {
             name: "cursor",
             kind: QueryKind::String,
             required: false,
