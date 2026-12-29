@@ -45,7 +45,7 @@
         "description": "The body of `POST` and `GET /api/v1/session` (ADR 0009 section 6.4).",
         "properties": {
           "absolute_expires_at_ms": {
-            "description": "When the session ends whatever happens, Unix milliseconds.",
+            "description": "When the session ends whatever happens, Unix milliseconds. Without an absolute limit it\nrepeats `idle_expires_at_ms`.",
             "format": "int64",
             "type": "integer"
           },
@@ -58,7 +58,7 @@
             "type": "string"
           },
           "idle_expires_at_ms": {
-            "description": "When the session goes idle-expired if unused, Unix milliseconds.",
+            "description": "When the session ends unless it is used before, Unix milliseconds.",
             "format": "int64",
             "type": "integer"
           },
@@ -2334,7 +2334,7 @@
                 }
               }
             },
-            "description": "The session bootstrap"
+            "description": "The session bootstrap; `Set-Cookie` renews the cookie (same value)"
           },
           "401": {
             "content": {
@@ -2372,7 +2372,7 @@
             "session_cookie": []
           }
         ],
-        "summary": "The session of the caller: user, role, environment and the CSRF token."
+        "summary": "The session of the caller: user, role, environment and the CSRF token. Sends the cookie again\nwith a new `Max-Age`; no other route does (ADR 0020 section 1)."
       },
       "post": {
         "operationId": "login",

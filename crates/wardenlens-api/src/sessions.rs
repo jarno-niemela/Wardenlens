@@ -38,9 +38,9 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use wardenlens_core::auth_store::{SessionStore, UserAdmin, UserStore};
 use wardenlens_core::config::{AllowedOrigin, Environment};
-use wardenlens_core::session::{SessionId, SessionLimits, SessionRecord};
+use wardenlens_core::session::{MAX_SESSION_LIMIT_SECS, SessionId, SessionLimits, SessionRecord};
 use wardenlens_core::throttle::Throttle;
-use wardenlens_core::time::Clock;
+use wardenlens_core::time::{Clock, UnixMs};
 use wardenlens_core::user::UserRecord;
 
 use crate::auth::SessionAuth;
@@ -74,7 +74,7 @@ pub(crate) const STORE_STEP: Duration = Duration::from_secs(3);
 pub(crate) const JOB_DEADLINE: Duration = Duration::from_secs(10);
 /// One in this many failures and refusals is logged.
 const LOG_EVERY: u64 = 64;
-/// `last_seen` is written through at most this often per session (ms), until #293's flusher.
+/// A use is written through at most this often per session (ms).
 const LAST_SEEN_WRITE_MS: i64 = 60_000;
 
 /// What the session routes need from the user port: reading users and preferences
@@ -232,9 +232,10 @@ pub(crate) struct Bootstrap {
     environment: &'static str,
     /// The 16-hex UI bundle id, or `null`.
     ui_bundle: Option<String>,
-    /// When the session goes idle-expired if unused, Unix milliseconds.
+    /// When the session ends unless it is used before, Unix milliseconds.
     idle_expires_at_ms: i64,
-    /// When the session ends whatever happens, Unix milliseconds.
+    /// When the session ends whatever happens, Unix milliseconds. Without an absolute limit it
+    /// repeats `idle_expires_at_ms`.
     absolute_expires_at_ms: i64,
 }
 
@@ -245,7 +246,7 @@ impl<U, S> SessionService<U, S> {
         id: &SessionId,
         record: &SessionRecord,
     ) -> Bootstrap {
-        let idle = i64::try_from(self.cfg.limits.idle().as_millis()).unwrap_or(i64::MAX);
+        let ends_at = record.expires_at.as_i64();
         Bootstrap {
             user: BootstrapUser {
                 name: user.name.as_str().to_owned(),
@@ -257,24 +258,38 @@ impl<U, S> SessionService<U, S> {
                 _ => "production",
             },
             ui_bundle: self.cfg.ui_bundle.clone(),
-            idle_expires_at_ms: record.last_seen.as_i64().saturating_add(idle),
-            absolute_expires_at_ms: record.expires_at.as_i64(),
+            idle_expires_at_ms: ends_at,
+            absolute_expires_at_ms: self
+                .cfg
+                .limits
+                .absolute_end_ms(record.created_at)
+                .unwrap_or(ends_at),
         }
     }
 
-    /// The cookie of a new session; its `Max-Age` is the seconds to the absolute expiry.
-    pub(crate) fn new_cookie(&self, id: &SessionId, record: &SessionRecord) -> String {
-        let ms = record
-            .expires_at
-            .as_i64()
-            .saturating_sub(record.created_at.as_i64())
-            .max(0);
-        let secs = u64::try_from(ms.saturating_add(999) / 1000).unwrap_or(0);
+    /// The cookie of a session at `now`, sent by the login and by `GET /api/v1/session`. Its
+    /// `Max-Age` is the seconds left to the absolute limit, at most
+    /// [`MAX_SESSION_LIMIT_SECS`], which is also the value without that limit (ADR 0020
+    /// section 1).
+    pub(crate) fn session_cookie(
+        &self,
+        id: &SessionId,
+        record: &SessionRecord,
+        now: UnixMs,
+    ) -> String {
+        let left = self.cfg.limits.absolute_end_ms(record.created_at).map_or(
+            MAX_SESSION_LIMIT_SECS,
+            |end| {
+                let ms = end.saturating_sub(now.as_i64()).max(0);
+                u64::try_from(ms.saturating_add(999) / 1000).unwrap_or(0)
+            },
+        );
+        let secs = left.min(MAX_SESSION_LIMIT_SECS);
         set_cookie(self.cookie, self.cfg.secure_origin, id, secs)
     }
 }
 
-/// The `200` carrying the bootstrap, with `Set-Cookie` for a login.
+/// The `200` carrying the bootstrap, with the session cookie if there is one to send.
 pub(crate) fn bootstrap_response(body: Bootstrap, cookie: Option<String>) -> Response {
     let mut resp = Json(body).into_response();
     no_store(&mut resp);

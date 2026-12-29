@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use super::SessionUsers;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
 use axum::response::Response;
 use wardenlens_core::auth_store::{AuthStoreError, SessionStore};
-use wardenlens_core::session::{SessionId, SessionRecord, SessionState};
+use wardenlens_core::session::{SessionId, SessionRecord};
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::UserRecord;
 
@@ -55,7 +55,7 @@ where
         let session = found.ok_or_else(ended)?;
         let now =
             UnixMs::new(self.clock.now().as_unix_millis()).map_err(|_| Box::new(unavailable()))?;
-        if session.state(now, &self.cfg.limits) != SessionState::Active {
+        if session.has_ended(now) {
             return Err(ended());
         }
         let user = self.users.find(session.user_id).await.map_err(|e| {
@@ -72,7 +72,7 @@ where
     }
 
     /// The session's standing now, without touching it: `Revoked` when the row is gone, past its
-    /// idle or absolute limit, or its user is missing or disabled (the same rules as
+    /// end, or its user is missing or disabled (the same rules as
     /// [`authenticate_cookie`](Self::authenticate_cookie)); a store error is [`CheckError`].
     async fn revalidate_session(&self, id: &SessionId) -> Result<Verdict, CheckError> {
         let check_error = |e: AuthStoreError| match e {
@@ -89,7 +89,7 @@ where
         };
         let now =
             UnixMs::new(self.clock.now().as_unix_millis()).map_err(|_| CheckError::StoreFailed)?;
-        if session.state(now, &self.cfg.limits) != SessionState::Active {
+        if session.has_ended(now) {
             return Ok(Verdict::Revoked);
         }
         let user = self
@@ -103,22 +103,32 @@ where
         })
     }
 
-    /// Advances `last_seen` and writes it through at most once a minute per session (the flusher
-    /// of ADR 0009 section 7 replaces this). Called only **after** the request has passed its
-    /// checks, so a refused request (a failed CSRF or Origin check) never keeps a session alive. A
-    /// failed write only makes expiry earlier, never later; it is logged, sampled.
+    /// Moves the last use and the end of the session, at most once a minute (ADR 0020 section 1).
+    /// Called only **after** the request has passed its checks, so a refused request (a failed
+    /// CSRF or Origin check) never keeps a session alive. The store writes only to a session that
+    /// still exists, so a use cannot undo a logout in the same moment. A failed write only makes
+    /// the end earlier, never later, and the caller then keeps the stored times; it is logged,
+    /// sampled.
     async fn touch_session(&self, a: &mut Authed) {
         let stale =
             a.now.as_i64().saturating_sub(a.session.last_seen.as_i64()) >= LAST_SEEN_WRITE_MS;
         if !stale {
             return;
         }
-        a.session.touch(a.now);
-        let seen = [(a.session.digest.clone(), a.now)];
-        if let Err(e) = self.sessions.flush_last_seen(&seen).await
-            && self.sample_flush_failure()
-        {
-            tracing::warn!(cause = %e, "could not write last_seen through (sampled)");
+        // An end past the year 2099 cannot be stored: the session keeps the end it has.
+        let Ok(usage) = a.session.used_at(a.now, &self.cfg.limits) else {
+            return;
+        };
+        let written = self
+            .sessions
+            .flush_last_seen(std::slice::from_ref(&usage))
+            .await;
+        match written {
+            Ok(()) => a.session.touch(&usage),
+            Err(e) if self.sample_flush_failure() => {
+                tracing::warn!(cause = %e, "could not write last_seen through (sampled)");
+            }
+            Err(_) => {}
         }
     }
 
@@ -216,12 +226,13 @@ where
     }
 }
 
-/// The session of the caller: user, role, environment and the CSRF token.
+/// The session of the caller: user, role, environment and the CSRF token. Sends the cookie again
+/// with a new `Max-Age`; no other route does (ADR 0020 section 1).
 #[utoipa::path(
     get,
     path = "/api/v1/session",
     responses(
-        (status = 200, description = "The session bootstrap", body = super::Bootstrap),
+        (status = 200, description = "The session bootstrap; `Set-Cookie` renews the cookie (same value)", body = super::Bootstrap),
         (status = 401, description = "No valid session; an ended session also clears the cookie", body = ErrorBody),
         (status = 403, description = "`origin_not_allowed` (an `Origin` that is not allowed) or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)", body = ErrorBody),
         (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
@@ -241,7 +252,10 @@ where
         Err(resp) => return *resp,
     };
     let body = svc.bootstrap(&a.user, &a.id, &a.session);
-    bootstrap_response(body, None)
+    // The framework hands a `HEAD` to this handler too; only a page load, a `GET`, renews.
+    let cookie =
+        (req.method() == Method::GET).then(|| svc.session_cookie(&a.id, &a.session, a.now));
+    bootstrap_response(body, cookie)
 }
 
 /// Ends the caller's session.
