@@ -267,6 +267,32 @@ fn a_gop_with_another_table_is_a_hole() {
     }
 }
 
+/// Any wrong byte in a header: no panic, and either all pictures are played or something is told as lost.
+#[test]
+fn no_wrong_byte_loses_a_picture_silently() {
+    let good = recording(&clips(2));
+    let one = recording(&clips(1)).len();
+    let init = clip().0.len();
+    let dir = tempfile::tempdir().unwrap();
+    // The init segment, and the moof of each GOP: 100 bytes and 12 for each of the 30 pictures.
+    let headers = (0..init + 480).chain(one..one + 480);
+    for (at, byte) in headers.flat_map(|at| [0, 1, 0x7f, 0xff].map(|byte| (at, byte))) {
+        let mut file = good.clone();
+        file[at] = byte;
+        let path = write(dir.path(), "1", &file);
+        let told = told(&[(path, 0)]);
+        let pictures = told.iter().map(|piece| match piece {
+            Gop(_, _, _, pictures) => *pictures,
+            Lost(..) => 0,
+        });
+        let is_told = told.iter().any(|piece| matches!(piece, Lost(..)));
+        assert!(
+            is_told || pictures.sum::<usize>() == 60,
+            "{at} {byte}: {told:?}"
+        );
+    }
+}
+
 /// The recorder ends a GOP at 16 MiB. A larger one than 32 MiB is not read into memory.
 #[test]
 fn a_gop_is_read_up_to_32_mib() {
