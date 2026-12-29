@@ -77,6 +77,9 @@ pub(crate) enum Outcome {
     /// No conclusion was possible (a non-ENOENT error, a non-regular file, an exhausted
     /// quarantine bound, ...): files and row stay as they are.
     Unverified,
+    /// As `Unverified`: the hot file is there and cannot be opened for reading, for a reason of its
+    /// own (see [`cannot_be_read`]).
+    Unreadable,
     /// An archive-side failure; counts toward the three.
     ArchiveFailure(Stage),
     /// An index call failed: skipped this tick, not the archive's fault.
@@ -130,6 +133,13 @@ enum ArchiveCopy {
     Unverified,
 }
 
+/// Whether opening a file failed for a reason of its own. Any other failure (too many open files,
+/// say) tells nothing about the file.
+fn cannot_be_read(e: &FsError) -> bool {
+    matches!(e, FsError::NotRegular)
+        || matches!(e.errno(), Some(Errno::ACCESS | Errno::PERM | Errno::IO))
+}
+
 /// Runs one action against the file system and the index.
 pub(crate) struct Mover<'a, F, I> {
     pub(crate) fs: &'a F,
@@ -156,10 +166,10 @@ impl<F: Fs, I: SegmentIndex> Mover<'_, F, I> {
         let src = match self.fs.open_read(Tier::Hot, &rel.comps()) {
             Ok(o) if o.len == bytes => o,
             Ok(_) => return self.bad_hot(&row, &rel, BadHot::WrongSize, archive_available),
-            Err(FsError::NotRegular) => return Outcome::Unverified,
             Err(e) if e.is_not_found() => {
                 return self.bad_hot(&row, &rel, BadHot::Missing, archive_available);
             }
+            Err(e) if cannot_be_read(&e) => return Outcome::Unreadable,
             Err(_) => return Outcome::Unverified,
         };
         if !archive_available {
@@ -181,6 +191,19 @@ impl<F: Fs, I: SegmentIndex> Mover<'_, F, I> {
         // Best effort: correctness does not depend on it.
         let _ = self.fs.sync_dir(Tier::Hot, &rel.dir());
         Outcome::Moved
+    }
+
+    /// Whether the hot file of segment `id` cannot be read now ([`cannot_be_read`]).
+    pub(crate) fn unreadable(&self, id: SegmentId) -> bool {
+        let Ok(Some(row)) = self.index.get(id) else {
+            return false;
+        };
+        let Some(rel) = Rel::of(&row).filter(|_| row.tier == Tier::Hot) else {
+            return false;
+        };
+        self.fs
+            .open_read(Tier::Hot, &rel.comps())
+            .is_err_and(|e| cannot_be_read(&e))
     }
 
     /// M2-M7 for a valid hot source. `Err` carries the final outcome.

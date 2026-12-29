@@ -586,12 +586,211 @@ fn the_deletion_after_a_failed_write_waits_until_the_main_disk_needs_it() {
     assert_eq!((r.deleted, r.archive_failures), (1, 0), "{r:?}");
 }
 
+/// The emergency reserve is 5,000, below the floor of 20,000.
+fn with_reserve(start: &Start) -> World {
+    let env = Env::new();
+    for n in 0..10 {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    for n in 10..50 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    World::over_with(env, start, 50, |mut cfg| {
+        cfg.policy.emergency_reserve_bytes = 5_000;
+        cfg
+    })
+}
+
+const ROOMY: Start = Start {
+    hot_free: 15_000,
+    arch_free: 300_000,
+    ..ARCHIVE_FLOOR
+};
+
+fn record_unreadable(w: &mut World) {
+    let n = w.next;
+    w.record(SEG);
+    if w.env.hot_file("cam-1", n).exists() {
+        unreadable(w, n..n + 1);
+    }
+}
+
+fn readable(w: &World, numbers: std::ops::Range<i64>) {
+    for n in numbers {
+        let file = w.env.hot_file("cam-1", n);
+        if file.exists() {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
+struct Warned(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+impl crate::Observer for Warned {
+    fn quarantine_eviction(&self, _: Tier, _: usize) {}
+    fn unreadable_deleted(&self, files: usize) {
+        self.0.lock().unwrap().push(files);
+    }
+}
+
+#[test]
+fn a_main_disk_of_which_nothing_can_be_read_does_not_fill() {
+    for actions in [1, 3, 8, 64] {
+        let mut w = with_reserve(&Start { actions, ..ROOMY });
+        let warned = std::sync::Arc::default();
+        w.lp.set_observer(Box::new(Warned(std::sync::Arc::clone(&warned))));
+        unreadable(&w, 10..50);
+        let mut deleted = 0;
+        for t in 0..60 {
+            record_unreadable(&mut w);
+            let before = w.hot_free();
+            let r = w.tick();
+            if before >= 5_000 {
+                assert_eq!(r.deleted, 0, "{actions} actions, tick {t}: {r:?}");
+            }
+            assert!(w.hot_free() <= 5_000 || r.deleted == 0, "too much: {r:?}");
+            deleted += r.deleted;
+        }
+        assert_eq!(w.lost, 0, "{actions} actions");
+        // Only the oldest went, one for each segment that did not fit above the reserve.
+        assert_eq!(deleted, 50, "{actions} actions");
+        assert_eq!(w.gone_since(60), 0, "{actions} actions");
+        let told: usize = warned.lock().unwrap().iter().sum();
+        assert_eq!(told, 50, "{actions} actions");
+        assert!(warned.lock().unwrap().iter().all(|n| *n > 0));
+    }
+}
+
+#[test]
+fn files_that_cannot_be_read_stay_while_others_can_move() {
+    for actions in [1, 3, 8, 64] {
+        // Below the reserve at the start, and above it.
+        for hot_free in [4_000, 15_000] {
+            let mut w = with_reserve(&Start {
+                hot_free,
+                actions,
+                ..ROOMY
+            });
+            unreadable(&w, 10..20);
+            let mut moved = 0;
+            for t in 0..60 {
+                if t % 3 == 0 {
+                    w.record(SEG);
+                }
+                let r = w.tick();
+                moved += r.moved;
+                assert_eq!(r.deleted, 0, "{actions} actions, {hot_free}: {r:?}");
+            }
+            assert!(moved >= 20, "{actions} actions: {moved}");
+            for n in 10..20 {
+                assert_eq!(w.env.find("cam-1", n).unwrap().tier, Tier::Hot);
+            }
+        }
+    }
+}
+
+#[test]
+fn files_that_can_be_read_again_are_moved_and_not_deleted() {
+    for actions in [1, 3, 8, 64] {
+        let mut w = with_reserve(&Start { actions, ..ROOMY });
+        unreadable(&w, 10..50);
+        // The volume stays above the reserve; the failures are known by now.
+        for _ in 0..9 {
+            record_unreadable(&mut w);
+            w.tick();
+        }
+        assert_eq!(w.hot_free(), 6_000);
+        let until = w.next;
+        readable(&w, 10..until);
+        for _ in 0..2 {
+            w.record(SEG);
+        }
+        for t in 0..60 {
+            if t % 3 == 0 {
+                w.record(SEG);
+            }
+            let r = w.tick();
+            assert_eq!(r.deleted, 0, "{actions} actions, tick {t}: {r:?}");
+        }
+        assert_eq!((w.lost, w.gone_since(0)), (0, 0));
+        assert!(w.hot_free() >= 19_000, "{actions}: {}", w.hot_free());
+    }
+}
+
+#[test]
+fn one_failed_read_and_failures_with_another_cause_delete_nothing() {
+    // One failed read: below the reserve, and nothing goes in that tick.
+    let mut w = with_reserve(&Start {
+        hot_free: 4_000,
+        actions: 64,
+        ..ROOMY
+    });
+    unreadable(&w, 10..50);
+    let r = w.tick();
+    assert_eq!(r.deleted, 0, "{r:?}");
+    assert!(r.unverified >= 40, "{r:?}");
+    assert!(w.tick().deleted > 0);
+    // Too many open files says nothing about a file; and a file in the archive that cannot be
+    // read stands in the way of a move, which is the archive's fault.
+    for descriptors in [true, false] {
+        let mut w = with_reserve(&Start {
+            hot_free: 4_000,
+            actions: 64,
+            ..ROOMY
+        });
+        if descriptors {
+            let nth = count(&w.state, Op::Open(Tier::Hot)) + 1;
+            w.state.lock().unwrap().fault = Some(Fault {
+                sticky: true,
+                errno: rustix::io::Errno::MFILE,
+                ..Fault::once(Op::Open(Tier::Hot), nth)
+            });
+        } else {
+            for n in 10..50 {
+                let file = put(&w.env.arch, &Env::rel("cam-1", n), &[0; SEG]);
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        for _ in 0..20 {
+            let r = w.tick();
+            assert_eq!((r.deleted, r.moved), (0, 0), "{descriptors} {r:?}");
+        }
+    }
+}
+
+#[test]
+fn the_archives_own_deletions_wait_for_a_main_disk_below_its_reserve() {
+    let env = Env::new();
+    for n in 0..200 {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    for n in 200..240 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    let start = Start {
+        actions: 2,
+        arch_free: 200_000,
+        arch_floor: 90,
+        hot_free: 9_000,
+        ..ROOMY
+    };
+    let mut w = World::over_with(env, &start, 240, |mut cfg| {
+        cfg.policy.emergency_reserve_bytes = 5_000;
+        cfg
+    });
+    unreadable(&w, 200..240);
+    for _ in 0..60 {
+        record_unreadable(&mut w);
+        w.tick();
+    }
+    assert_eq!(w.lost, 0);
+}
+
 /// Everything at once: folders of the archive that refuse, single files that cannot be deleted on
 /// either disk, failing writes, and files of the main disk that cannot be read. No recording is
 /// lost, and what the archive deletes is older than what it keeps, but for the refusing files.
 #[test]
 fn nothing_recorded_is_lost_whatever_refuses() {
-    let mut seen = [0_u32; 5];
+    let mut seen = [0_u32; 6];
     for number in (0..6_u64).chain([77]) {
         let actions = [1, 3, 8, 64][usize::try_from(number % 4).unwrap()];
         let mut d = Dice(number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x384);
@@ -622,11 +821,18 @@ fn nothing_recorded_is_lost_whatever_refuses() {
             arch_floor: 25,
             actions,
         };
-        let mut w = World::over(env, &start, i64::try_from(archived + on_hot).unwrap());
+        let reserve = [5_000, 10_000, 1 << 31][usize::try_from(d.roll(3)).unwrap()];
+        let next = i64::try_from(archived + on_hot).unwrap();
+        let mut w = World::over_with(env, &start, next, |mut cfg| {
+            cfg.policy.emergency_reserve_bytes = reserve;
+            cfg
+        });
         let first_hot = i64::try_from(archived).unwrap();
         if d.roll(2) == 0 {
             unreadable(&w, first_hot..first_hot + 8);
         }
+        // Nothing on the main disk can be read, new files too.
+        let mut blind = false;
         for t in 0..160 {
             let every = match actions {
                 1 => 4,
@@ -634,10 +840,14 @@ fn nothing_recorded_is_lost_whatever_refuses() {
                 _ => 1,
             };
             if t % every == 0 {
-                w.record(SEG);
+                if blind {
+                    record_unreadable(&mut w);
+                } else {
+                    w.record(SEG);
+                }
             }
             if t % 20 == 0 {
-                let kind = usize::try_from(d.roll(5)).unwrap();
+                let kind = usize::try_from(d.roll(6)).unwrap();
                 seen[kind] += 1;
                 let next = i64::try_from(d.roll(20)).unwrap() + w.next - 40;
                 let mut s = w.state.lock().unwrap();
@@ -658,6 +868,20 @@ fn nothing_recorded_is_lost_whatever_refuses() {
                         drop(s);
                         fail_writes(&w, true);
                     }
+                    4 => {
+                        drop(s);
+                        blind = !blind;
+                        let all = w.next;
+                        if blind {
+                            for n in first_hot..all {
+                                if w.env.hot_file("cam-1", n).exists() {
+                                    unreadable(&w, n..n + 1);
+                                }
+                            }
+                        } else {
+                            readable(&w, first_hot..all);
+                        }
+                    }
                     _ => s.pinned_files.clear(),
                 }
             }
@@ -670,6 +894,7 @@ fn nothing_recorded_is_lost_whatever_refuses() {
             s.locked.clear();
             s.pinned_files.clear();
         }
+        readable(&w, first_hot..w.next);
         for _ in 0..150 {
             w.tick();
         }

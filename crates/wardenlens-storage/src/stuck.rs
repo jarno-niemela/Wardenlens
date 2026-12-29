@@ -15,6 +15,9 @@ const RETRY_TICKS: u32 = 16;
 /// main disk's own video is never frozen: there is nothing to fall back to.
 const FREEZE_TICKS: u32 = 10;
 
+/// Failed moves after which a file that cannot be read may be deleted for the emergency reserve.
+const UNREAD_TRIES: u32 = 2;
+
 /// The files of one kind that refused. A file that is gone leaves with the next complete listing,
 /// so this is bounded by the rows, or by the quarantine listing.
 #[derive(Debug)]
@@ -161,6 +164,8 @@ pub(crate) struct StuckFiles {
     pub(crate) archive_quarantine: Stuck<Candidate>,
     /// Segments of the main disk that could not be moved for a reason of their own.
     pub(crate) moves: Stuck<SegmentId>,
+    /// How often the move of one of these failed because its file cannot be read.
+    unread: HashMap<SegmentId, u32>,
 }
 
 impl Default for StuckFiles {
@@ -175,11 +180,44 @@ impl Default for StuckFiles {
                 forgiven: 1,
                 ..Stuck::default()
             },
+            unread: HashMap::new(),
         }
     }
 }
 
 impl StuckFiles {
+    /// The segments among the rows `hot` that cannot be moved now ([`Stuck::failed_among`]).
+    pub(crate) fn unmovable<'a>(
+        &mut self,
+        hot: impl Iterator<Item = &'a SegmentId>,
+        complete: bool,
+    ) -> HashSet<SegmentId> {
+        let found = self.moves.failed_among(hot, complete);
+        let known = &self.moves.failures;
+        self.unread.retain(|id, _| known.contains_key(id));
+        found
+    }
+
+    /// The move of `id` failed for a reason of its own; `unread` when its file cannot be read.
+    pub(crate) fn not_moved(&mut self, id: SegmentId, unread: bool) {
+        self.moves.record(&id, false);
+        if unread {
+            let n = self.unread.entry(id).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+    }
+
+    /// Whether the file of `id` could not be read twice: the first time may be chance.
+    pub(crate) fn often_unread(&self, id: SegmentId) -> bool {
+        self.unread.get(&id).is_some_and(|n| *n >= UNREAD_TRIES)
+    }
+
+    /// The file of `id` can be read after all: it moves as any other.
+    pub(crate) fn read_again(&mut self, id: SegmentId) {
+        self.moves.failures.remove(&id);
+        self.unread.remove(&id);
+    }
+
     pub(crate) fn end_tick(&mut self) {
         self.hot.end_tick();
         self.archive.end_tick();

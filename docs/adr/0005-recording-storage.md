@@ -636,7 +636,9 @@ actions, and the hot volume would fill meanwhile.
   for its copy on the archive; if that look fails, only the hot file goes. When the archive's writes have failed until it
   counted as unavailable, one hot segment is deleted before each further try, until a move works.
 - *Hot files that cannot be read* cannot move. One the archive could not keep anyway is deleted at once; any other stays,
-  and after two failures the next segments move instead.
+  and after two failures the next segments move instead. Only when the hot volume is below its emergency reserve and the
+  moves of the tick do not change that, the oldest that failed twice because the file cannot be read are deleted, until
+  the reserve is free again.
 - *Skipped.* After a deletion on the archive was skipped (it went away, or the index failed), nothing more is deleted
   there in that tick.
 
