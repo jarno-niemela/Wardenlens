@@ -262,3 +262,37 @@ fn from_equal_to_selects_events_spanning_the_instant_but_not_one_starting_at_it(
         assert_eq!(f.matches(&e), want, "{why}");
     }
 }
+
+/// Every choice against every verdict, and a new filter selects them all, as before verdicts.
+#[test]
+fn the_choice_of_verdicts_selects_all_or_only_or_none_of_the_filtered_events() {
+    let event = |verdict| {
+        Event::new(EventParts {
+            id: EventId::new(1).unwrap(),
+            camera: cam("cam"),
+            kind: EventKind::Motion,
+            sources: EventSources::of(EventSource::Onvif),
+            started_at: t(5),
+            end: EventEnd::Open,
+            updated_at: t(5),
+            verdict,
+        })
+        .unwrap()
+    };
+    let filter = EventFilter::new(None, &[], None, Some(t(9))).unwrap();
+    assert_eq!(filter.show(), EventShow::All);
+    let shown = [Verdict::None, Verdict::Pending, Verdict::Real].map(|v| (v, false));
+    let filtered = FilterReason::ALL.map(|r| (Verdict::Filtered(r), true));
+    for (verdict, is_filtered) in shown.into_iter().chain(filtered) {
+        for (show, want) in [
+            (EventShow::All, true),
+            (EventShow::Shown, !is_filtered),
+            (EventShow::Filtered, is_filtered),
+        ] {
+            let f = filter.clone().with_show(show);
+            assert_eq!(f.show(), show);
+            assert_eq!(f.to(), filter.to(), "the rest of the filter stays");
+            assert_eq!(f.matches(&event(verdict)), want, "{show:?} {verdict:?}");
+        }
+    }
+}

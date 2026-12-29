@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://wardenlens.invalid/schema/events-ws.schema.json",
   "title": "Wardenlens event socket: messages the server sends (GET /api/v1/events/ws)",
-  "description": "ADR 0007 section 9. JSON text frames, UTF-8, one object per frame, each with \"v\": 1 and a \"type\". The client sends nothing in v1 (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields. This file describes hello, resync, camera_health and storage_alert (task #300) and snapshot and event (task #313). The connect sequence is hello, then the full snapshot (every camera_health, the storage_alert, then the snapshot of open events); resync means the same for the whole socket: replace your whole view with the full snapshot that follows, and drop any event you hold as open that the snapshot omits. Closed events are never replayed: read GET /api/v1/events?from= (the last started_at you saw minus 3,600,000 ms) and page with next_cursor. The server takes a snapshot and its subscription together, so live messages after a snapshot neither repeat nor miss a change (no sequence number is needed for camera_health and storage_alert; seq belongs to snapshot and event). Payloads carry ids, kinds and times only, never camera-sent text.",
+  "description": "ADR 0007 section 9. JSON text frames, UTF-8, one object per frame, each with \"v\": 1 and a \"type\". The client sends nothing in v1 (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields. This file describes hello, resync, camera_health and storage_alert (task #300) and snapshot and event (task #313). The connect sequence is hello, then the full snapshot (every camera_health, the storage_alert, then the snapshot of open events); resync means the same for the whole socket: replace your whole view with the full snapshot that follows, and drop any event you hold as open that the snapshot omits. Closed events are never replayed: read GET /api/v1/events?from= (the last started_at you saw minus 3,600,000 ms) and page with next_cursor; add show=all to learn also which events were filtered meanwhile, as the list omits those by default. The server takes a snapshot and its subscription together, so live messages after a snapshot neither repeat nor miss a change (no sequence number is needed for camera_health and storage_alert; seq belongs to snapshot and event). Payloads carry ids, kinds and times only, never camera-sent text.",
   "oneOf": [
     { "$ref": "#/$defs/hello" },
     { "$ref": "#/$defs/resync" },
@@ -16,7 +16,7 @@
     "event_record": {
       "description": "One event, the same object as GET /api/v1/events.",
       "type": "object",
-      "required": ["id", "camera", "kind", "sources", "started_at", "ended_at", "end_reason", "truncated"],
+      "required": ["id", "camera", "kind", "sources", "started_at", "ended_at", "end_reason", "truncated", "verdict", "filter_reason"],
       "additionalProperties": false,
       "properties": {
         "id": { "type": "integer", "minimum": 1 },
@@ -26,11 +26,13 @@
         "started_at": { "description": "UTC Unix milliseconds.", "type": "integer" },
         "ended_at": { "description": "UTC Unix milliseconds; null while open.", "type": ["integer", "null"] },
         "end_reason": { "description": "Null while open.", "enum": [null, "stopped", "max_duration", "source_lost", "restart", "abandoned"] },
-        "truncated": { "description": "True when ended_at is not the end of the activity (any reason but stopped).", "type": "boolean" }
+        "truncated": { "description": "True when ended_at is not the end of the activity (any reason but stopped).", "type": "boolean" },
+        "verdict": { "description": "What the video analysis, or a user, thinks of the event: none (not judged, or in doubt), pending (being judged), real or filtered (a false alarm). It can change, also after the event has closed.", "enum": ["none", "pending", "real", "filtered"] },
+        "filter_reason": { "description": "Why it is a false alarm; null unless verdict is filtered.", "enum": [null, "usual_motion", "streak", "light_change"] }
       }
     },
     "snapshot": {
-      "description": "The events open as of seq, sent after hello (and after resync) and split into parts of at most 10 events, more true on all but the last; an empty open set is one part with no events. seq is the seq of the last transition already reflected in the open set (0 if none since boot): apply only event messages with a larger seq. A changed epoch means seq restarted.",
+      "description": "The events open as of seq with their current verdict, filtered ones too, sent after hello (and after resync) and split into parts of at most 10 events, more true on all but the last; an empty open set is one part with no events. seq is the seq of the last transition already reflected in the open set (0 if none since boot): apply only event messages with a larger seq. A changed epoch means seq restarted.",
       "type": "object",
       "required": ["v", "type", "seq", "events", "more"],
       "additionalProperties": false,
@@ -43,7 +45,7 @@
       }
     },
     "event": {
-      "description": "One change to an event, carrying the whole event after it. change is opened, updated or closed.",
+      "description": "One change to an event, carrying the whole event after it. change is opened, updated or closed. A changed verdict is updated, also for an event that has closed: ended_at tells.",
       "type": "object",
       "required": ["v", "type", "seq", "change", "event"],
       "additionalProperties": false,

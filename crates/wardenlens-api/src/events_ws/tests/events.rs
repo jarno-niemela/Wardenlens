@@ -13,7 +13,11 @@ use crate::tests::events_fake::{FakeEvents, event};
 const T0: i64 = 1_700_000_000_000;
 const MIN: i64 = 60_000;
 
-fn start_with(rig: Rig, events: Option<&FakeEvents>, capacity: Option<usize>) -> Running {
+pub(super) fn start_with(
+    rig: Rig,
+    events: Option<&FakeEvents>,
+    capacity: Option<usize>,
+) -> Running {
     let (w, peer) = wire();
     let slots = Arc::clone(&rig.hub.slots);
     let slot = slots.try_acquire(token("t"), 16, 4).unwrap();
@@ -42,7 +46,7 @@ fn start_with(rig: Rig, events: Option<&FakeEvents>, capacity: Option<usize>) ->
 
 impl Running {
     /// hello, one camera, the storage state, then the events snapshot; returns that snapshot.
-    async fn connected_with_events(&mut self) -> Value {
+    pub(super) async fn connected_with_events(&mut self) -> Value {
         self.connected().await;
         let snap = self.peer.json().await;
         assert_eq!(snap["type"], "snapshot", "{snap}");
@@ -182,7 +186,8 @@ async fn an_opened_and_a_closed_transition_reach_the_socket_in_the_same_test_tic
         v,
         json!({"v": 1, "type": "event", "seq": 1, "change": "opened", "event": {
             "id": 9, "camera": "cam-a", "kind": "person", "sources": ["onvif"],
-            "started_at": T0, "ended_at": null, "end_reason": null, "truncated": false}})
+            "started_at": T0, "ended_at": null, "end_reason": null, "truncated": false,
+            "verdict": "none", "filter_reason": null}})
     );
     events.publish(Change::Closed, person(9, T0, Some(T0 + MIN)));
     let v = run.peer.json().await;
@@ -267,11 +272,13 @@ async fn event_messages_carry_ids_and_kinds_never_free_text() {
             "camera",
             "end_reason",
             "ended_at",
+            "filter_reason",
             "id",
             "kind",
             "sources",
             "started_at",
-            "truncated"
+            "truncated",
+            "verdict"
         ]
     );
 }

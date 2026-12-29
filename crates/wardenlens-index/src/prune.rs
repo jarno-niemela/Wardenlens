@@ -1,4 +1,4 @@
-//! Event retention (ADR 0007 section 8, rules 1 to 3): [`Index::prune_plan`] and
+//! Event retention (ADR 0007 section 8, rules 1 to 3, and rule 0 of ADR 0017 section 6): [`Index::prune_plan`] and
 //! [`Index::prune_step`], and [`Index::prune_events`] as the loop over them.
 //!
 //! A run reads `event_counts` **once** ([`Index::prune_plan`], 0.4 ms, never a scan of `events`),
@@ -13,6 +13,8 @@
 //! [`STEP_READS`] cameras by reads alone and then returns an all-zero report ("progress, call
 //! again"), so one call is bounded whatever the number of cameras. `None` means the run is done.
 //!
+//! 0. Filtered events: the closed ones of a camera beyond its 20 newest by start and id. The delete
+//!    counts them itself, every time, so rows that arrive or go between steps need no quota.
 //! 1. Recording rule: closed events that ended before the camera's oldest remaining segment. The
 //!    segment is read in the delete itself, every time (a segment that appears mid-run is honoured).
 //! 2. Per-camera cap: the oldest closed rows beyond `PrunePolicy::max_rows_per_camera`.
@@ -56,7 +58,7 @@ pub struct PruneRun {
 /// all-zero report.
 pub const STEP_READS: usize = 64;
 
-/// One camera's quotas and floors once rule 1 is done.
+/// One camera's quotas and floors once rules 0 and 1 are done.
 #[derive(Debug, Clone, Copy)]
 struct Quota {
     cap_left: u64,
@@ -69,6 +71,7 @@ struct Quota {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    Filtered,
     Recording,
     CutCap,
     CutBackstop,
@@ -94,7 +97,7 @@ impl PrunePlan {
         self.truncated
     }
 
-    /// Computes every camera's quotas and floors from the counts as rule 1 left them.
+    /// Computes every camera's quotas and floors from the counts as rules 0 and 1 left them.
     fn make_quotas(&mut self) {
         let cap_cuts: Vec<u64> = self
             .counts
@@ -164,6 +167,7 @@ impl Index {
         let mut plan = self.prune_plan_with_backstop(policy, backstop_rows)?;
         let mut report = PruneReport::default();
         while let Some(d) = self.prune_step(&mut plan)? {
+            report.filtered = report.filtered.saturating_add(d.filtered);
             report.recording_rule = report.recording_rule.saturating_add(d.recording_rule);
             report.camera_cap = report.camera_cap.saturating_add(d.camera_cap);
             report.backstop = report.backstop.saturating_add(d.backstop);
@@ -208,7 +212,7 @@ impl Index {
             truncated,
             cap: u64::from(policy.max_rows_per_camera()),
             backstop,
-            stage: Stage::Recording,
+            stage: Stage::Filtered,
             cam: 0,
             quotas: Vec::new(),
         })
@@ -233,10 +237,11 @@ impl Index {
             if reads == 0 {
                 return Ok(Some(PruneReport::default()));
             }
-            let wrote = if plan.stage == Stage::Recording {
-                self.step_recording(plan, &mut reads)?
-            } else {
-                self.step_cutting(plan, &mut reads)?
+            let wrote = match plan.stage {
+                Stage::Filtered | Stage::Recording => self.step_by_rule(plan, &mut reads)?,
+                Stage::CutCap | Stage::CutBackstop | Stage::Done => {
+                    self.step_cutting(plan, &mut reads)?
+                }
             };
             if wrote.is_some() {
                 return Ok(wrote);
@@ -244,39 +249,54 @@ impl Index {
         }
     }
 
-    fn step_recording(
+    /// Rules 0 and 1: what goes is decided in the delete itself, for one camera after the other.
+    fn step_by_rule(
         &mut self,
         plan: &mut PrunePlan,
         reads: &mut usize,
     ) -> Result<Option<PruneReport>, IndexError> {
+        let filtered = plan.stage == Stage::Filtered;
+        let (find, delete) = if filtered {
+            (sql::EXCESS_FILTERED, sql::PRUNE_FILTERED)
+        } else {
+            // A camera without segments has no bound: nothing to delete (a new camera or a stopped
+            // recorder does not wipe its events).
+            (sql::EVENTS_BEFORE_SEGMENT, sql::PRUNE_BEFORE_SEGMENT)
+        };
         let cam = plan.cam;
         let Some((camera, _)) = plan.counts.get(cam) else {
-            plan.make_quotas();
-            plan.stage = Stage::CutCap;
+            if filtered {
+                plan.stage = Stage::Recording;
+            } else {
+                plan.make_quotas();
+                plan.stage = Stage::CutCap;
+            }
             plan.cam = 0;
             return Ok(None);
         };
         let camera = camera.clone();
         *reads = reads.saturating_sub(1);
-        // A camera without segments has no bound: nothing to delete (a new camera or a stopped
-        // recorder does not wipe its events).
-        if !self.exists(sql::EVENTS_BEFORE_SEGMENT, Some(&camera))? {
+        if !self.exists(find, Some(&camera))? {
             plan.cam = cam.saturating_add(1);
             return Ok(None);
         }
-        let d = self.delete_batch(sql::PRUNE_BEFORE_SEGMENT, &camera, EVENT_BATCH_ROWS)?;
+        let d = self.delete_batch(delete, &camera, EVENT_BATCH_ROWS)?;
         if d < EVENT_BATCH_ROWS {
             plan.cam = cam.saturating_add(1);
         }
         if d == 0 {
             return Ok(None);
         }
-        // The counts were read once: keep them in step with what rule 1 deleted.
+        // The counts were read once: keep them in step with what these rules deleted.
         if let Some((_, n)) = plan.counts.get_mut(cam) {
             *n = n.saturating_sub(to_u64(d));
         }
         let mut r = PruneReport::default();
-        r.recording_rule = to_u64(d);
+        if filtered {
+            r.filtered = to_u64(d);
+        } else {
+            r.recording_rule = to_u64(d);
+        }
         Ok(Some(r))
     }
 

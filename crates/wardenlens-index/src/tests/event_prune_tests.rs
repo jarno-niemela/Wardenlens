@@ -404,7 +404,7 @@ fn the_list_by_camera_and_time_searches_the_camera_start_index() {
         &idx,
         sql::LIST_EVENTS_CAMERA,
         &[
-            &"cam1", &0_i64, &1_i64, &2_i64, &3_i64, &4_i64, &5_i64, &6_i64,
+            &"cam1", &0_i64, &1_i64, &2_i64, &3_i64, &4_i64, &5_i64, &6_i64, &0_i64,
         ],
     );
     // The closed rows: a range of events_camera_start on the camera and the start time.
@@ -438,7 +438,9 @@ fn the_list_over_every_camera_uses_the_start_index_and_the_partial_open_index() 
     let p = plan(
         &idx,
         sql::LIST_EVENTS_ALL,
-        &[&0_i64, &1_i64, &2_i64, &3_i64, &4_i64, &5_i64, &6_i64],
+        &[
+            &0_i64, &1_i64, &2_i64, &3_i64, &4_i64, &5_i64, &6_i64, &0_i64,
+        ],
     );
     assert!(
         p.iter()
@@ -550,14 +552,86 @@ fn every_events_statement_names_its_index_and_never_walks_the_primary_key_range(
         (
             "LIST_EVENTS_CAMERA",
             sql::LIST_EVENTS_CAMERA,
-            vec![t, i, i, i, i, i, i, i],
+            vec![t, i, i, i, i, i, i, i, i],
             "events_camera_start",
         ),
         (
             "LIST_EVENTS_ALL",
             sql::LIST_EVENTS_ALL,
-            vec![i, i, i, i, i, i, i],
+            vec![i, i, i, i, i, i, i, i],
             "events_start",
+        ),
+        (
+            "LIST_FILTERED_CAMERA",
+            sql::LIST_FILTERED_CAMERA,
+            vec![t, i, i, i, i, i, i],
+            "INDEX events_filtered (camera_id=? AND started_at_ms<?)",
+        ),
+        (
+            "LIST_FILTERED_ALL",
+            sql::LIST_FILTERED_ALL,
+            vec![i, i, i, i, i, i],
+            "events_filtered",
+        ),
+        (
+            "LATE_VERDICT",
+            sql::LATE_VERDICT.into(),
+            vec![i, i, i],
+            "INTEGER PRIMARY KEY (rowid=?)",
+        ),
+        (
+            "EXCESS_FILTERED",
+            sql::EXCESS_FILTERED,
+            vec![t],
+            "events_filtered (camera_id=?)",
+        ),
+        (
+            "PRUNE_FILTERED",
+            sql::PRUNE_FILTERED.into(),
+            vec![t, i],
+            "events_filtered (camera_id=?)",
+        ),
+        (
+            "NEWEST_STORED_TIME",
+            sql::NEWEST_STORED_TIME,
+            vec![i],
+            "events_filtered",
+        ),
+        (
+            "NEWEST_STORED_TIME (segments)",
+            sql::NEWEST_STORED_TIME,
+            vec![i],
+            "INDEX segments_tier_end (tier=? AND ended_at_ms<?)",
+        ),
+        (
+            "EVENT_RECOVERY",
+            sql::EVENT_RECOVERY,
+            vec![],
+            "INTEGER PRIMARY KEY (rowid=?)",
+        ),
+        (
+            "ANY_UNWATCHED (pending)",
+            sql::ANY_UNWATCHED,
+            vec![i, i],
+            "events_pending",
+        ),
+        (
+            "ANY_UNWATCHED (filtered)",
+            sql::ANY_UNWATCHED,
+            vec![i, i],
+            "events_filtered",
+        ),
+        (
+            "RESET_UNWATCHED (pending)",
+            sql::RESET_UNWATCHED.into(),
+            vec![i, i, i],
+            "events_pending",
+        ),
+        (
+            "RESET_UNWATCHED (filtered)",
+            sql::RESET_UNWATCHED.into(),
+            vec![i, i, i],
+            "events_filtered",
         ),
         (
             "PRUNE_BEFORE_SEGMENT",

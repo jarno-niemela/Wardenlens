@@ -4,10 +4,12 @@
 
 use proptest::prelude::*;
 use wardenlens_core::events::{
-    EndReason, Event, EventCursor, EventFilter, EventKind, EventLimit, EventPage, MAX_EVENT_LIMIT,
+    EndReason, Event, EventCursor, EventFilter, EventKind, EventLimit, EventPage, EventShow,
+    FilterReason, MAX_EVENT_LIMIT, Verdict,
 };
 
 use super::event_tests::*;
+use super::verdict_tests::judged;
 use super::*;
 use crate::error::{CursorFault, IndexError};
 
@@ -697,12 +699,24 @@ struct Row {
     kind: usize,
     start_step: i64,
     dur: Option<i64>,
+    /// Only a `motion` event takes it.
+    verdict: Verdict,
+}
+
+fn verdict() -> impl Strategy<Value = Verdict> {
+    prop_oneof![
+        Just(Verdict::None),
+        Just(Verdict::Pending),
+        Just(Verdict::Real),
+        proptest::sample::select(FilterReason::ALL.to_vec()).prop_map(Verdict::Filtered),
+    ]
 }
 
 fn row() -> impl Strategy<Value = Row> {
     (
         0usize..2,
-        0usize..8,
+        // Half of the events are of the kind that has verdicts.
+        prop_oneof![Just(0usize), 0usize..8],
         0i64..10,
         prop_oneof![
             Just(None),
@@ -711,12 +725,14 @@ fn row() -> impl Strategy<Value = Row> {
             Just(Some(600_000)),
             Just(Some(HOUR)),
         ],
+        verdict(),
     )
-        .prop_map(|(camera, kind, start_step, dur)| Row {
+        .prop_map(|(camera, kind, start_step, dur, verdict)| Row {
             camera,
             kind,
             start_step,
             dur,
+            verdict,
         })
 }
 
@@ -748,9 +764,15 @@ fn build(rows: &[Row]) -> (Fixture, Index, Vec<Event>) {
             start,
             r.dur.map(|d| (start + d, EndReason::Stopped)),
         );
-        idx.apply_event(&tr(e.clone())).unwrap();
+        let e = if e.kind() == EventKind::Motion {
+            judged(e, r.verdict)
+        } else {
+            e
+        };
         events.push(e);
     }
+    let batch: Vec<_> = events.iter().cloned().map(tr).collect();
+    idx.apply_events(&batch).unwrap();
     (f, idx, events)
 }
 
@@ -792,9 +814,11 @@ proptest! {
     fn pagination_matches_the_naive_oracle(
         rows in proptest::collection::vec(row(), 0..30),
         spec in filter_strategy(),
+        show in proptest::sample::select(EventShow::ALL.to_vec()),
         n in 1usize..8,
     ) {
         let Some(f) = make_filter(&spec) else { return Ok(()) };
+        let f = f.with_show(show);
         let (_fx, idx, events) = build(&rows);
         let want = oracle(&events, &f);
         let pages = walk(&idx, &f, n);
@@ -817,10 +841,11 @@ proptest! {
     fn rows_inserted_between_pages_do_not_disturb_the_rest(
         rows in proptest::collection::vec(row(), 1..25),
         extra in proptest::collection::vec((0usize..2, 0usize..8), 1..5),
+        show in proptest::sample::select(EventShow::ALL.to_vec()),
         n in 1usize..5,
     ) {
         let (_fx, mut idx, events) = build(&rows);
-        let f = any();
+        let f = any().with_show(show);
         let p1 = idx.list_events(&f, limit(n), None).unwrap();
         let newest = events.iter().map(|e| e.started_at().as_i64()).max().unwrap();
         for (next_id, (c, k)) in (events.len() as u64 + 1..).zip(extra) {
@@ -846,8 +871,8 @@ fn the_property_generators_reach_ties_old_open_rows_and_many_pages() {
     use proptest::strategy::{Strategy, ValueTree};
     use proptest::test_runner::TestRunner;
     let mut runner = TestRunner::deterministic();
-    let (mut ties, mut old_open, mut multi) = (0, 0, 0);
-    for _ in 0..200 {
+    let (mut ties, mut old_open, mut multi, mut hidden) = (0, 0, 0, 0);
+    for _ in 0..400 {
         let rows = proptest::collection::vec(row(), 0..30)
             .new_tree(&mut runner)
             .unwrap()
@@ -874,10 +899,17 @@ fn the_property_generators_reach_ties_old_open_rows_and_many_pages() {
         if walk(&idx, &f, 2).len() > 2 {
             multi += 1;
         }
+        let (shown, filtered) = (EventShow::Shown, EventShow::Filtered);
+        if [shown, filtered]
+            .iter()
+            .all(|show| !oracle(&events, &f.clone().with_show(*show)).is_empty())
+        {
+            hidden += 1;
+        }
     }
     assert!(
-        ties > 20 && old_open > 3 && multi > 20,
-        "{ties} {old_open} {multi}"
+        ties > 20 && old_open > 3 && multi > 20 && hidden > 20,
+        "{ties} {old_open} {multi} {hidden}"
     );
 }
 
@@ -914,11 +946,22 @@ fn a_never_matching_kind_over_the_widest_span_reads_only_the_window() {
         for (sql, args) in [
             (
                 sql::LIST_EVENTS_ALL,
-                params![bound, to, from, i64::MAX, i64::MAX, mask, 101_i64].to_vec(),
+                params![bound, to, from, i64::MAX, i64::MAX, mask, 101_i64, 0_i64].to_vec(),
             ),
             (
                 sql::LIST_EVENTS_CAMERA,
-                params!["cam1", bound, to, from, i64::MAX, i64::MAX, mask, 101_i64].to_vec(),
+                params![
+                    "cam1",
+                    bound,
+                    to,
+                    from,
+                    i64::MAX,
+                    i64::MAX,
+                    mask,
+                    101_i64,
+                    0_i64
+                ]
+                .to_vec(),
             ),
         ] {
             let mut stmt = idx.conn.prepare(sql.text()).unwrap();

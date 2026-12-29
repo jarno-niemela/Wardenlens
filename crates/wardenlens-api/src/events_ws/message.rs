@@ -106,7 +106,8 @@ pub(super) enum ResyncReason {
 pub(super) enum ChangeDto {
     /// The event was created, open.
     Opened,
-    /// An open event gained a source or was touched.
+    /// An open event gained a source or was touched, or the verdict of an open or a closed event
+    /// changed.
     Updated,
     /// The event was closed.
     Closed,

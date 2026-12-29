@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::broadcast;
 use wardenlens_core::events::{
-    Change, Event, EventFeed, EventId, EventSubscribe, FeedError, Subscription, Transition,
+    Event, EventFeed, EventId, EventSubscribe, FeedError, Subscription, Transition,
 };
 
 use super::queue::{QueueCounters, WriteQueue};
@@ -80,13 +80,11 @@ impl Hub {
         for t in step {
             g.seq = t.seq;
             let id = t.event.id();
-            match t.change {
-                Change::Closed => {
-                    g.open.remove(&id);
-                }
-                _ => {
-                    g.open.insert(id, Arc::new(t.event.clone()));
-                }
+            // By the event, not by the change: a late verdict is an `Updated` of a closed event.
+            if t.event.is_open() {
+                g.open.insert(id, Arc::new(t.event.clone()));
+            } else {
+                g.open.remove(&id);
             }
             g.dirty = true;
             if let Some(tx) = &g.tx {
