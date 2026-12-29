@@ -93,12 +93,13 @@ pub enum NotWatching {
     PictureFrozen,
 }
 
-/// Whether reports wait to be read.
+/// Whether reports still come of frames that have arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reports {
-    /// Every report that there is was given to the rules.
+    /// No frame that has arrived waits anywhere: not in the decoder, the analyser or a
+    /// queue.
     AllRead,
-    /// Some were not yet, so it is not known how old the newest frame is.
+    /// Some do, so frames still come although none was read for a while.
     Waiting,
 }
 
@@ -133,7 +134,7 @@ struct Open {
 ///
 /// 1. Give every report to [`observe`](Self::observe), warm-ups too, and call
 ///    [`tick`](Self::tick) at least once a second, also while no frame comes. It
-///    wants to know whether reports are waiting: late frames are no lost video.
+///    wants to know whether frames still wait: late ones are no lost video.
 /// 2. Send each signal to the engine in this order. Its [`Arrival`] is that of the
 ///    frame it speaks of, so an end that waited is up to 127 s old. Both clocks
 ///    belong to that frame, as the engine demands.
@@ -155,6 +156,8 @@ pub struct MotionRules {
     /// The number of the next report.
     next_report: Option<u64>,
     newest_frame: Option<MonoMs>,
+    /// When the last report was read, as far as the times tell.
+    last_read: Option<MonoMs>,
     /// The last counted frames, newest first: when it arrived, if it was moving.
     window: [Option<Arrival>; WINDOW],
     /// Quiet frames since the last moving one.
@@ -185,6 +188,7 @@ impl MotionRules {
             now: MonoMs::from_millis(0),
             next_report: None,
             newest_frame: None,
+            last_read: None,
             window: [None; WINDOW],
             quiet: 0,
             still: 0,
@@ -238,9 +242,10 @@ impl MotionRules {
     ) {
         self.begin(at, out);
         let missing = self.missing_before(report.frame, at.mono);
-        let follows = self.next_report == Some(report.frame);
+        let is_next = self.next_report == Some(report.frame);
         self.next_report = report.frame.checked_add(1);
         self.newest_frame = self.newest_frame.max(Some(at.mono));
+        self.last_read = Some(self.now);
         match missing {
             Some(0) => {}
             Some(missing) => {
@@ -250,7 +255,7 @@ impl MotionRules {
             }
             None => self.lose(),
         }
-        self.sight.observe(report, follows);
+        self.sight.observe(report, is_next || missing.is_some());
 
         self.video = Video::Running;
         match Seen::of(report, sensitivity) {
@@ -271,15 +276,20 @@ impl MotionRules {
     /// Time has passed: `now` is on the clocks of the frames. Appends at most one
     /// signal to `out`.
     ///
-    /// No frame for 2 s is lost video, but only if all `reports` were read. This can
-    /// end an event. It never forgets the last frames, so a start comes even if the
-    /// answer was wrong.
+    /// No report for 2 s is lost video, unless frames still wait. The 2 s count from the
+    /// last report that was read, however old its frame was: from the last tick
+    /// before it, or from its arrival if that was later. So a host that is always
+    /// behind by the same time loses nothing.
+    ///
+    /// If [`Reports::AllRead`] is wrong, an event can end as lost too early. No start is
+    /// lost, but movement that goes on starts another event, which can begin before
+    /// that end and takes one more start.
     pub fn tick(&mut self, now: Arrival, reports: Reports, out: &mut Vec<MotionSignal>) {
         self.begin(now, out);
         let silence = DurationMs::from_millis(SILENCE_MS);
         if reports == Reports::AllRead
-            && let Some(newest) = self.newest_frame
-            && self.now.saturating_duration_since(newest) >= silence
+            && let Some(last) = self.last_read
+            && self.now.saturating_duration_since(last) >= silence
         {
             self.video = Video::Missing;
             self.end_as_lost();
@@ -356,7 +366,8 @@ impl MotionRules {
         }
 
         let moving = self.window.iter().flatten();
-        let is_start = moving.clone().count() >= START_FRAMES;
+        // A late frame that is still does not repeat a movement that has ended.
+        let is_start = moves && moving.clone().count() >= START_FRAMES;
         let first = moving.last().copied().filter(|_| is_start);
         let Some(open) = &mut self.open else {
             if let Some(first) = first {

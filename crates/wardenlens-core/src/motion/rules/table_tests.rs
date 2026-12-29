@@ -423,6 +423,79 @@ fn a_tick_while_reports_wait_is_no_silence() {
     );
 }
 
+/// Late frames of somebody who has stopped do not show his movement twice.
+#[test]
+fn a_still_frame_never_starts_an_event() {
+    let mut stage = Stage::new();
+    stage.show("mmm");
+    let now = at(stage.now + 2_000);
+    stage.rules.tick(now, Reports::AllRead, &mut stage.out);
+    stage.show("..........");
+    let expected = [Active(frame(1)), Lost(frame(3)), Connected(frame(4))];
+    assert_eq!(stage.out, expected);
+    // A moving one does, and it is the last moving one.
+    let mut stage = Stage::new();
+    stage.show("mmm");
+    stage.rules.tick(now, Reports::AllRead, &mut stage.out);
+    stage.take();
+    stage.show(".m..........");
+    let expected = [Connected(frame(4)), Active(frame(1)), Inactive(frame(5))];
+    assert_eq!(stage.out, expected);
+}
+
+/// The 2 s count from the call, which is no earlier than the last tick.
+#[test]
+fn silence_counts_from_the_last_report_that_was_read() {
+    let mut stage = Stage::new();
+    stage.show("mm");
+    let tick = |stage: &mut Stage, ms| {
+        stage.rules.tick(at(ms), Reports::AllRead, &mut stage.out);
+        stage.rules.watch()
+    };
+    let lost = Watch::NotWatching(NotWatching::NoFrames);
+    assert_eq!(tick(&mut stage, 5_000), lost);
+    stage.show("m"); // it arrived at 600 and is read after 5,000
+    assert_eq!(tick(&mut stage, 6_999), Watch::Watching);
+    assert_eq!(stage.take(), [Active(frame(1))]);
+    assert_eq!(tick(&mut stage, 7_000), lost);
+    assert_eq!(stage.take(), [Lost(frame(3))], "with the time of the frame");
+}
+
+/// With frames that are read late a loss is found later by as much. It closes the event
+/// without the hold of the engine, for which the crash window has 60 s (ADR 0019
+/// section 4), so there is room.
+#[test]
+fn a_late_reader_finds_the_loss_later_by_no_more_than_it_is_late() {
+    for behind in [0, 1_900, 5_000, 20_000] {
+        let mut stage = Stage::new();
+        let now = at(behind);
+        stage.rules.tick(now, Reports::AllRead, &mut stage.out);
+        stage.show("mmm");
+        let (seen, mut found) = (stage.now, None);
+        for step in 1..200 {
+            if step <= 24 {
+                stage.show("b");
+            } else {
+                stage.now += FRAME_MS;
+            }
+            let now = stage.now + behind;
+            if step % 5 == 0 {
+                stage.rules.tick(at(now), Reports::AllRead, &mut stage.out);
+            }
+            if stage.out.len() > 1 {
+                found = found.or(Some(now - seen));
+            }
+        }
+        assert_eq!(stage.out, [Active(frame(1)), Lost(at(seen))], "{behind}");
+        // 24 blind frames, 2 s, and up to one tick.
+        let limit = 4_800 + 2_000 + 1_000 + behind;
+        assert!(
+            found.is_some_and(|found| found <= limit),
+            "{behind}: {found:?}"
+        );
+    }
+}
+
 /// Late or lost is told by the frames themselves: how long after the last one they
 /// arrived, not when they are read.
 #[test]
@@ -579,12 +652,24 @@ fn a_picture_is_frozen_when_300_in_a_row_are_equal() {
     assert_eq!(stage.rules.watch(), FROZEN);
     stage.see(clear(STILL));
     assert_eq!(stage.rules.watch(), Watch::Watching);
-    // A missing frame may have been another picture.
-    stage.play(same, 200);
-    stage.number += 1;
-    stage.play(same, 299);
-    assert_eq!(stage.rules.watch(), Watch::Watching);
-    stage.see(same);
+    // After a hole of up to 1 s it is still the same picture, but what was not seen
+    // is not counted. After a longer one the count starts anew.
+    for (missing, first) in [(4, 201), (5, 0)] {
+        let mut stage = Stage::new();
+        stage.see(clear(STILL));
+        stage.play(same, 200);
+        stage.miss(missing);
+        stage.play(same, 299 - first);
+        assert_eq!(stage.rules.watch(), Watch::Watching, "{missing}");
+        stage.see(same);
+        assert_eq!(stage.rules.watch(), FROZEN, "{missing}");
+    }
+    // A stuck stream is found although one report in ten is lost.
+    let mut stage = Stage::new();
+    for _ in 0..34 {
+        stage.play(same, 9);
+        stage.miss(1);
+    }
     assert_eq!(stage.rules.watch(), FROZEN);
 }
 

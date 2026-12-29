@@ -295,9 +295,7 @@ fn movement_in_frames_that_arrive_late_still_starts_an_event() {
                 Some(&MotionSignal::Active(at(200))),
                 "{case}"
             );
-            if reports == Reports::Waiting {
-                assert_eq!(stage.out.len(), 1, "{case}");
-            }
+            assert_eq!(stage.out.len(), 1, "{case}");
         }
     }
 }
@@ -384,4 +382,190 @@ fn an_event_that_the_camera_opened_does_not_silence_the_analysis() {
     }
     assert!(world.ours().is_some());
     assert_eq!(world.engine.open_events().count(), 1);
+}
+
+mod round_2 {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Piece {
+        Moves,
+        Still,
+        /// Reports that are missing, as many as the frames around them allow within 1 s.
+        Short,
+        /// One more.
+        Long,
+    }
+
+    /// Every order of 7 pieces: an event is open after a moving frame exactly if 3 of the last 5
+    /// frames that were heard since the last long hole move, or if it was open before.
+    #[test]
+    fn every_pattern_with_holes_starts_exactly_as_the_rule_says() {
+        use Piece::{Long, Moves, Short, Still};
+        let mut starts = 0;
+        for pattern in 0..4_usize.pow(7) {
+            let pieces: Vec<_> = (0..7)
+                .map(|place| [Moves, Still, Short, Long][pattern / 4_usize.pow(place) % 4])
+                .collect();
+            let mut stage = Stage::new();
+            stage.play(clear(STILL), 5);
+            let (mut heard, mut hole) = (vec![], 0);
+            let mut is_started = false;
+            for piece in &pieces {
+                match piece {
+                    Short => hole += 4,
+                    Long => hole += 5,
+                    Moves | Still => {
+                        if hole > 4 {
+                            heard.clear();
+                        }
+                        stage.miss(hole);
+                        hole = 0;
+                        let moves = *piece == Moves;
+                        heard.push(moves);
+                        stage.see(clear(if moves { moving() } else { STILL }));
+                        let last = heard.iter().rev().take(5);
+                        is_started |= last.filter(|moves| **moves).count() >= 3;
+                    }
+                }
+            }
+            let has_start = stage
+                .out
+                .iter()
+                .any(|signal| matches!(signal, MotionSignal::Active(_)));
+            assert_eq!(has_start, is_started, "{pieces:?}");
+            starts += u32::from(is_started);
+        }
+        assert!(starts > 1_000, "{starts}");
+    }
+
+    /// Lost reports, new rules at any moment and a camera with a source of its own.
+    #[test]
+    fn holes_and_new_rules_lose_no_start_and_leave_nothing_open() {
+        let mut dice = Random(0x0DDB_A115_EED5_0847);
+        let (mut checked, mut renewed, mut calm_ends) = (0, 0, 0);
+        for run in 0..24_u64 {
+            let at = |ms| super::at(ms);
+            let max_open = [60, 600][usize::try_from(run % 2).unwrap()];
+            let lag = [0, 1_000, 3_000][usize::try_from(run % 3).unwrap()];
+            let verdict = [None, Some(1_000)][usize::try_from(run / 2 % 2).unwrap()];
+            let loss = [0, 10, 40, 70][usize::try_from(run / 4 % 4).unwrap()];
+            let mut world = World::new(5, max_open, lag, verdict);
+            // Heard since the last long hole or new rules; the numbers of quiet ones in a row.
+            let (mut heard, mut quiet, mut in_a_row): (Vec<bool>, u32, u32) = (vec![], 0, 0);
+            let mut gap = 0;
+            while world.stage.now < 600_000 {
+                let share = [0, 5, 50, 100, 100][usize::try_from(dice.roll(5)).unwrap()];
+                for _ in 0..dice.roll(300) {
+                    if dice.roll(100) < loss {
+                        world.pass();
+                        world.stage.number += 1;
+                        (gap, quiet) = (gap + 1, 0);
+                        continue;
+                    }
+                    if gap > 4 {
+                        heard.clear();
+                        in_a_row = 0;
+                    }
+                    gap = 0;
+                    match dice.roll(900) {
+                        0 => {
+                            world.renew_rules();
+                            heard.clear();
+                            (quiet, in_a_row) = (0, 0);
+                            renewed += 1;
+                        }
+                        1..=5 => {
+                            let state = [SignalState::Active, SignalState::Inactive]
+                                [usize::try_from(dice.roll(2)).unwrap()];
+                            world.signal(EventSource::Onvif, state, at(world.stage.now));
+                        }
+                        _ => {}
+                    }
+                    let moves = dice.roll(100) < share;
+                    quiet = if moves { 0 } else { quiet + 1 };
+                    let from = world.calls.len();
+                    world.see(clear(if moves { moving() } else { STILL }));
+                    for (_, _, signal) in &world.calls[from..] {
+                        if matches!(signal, MotionSignal::Inactive(_)) {
+                            calm_ends += 1;
+                        }
+                    }
+                    heard.push(moves);
+                    in_a_row = if moves { in_a_row + 1 } else { 0 };
+                    let now = world.stage.now;
+                    let is_near = |t: &(u64, Transition)| {
+                        t.1.change == Change::Closed && t.0 + lag + 5_000 >= now
+                    };
+                    if in_a_row >= 5 && !world.log.iter().rev().take(30).any(is_near) {
+                        checked += 1;
+                        assert!(world.ours().is_some(), "run {run}: no event at {now}");
+                    }
+                }
+            }
+            world.signal(
+                EventSource::Onvif,
+                SignalState::Inactive,
+                at(world.stage.now),
+            );
+            world.silence(200_000);
+            assert_eq!(world.ours(), None, "run {run}: hangs open");
+            assert_eq!(world.engine.latched().count(), 0, "run {run}");
+        }
+        assert!(
+            checked > 5_000 && renewed > 20 && calm_ends > 50,
+            "{checked} {renewed} {calm_ends}"
+        );
+    }
+
+    /// The host is behind: each frame reaches the rules a constant time after its arrival, and none
+    /// waits at any tick.
+    fn behind(delay: u64) -> Vec<(i64, Option<i64>)> {
+        let mut engine = Engine::new(EnginePolicy::default(), EventId::new(1).unwrap());
+        let mut stage = Stage::new();
+        let (mut log, mut told) = (vec![], 0);
+        for frame in 0..150_u64 {
+            // One person for 20 s, then nothing.
+            stage.see(clear(if frame < 100 { moving() } else { STILL }));
+            if frame % 5 == 0 {
+                stage
+                    .rules
+                    .tick(at(stage.now + delay), Reports::AllRead, &mut stage.out);
+            }
+            engine.step(EngineInput::Tick(at(stage.now + delay)), &mut log);
+            for signal in &stage.out[told..] {
+                let (active, at) = match *signal {
+                    MotionSignal::Active(at) => (SignalState::Active, at),
+                    MotionSignal::Inactive(at) => (SignalState::Inactive, at),
+                    MotionSignal::Lost(at) => {
+                        let camera = World::camera();
+                        let source = OURS;
+                        engine.step(EngineInput::Lost { camera, source, at }, &mut log);
+                        continue;
+                    }
+                    MotionSignal::Connected(_) => continue,
+                };
+                let signal = RawSignal::new(World::camera(), EventKind::Motion, OURS, active, at);
+                engine.step(EngineInput::Signal(signal), &mut log);
+            }
+            told = stage.out.len();
+        }
+        let closed = log.iter().filter(|t| t.change == Change::Closed);
+        let since = |time: UnixMs| time.as_i64() - EPOCH;
+        closed
+            .map(|t| {
+                let event = &t.event;
+                (since(event.started_at()), event.ended_at().map(since))
+            })
+            .collect()
+    }
+
+    use crate::time::UnixMs;
+
+    #[test]
+    fn a_host_that_is_behind_shows_one_person_as_one_event() {
+        let expected = behind(1_800);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(behind(2_200), expected);
+    }
 }

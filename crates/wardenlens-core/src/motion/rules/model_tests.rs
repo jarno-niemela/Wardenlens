@@ -55,6 +55,8 @@ struct Model {
     has_begun: bool,
     next: Option<u64>,
     newest: Option<u64>,
+    /// The time when the last frame was observed.
+    read: Option<u64>,
     watch: Option<Watch>,
 }
 
@@ -75,6 +77,7 @@ impl Model {
             has_begun: false,
             next: None,
             newest: None,
+            read: None,
             watch: None,
         }
     }
@@ -131,6 +134,11 @@ impl Model {
         since.filter(|spread| **spread < 500).count() >= 25
     }
 
+    fn compare_picture(&mut self, is_same: bool) {
+        let before = if is_same { self.equal } else { 0 };
+        self.equal = before + 1;
+    }
+
     fn lose(&mut self) {
         self.end_as_lost();
         self.past.push(Past::Forgotten);
@@ -174,8 +182,11 @@ impl Model {
         self.begin(at, out);
         let step = self.newest.map(|newest| at.mono.as_millis() - newest);
         self.newest = Some(at.mono.as_millis());
+        self.read = Some(self.now);
         let missing = number - self.next.unwrap_or(number);
         let is_gap = missing > 0;
+        // A step of over 1 s alone is one that the analyser saw.
+        let is_lost = is_gap && step.is_some_and(|step| step > 1_000);
         self.next = Some(number + 1);
         if step.is_some_and(|step| step > 1_000) {
             self.lose();
@@ -184,11 +195,7 @@ impl Model {
                 .push(Past::Hole(usize::try_from(missing).unwrap()));
         }
         self.spreads.push(picture.spread);
-        self.equal = if picture.is_repeat && !is_gap && self.equal > 0 {
-            self.equal + 1
-        } else {
-            1
-        };
+        self.compare_picture(picture.is_repeat && !is_lost);
         self.watch = Some(if picture.shot == Shot::WarmUp {
             Watch::WarmingUp
         } else if self.equal >= 300 {
@@ -226,7 +233,7 @@ impl Model {
             .take(5)
             .collect();
         let moving: Vec<_> = latest.iter().filter(|f| f.1).collect();
-        let is_start = moving.len() >= 3;
+        let is_start = moves && moving.len() >= 3;
         match self.phase {
             Phase::Closed if is_start => {
                 self.phase = Phase::Open;
@@ -274,7 +281,7 @@ impl Model {
     fn tick(&mut self, now: Arrival, reports: Reports, out: &mut Vec<MotionSignal>) {
         self.pass(now.mono.as_millis());
         self.begin(now, out);
-        let is_silent = self.newest.is_some_and(|newest| self.now - newest >= 2_000);
+        let is_silent = self.read.is_some_and(|read| self.now - read >= 2_000);
         if is_silent && reports == Reports::AllRead {
             self.watch = None;
             self.end_as_lost();

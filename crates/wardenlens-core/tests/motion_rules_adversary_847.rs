@@ -236,10 +236,10 @@ fn a_picture_that_goes_dark_during_an_event_is_lost_and_never_calm() {
     }
 }
 
-/// With the highest contrast there is, the average forgets who stands in a stuck picture long before
-/// the picture counts as frozen, so no `Inactive` goes out while the state says "frozen".
+/// With the highest contrast there is, the average forgets who stands in a stuck picture within 150
+/// frames. Frozen is 300, so an `Inactive` does not meet that state, which is not reached here.
 #[test]
-fn no_calm_is_told_while_the_state_says_frozen() {
+fn an_event_in_a_stuck_picture_ends_long_before_it_counts_as_frozen() {
     let mut camera = Camera::new();
     let mut black = vec![140; FRAME_BYTES];
     black[..PIXELS].fill(0);

@@ -20,7 +20,8 @@ impl Sight {
         equal: 0,
     };
 
-    /// Takes the next frame. `follows`: no frame is missing before it.
+    /// Takes the next frame. `follows`: at most a few are missing before it. They do
+    /// not count, but the picture is still the one before.
     pub(super) fn observe(&mut self, report: &Report<'_>, follows: bool) {
         if report.spread < BLIND_SPREAD {
             self.blind_frames = self.blind_frames.saturating_add(1);
