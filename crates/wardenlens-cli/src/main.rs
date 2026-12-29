@@ -35,6 +35,17 @@ fn main() -> ExitCode {
     if setrlimit(Resource::Core, zero).is_err() {
         return fail("error: could not disable core dumps", 1);
     }
+    // ADR 0017 section 2: the decoder's launcher. Here, because no runtime, thread, configuration or key exists yet, and not in the grammar,
+    // because it is internal: only the service calls it.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "decode-child") {
+        return wardenlens_decode::decode_child(args);
+    }
+    dispatch()
+}
+
+/// Parses the command line and runs the command.
+fn dispatch() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => return usage_error(&e, json_requested(std::env::args_os())),
