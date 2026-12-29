@@ -1,74 +1,32 @@
 //! The supervisor with a real ffmpeg and a synthetic clip (`fixtures/README.md`).
 //!
-//! The system's ffmpeg runs here without the sandbox: a distribution build needs more files and system calls than the product allows. The product's
-//! own static build is decoded inside the sandbox by `scripts/docker-selftest` (ADR 0017 section 2). Without ffmpeg these tests say so and pass;
-//! with `WARDENLENS_REQUIRE_DECODER=1` they fail.
+//! The system's ffmpeg runs here without the sandbox; `scripts/docker-selftest` runs the same tests with the product's own static build inside it
+//! (`ffmpeg/mod.rs`, ADR 0017 section 2). Without ffmpeg these tests say so and pass; with `WARDENLENS_REQUIRE_DECODER=1` they fail.
 
 #![expect(
     clippy::unwrap_used,
     clippy::indexing_slicing,
-    clippy::print_stderr,
     clippy::arithmetic_side_effects,
     reason = "test code: helpers outside #[test] fns on synthetic data; panics are failures"
 )]
 
 mod common;
-
-use std::process::Command;
+mod ffmpeg;
 
 use bytes::Bytes;
-use common::{Fake, Step, session};
+use common::{Step, session};
+use ffmpeg::{clip, ffmpeg};
 use wardenlens_core::live::LiveEndReason;
-use wardenlens_decode::{DECODER_ARGS, DecodeEnd, FRAME_BYTES, LUMA_BYTES};
+use wardenlens_decode::{DecodeEnd, FRAME_BYTES, LUMA_BYTES};
 
-const CLIP: &[u8] = include_bytes!("fixtures/moving.mp4");
-
-/// A launcher that becomes the system's ffmpeg with the product's arguments, or `None` when there is none.
-fn ffmpeg() -> Option<Fake> {
-    let found = Command::new("ffmpeg").arg("-version").output();
-    if !found.is_ok_and(|o| o.status.success()) {
-        assert!(
-            std::env::var_os("WARDENLENS_REQUIRE_DECODER").is_none_or(|v| v != "1"),
-            "WARDENLENS_REQUIRE_DECODER=1, but ffmpeg cannot be run"
-        );
-        eprintln!("SKIPPED: ffmpeg cannot be run");
-        return None;
-    }
-    let path = std::env::var("PATH").unwrap();
-    let args: Vec<_> = DECODER_ARGS.iter().map(|a| format!("'{a}'")).collect();
-    Some(Fake::new(&format!(
-        "PATH='{path}' exec ffmpeg {}",
-        args.join(" ")
-    )))
-}
-
-/// The clip as its init segment and one fragment per picture of 9000 ticks.
-fn clip() -> (Bytes, Vec<Bytes>) {
-    let mut boxes = Vec::new();
-    let mut rest = CLIP;
-    while let Some((size, _)) = rest.split_first_chunk::<4>() {
-        let (one, after) = rest.split_at(usize::try_from(u32::from_be_bytes(*size)).unwrap());
-        boxes.push(one);
-        rest = after;
-    }
-    let is = |b: &[u8], kind: &[u8]| b.get(4..8) == Some(kind);
-    let first = boxes.iter().position(|b| is(b, b"moof")).unwrap();
-    let (init, media) = boxes.split_at(first);
-    let fragments = media
-        .chunks(2)
-        .filter(|pair| pair.len() == 2 && is(pair[0], b"moof") && is(pair[1], b"mdat"))
-        .map(|pair| Bytes::from(pair.concat()))
-        .collect();
-    (Bytes::from(init.concat()), fragments)
-}
-
-fn steps(fragments: Vec<Bytes>) -> Vec<Step> {
+/// The fragments of the clip, 9000 ticks each.
+fn steps(fragments: Vec<Vec<u8>>) -> Vec<Step> {
     let mut steps: Vec<_> = (0..)
         .zip(fragments)
         .map(|(i, bytes)| Step::Fragment {
             tfdt: i * 9000,
             duration: 9000,
-            bytes,
+            bytes: Bytes::from(bytes),
         })
         .collect();
     steps.push(Step::End(LiveEndReason::Shutdown));
@@ -80,7 +38,6 @@ fn steps(fragments: Vec<Bytes>) -> Vec<Step> {
 async fn a_clip_gives_five_frames_per_second_in_order() {
     let Some(fake) = ffmpeg() else { return };
     let (init, fragments) = clip();
-    assert_eq!(fragments.len(), 30);
     let (mut decoder, _work) = common::start_with(&fake, init, steps(fragments));
     let (frames, ended) = session(&mut decoder).await;
     assert!(

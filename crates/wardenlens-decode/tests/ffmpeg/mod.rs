@@ -1,4 +1,4 @@
-//! The system's ffmpeg as the decoder, a clip to feed it, and one session from start to end.
+//! ffmpeg as the decoder, a clip to feed it, and one session from start to end.
 
 #![allow(
     dead_code,
@@ -23,7 +23,21 @@ use crate::common::{Fake, FakeVideo, Step, next};
 
 const CLIP: &[u8] = include_bytes!("../fixtures/moving.mp4");
 
+/// A launcher that becomes ffmpeg with the product's arguments, or `None` where there is none.
+///
+/// With `WARDENLENS_TEST_LAUNCHER` (the `wardenlens` binary) and `WARDENLENS_TEST_DECODER` (an ffmpeg that the sandbox can run) it is the product's own
+/// way: `decode-child` and its sandbox. `scripts/docker-selftest` sets both. Otherwise it is the system's ffmpeg without the sandbox, because a
+/// distribution build needs more files and system calls than the product allows.
 pub fn ffmpeg() -> Option<Fake> {
+    let given = |name| std::env::var(name).ok();
+    match (
+        given("WARDENLENS_TEST_LAUNCHER"),
+        given("WARDENLENS_TEST_DECODER"),
+    ) {
+        (Some(launcher), Some(decoder)) => return Some(sandboxed(&launcher, &decoder)),
+        (None, None) => {}
+        half => panic!("set both variables or none: {half:?}"),
+    }
     let found = Command::new("ffmpeg").arg("-version").output();
     if !found.is_ok_and(|o| o.status.success()) {
         assert!(
@@ -39,6 +53,14 @@ pub fn ffmpeg() -> Option<Fake> {
         "PATH='{path}' exec ffmpeg {}",
         args.join(" ")
     )))
+}
+
+fn sandboxed(launcher: &str, decoder: &str) -> Fake {
+    // The launcher refuses descriptors that the test runner may have left open. Only bash closes those above 9.
+    let close = r#"for f in /proc/$$/fd/*; do n=${f##*/}; [ $n -gt 2 ] && [ $n -ne 255 ] && eval "exec $n>&-"; done; exec "$@""#;
+    Fake::new(&format!(
+        "exec /bin/bash -c '{close}' bash '{launcher}' decode-child '{decoder}'"
+    ))
 }
 
 /// The init segment and the 30 fragments of the clip, one picture each.
