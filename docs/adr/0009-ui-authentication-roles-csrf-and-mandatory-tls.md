@@ -7,6 +7,8 @@
 - Amended by: #420 (request-path busy timeout, pre-auth reserve, download deadline), #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
 - Amended by: **ADR 0016 (#496)**: Options item 5 "Crypto provider" (section C.5 of the tickets) and Owner action 1 (the rustls provider, its feature
   guard and the `aws-lc-rs`/`aws-lc-sys` ban) are superseded: the provider is `aws_lc_rs`, because only it has the hybrid group `X25519MLKEM768`.
+- Amended by ADR 0020 (#876): sections 1, 2.6, 3.3 to 3.6, 5 (passkey logins and the fresh check use this throttle too), 6.2, 7 (a write of `last_seen_ms` moves `expires_at_ms` with it), 8.2 and Consequences (users and API keys over the web, a login that lasts while it is used, what ends a login, rights of
+  keys, passkeys). Where a sentence was replaced it is corrected in place; the rules are in ADR 0020 only.
 - Amends: ADR 0004 section 9 (API authentication, "no roles in v1", "no cookies", "no TLS in v1", the bind rules). ADR 0002 is not
   amended (it records camera protocols and says nothing about the API's own authentication); the back-reference is in ADR 0004 only.
 - Amended by ADR 0015 (#372): sections 5.3, 8.1, 8.7 and 8.8 and open risks 5 and 9 (the proxy listener `remote.proxy_listen`, its own peer key, HSTS unconditional on it, `trusted_proxies` must not hold loopback with `remote.access = "tailscale"`, the mode ceiling on the bind; ADR 0015 sections 1 to 4).
@@ -95,14 +97,14 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
 - Two roles, `admin` and `viewer`, stored as small integer codes (`viewer` = 1, `admin` = 2, `CHECK (role IN (1, 2))`, an
   unknown code is a typed error, never a default). `admin` can do everything `viewer` can.
 - A **principal** is `Session { user_id, role, session_id_digest }` or `Token { token_id, role }`. The **principal key**, used by
-  the per-principal caps of ADR 0007 section 9 and ADR 0008 section 7, is the token id for a token and the user id for a session
-  (the definition of those ADRs, unchanged).
+  the per-principal caps of ADR 0007 section 9 and ADR 0008 section 7, is the user id for a session and the token id for a token of
+  the host; all keys of one user share one principal of their own (ADR 0020 section 6).
 - Tokens gain a role. The token codec of ADR 0004 (`wl_<id>_<secret>`, SHA-256 of the secret) is **unchanged**; the role is a
   column, not part of the token. Existing rows migrate to `viewer`. `wardenlens token create` gains `--role admin|viewer`,
-  default `viewer`. There is still **no API to mint tokens** (a stolen token must not mint more); the first mutating routes
+  default `viewer`. **A token can never mint tokens**; users make API keys over the web with a session (ADR 0020 section 6, which also replaces the role of a token by permissions, cameras and an owner). The first mutating routes
   of this epic use sessions or an explicitly created `admin` token.
-- A user has one role. Role changes and disabling happen only through the CLI (section 2.6) and reach a running server through
-  the cache (section 7) within its bound.
+- A user has one role. Role changes and disabling happen through the CLI (section 2.6) or an admin's session (ADR 0020 section 4). Those of the CLI reach a running server
+  through the cache (section 7) within its bound.
 - `viewer` reads cameras, recordings, storage, events and live video, and reads and writes **its own** preferences. `admin`
   additionally changes cameras and vendor accounts. The exact set is the route table (section 6.2).
 
@@ -152,10 +154,10 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
 5. **Equal-cost failures.** An unknown user, a name that does not parse, a disabled user, a wrong password and a password over
    256 bytes all return the same `401` and **each runs exactly one Argon2id verification** (against a dummy hash made at start-up
    with the current parameters; an out-of-bounds stored hash counts as one of these cases). The test counts verifications through a seam; it does not time them.
-6. **User management is CLI-only, on the host:** `wardenlens user add <name> --role admin|viewer`, `user list`, `user passwd
+6. **User management** is done by an admin's session over the API (ADR 0020 section 4) or on the host, where it stays the way back in: `wardenlens user add <name> --role admin|viewer`, `user list`, `user passwd
    <name>`, `user disable <name>`, `user delete <name>`, `user role <name> admin|viewer`, and `auth rotate-csrf-key` (task #294). Passwords come from a TTY prompt or stdin, never
    argv. **The first admin exists only because someone ran `user add --role admin` on the host**; there is no setup page, no
-   default account and no API that creates a user. `passwd`, `disable` and `delete` delete the user's sessions in the same transaction. `delete` removes the row (ids are
+   default account and no way for a token to create a user. `passwd`, `disable`, `delete` and a role change delete the user's sessions in the same transaction (all cases: ADR 0020 section 2). `delete` removes the row (ids are
    never reused, `AUTOINCREMENT`); the `ON DELETE CASCADE` below only fires with `PRAGMA foreign_keys = ON`, which the index
    must set on **every** connection (ADR 0005 section 5 pragma list; #291 adds it and tests the cascade), and the command also
    deletes the sessions explicitly in the same transaction so it does not depend on the pragma.
@@ -211,6 +213,7 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    - when `service.environment` is `staging` the name is `__Host-wl_staging_session` / `wl_staging_session`: **cookies are
      scoped by host, not port**, so a production and a staging listener on the same host name would otherwise overwrite each other's
      session (ADR 0013, task #329).
+   - Without an absolute limit `Max-Age` is 400 days; `GET /api/v1/session` sends the cookie again (ADR 0020 section 1).
    - No `Domain` attribute (the `__Host-` prefix forbids it and it keeps the cookie host-only), no `Expires`, no other cookie.
    - **Reading:** all `Cookie` header **fields** are read (`get_all`; HTTP/2 sends cookie crumbs as several fields, RFC 9113
      section 8.2.3) and joined with `; `. The total is at most 4096 bytes and 64 pairs across every field, and the request must
@@ -218,9 +221,8 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
      two crumbs), an oversized total or a malformed pair is "no credential" (`401`) **without a clearing `Set-Cookie`**: a
      clearing header would delete the user's genuine cookie at the attacker's request. The value must be 43 characters of the
      base64url alphabet before any lookup. A test sends the same cookie in two `cookie` fields.
-4. **Expiry** (both checked at every request and by the cache): **idle 12 h** (`auth.session_idle_secs` = 43200, range 600 to
-   604800) and **absolute 7 days** (`auth.session_absolute_secs` = 604800, range 3600 to 2592000; idle must not exceed absolute,
-   refused at config load). Whichever comes first ends the session, at the exact millisecond (`now >= limit` is expired).
+4. **Expiry** (checked at every request and by the cache): **idle** (`auth.session_idle_secs`) and **absolute** (`auth.session_absolute_secs`). Defaults (400 days, none), ranges and how
+   `expires_at_ms` holds both are in ADR 0020 section 1, which replaces 12 h and 7 days. Whichever comes first ends the session, at the exact millisecond (`now >= limit` is expired).
    `last_seen` is advanced in memory by authenticated REST requests (not by the 30 s re-validations of long-lived responses, which are
    read-only per ADR 0007 section 9 and ADR 0008 section 6) and **persisted at most once per 60 s per session** by **one background flusher** (section 7), off the request
    path; a lost write only makes expiry earlier, never later. The UI's periodic REST calls keep a wall display alive; an open
@@ -228,10 +230,10 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
 5. **Fixation and rotation.** Login always mints a fresh id and CSRF token; a session cookie sent with the login request is
    revoked **if it is the single valid cookie of that name**, **inside the login's own insert transaction** (5.2: the same transaction inserts the new session and deletes the presented one, never a separate store call); with duplicates (section 3.3) none is revoked. `Public` routes
    (health, login) **ignore credentials entirely**: an expired, revoked or malformed cookie on a login is never a `401` and never
-   clears anything. **At most 8 sessions per user** (the oldest is deleted when a ninth is created) and 512 in total.
+   clears anything. **At most 8 sessions per user** (the least recently used is deleted when a ninth is created, ADR 0020 section 1) and 512 in total.
 6. **End of a session:** `DELETE /api/v1/session` (logout; deletes the row, answers `204` and the same cookie with `Max-Age=0`);
-   `user passwd` / `user disable`; expiry; a user deleted. An expired or revoked session presented on a request gets `401` **and**
-   the clearing `Set-Cookie`. Expired rows are pruned by an explicit `prune_expired(now)`: **once an hour as a step of the flusher's closure** (section 7; no timer of its own) and inside the login's insert transaction (5.2).
+   the other events of ADR 0020 section 2; expiry. An expired or revoked session presented on a request gets `401` **and**
+   the clearing `Set-Cookie` (until #879, which removes the clearing: ADR 0020 section 2). Expired rows are pruned by an explicit `prune_expired(now)`: **once an hour as a step of the flusher's closure** (section 7; no timer of its own) and inside the login's insert transaction (5.2).
 7. **Cache-Control and logging.** Every `/api/` response is `no-store` (ADR 0010). The request-side
    `SetSensitiveRequestHeadersLayer` already marks `Authorization`, `Cookie` and `Proxy-Authorization` (`lib.rs`, #118). #293
    adds `X-Wardenlens-Csrf` to that list and a **response-side** `SetSensitiveResponseHeadersLayer` for `Set-Cookie`, **inside**
@@ -532,9 +534,9 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
   minimum 1 s, maximum 900 s; a pending-only count says 5.
 - A **successful** login clears the **pair** and the **username-wide soft** counters of that name; it does **not** clear the
   **hard ceiling count** (a separate counter of every failure of the name) and not the peer or global ones.
-- **A change of the user's row clears the name's counters.** When the cache refresh (section 7) loads a new snapshot it **diffs it with the old one per user id**, and clears that name's pair,
+- **A change of the user's row clears the name's counters** (not built yet; #878 does it for both forms, ADR 0020 section 2). When the cache refresh (section 7) loads a new snapshot it **diffs it with the old one per user id**, and clears that name's pair,
   username-wide and ceiling counters in the throttle **only when `password_changed_at_ms`, `disabled` or `role` changed** (`user
-  passwd`, `user disable`, `user role`; there is no `user enable` command, section 2.6). **A rehash must not bump
+  passwd`, `user disable`, `user role`; `user enable` comes with ADR 0020). **A rehash must not bump
   `password_changed_at_ms`** and a preferences `PUT` changes none of the three, so neither clears anything. The clear removes the
   failure timestamps and **keeps the pending counts** of attempts in flight (it is part of the proptest model of 5.3). So
   `wardenlens user passwd <name>` really recovers a locked name. **The attacker can lock it again** by causing 100 failures; this
@@ -646,6 +648,8 @@ authenticated first and then `404` (ADR 0004 and ADR 0010 section 5: unknown `/a
 | `Admin` | role `admin`, session or token |
 | `SessionViewer` | a session of any role; a bearer token gets `403` (own preferences, own logout) |
 
+What a bearer token may reach is no longer its role: each row also names the permission a key needs and how cameras are filtered (ADR 0020 section 6, with all routes).
+
 `csrf` is `Always` (unsafe methods and the ADR 0008 media GETs) or `Never`. `head` is `inherit` or `405`: **a `HEAD` inherits the
 row of the `GET` of the same path (same access, same `csrf` rule)** except the ADR 0008 section 4 media rows (`live`, `live/ws`,
 `clip`, `recap`), which say `405` so that a framework mapping `HEAD` to the `GET` handler can never open a stream or take a
@@ -674,7 +678,7 @@ lookup, the `Origin` check, the CSRF compare or the cookie-or-bearer exclusivity
 | status | code | when | extra |
 |---|---|---|---|
 | 400 | `bad_request` | malformed body, wrong `Content-Type` shape, a login `Content-Length` missing or not a number (before admission) | |
-| 401 | `unauthorized` | no, bad, expired, revoked or disabled credential; every login failure | `WWW-Authenticate: Bearer`; an invalid session also clears the cookie |
+| 401 | `unauthorized` | no, bad, expired, revoked or disabled credential; every login failure | `WWW-Authenticate: Bearer`; an invalid session also clears the cookie (until #879, ADR 0020 section 2) |
 | 403 | `forbidden` | role too low; matched path with no table row at all; session-only route with a token | |
 | 404 | `not_found` | path under `/api/` the router did not match, after authentication | |
 | 405 | `method_not_allowed` | matched path with rows for other methods, this one unlisted; `HEAD` on the four media rows (before any permit) | `Allow` (the table's methods; only this answer carries it) |
@@ -787,13 +791,13 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      token's `last_used_at_ms` current); a bearer token is marked at most once per minute by an **in-memory per-token gate**, which
      needs no store call; the gate map is bounded by the token cap and **pruned with the snapshot**. The flusher runs every **60 s**,
      **keeps at most one closure in flight** (chunks of 500 rows inside it, **not measured: #293 measures and restates the size** (ADR 0007 uses 250 and 256), each taking the timed lock afresh, each a 2.5 s write
-     step), and also runs `prune_expired(now)` once an hour in that same closure. Its statements are, for sessions (the column is `NOT NULL`, so a scalar `max` is safe) **`UPDATE sessions SET last_seen_ms =
-     max(last_seen_ms, ?2) WHERE digest = ?1`**, and for tokens, whose `last_used_at_ms` is **nullable** (ADR 0005) and where a scalar
+     step), and also runs `prune_expired(now)` once an hour in that same closure. Its statements are, for sessions **the statement of ADR 0020 section 1**, which
+     moves `last_seen_ms` and `expires_at_ms` together and never revives an ended row, and for tokens, whose `last_used_at_ms` is **nullable** (ADR 0005) and where a scalar
      `max(NULL, x)` is `NULL` and would never write a never-used token, the **NULL-safe form keyed by the token `id`**:
      **`UPDATE api_tokens SET last_used_at_ms = CASE WHEN last_used_at_ms IS NULL OR last_used_at_ms < ?2 THEN ?2 ELSE last_used_at_ms
      END WHERE id = ?1`**; **never an upsert**, so a session deleted meanwhile (logout, `user passwd`, `user disable`, `user delete`)
-     is not resurrected (the update matches zero rows). A **revoked token stays a row** (revoke is `UPDATE ... revoked = 1`, rows are
-     never deleted) and the flusher writes only `last_used_at_ms`, never `revoked`. **An id leaves the dirty set when its session or token
+     is not resurrected (the update matches zero rows). A **revoked token stays a row** (revoke is `UPDATE ... revoked = 1`; when rows
+     are deleted: ADR 0020 section 6) and the flusher writes only `last_used_at_ms`, never `revoked`. **An id leaves the dirty set when its session or token
      leaves the snapshot.** A failed or timed-out flush leaves the ids dirty for the next run. **The dirty set is bounded at 512
      sessions + 10,000 tokens** (the caps of the snapshot, below).
   3. **The bound on the request-path index closures and the authentication closures: 16 (the permits: auth writes, and form-A lookups) + 8 (login jobs) + 1
@@ -857,10 +861,10 @@ opened by the shell through `wardenlens-fsutil`, SEC-4):
 | `api.tls_key_file` | unset | absolute path of a PEM private key |
 | `api.allowed_origins` | `[]` | at most 16 entries, each at most 255 bytes, `scheme://host[:port]` with nothing else (no path, query, userinfo, wildcard, trailing slash); scheme `https`, or `http` **only for a loopback host** (`localhost`, `127.0.0.1`, `[::1]`); duplicates after normalisation refused; a **non-ASCII host is refused** (an IDN must be written in its ASCII `xn--` form, so the byte comparison of section 4.2 cannot be fooled by a lookalike) |
 | `api.hsts_max_age_secs` | 86400 | 0 to 31536000; 0 sends `max-age=0` (the way to clear a browser's pin); the default is ADR 0010's one day, so a replaced household certificate or CA does not lock clients out for long |
-| `auth.session_idle_secs`, `auth.session_absolute_secs` | 43200, 604800 | section 3.4 |
+| `auth.session_idle_secs`, `auth.session_absolute_secs` | 34560000, 0 (= none) | ranges and the rule when only one is set: ADR 0020 section 1 |
 
 Further load-time refusals, each a typed variant with one test: a TLS listener on a **wildcard** address with an empty
-`api.allowed_origins` (no origin could ever be derived, so no login could succeed); `idle > absolute`. There is no key to
+`api.allowed_origins` (no origin could ever be derived, so no login could succeed); `idle > absolute` when `absolute` is not 0. There is no key to
 turn off TLS on a non-loopback bind, to force `Secure`, or to disable the `Origin` check.
 
 **8.3 Certificate and key loading.** Read through `wardenlens-fsutil` (a **final-component symlink is refused**, regular file, owned by the service user: the same fail-closed rule as the vault key, ADR 0006, decided here rather than relaxed for one path). Operators whose tool writes symlinks
@@ -971,7 +975,7 @@ https origin.
 
 ### 9. What is logged and never logged
 
-Logged: login success and failure (peer, name digest, outcome), logout, user create/disable/passwd/role (by the CLI), TLS reload
+Logged: login success and failure (peer, name digest, outcome), logout, user create/disable/passwd/role (by the CLI; the stored change log is ADR 0020 section 9), TLS reload
 success and failure with the typed cause, snapshot staleness. **Never** logged or put in an error: a password, a session id, a CSRF
 token, a hash string, a private key or its path's content, a cookie or `Set-Cookie` value, a bearer token (SEC-6).
 
@@ -1053,7 +1057,7 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
     body deadline (2 s) + the hash wait (2 s) + the hash + the rehash and insert steps (2.5 s each: 2 s lock wait + 0.5 s busy
     timeout), **about 10.6 s at the very worst (section 5.1)**, and is otherwise answered `503`.
   - HTTP/2 on the TLS listener enlarges the accept loop's attack surface (R3, R9 and #344 cover the bounds).
-  - Tokens still never expire (ADR 0004); a session does.
+  - A key ends only if it was given an end date (ADR 0020 section 6); a session ends when it is not used.
 - To do: the tasks of the table below; ADR 0004's back-reference; `docs/deploy.md` recipe and migration steps.
 
 ## Open risks and follow-ups
@@ -1181,7 +1185,7 @@ and must be corrected there.**
 | #290 core domain | `Role`, `Username` (section 2.2), `Principal` and its key, **`record_peer_failure` (the unverified-login charge, 5.1)**, session expiry at the exact ms, the **throttle policy** (section 5, **including the tailnet full-address key, the admission peek of the hard peer bucket, the clear on `password_changed_at_ms`/`disabled`/`role` only (timestamps removed, pending kept) in the proptest model**; section 5: reserve/commit API, hard (username, peer) pair 5, soft username-wide 20, loopback-peer-soft 20, soft global 60 per 15 min, soft refusal = over the limit AND the pair dirty, username-wide soft 20 + hard ceiling 100, pair on the full canonical address, peer bucket on the /64 for every IPv6 peer (not the ADR 0008 class), eviction rule, `Retry-After` as the minimum of two clocks, in-flight proptest with invariants (a) and (b) and every named case of section 5.3), the PHC newtype with redacting `Debug`, the **pure snapshot verdict** (section 7), the `Origin` normaliser and comparison (section 4.2, table tests), `secure_origin` |
 | #291 index | section 2.7 DDL and migration (existing tokens to `viewer`), **a scoped `busy_timeout` setter restored by a drop guard (5.2; the ADR 0005 back-reference line)**, `auth_keys` and the `auth_generation` row with its triggers (not `data_version`), `PRAGMA foreign_keys = ON` on every connection and the user-delete cascade test, the second read-only handle (risk 2), `prune_expired(now)`, the `EXPLAIN QUERY PLAN` and schema assertions |
 | #292 api codec and routes | Argon2id parameters and bounds (2.4), dummy verification (also for an out-of-bounds stored hash), 2-unit weighted semaphore, throttle reserve/commit wiring with the permit and the reservation moved into the blocking job, the 20-concurrent, cancelled-after-start and queue-full tests (section 5), the 4-waiter login queue (2.4), the 8-slot login admission before the body read with its pre-admission head checks, the 2 s body deadline, the **one-login-in-flight-per-peer-key counter**, **the admission peek of the hard peer bucket, the `408` peer failure and the unverified-login charge by the `LoginAdmission` drop guard** (5.1) with its 21-attempt tests, guard ownership and the 10 s request-future deadline (**restated from the measured h and L, 5.2**), the **timed lock helper with an injected clock and sleeper**, **the residual restated with the measured hash median h and the measured legacy time L (5.1 formula)**, the **0.5 s auth-path busy timeout**, the **`password_changed_at_ms`-conditional session insert**, the two-device rehash test and the best-effort rehash (5.2), 9-simultaneous and 64-slow-body wiring tests, CSRF token as HMAC with the per-install key (3.2, literal test vector), cookie exactly as 3.3 (get_all crumbs, no clearing header on a duplicate), bootstrap body 6.4, login rules (Origin required, JSON only, 4 KiB, `insecure_transport`), error codes 6.3, throttle wiring and the log line, `password`/`Cookie` never in trace |
-| #293 auth layer | **the auth-write permits shared with ADR 0007's 16, the `last_seen` flusher, the 26-thread authentication-path bound, the flusher (sessions 512 + tokens 10,000, scalar `max` session and NULL-safe `CASE` token updates keyed by id, `prune_expired` hourly, no `touch_last_used` on a request) and the 300-connection cancelled-request and flusher tests (section 7), the 503 for a too-stale snapshot before login admission**, order 6.1, route table 6.2 and its loop test (HEAD inherits, 405 with `Allow`, 404 after auth), the cache consumer and 2 s deadlines (section 7), CSRF/Origin/`Sec-Fetch-Site` (section 4), clearing the cookie, the mutation checks, adding `X-Wardenlens-Csrf` to the request sensitive list and a response-side layer for `Set-Cookie` (`Cookie` is already marked), the write-through overlay with the `last_seen` max-merge (section 7), `Public` routes matched before authentication, the login admission taken before the body (5.1): **the pre-admission head checks, the admission peek, the `408` peer failure and the unverified-login charge** (the layer owns the order, the guard is #292's), and the 2.5 s store timeouts (section 7) |
+| #293 auth layer | **the auth-write permits shared with ADR 0007's 16, the `last_seen` flusher, the 26-thread authentication-path bound, the flusher (sessions 512 + tokens 10,000, the session statement of ADR 0020 section 1 and NULL-safe `CASE` token updates keyed by id, `prune_expired` hourly, no `touch_last_used` on a request) and the 300-connection cancelled-request and flusher tests (section 7), the 503 for a too-stale snapshot before login admission**, order 6.1, route table 6.2 and its loop test (HEAD inherits, 405 with `Allow`, 404 after auth), the cache consumer and 2 s deadlines (section 7), CSRF/Origin/`Sec-Fetch-Site` (section 4), clearing the cookie, the mutation checks, adding `X-Wardenlens-Csrf` to the request sensitive list and a response-side layer for `Set-Cookie` (`Cookie` is already marked), the write-through overlay with the `last_seen` max-merge (section 7), `Public` routes matched before authentication, the login admission taken before the body (5.1): **the pre-admission head checks, the admission peek, the `408` peer failure and the unverified-login charge** (the layer owns the order, the guard is #292's), and the 2.5 s store timeouts (section 7) |
 | #294 cli users | `user add/list/passwd/disable/delete/role` (**`passwd` sets `password_changed_at_ms = max(now_ms, old + 1)`**, 5.2), `auth rotate-csrf-key`, first admin only here, stdin/TTY passwords, `token create --role`, deletion of sessions |
 | #295 TLS listener | **(provider, ban and health probe amended by ADR 0016: `aws_lc_rs`, no aws-lc ban, config from #497's `server_config`)** sections 8.1 to 8.6: loading and caps, key mode check, TLS 1.3 only, **ALPN `h2` + `http/1.1`**, handshake timeout, reload (`SIGHUP` and 60 s `fstat` fingerprint), final-component symlinks refused, health-probe TLS (no SNI, ALPN `http/1.1`, ~~no verification~~ **pins the configured leaf, ADR 0016 Decision 4a**), `rcgen` tests with ~~`default-features = false` + `ring`~~ (now `aws_lc_rs`, ADR 0016), ~~**criterion: `deny.toml` `[bans]` denies `aws-lc-rs` and `aws-lc-sys`**~~ (superseded by ADR 0016: removed), HSTS default 86400 never sent for local hosts; shares #344's connection bounds |
 | #297 UI login | **the UI honours the `Retry-After` of a login `429` (peer key or username ceiling) and `503`**; the CSRF header on **every** request, the bootstrap body, `ui_bundle`, no web storage, return-route rule (ADR 0010 section 9) |

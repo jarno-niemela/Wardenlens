@@ -217,14 +217,18 @@ pub(crate) const SET_PASSWORD: &str = "UPDATE users SET password_hash = ?2, \
 pub(crate) const REHASH_PASSWORD: &str =
     "UPDATE users SET password_hash = ?2 WHERE name = ?1 AND password_hash = ?3";
 
-/// ?1 name, ?2 role code.
-pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1";
+/// ?1 name, ?2 role code. The same role again changes no row.
+pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1 AND role <> ?2";
 
 /// ?1 name.
 pub(crate) const DISABLE_USER: &str = "UPDATE users SET disabled = 1 WHERE name = ?1";
 
 /// ?1 name.
 pub(crate) const DELETE_USER: &str = "DELETE FROM users WHERE name = ?1";
+
+/// ?1 name, ?2 the new role code. Run before [`SET_ROLE`]: the same role again ends nothing.
+pub(crate) const DELETE_SESSIONS_FOR_NEW_ROLE: &str = "DELETE FROM sessions \
+    WHERE user_id IN (SELECT id FROM users WHERE name = ?1 AND role <> ?2)";
 
 /// ?1 name. Explicit, so it does not depend on `foreign_keys` (ADR 0009 section 2.6).
 pub(crate) const DELETE_SESSIONS_OF_USER: &str =
@@ -248,23 +252,39 @@ pub(crate) const DELETE_SESSION: &str = "DELETE FROM sessions WHERE digest = ?1"
 /// ?1 the presented digest, ?2 the new digest (never deleted by its own login).
 pub(crate) const REVOKE_PRESENTED: &str = "DELETE FROM sessions WHERE digest = ?1 AND digest <> ?2";
 
-/// ?1 now, ?2 the latest `last_seen` that is idle-expired (`now - idle`). `now >= limit` is
-/// expired for both limits.
-pub(crate) const PRUNE_EXPIRED: &str =
-    "DELETE FROM sessions WHERE expires_at_ms <= ?1 OR last_seen_ms <= ?2";
+/// ?1 now. `now >= expires_at_ms` is ended.
+pub(crate) const PRUNE_EXPIRED: &str = "DELETE FROM sessions WHERE expires_at_ms <= ?1";
 
-/// ?1 user id, ?2 how many of the user's newest sessions stay (`rowid` is insertion order).
-pub(crate) const EVICT_USER_SESSIONS: &str = "DELETE FROM sessions WHERE user_id = ?1 AND \
-    digest IN (SELECT digest FROM sessions WHERE user_id = ?1 ORDER BY rowid DESC \
-    LIMIT -1 OFFSET ?2)";
+/// ?1 user id, ?2 how many of the user's **other** sessions stay, ?3 the new session, which is
+/// never evicted. The most recently used stay; of equal ones the newer row (`rowid` is insertion
+/// order).
+pub(crate) const EVICT_USER_SESSIONS: &str = "DELETE FROM sessions WHERE digest IN \
+    (SELECT digest FROM sessions WHERE user_id = ?1 AND digest <> ?3 \
+    ORDER BY last_seen_ms DESC, rowid DESC LIMIT -1 OFFSET ?2)";
 
-/// ?1 how many sessions stay in all.
+/// ?1 how many **other** sessions stay in all, ?2 the new session. The order of
+/// [`EVICT_USER_SESSIONS`].
 pub(crate) const EVICT_ALL_SESSIONS: &str = "DELETE FROM sessions WHERE digest IN \
-    (SELECT digest FROM sessions ORDER BY rowid DESC LIMIT -1 OFFSET ?1)";
+    (SELECT digest FROM sessions WHERE digest <> ?2 \
+    ORDER BY last_seen_ms DESC, rowid DESC LIMIT -1 OFFSET ?1)";
 
-/// ?1 digest, ?2 the seen time. Never moves backwards; a missing session is not recreated.
-pub(crate) const FLUSH_LAST_SEEN: &str =
-    "UPDATE sessions SET last_seen_ms = MAX(last_seen_ms, ?2) WHERE digest = ?1";
+/// ?1 digest, ?2 when it was used, ?3 its new end. Both columns or none: a missing session is not
+/// recreated, an ended one stays ended and a later use is not moved back (ADR 0020 section 1).
+pub(crate) const FLUSH_LAST_SEEN: &str = "UPDATE sessions SET last_seen_ms = ?2, \
+    expires_at_ms = ?3 WHERE digest = ?1 AND last_seen_ms < ?2 AND expires_at_ms > ?2";
+
+/// ?1 the former absolute limit, ?2 the latest `last_seen` that the former idle limit had ended.
+/// The rows an earlier version wrote under its defaults (ADR 0020 section 1).
+pub(crate) const DELETE_ENDED_BY_OLD_DEFAULTS: &str = "DELETE FROM sessions \
+    WHERE expires_at_ms = created_at_ms + ?1 AND last_seen_ms <= ?2";
+
+/// ?1 the idle limit, ms. Only ever lowers.
+pub(crate) const LOWER_TO_IDLE_LIMIT: &str = "UPDATE sessions \
+    SET expires_at_ms = last_seen_ms + ?1 WHERE expires_at_ms > last_seen_ms + ?1";
+
+/// ?1 the absolute limit, ms. Only ever lowers.
+pub(crate) const LOWER_TO_ABSOLUTE_LIMIT: &str = "UPDATE sessions \
+    SET expires_at_ms = created_at_ms + ?1 WHERE expires_at_ms > created_at_ms + ?1";
 
 // The events (ticket #312, ADR 0007 section 8). The column list is repeated in `GET_EVENT` and the
 // four listings on purpose, in the order `events::decode_event` reads it.

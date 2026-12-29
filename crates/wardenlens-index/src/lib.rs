@@ -15,7 +15,8 @@
 //!
 //! The users, sessions, `auth_keys` and `auth_generation` tables and the token role of ADR 0009
 //! section 2.7 (migration 6) are in `auth` and `tokens`: plain data access, no secret is hashed or
-//! compared here. [`TokenIndex`] implements the core token, user and session ports.
+//! compared here. [`TokenIndex`] implements the core token, user and session ports. What a start
+//! of the service does to stored sessions (ADR 0020 section 1) is in `session_start`.
 //!
 //! The API is synchronous. Async callers wrap it in `spawn_blocking`. One process owns the file
 //! (ADR 0005 section 7: an exclusive lock held by the cli).
@@ -37,6 +38,7 @@ mod reader;
 mod readonly;
 mod registry;
 mod rows;
+mod session_start;
 mod sql;
 mod tokens;
 
@@ -49,7 +51,7 @@ use crate::registry::Held;
 use crate::sql::Db;
 use wardenlens_fsutil::FileLock;
 
-pub use auth::store_error;
+pub use auth::{RoleChange, store_error};
 pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
 pub use crash::CrashWindow;
 pub use error::{CursorFault, IndexError};
@@ -58,6 +60,7 @@ pub use open::BUSY_TIMEOUT;
 pub use prune::{PrunePlan, PruneRun, STEP_READS};
 pub use reader::{CsrfKey, IndexReader};
 pub use readonly::ReadOnlyIndex;
+pub use session_start::OldSessions;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 
 /// An open index. Holds the connection and, until it is dropped, the descriptor whose identity

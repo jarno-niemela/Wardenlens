@@ -11,7 +11,8 @@
 use wardenlens_api::{CsrfKey as ApiCsrfKey, SessionConfig, SessionSetupError};
 use wardenlens_core::config::{AllowedOrigin, Config, Environment};
 use wardenlens_core::session::SessionLimits;
-use wardenlens_index::{CsrfKey, Index, IndexError};
+use wardenlens_core::time::{Timestamp, UnixMs};
+use wardenlens_index::{CsrfKey, Index, IndexError, OldSessions};
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -31,6 +32,10 @@ pub(super) enum KeyError {
     Missing,
     /// The Argon2 hasher could not make the start-up dummy hash.
     HasherUnavailable,
+    /// The session limits could not be applied to the stored sessions: the database stayed locked.
+    SessionsBusy,
+    /// The session limits could not be applied to the stored sessions: any other store failure.
+    SessionsStore,
     /// The configured session limits are outside the core's ranges (the config check makes this
     /// unreachable; checked again here so the routes can never run with unchecked limits).
     Limits,
@@ -45,6 +50,8 @@ impl KeyError {
             Self::Busy => "auth_keys_busy",
             Self::Store => "auth_keys_unreadable",
             Self::Missing => "auth_keys_missing",
+            Self::SessionsBusy => "sessions_busy",
+            Self::SessionsStore => "sessions_not_updated",
             Self::Limits => "session_limits_invalid",
             Self::HasherUnavailable => "hasher_unavailable",
         }
@@ -61,11 +68,12 @@ impl From<SessionSetupError> for KeyError {
 }
 
 /// The one `error` line of a service whose session routes are disabled: a fixed code only, never
-/// the text of an underlying error.
+/// the text of an underlying error. Nothing tries again while the service runs.
 pub(super) fn log_disabled(e: KeyError) {
     tracing::error!(
         reason = e.code(),
-        "session routes are disabled and answer 503; recording and the token API continue"
+        "session routes are disabled and answer 503 until the service is restarted; \
+         recording and the token API continue"
     );
 }
 
@@ -80,6 +88,18 @@ impl From<&IndexError> for KeyError {
     }
 }
 
+/// What a start does in the index for the session routes: the key, then the configured limits on
+/// the stored sessions. Blocking.
+pub(super) fn start(
+    index: &mut Index,
+    config: &Config,
+    now: Timestamp,
+) -> Result<CsrfKey, KeyError> {
+    let key = load_csrf_key(index)?;
+    apply_limits(index, config, now)?;
+    Ok(key)
+}
+
 /// Creates the CSRF key on the first start and reads it. Blocking.
 pub(super) fn load_csrf_key(index: &mut Index) -> Result<CsrfKey, KeyError> {
     index.ensure_auth_keys().map_err(|e| KeyError::from(&e))?;
@@ -87,6 +107,46 @@ pub(super) fn load_csrf_key(index: &mut Index) -> Result<CsrfKey, KeyError> {
         .csrf_key()
         .map_err(|e| KeyError::from(&e))?
         .ok_or(KeyError::Missing)
+}
+
+fn configured_limits(config: &Config) -> Result<SessionLimits, KeyError> {
+    SessionLimits::new(
+        u64::from(config.session_idle_secs()),
+        u64::from(config.session_absolute_secs()),
+    )
+    .map_err(|_| KeyError::Limits)
+}
+
+fn limits_error(e: &IndexError) -> KeyError {
+    match e {
+        IndexError::Busy { .. } => KeyError::SessionsBusy,
+        _ => KeyError::SessionsStore,
+    }
+}
+
+/// Applies the configured limits to the stored sessions, at every start (ADR 0020 section 1):
+/// afterwards the stored end alone decides, so a failure must disable the session routes, or a
+/// session past a shortened limit would still be accepted. Blocking.
+fn apply_limits(index: &mut Index, config: &Config, now: Timestamp) -> Result<(), KeyError> {
+    let limits = configured_limits(config)?;
+    let old = if config.session_limits_unset() {
+        OldSessions::EndByOldDefaults
+    } else {
+        OldSessions::AsConfigured
+    };
+    let now = UnixMs::try_from(now)
+        .inspect_err(|e| tracing::warn!(cause = %e, "ended sessions are not removed at this start"))
+        .ok();
+    let removed = index
+        .apply_session_limits(now, &limits, old)
+        .map_err(|e| limits_error(&e))?;
+    tracing::info!(
+        idle_secs = config.session_idle_secs(),
+        absolute_secs = config.session_absolute_secs(),
+        removed,
+        "session limits (an absolute limit of 0 is none)"
+    );
+    Ok(())
 }
 
 /// What the session routes will be built from.
@@ -131,11 +191,7 @@ pub(super) fn prepare(
     key: Result<CsrfKey, KeyError>,
 ) -> Sessions {
     let settings = key.and_then(|key| {
-        let limits = SessionLimits::new(
-            u64::from(config.session_idle_secs()),
-            u64::from(config.session_absolute_secs()),
-        )
-        .map_err(|_| KeyError::Limits)?;
+        let limits = configured_limits(config)?;
         Ok(Settings {
             limits,
             allowed_origins: allowed_origins(config, listener, tls),

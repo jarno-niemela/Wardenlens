@@ -260,7 +260,7 @@ where
 fn respond<U, S>(svc: &SessionService<U, S>, outcome: Outcome) -> Response {
     match outcome {
         Outcome::Granted(g) => {
-            let cookie = svc.new_cookie(&g.id, &g.record);
+            let cookie = svc.session_cookie(&g.id, &g.record, g.record.created_at);
             let body: Bootstrap = svc.bootstrap(&g.user, &g.id, &g.record);
             bootstrap_response(body, Some(cookie))
         }

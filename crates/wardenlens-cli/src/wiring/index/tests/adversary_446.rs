@@ -89,8 +89,7 @@ async fn adv446_a_password_change_between_verify_and_rehash_wins() {
     let stored = UserStore::find(&ix, uid).await.unwrap().unwrap();
     assert_eq!(stored.password_hash.expose(), CHANGED);
     assert_eq!(
-        SessionStore::insert_for_login(&ix, &login(uid, 1), at(T0 + 10), &SessionLimits::DEFAULT)
-            .await,
+        SessionStore::insert_for_login(&ix, &login(uid, 1), at(T0 + 10)).await,
         Ok(InsertOutcome::UserChanged)
     );
     assert!(
@@ -111,10 +110,10 @@ async fn adv446_a_step_ending_in_an_error_restores_the_busy_timeout() {
     let ix = fx.index.clone();
     let l = login(uid, 2);
     assert_eq!(
-        SessionStore::insert_for_login(&ix, &l, at(T0 + 10), &SessionLimits::DEFAULT).await,
+        SessionStore::insert_for_login(&ix, &l, at(T0 + 10)).await,
         Ok(InsertOutcome::Inserted)
     );
-    let dup = SessionStore::insert_for_login(&ix, &l, at(T0 + 10), &SessionLimits::DEFAULT).await;
+    let dup = SessionStore::insert_for_login(&ix, &l, at(T0 + 10)).await;
     assert_eq!(
         dup,
         Err(AuthStoreError::Unavailable),
