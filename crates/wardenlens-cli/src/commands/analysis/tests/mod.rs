@@ -6,6 +6,7 @@
 
 mod account;
 mod adversary_866;
+mod adversary_866_r2;
 mod input;
 mod measure;
 mod reader;

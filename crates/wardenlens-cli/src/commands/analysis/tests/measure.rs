@@ -139,12 +139,32 @@ fn what_kept_a_slot_from_training_is_counted() {
     let causes = json!({
         "size": 1,
         "picture_mode": 1,
-        "too_little_motion_and_damage": 1,
+        "too_little_motion_and_warm_up": 1,
         "too_little_motion": 1,
     });
     assert_eq!(slots["untrained_by_cause"], causes);
     let kept = json!({"size": 1});
     assert_eq!(slots["places_kept_from_training_by_cause"], kept);
+}
+
+/// A warm-up takes movement from the slot in which it is, whatever started it, and from no other one.
+#[test]
+fn a_slot_with_a_warm_up_is_told_apart() {
+    for is_damaged in [false, true] {
+        let mut stage = Stage::new(MIDNIGHT);
+        stage.calm(1);
+        stage.frames(700, None);
+        stage.push(Activity::WarmingUp, is_damaged);
+        stage.frames(800, None);
+        stage.calm(1);
+        // It trains all the same, and says nothing about the next one.
+        stage.push(Activity::WarmingUp, is_damaged);
+        stage.windy(1);
+        stage.calm(1);
+        let slots = &stage.json()["slots_of_5_min"];
+        let causes = json!({"too_little_motion": 3, "too_little_motion_and_warm_up": 1});
+        assert_eq!(slots["untrained_by_cause"], causes, "{is_damaged}");
+    }
 }
 
 /// A place is learned with 6 hours of motion over at least 17 hours. Each day says how large the mask was at its end.
@@ -265,11 +285,12 @@ fn frames_that_say_nothing_cut_a_movement() {
         // Over 10 s nobody can say anything.
         (50, 0, 2, 39),
         (25, 10, 2, 88),
+        // The recording ends in the second movement, so that one is cut at least.
         // The calm frames alone are a pause of over 5 s.
         (25, 13, 2, 39),
         (25, 24, 2, 39),
-        (25, 25, 0, 39),
-        (0, 0, 0, 79),
+        (25, 25, 1, 39),
+        (0, 0, 1, 79),
     ] {
         let mut stage = Stage::new(MIDNIGHT);
         for part in 0..2 {
@@ -290,6 +311,19 @@ fn frames_that_say_nothing_cut_a_movement() {
         );
         assert_eq!(told("cut_by_unknown_frames"), cut, "{unknown} {calm}");
         assert_eq!(told("longest_bridged_s"), bridged, "{unknown} {calm}");
+    }
+}
+
+/// A movement could go on after the last frame, unless it has been calm for longer than the hold time.
+#[test]
+fn a_movement_at_the_last_frame_is_cut() {
+    for (calm, cut) in [(0, 1), (24, 1), (25, 0), (100, 0)] {
+        let mut stage = Stage::new(MIDNIGHT);
+        stage.frames(50, Some(cloth()));
+        stage.frames(calm, None);
+        let movement = &stage.json()["movement_without_a_pause"];
+        assert_eq!(movement["cut_by_unknown_frames"], cut, "{calm}");
+        assert_eq!(movement["longest_s"], 9, "{calm}");
     }
 }
 
@@ -324,12 +358,12 @@ fn each_kind_of_frame_says_what_it_can_about_movement() {
     let wide = Activity::Valid(ValidFrame::for_test(all, false, &[], &[]));
     // The longest one that was seen, how many were cut, and the longest one with what nobody saw.
     for (name, activity, is_damaged, expected) in [
-        ("calm", calm(false), false, [9, 0, 9]),
+        ("calm", calm(false), false, [9, 1, 9]),
         ("damaged", calm(false), true, [9, 2, 25]),
         ("warming up", Activity::WarmingUp, false, [9, 2, 25]),
         ("light step", light, false, [9, 2, 25]),
         ("settling", calm(true), false, [9, 2, 25]),
-        ("wide change", wide, false, [25, 0, 25]),
+        ("wide change", wide, false, [25, 1, 25]),
     ] {
         let mut stage = Stage::new(MIDNIGHT);
         stage.frames(50, Some(cloth()));

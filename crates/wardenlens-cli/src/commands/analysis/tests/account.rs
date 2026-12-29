@@ -321,7 +321,8 @@ fn a_new_decoder_starts_at_a_keyframe() {
     let told = account.json();
     assert_eq!(told["waits_for_the_decoder"], 4);
     // The last decoder gave a frame more than its video has.
-    assert_eq!(told["time_ms"]["decoder_ends"], -200);
+    assert_eq!(told["time_ms"]["decoder_over"], -200);
+    assert_eq!(told["time_ms"]["decoder_short"], 0);
     assert_eq!(assert_adds_up(&account, "keyframe"), 11_000);
 }
 
@@ -381,7 +382,36 @@ fn what_a_decoder_keeps_is_told_from_a_second_on() {
         let mut account = Account::new(START);
         account.session(&session, Ending::Done);
         let time = &account.json()["time_ms"];
-        assert_eq!(time["decoder_ends"], ends, "{ms} {frames}");
+        assert_eq!(time["decoder_short"], ends, "{ms} {frames}");
+        assert_eq!(time["decoder_over"], 0, "{ms} {frames}");
         assert_eq!(time["not_played"], lost, "{ms} {frames}");
     }
+}
+
+/// One decoder keeps 800 ms and four give 200 ms too much: both sums are told.
+#[test]
+fn a_short_decoder_does_not_hide_one_that_gives_too_much() {
+    let mut account = Account::new(START);
+    for (n, frames) in (1..).zip([6, 11, 11, 11, 11]) {
+        let taken = Taken {
+            ms: 2000,
+            late: 0,
+            early: 0,
+            end: START + n * 2000,
+        };
+        let session = Session {
+            next: None,
+            failure: None,
+            taken,
+            frames,
+            waits: 0,
+        };
+        account.session(&session, Ending::Done);
+    }
+    let time = &account.json()["time_ms"];
+    assert_eq!(
+        (&time["decoder_short"], &time["decoder_over"]),
+        (&800.into(), &(-800).into())
+    );
+    assert_adds_up(&account, "both");
 }

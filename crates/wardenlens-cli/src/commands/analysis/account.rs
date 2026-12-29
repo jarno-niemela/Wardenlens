@@ -1,15 +1,16 @@
 //! Where the time of a camera went.
 //!
 //! **The rule.** Every millisecond from the start of the first file to the end of the last one is either analysed or in
-//! exactly one hole with a cause. Three small differences are summed up and not told one by one: files that begin a
-//! little later or earlier than the one before them ended, and frames of 200 ms that do not end where the video does.
+//! exactly one hole with a cause. Four small differences are summed up and not told one by one: files that begin a
+//! little later or earlier than the one before them ended, and decoders whose frames of 200 ms end
+//! a little before or after their video.
 //! Each is at most a second, at one border of files or one end of a decoder. So
 //!
 //! ```text
-//! all = analysed + not_played + files_late + files_early (negative) + decoder_ends (either sign)
+//! all = analysed + not_played + files_late + files_early + decoder_short + decoder_over
 //! ```
 //!
-//! holds to the millisecond. The reader gives pieces without a break between them, and a session of the decoder is
+//! holds to the millisecond. `files_early` and `decoder_over` are negative. The reader gives pieces without a break between them, and a session of the decoder is
 //! measured against the pieces it took. A run that was stopped is accounted for up to its last frame.
 
 use serde_json::{Value, json};
@@ -38,7 +39,8 @@ pub(super) struct Account {
     analysed: i64,
     late: i64,
     early: i64,
-    decoder_ends: i64,
+    short: i64,
+    over: i64,
     /// Video that was left out since an earlier file has it: how often, and how long.
     twice: (u64, i64),
     waits: u64,
@@ -55,7 +57,8 @@ impl Account {
             analysed: 0,
             late: 0,
             early: 0,
-            decoder_ends: 0,
+            short: 0,
+            over: 0,
             twice: (0, 0),
             waits: 0,
             is_broken: false,
@@ -119,20 +122,21 @@ impl Account {
             let (to, why) = (self.end, Cause::DecoderFailed);
             self.holes.push(Hole { from, to, why });
         } else {
-            self.decoder_ends = self.decoder_ends.saturating_add(missing);
+            self.short = self.short.saturating_add(missing);
         }
-        self.decoder_ends = self.decoder_ends.saturating_add(short.min(0));
+        self.over = self.over.saturating_add(short.min(0));
     }
 
     /// All the time, and its parts, which add up to it.
-    pub(super) fn time(&self) -> (i64, [(&'static str, i64); 5]) {
+    pub(super) fn time(&self) -> (i64, [(&'static str, i64); 6]) {
         let lost = self.holes.iter().map(Hole::ms);
         let parts = [
             ("analysed", self.analysed),
             ("not_played", lost.fold(0, i64::saturating_add)),
             ("files_late", self.late),
             ("files_early", self.early),
-            ("decoder_ends", self.decoder_ends),
+            ("decoder_short", self.short),
+            ("decoder_over", self.over),
         ];
         (self.end.saturating_sub(self.begin), parts)
     }

@@ -74,16 +74,27 @@ fn a_wrong_line_is_named_by_its_number() {
     assert!(file_list(format!("{} {START} x", "n".repeat(64)).as_bytes()).is_ok());
 }
 
-/// A search through all cameras for each line would take minutes here.
+/// 16 times as many cameras take about 16 times as long, not 256 times as with a search through all cameras for each line.
 #[test]
 fn a_list_can_name_many_cameras() {
-    let mut list = String::new();
-    for n in 0..200_000 {
-        writeln!(list, "c{n} {START} x").unwrap();
-    }
-    let started = std::time::Instant::now();
-    assert_eq!(file_list(list.as_bytes()).unwrap().len(), 200_000);
-    assert!(started.elapsed().as_secs() < 20);
+    let list = |count: usize| {
+        let mut list = String::new();
+        for n in 0..count {
+            writeln!(list, "c{n} {START} x").unwrap();
+        }
+        list
+    };
+    let time = |count: usize, list: &str| {
+        let started = std::time::Instant::now();
+        assert_eq!(file_list(list.as_bytes()).unwrap().len(), count);
+        started.elapsed()
+    };
+    let (few, many) = (list(5000), list(80_000));
+    // The shortest of 5, in turns, so that a busy computer slows both.
+    let times = [(); 5].map(|()| (time(5000, &few), time(80_000, &many)));
+    let few = times.iter().map(|(few, _)| *few).min().unwrap();
+    let many = times.iter().map(|(_, many)| *many).min().unwrap();
+    assert!(many < few * 64, "{few:?} {many:?}");
 }
 
 #[test]

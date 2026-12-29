@@ -123,6 +123,7 @@ pub(super) fn play(segments: &[Segment], stop: &AtomicBool, send: impl FnMut(Pie
     let mut player = Player {
         send,
         at: segments.first().map_or(0, |first| first.start),
+        earlier: i64::MIN,
         latest: None,
         arrival: i64::MIN,
         ticks: 0,
@@ -167,6 +168,8 @@ struct Player<F> {
     send: F,
     /// Every millisecond up to here is in a piece. The only place that moves it forward is a piece.
     at: i64,
+    /// How far the files before this one have reached.
+    earlier: i64,
     /// The arrival of the last picture, if that is what lies before `at`.
     latest: Option<i64>,
     /// The latest arrival of all. It never goes back.
@@ -222,6 +225,7 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
             self.avcc.clone_from(&recording.table.avcc);
             self.is_new = true;
         }
+        self.earlier = self.at;
         let entries = &recording.table.fragments;
         let base = first_ticks(entries);
         let on_the_wall = |ticks: u64| segment.start.saturating_add(to_ms(ticks, base));
@@ -284,6 +288,10 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
             place.end
         };
         if place.start.saturating_add(LONGEST_STEP_MS) < self.at {
+            if place.start.saturating_add(LONGEST_STEP_MS) >= self.earlier {
+                // The time of the GOP before it in this file is wrong and has taken the place of this one.
+                return Ok(self.hole(end, Cause::DamagedFile));
+            }
             // Two files show the same time; the earlier one counts.
             self.is_new = true;
             let twice = end.min(self.at).saturating_sub(place.start);

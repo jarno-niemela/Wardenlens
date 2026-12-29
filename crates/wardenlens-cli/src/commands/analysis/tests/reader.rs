@@ -365,6 +365,26 @@ fn a_file_that_was_cut_off_is_played_up_to_there() {
     }
 }
 
+/// The second GOP is 2 s late and takes the place of the third. Only one file has that, so nothing is shown twice.
+#[test]
+fn a_gop_in_the_place_of_the_next_one_is_damage() {
+    let mut gops = clips(3);
+    gops[1].0 += 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        (write(dir.path(), "1", &recording(&gops)), 0),
+        (write(dir.path(), "2", &recording(&clips(1))), 9000),
+    ];
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Lost(3000, 5000, Cause::Gap),
+        Gop(true, 5000, 7900, 30),
+        Lost(8000, 9000, Cause::DamagedFile),
+        Gop(true, 9000, 11_900, 30),
+    ];
+    assert_eq!(told(&files), expected);
+}
+
 /// How far after `from` the box is.
 fn distance(file: &[u8], from: usize, name: &[u8]) -> usize {
     file[from..].windows(4).position(|w| w == name).unwrap()

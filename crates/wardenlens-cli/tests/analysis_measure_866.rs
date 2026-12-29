@@ -209,7 +209,8 @@ fn ends_by(to_group: bool, signal: rustix::process::Signal) {
     assert_eq!(camera["not_played"], nothing, "{text}");
 }
 
-/// The list can come from a pipe. Ctrl-C ends the wait for it, as for any program.
+/// The list can come from a pipe. A signal ends the wait for it, as for any program. Not SIGINT here: a shell that runs the
+/// tests in the background lets them ignore it.
 #[test]
 fn a_signal_ends_the_wait_for_the_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -226,7 +227,7 @@ fn a_signal_ends_the_wait_for_the_list() {
     // It opens once the program does.
     let _pipe = std::fs::File::options().write(true).open(&list).unwrap();
     let pid = rustix::process::Pid::from_child(&child.0);
-    rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -237,8 +238,25 @@ fn a_signal_ends_the_wait_for_the_list() {
     };
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&status),
-        Some(2)
+        Some(15)
     );
+}
+
+/// A file name can hold the codes that control a terminal. The log shows it, but not them.
+#[test]
+fn a_control_character_in_a_name_does_not_reach_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list");
+    let file = dir.path().join("a\u{1b}]0;title\u{7}\u{9b}b.mp4");
+    std::fs::write(&list, format!("door 1769867100000 {}\n", file.display())).unwrap();
+    let out = measure(&list, Path::new("/bin/true")).output().unwrap();
+    assert!(out.status.success(), "{}", told(&out));
+    let log = told(&out);
+    assert!(
+        log.contains("missing_file") && log.contains("]0;title"),
+        "{log:?}"
+    );
+    assert!(!log.chars().any(|c| c.is_control() && c != '\n'), "{log:?}");
 }
 
 #[test]

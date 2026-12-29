@@ -121,9 +121,22 @@ impl Bridged {
     }
 }
 
+fn hold_ms() -> i64 {
+    i64::try_from(EnginePolicy::default().hold().as_millis()).unwrap_or(i64::MAX)
+}
+
 impl Movements {
+    /// After the last frame. Nobody knows what comes after it: lost video, or what was filmed after the last file.
+    fn end(&mut self) {
+        let next = self.before.map_or(0, |at| at.saturating_add(FRAME_MS));
+        self.is_cut |= self
+            .running
+            .is_some_and(|(_, last)| next.saturating_sub(last) <= hold_ms());
+        self.finish();
+    }
+
     fn observe(&mut self, at: i64, seen: Seen) {
-        let hold = i64::try_from(EnginePolicy::default().hold().as_millis()).unwrap_or(i64::MAX);
+        let hold = hold_ms();
         let before = self.before.replace(at).unwrap_or(at);
         self.bridged.observe(at, before, seen, hold);
         // Movement that nobody saw can have come right after the frame before.
@@ -250,7 +263,8 @@ pub(super) struct Measures {
     hours_with_motion: u32,
     /// Of the running hour.
     has_motion: bool,
-    is_damaged: bool,
+    /// The running slot has a warm-up in it. A gap, a late frame and damage each start one.
+    has_warm_up: bool,
     days: Vec<Day>,
     movements: Movements,
     probe: Probe,
@@ -275,7 +289,7 @@ impl Measures {
         end: Option<SlotEnd>,
     ) {
         self.span = Some((self.span.map_or(at, |(first, _)| first), at));
-        self.is_damaged |= is_damaged;
+        self.has_warm_up |= report.activity == Activity::WarmingUp;
         let (kind, seen) = match report.activity {
             _ if is_damaged => ("damaged", Seen::Unknown),
             Activity::WarmingUp => ("warming_up", Seen::Unknown),
@@ -328,11 +342,11 @@ impl Measures {
             *seen = seen.saturating_add(1);
             *trained = trained.saturating_add(u32::from(end.untrained.is_none()));
         }
-        let is_damaged = std::mem::take(&mut self.is_damaged);
+        let has_warm_up = std::mem::take(&mut self.has_warm_up);
         match end.untrained {
-            // Damage ends every track and starts a warm-up, so movement around it is lost.
-            Some(Untrained::TooLittleMotion) if is_damaged => {
-                self.causes.count("too_little_motion_and_damage");
+            // A warm-up begins with the end of every track, so movement around it is lost.
+            Some(Untrained::TooLittleMotion) if has_warm_up => {
+                self.causes.count("too_little_motion_and_warm_up");
             }
             Some(untrained) => self.causes.count(cause(untrained)),
             None => {}
@@ -349,7 +363,7 @@ impl Measures {
     }
 
     pub(super) fn json(mut self) -> Value {
-        self.movements.finish();
+        self.movements.end();
         let [day, infrared] = self.slots;
         let slots = |(seen, trained): (u32, u32)| json!({"seen": seen, "trained": trained, "trained_share": share(trained.into(), seen.into())});
         let both = (
