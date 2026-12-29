@@ -334,8 +334,24 @@ Everything else is ignored and counted.
   kept after its close (below), becomes `none`.
 - `Judged { id, camera, verdict, at }` changes the event and emits one `Updated` with the whole event. An unchanged verdict emits nothing.
 
+**The two clocks of an input belong to the same instant.** The engine counts from one to the other, so `wall` is the time at which `mono` was read, for a frame that arrived
+some time ago too.
+
 **Deadlines** (engine timers on the monotonic clock): `pending` becomes `none` 10 s after the open, or at 30 s if a second look is running (the judge says so by `Judged` with
 `pending`). So no event stays pending because something hangs.
+
+**The way of an event to its verdict (#824).** Each analysed camera has one task with its own mask and judge.
+
+| from | queue | to | when it is full |
+|---|---|---|---|
+| analysis | ring of 10 s | judge | the oldest report goes; the hole in the frame numbers is doubt |
+| engine | 64 per camera: opened (with the first activity and the open on the monotonic clock), closed | judge | the notice is dropped and logged. That takes over 3 minutes in which the judge reads nothing and renews no lease, so the events are `none` already |
+| judges | 256 for all: leases, verdicts | engine | the judge waits, and drops nothing: a lost `real` would leave an event hidden. It renews no lease meanwhile |
+
+The engine reads the messages of the judges after those of the event sources and never waits for them. A verdict counts with the time at which the engine reads it, so one that
+waited does not get past its deadline. The judge reads what the engine tells it before it looks at the next frame. Each judgement is one line in the log with the camera id, the
+event, the verdict and the reason; at most 30 lines per camera in half an hour are at `info`, the others at `debug`, and the next one says how many they were. The counts of section 8
+are kept beside the open events. They count every closed `motion` event once, by its present verdict, and are logged at a clean stop.
 
 **After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps **every** closed `motion` event for 30 s after its
 close, with its `pending` deadline; at most 14 per camera (the open limit gives 10 + 3 in 30 s, and one was open before). A verdict for a kept event emits `Updated` with the end
@@ -346,8 +362,9 @@ look still changes it.
 **At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources
 that are still active open a **new** event at once: it costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old event becomes later does
 not matter to it. **It starts at the instant of the close on the clock of the input that triggers it** (that input's wall time minus the monotonic time since the close), never
-after that input: where the old one ends, unless the wall clock was stepped meanwhile. Then the step heals with this event, and after a step back it may start before the stored
-end of the old one. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
+after that input: where the old one ends, unless the wall clock was stepped meanwhile or the old event was opened by a late signal. Then the step heals with this event, and after a step back it may start before the stored
+end of the old one. If the wall time of that input is exactly the smallest or the largest one there is (the clamp values of a clock outside 2000 to 2099), it says nothing, and the
+new event starts at the stored end of the old one; it would start in 2000 otherwise and be pruned (#824). `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
 count as active from that verdict on, but not from before the stored end of the old event.
 
 **A doubtful event in wind that never stops still latches.** If somebody walks through such a cloth and the next event opens within about 18 s (15 s and the look-back), it is `none`, or `real` if he is seen
@@ -365,8 +382,9 @@ with a row it closes (#819). `Shutdown` treats the events the engine holds, open
 rows whose `ended_at` (when the motion stopped; the close comes `hold` later) lies less than 30 s plus the longest `hold` allowed, so 90 s, before the **newest stored time**
 (the latest end of any segment or filtered event) become `none` too. Start-up knows only the present `hold`, not that of the run that crashed, and an event that waited for the
 open limit closes up to 40 s after its end with any `hold` (corrected by #819). What ended after the start of this run is left out, because the recorders do not wait for the
-event store; if nothing is left, every `filtered` row becomes `none`. Unless the clock was set back or forward shortly before the crash, the newest stored time is never later
-than the crash, so none is missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
+event store; if nothing is left, every `filtered` row becomes `none`. Unless the clock was set back or forward before the crash, however long before, the newest stored time is never later
+than the crash, so none is missed; some that closed up to a segment length earlier are shown again as well. After such a step a finished recovery time (below), or recordings from a clock that was ahead, can keep
+one hidden until the clock has passed that time. All these events may have turned real in the part nobody saw.
 
 **Dying between two of these steps is safe (#819).** The newest stored time is itself stored (table `event_recovery`, one row) before the first reset, as unfinished, and the
 last reset marks it finished in its own transaction. A start that finds an unfinished one uses it, so a run that records but dies before its recovery is done does not move the
