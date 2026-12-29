@@ -764,8 +764,8 @@ const SMALL: Start = Start {
 #[test]
 fn a_failed_move_leaves_no_hole_in_the_archive() {
     // The archive is far below its floor. The first of two moves fails, so the second one uses its
-    // room, and the archive's own deletions go on with the oldest that is left. 4 actions: the
-    // tick ends before they are through.
+    // room, and the archive's own deletions go on with the oldest that is left, wherever the
+    // tick's actions run out.
     for actions in 1..12 {
         let mut w = small_world(
             20,
@@ -784,6 +784,25 @@ fn a_failed_move_leaves_no_hole_in_the_archive() {
             "{actions} actions: a hole in {left:?} {r:?}"
         );
     }
+}
+
+#[test]
+fn after_a_failed_move_the_archive_still_reaches_its_goal_in_the_same_tick() {
+    // The failed move is small: what it does not use is less than one segment of the archive.
+    let start = Start {
+        hot_free: 4_850,
+        arch_free: 10_000,
+        ..SMALL
+    };
+    let mut w = small_world(20, &[100, 1_100, SEG], &start);
+    w.state.lock().unwrap().fault = Some(Fault::once(Op::CreatePart, 1));
+    let r = w.tick();
+    assert_eq!(
+        (r.archive_failures, r.moved, r.deleted),
+        (1, 1, 18),
+        "{r:?}"
+    );
+    assert_eq!(w.arch_free(), 26_900);
 }
 
 #[test]
@@ -849,17 +868,34 @@ fn no_move_runs_when_the_room_for_it_could_not_be_made() {
 #[test]
 fn what_the_archive_deleted_for_its_own_floor_is_no_room_for_moves() {
     let mut w = World::new(&Start {
-        actions: 2,
+        actions: 1,
         ..RAISED
     });
-    assert_eq!(w.tick().deleted, 2);
-    let before = w.arch_free();
+    assert_eq!(w.tick().deleted, 1);
     for _ in 0..3 {
         w.record(SEG);
     }
     let r = w.tick();
-    assert_eq!((r.moved, r.deleted), (1, 1), "{r:?}");
-    assert!(w.arch_free() >= before);
+    assert_eq!((r.moved, r.deleted), (0, 1), "{r:?}");
+}
+
+#[test]
+fn a_deletion_planned_for_a_move_but_done_for_the_floor_is_no_room_for_moves() {
+    let start = Start {
+        arch_free: 10_000,
+        actions: 5,
+        ..SMALL
+    };
+    let mut w = small_world(20, &[SEG; 5], &start);
+    w.state.lock().unwrap().fault = Some(Fault::once(Op::CreatePart, 1));
+    // The first move fails, so the second needs no deletion; what was planned for it goes for the
+    // archive's floor.
+    let r = w.tick();
+    assert_eq!((r.archive_failures, r.moved, r.deleted), (1, 1, 3), "{r:?}");
+    w.record(SEG);
+    w.record(SEG);
+    let r = w.tick();
+    assert_eq!((r.moved, r.deleted), (2, 3), "{r:?}");
 }
 
 #[test]
@@ -940,6 +976,23 @@ fn the_archives_quarantine_is_announced_once_a_tick() {
     w.lp.set_observer(Box::new(told));
     assert_eq!(w.tick().quarantine_evicted, 3);
     assert_eq!(*seen.lock().unwrap(), [(Tier::Archive, 3)]);
+}
+
+#[test]
+fn nothing_is_announced_when_no_action_is_left_for_it() {
+    // The first move fits; the second needs a file of the quarantine gone.
+    let start = Start {
+        arch_free: 26_000,
+        actions: 1,
+        ..SMALL
+    };
+    let mut w = quarantine_world(&start);
+    let told = Told(std::sync::Arc::default());
+    let seen = told.0.clone();
+    w.lp.set_observer(Box::new(told));
+    let r = w.tick();
+    assert_eq!((r.moved, r.truncated), (1, true), "{r:?}");
+    assert_eq!(*seen.lock().unwrap(), []);
 }
 
 #[test]
