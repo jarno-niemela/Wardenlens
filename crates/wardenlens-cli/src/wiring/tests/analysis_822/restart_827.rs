@@ -181,11 +181,14 @@ async fn the_stop_saves_the_masks_after_the_events() {
         let store = Arc::new(Slow { stalls });
         let tuning = event_service::Tuning::default();
         let service = event_service::Service::start(store, hub, inputs, snapshot, tuning);
+        let has_unwritten = service.has_unwritten();
         let at = wall.load(Ordering::SeqCst);
         feed.send(Ok(motion_starts("cam-ok", at, &mono))).unwrap();
         wardenlens_core::events::EventFeed::recv(&mut watching.feed)
             .await
             .unwrap();
+        // This is what a save waits for while the service runs.
+        assert!(has_unwritten() || !stalls);
         tokio::time::pause();
         let (judges, saved) = kept::unsaved().await;
         tokio::time::resume();
@@ -207,6 +210,7 @@ async fn the_stop_saves_the_masks_after_the_events() {
         let stopped = super::super::super::shut_down(parts, deadline, limit, &stats).await;
         assert_eq!(stopped.is_ok(), !stalls);
         assert_eq!(saved(), saves, "{stalls}");
+        assert!(stalls || !has_unwritten());
         tokio::time::resume();
     }
 }

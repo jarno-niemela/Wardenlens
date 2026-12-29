@@ -263,6 +263,9 @@ async fn a_mask_that_cannot_be_read_yet_is_never_replaced() {
             .len(),
         1
     );
+    // What was learned before that is given up, so there is nothing to save.
+    desk.kept.finish(soon()).await;
+    assert_eq!(store.saved().len(), 0);
 
     let store = FakeStore::new((0..99).map(|_| Err(in_use())).collect(), vec![]);
     let mut desk = Desk::new(&store).await;
