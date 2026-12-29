@@ -136,7 +136,7 @@ checked**, and our mixture works per pixel. For difference, average, block match
 ## 3. From cells to events
 
 A pure rule set in core, one per camera, fed with every report. A valid frame is **moving** if one blob has at least `s` cells or the change is wide: `s` is 4, 2 or 1 for sensitivity low, medium or
-high. Cells with at most one empty cell between them are one blob, as for the tracks of ADR 0017, so what starts an event is also what R4 can judge. **Counted** are valid frames and further light steps (below). **Quiet** is a
+high. Cells with at most one empty cell between them are one blob. The tracks of ADR 0017 join only cells that touch, so R4 can find no track in what started an event; it is then shown. **Counted** are valid frames and further light steps (below). **Quiet** is a
 valid frame that neither moves nor is blind (spread below 5, or below 6 while the state is blind).
 
 | situation | rule |
@@ -146,15 +146,17 @@ valid frame that neither moves nor is blind (spread below 5, or below 6 while th
 | **one light step**, mode change | neither moving nor quiet; clears the 5 frames. The settling frames after it count, so the person who switched the lamp on is seen |
 | **a further light step** within the 15 settling frames | **moving**, clears nothing. A lamp switched on and off gives one such frame, no event. Somebody right at the lens or a light that flashes every 2 frames or faster gives 3 such frames in 5, and that starts one. A slower light starts none by itself, but the frames between are judged as usual. Such an event is doubt (section 4) |
 | **wide change** | moving. It may be a cloud, but also somebody close to the lens |
-| **no statement**: a warm-up frame (start, gap over 1 s, dropped `Pending`, changed setting), or no frame for 2 s | **lost video**, at once and once: `Lost`, stamped with the wall time of the last quiet or moving frame. Never an `Inactive`. If the engine is already in its hold, the event ends there as `stopped` (ADR 0007 rule 6). `Connected` follows with the first valid frame |
+| **no statement**: a warm-up frame (start, gap over 1 s, dropped `Pending`, changed setting), or no frame for 2 s while no report waits to be read | **lost video**, at once and once: `Lost`, stamped with the wall time of the last quiet or moving frame. Never an `Inactive`. If the engine is already in its hold, the event ends there as `stopped` (ADR 0007 rule 6). `Connected` follows with the first valid frame. A warm-up or a gap over 1 s also clears the 5 frames; the 2 s alone do not, because a late frame is not a lost one |
+| **a hole**: reports are missing by their number, and the frames around it arrived at most 1 s apart (the gap that the analyser bridges) | the missing ones could not be seen: neither moving nor quiet. The 5 frames stay, the 10 quiet ones are counted anew, and each missing one counts for "no end in sight". A longer hole is lost video |
+| **new rules** (start, changed setting, failed task) | the first signal is a `Lost`, stamped with the time of the first call, so nothing of the rules before stays active or latched. The engine shows nothing for it if the source was not active |
 | **blind picture**: the spread of the 768 cell means, from their 5th to their 95th percentile, is below 5 | after 25 such frames, whether they move or not: `not_watching`, cause `picture_plain`; back to `watching` with the first frame at 6 or more; between 5 and 6 nothing changes. The detector runs on, and 3 of 5 moving frames still start an event |
 | **no end in sight**: 25 frames in a row (5 s) without movement, fewer than 10 of them quiet | `Lost`, so no event hangs open in a picture at the blind limit |
 | **frozen picture**: 300 equal luma planes in a row (60 s) | state `not_watching`, cause `picture_frozen`, until a plane differs. In these first 60 s it reads as calm: an open event ends as `stopped` |
-| **the engine closed the event** for any reason but our own end (`max_open`, above all) | compare with the open set. **No open event of this source:** send `Inactive` at once, whatever the cells do, forget a waiting end, clear the 5 frames; the normal start rule then opens the next event. **The engine has already opened a new one:** it is ours, nothing is sent, except an end that was waiting, which goes out at once. So a close gives one new event, never two, and the rule does not need to know whether the engine latches the source (shown events) or not (filtered events, #815) |
+| **the engine closed the event** for any reason but our own end (`max_open`, above all) | compare with the open set. **No open event of this source** (one that only the camera reports is not ours): send `Inactive` at once, whatever the cells do, or `Lost` if that was waiting, and clear the 5 frames; the normal start rule then opens the next event. **The engine has already opened a new one:** it is ours, nothing is sent, except an end that was waiting, which goes out at once. So a close gives one new event, never two, and the rule does not need to know whether the engine latches the source (shown events) or not (filtered events, #815) |
 | **restart** | the engine closes open events (ADR 0007 section 5). After 5 s of warm-up, movement that goes on opens a new one |
 | **clock** | all durations are counted in frames or on the monotonic clock. The wall clock only stamps |
 
-**How the task hears of a close.** It subscribes to the event feed. At a `Closed` of its event, and after `Lagged` or the end of the feed, it takes a new snapshot of the open set, which is always the state after a whole engine step, and applies
+**How the task hears of a close.** It subscribes to the event feed. At every change of a `motion` event of the camera, and after `Lagged` or the end of the feed, it takes a new snapshot of the open set, which is always the state after a whole engine step, and applies
 the rule above if it thinks an event is open and that event is gone. If its `Active` was merely still on its way, the movement starts again within the hold and joins the same event.
 
 **Limit per hour.** A bucket of 10 starts, one more every 120 s. A start takes one, unless it joins an event still in the engine's hold. **An end, `Inactive` or `Lost`, is sent only when at least one start is left**;
@@ -177,12 +179,14 @@ strong noise reduction; if not, it wrongly reads "not watching" in a still scene
   the event that follows at `max_open` would start two minutes early.
 - **A mode change while the picture settles is a further light step.** Something without colour right at the lens makes the analyser report infrared, so it cannot be told from the camera switching over. The price: a camera that hunts for its exposure
   when it switches can give an event at dusk and dawn, always shown.
-- **One empty cell between cells of a blob** is one more than the tracks of ADR 0017 bridge within a frame. It stays, because all numbers of section 2 were measured with it. If the parts are different tracks with one cell each, R4 finds nothing, so the event is shown.
-- `Lost` is sent only for an open event, and `Connected` only after a `Lost`; without an event only the state changes. A report that is missing by its number is lost video too.
+- **One empty cell between cells of a blob** stays, although the tracks do not bridge it, because all numbers of section 2 were measured with it. #854 counts the plant events that stay visible because R4 found no track.
+- `Lost` is sent only for an open event, and `Connected` only after a `Lost`; without an event only the state changes. New rules are the exception to both.
+- **Late frames.** Frames are judged by their own numbers and arrival times, never by the present. `tick` has to be told whether reports wait, and while some do there is no silence. If the answer is wrong, an event can end as lost too early, but the next start still comes.
+- **Holes.** Missing reports count for "no end in sight", or a blind picture with holes would outlast the crash window of section 4.
 - The spread counts in every frame, warm-ups and light steps included, so a covered lens is known as soon as the camera is back.
 - Frozen: each picture is compared with the one before it, which the analyser holds anyway after the 3x3 mean. In live video the first pixels differ; a repeat costs 0.04 ms. Nothing else is kept.
 - A start within the hold after an earlier end, but after a `Lost`, is a new event and takes a start.
-- The rules know their event by its id. The task asks for a new snapshot after every change of such an event, not only after its close.
+- The rules know their event by its id. They get all open events of the camera with their sources and pick the one that has the analysis, so an event that only the camera reports is never taken for ours.
 
 **As a source.** `EventSource` gains `Analysis`, name `analysis`, code 8 (reserved in ADR 0007 section 1; the CHECK already allows it, so no migration). A catalogue entry that names it is refused: the
 catalogue says what a camera sends. The kind is always `motion`. The task sends the lease of ADR 0017 section 6 before the `Active`, on the same queue, so the event opens as `pending`. If a camera also has events of its own, both sources share one event.
@@ -217,7 +221,7 @@ do not show is neither raised nor judged. Only the recording has it.
 | R5 streak | rare: one insect of 2 frames does not start an event |
 
 **As built (#847).** The judge finds (b) itself, in the reports: a further light step in any frame from the look-back on, of the average or of the raising method. That is a little more than the moving frames that started the event, and a new event of the engine begins without the
-doubt of the last one, except for its look-back. For (a) it gets the report of the raising method too. A wide change that only this method sees counts as well.
+doubt of the last one, except for its look-back. For (a) it gets the report of the raising method too, together with its own. Who raised an event comes from its sources alone, because an event can have both from its open on. A wide change that only this method sees counts as well.
 
 **Does (a) cost much?** Not in the scenes: with a swaying plant or a clock text in `E` no method had a blob outside it in 875 and 300 frames. With a person in the dark beside them, the average had none either and flow 26 and 28 frames, so without (a)
 R4 would have hidden a person whom flow had seen. `E` was a stand-in there: cells of the average, grown by one.
@@ -343,12 +347,12 @@ Cameras live in the registry, not in the TOML file, so the settings per camera a
 | #846 | 1 | add `begin`/`finish`, "a dropped `Pending` gives a warm-up", the spread of the cell means, "step while settling" |
 | #847 | 3 | the limit delays an end and never a start; the level rule after a close; blind, frozen and lost pictures; blobs with a gap of one cell; tell the judge of further light steps. Port the tests of `spikes/software-motion/rules` |
 | #848 | 6 | columns in the registry with a migration, and CLI options, not the TOML file; also touches `index`; log every change |
-| #849 | 3, 4, 6 | add blocked by #824; `EventSource::Analysis`, refused in the catalogue; models without an entry count as without events; the close from the feed, also after `Lagged`; count drop-outs |
+| #849 | 3, 4, 6 | add blocked by #824; `EventSource::Analysis`, refused in the catalogue; models without an entry count as without events; the close from the feed, also after `Lagged`; count drop-outs; tell the judge when the sources of an event change, and `tick` whether reports wait; what the judge does if the raising method has no report for a frame |
 | #858 (after #815) | 4 | `Judged` gains `complete`, sent when video is lost and only for the last delivered frame; what the end of a lease does if the sources are exactly `{analysis}` |
 | #819 | 4 | crash window of 30 s + `hold` + 127 s for rows with source `analysis` |
 | #820, #824 | 4 | R4 with `min(2, s)` only for `{analysis}`, tested with a camera event at `high`; doubt (a) and (b); complete evidence. Scenes: plant or clock in `E` and a person only flow sees; a person under a lamp that toggles every frame for 9 s |
 | #850, #852, #851, #853 | 2 | build in this order; #853 (flow) last. #851: "becomes background" means under 15 % of the frames active, not none |
-| #854 | 7 | add the visible false events after the filter, all scenes of section 2, the counts, and the decision about flow |
+| #854 | 7 | add the visible false events after the filter, all scenes of section 2, the counts, and the decision about flow; the plant events that stay visible because R4 found no track |
 | #855 | 5 | record approvals 1 to 3; needs 4 to 6; first step is CUDA in the sandbox; measure where the GPU wins |
 | #856 | 6 | add blocked by #857 (API); flow is marked as experimental |
 | #857 | 6 | API, rules of ADR 0017 section 8: `GET /api/v1/cameras/{id}/motion-detection` (viewer), `PUT` (admin, logged), and `GET .../motion-detection/cells` (viewer): the newest cell set with its time. The server allows one a second per principal and camera, else 429 |
