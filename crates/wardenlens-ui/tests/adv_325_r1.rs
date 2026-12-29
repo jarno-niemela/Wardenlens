@@ -36,6 +36,8 @@ fn ev(id: u64, start: i64, end: Option<i64>) -> EventDto {
         ended_at: end,
         end_reason: end.map(|_| "stopped".to_owned()),
         truncated: false,
+        verdict: None,
+        filter_reason: None,
     }
 }
 

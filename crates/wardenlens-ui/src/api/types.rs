@@ -543,6 +543,11 @@ api_type! {
         end_reason: Option<String>,
         /// True when `ended_at` is not the end of the activity.
         truncated: bool,
+        /// What is thought of the event: `none`, `pending`, `real` or `filtered`; read by `verdict::Verdict::of`. Absent from a
+        /// server that does not judge events yet.
+        verdict: Option<String>,
+        /// Why it is a false alarm; `null` (read as absent) unless `verdict` is `filtered`.
+        filter_reason: Option<String>,
     }
 }
 

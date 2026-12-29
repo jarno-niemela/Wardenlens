@@ -1279,3 +1279,35 @@ fn the_debug_output_names_the_recheck_cause() {
     assert!(shown.contains("cause: Refused"), "{shown}");
     assert!(!shown.contains("TOKEN-X"), "{shown}");
 }
+
+/// #823: the verdict is read from both kinds of frame, `null` as absent, and a frame of a server that sends none still reads.
+#[test]
+fn a_verdict_is_read_from_a_snapshot_and_an_event_and_may_be_missing() {
+    let mut judged = record(1, 10, None);
+    judged["verdict"] = json!("filtered");
+    judged["filter_reason"] = json!("streak");
+    let mut open = record(2, 20, None);
+    open["verdict"] = json!("pending");
+    open["filter_reason"] = Value::Null;
+    let read = |e: &EventDto| (e.verdict.clone(), e.filter_reason.clone());
+    let some = |s: &str| Some(s.to_owned());
+    let Message::Snapshot { events, .. } = parse(&snapshot(
+        1,
+        &[judged.clone(), open, record(3, 30, None)],
+        false,
+    )) else {
+        panic!("not a snapshot");
+    };
+    assert_eq!(
+        events.iter().map(read).collect::<Vec<_>>(),
+        [
+            (some("filtered"), some("streak")),
+            (some("pending"), None),
+            (None, None)
+        ]
+    );
+    let Message::Event { event: e, .. } = parse(&event(2, "updated", &judged)) else {
+        panic!("not an event");
+    };
+    assert_eq!(read(&e), (some("filtered"), some("streak")));
+}

@@ -62,7 +62,7 @@ async fn the_store_lists_newest_first_with_ties_by_id_and_pages_by_cursor() {
         seed(3, "cam-2", "person", T0 - 100, None),
         seed(4, "cam-1", "vehicle", T0 - 500, Some(T0 - 400)),
     ] {
-        e.store(&s).unwrap();
+        e.store(&s, Verdict::None).unwrap();
     }
     let all = list(&e, &filter(), 100, None).await.unwrap();
     assert_eq!(
@@ -109,22 +109,26 @@ fn a_bad_seed_is_an_error_naming_what_is_wrong() {
         (seed(1, "cam-1", "motion", -1, None), "an event start"),
     ];
     for (bad, what) in table {
-        let err = e.store(&bad).unwrap_err().to_string();
+        let err = e.store(&bad, Verdict::None).unwrap_err().to_string();
         assert!(err.contains(what), "{err}");
     }
-    e.store(&seed(1, "cam-1", "motion", T0, None)).unwrap();
+    e.store(&seed(1, "cam-1", "motion", T0, None), Verdict::None)
+        .unwrap();
     assert!(
-        e.store(&seed(1, "cam-1", "motion", T0, None))
+        e.store(&seed(1, "cam-1", "motion", T0, None), Verdict::None)
             .unwrap_err()
             .to_string()
             .contains("seeded twice")
     );
     // Opening needs an open seed and a fresh id; closing needs an open event.
     assert!(
-        e.open(&seed(2, "cam-1", "motion", T0, Some(T0 + 1)))
+        e.open(&seed(2, "cam-1", "motion", T0, Some(T0 + 1)), Verdict::None)
             .is_err()
     );
-    assert!(e.open(&seed(1, "cam-1", "motion", T0, None)).is_err());
+    assert!(
+        e.open(&seed(1, "cam-1", "motion", T0, None), Verdict::None)
+            .is_err()
+    );
     assert!(
         e.close(99, T0)
             .unwrap_err()
@@ -144,14 +148,22 @@ fn a_bad_seed_is_an_error_naming_what_is_wrong() {
 #[tokio::test]
 async fn the_feed_announces_in_order_and_a_subscription_starts_from_the_open_events() {
     let e = FakeEvents::new();
-    e.store(&seed(1, "cam-1", "motion", T0 - 10, None)).unwrap();
-    e.store(&seed(2, "cam-1", "motion", T0 - 20, Some(T0 - 15)))
+    e.store(&seed(1, "cam-1", "motion", T0 - 10, None), Verdict::None)
         .unwrap();
+    e.store(
+        &seed(2, "cam-1", "motion", T0 - 20, Some(T0 - 15)),
+        Verdict::None,
+    )
+    .unwrap();
     let mut sub = e.subscribe();
     assert_eq!(sub.seq, 0);
     assert_eq!(sub.open.len(), 1, "only the open event is in the snapshot");
     assert_eq!(sub.open[0].id().get(), 1);
-    assert_eq!(e.open(&seed(3, "cam-1", "person", T0, None)).unwrap(), 1);
+    assert_eq!(
+        e.open(&seed(3, "cam-1", "person", T0, None), Verdict::None)
+            .unwrap(),
+        1
+    );
     assert_eq!(e.close(3, T0 + 9).unwrap(), 2);
     let a = sub.feed.recv().await.unwrap();
     let b = sub.feed.recv().await.unwrap();
@@ -203,13 +215,14 @@ fn a_logged_query_reads_back_and_anything_else_is_none() {
             }),
         ),
         (
-            "/api/v1/events?camera=cam-1&kind=person&from=2026-01-14T12%3A00%3A00.000Z&to=2026-01-15T12%3A00%3A00.000Z&limit=50&cursor=c50%3Aab",
+            "/api/v1/events?camera=cam-1&kind=person&from=2026-01-14T12%3A00%3A00.000Z&to=2026-01-15T12%3A00%3A00.000Z&limit=50&show=all&cursor=c50%3Aab",
             Some(EventQuery {
                 camera: some("cam-1"),
                 kind: some("person"),
                 from: some("2026-01-14T12:00:00.000Z"),
                 to: some("2026-01-15T12:00:00.000Z"),
                 limit: some("50"),
+                show: some("all"),
                 cursor: some("c50:ab"),
             }),
         ),
@@ -445,4 +458,35 @@ async fn the_real_event_socket_sends_hello_the_snapshot_and_each_change() {
         }
     }
     server.stop().await;
+}
+
+/// #823: a verdict changes as the service lets it, also after the close, and the change is stored and announced.
+#[tokio::test]
+async fn a_judged_event_is_stored_and_announced_and_an_impossible_change_is_refused() {
+    use wardenlens_core::events::FilterReason;
+    let filtered = Verdict::Filtered(FilterReason::Streak);
+    let e = FakeEvents::new();
+    let s = seed(1, "cam-1", "motion", T0 - 20, Some(T0 - 15));
+    e.store(&s, Verdict::Pending).unwrap();
+    let mut feed = e.subscribe().feed;
+    assert_eq!(e.judge(1, filtered).unwrap(), 1);
+    let told = feed.recv().await.unwrap();
+    assert_eq!(
+        (told.change, told.event.verdict()),
+        (Change::Updated, filtered)
+    );
+    assert!(!told.event.is_open());
+    e.judge(1, Verdict::Real).unwrap();
+    assert!(e.judge(1, filtered).is_err());
+    assert!(e.judge(9, filtered).is_err());
+    let id = EventId::new(1).unwrap();
+    assert_eq!(
+        e.get(id).await.unwrap().map(|e| e.verdict()),
+        Some(Verdict::Real)
+    );
+    e.delete(1);
+    assert!(e.get(id).await.unwrap().is_none());
+    // Only a motion event is judged.
+    let person = seed(2, "cam-1", "person", T0, None);
+    assert!(e.open(&person, Verdict::Pending).is_err());
 }
