@@ -30,7 +30,7 @@ fn add(way: &mut Way, at: u32, cells: &CellSet) {
 }
 
 fn passes(frames: &[CellSet]) -> bool {
-    way(frames).passes()
+    way(frames).passing().is_some()
 }
 
 #[test]
@@ -119,14 +119,14 @@ fn a_joined_way_brings_its_extent_and_its_large_blob() {
     let mut other = vec![block(10, 10, 2, 2); 200];
     let mut joined = here();
     joined.join(&way(&other), 0);
-    assert!(!joined.passes());
+    assert!(joined.passing().is_none());
     other[101] = block(14, 10, 2, 2);
     let mut joined = here();
     joined.join(&way(&other), 0);
-    assert!(joined.passes(), "from a frame without a sample");
+    assert!(joined.passing().is_some(), "from a frame without a sample");
     let mut joined = here();
     joined.join(&way(&[block(8, 8, 5, 5)]), 0);
-    assert!(joined.passes(), "a large blob");
+    assert!(joined.passing().is_some(), "a large blob");
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn a_far_frame_number_is_no_endless_loop() {
     let mut far = way(&[block(10, 10, 2, 2)]);
     add(&mut far, u32::MAX, &block(14, 10, 2, 2));
     add(&mut far, u32::MAX, &block(18, 10, 2, 2));
-    assert!(far.passes());
+    assert!(far.passing().is_some());
 }
 
 proptest! {
@@ -159,7 +159,7 @@ proptest! {
         joined.join(&way(&two), u32::try_from(later).unwrap());
         let whole = way(&both);
         prop_assert_eq!(joined.extent(), whole.extent());
-        prop_assert_eq!(joined.passes(), whole.passes());
+        prop_assert_eq!(joined.passing().is_some(), whole.passing().is_some());
         prop_assert_eq!(joined.frames(), whole.frames());
         prop_assert_eq!(joined.first_centre(), whole.first_centre());
     }

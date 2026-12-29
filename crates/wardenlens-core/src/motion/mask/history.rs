@@ -153,6 +153,14 @@ impl History {
         }
     }
 
+    /// For how many cells the last slot, with these hits, made the hour one with
+    /// motion.
+    pub(super) fn new_hours(&self, mode: Mode, hits: &Hits) -> u32 {
+        let cells = self.mode(mode).cells.iter().zip(hits.as_flattened());
+        let new = cells.filter(|(cell, peak)| **peak > 0 && cell.slots == MOTION_SLOTS);
+        u32::try_from(new.count()).unwrap_or(u32::MAX)
+    }
+
     /// Passes the time of one slot, for both modes. Returns whether an hour
     /// ended.
     pub(super) fn next_slot(&mut self) -> bool {
