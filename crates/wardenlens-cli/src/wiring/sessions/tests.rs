@@ -270,6 +270,7 @@ fn setup_errors_map_to_fixed_codes_and_log_no_prose() {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.contains("ERROR") && text.contains(code), "{text}");
         assert!(!text.contains(&e.to_string()), "{text}");
+        assert!(text.contains("until the service is restarted"), "{text}");
     }
 }
 

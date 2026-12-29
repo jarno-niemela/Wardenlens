@@ -129,7 +129,8 @@ impl UserAdmin for SharedIndex {
 
     async fn set_role(&self, name: &Username, role: Role) -> Result<ChangeOutcome, AuthStoreError> {
         let name = name.clone();
-        self.auth_write(move |i| i.set_user_role(&name, role)).await
+        self.auth_write(move |i| i.set_user_role(&name, role).map(ChangeOutcome::from))
+            .await
     }
 
     async fn disable(&self, name: &Username) -> Result<ChangeOutcome, AuthStoreError> {

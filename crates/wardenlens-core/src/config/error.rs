@@ -120,6 +120,16 @@ pub enum ConfigError {
         /// Largest accepted value.
         max: i64,
     },
+    /// An integer that is neither 0, which switches the limit off, nor inside the range.
+    #[error("key {key} must be 0 (no limit) or in the range {min} to {max}")]
+    NotZeroOrInRange {
+        /// Dotted key.
+        key: &'static str,
+        /// Smallest accepted value other than 0.
+        min: i64,
+        /// Largest accepted value.
+        max: i64,
+    },
     /// `api.listen` is not acceptable.
     #[error("key api.listen rejected: {}", match reason {
         ListenProblem::NotSocketAddr => "not an ip:port socket address",

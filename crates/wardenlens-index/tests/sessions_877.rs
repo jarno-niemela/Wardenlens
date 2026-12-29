@@ -386,6 +386,53 @@ fn a_start_counts_what_it_removed_and_a_second_one_removes_nothing() {
     assert_eq!(s.times(3), Some((0, D400)));
 }
 
+/// A start on a disk where nothing can be written: it works while there is nothing to change, and
+/// it moves no generation. A trigger that refuses the bump of every commit stands for the disk.
+#[test]
+fn a_start_with_nothing_to_change_commits_nothing_and_works_on_a_full_disk() {
+    let generation = |s: &Store| -> i64 {
+        raw(&s.path)
+            .query_row("SELECT generation FROM index_meta", [], |r| r.get(0))
+            .unwrap()
+    };
+    let default = SessionLimits::DEFAULT;
+    let now = Some(at(T0 + START));
+    // The last use and the end of the session, if there is one, and whether the start changes it.
+    for (limits, now, row, changes) in [
+        (default, now, None, false),
+        (default, now, Some((0, D400)), false),
+        (default, now, Some((0, WEEK)), true), // ended by the former defaults
+        (default, now, Some((0, DAY)), true),  // ended
+        // Without a clock nothing is deleted: only the idle or only the absolute limit lowers.
+        (limits(86_400, 0), None, Some((0, DAY + 1)), true),
+        (limits(86_400, 86_400), None, Some((HOUR, DAY + HOUR)), true),
+        (limits(86_400, 86_400), None, Some((HOUR, DAY)), false),
+    ] {
+        let label = format!("{limits:?} {row:?}");
+        let mut s = store();
+        if let Some((seen, end)) = row {
+            s.row(1, 0, seen, end);
+        }
+        let start = |s: &mut Store| {
+            let old = OldSessions::EndByOldDefaults;
+            s.idx.apply_session_limits(now, &limits, old)
+        };
+        let before = generation(&s);
+        raw(&s.path)
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE UPDATE ON index_meta \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END",
+            )
+            .unwrap();
+        assert_eq!(start(&mut s).is_err(), changes, "{label}");
+        assert_eq!(s.times(1), row, "{label}: rolled back");
+        raw(&s.path).execute_batch("DROP TRIGGER full").unwrap();
+        start(&mut s).unwrap();
+        let moved = generation(&s) - before;
+        assert_eq!(moved, i64::from(changes), "{label}");
+    }
+}
+
 /// Without a usable clock nothing is known to have ended, but a shorter setting still counts.
 #[test]
 fn a_start_without_a_clock_only_lowers() {

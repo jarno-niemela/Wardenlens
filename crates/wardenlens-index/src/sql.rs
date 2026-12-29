@@ -217,8 +217,8 @@ pub(crate) const SET_PASSWORD: &str = "UPDATE users SET password_hash = ?2, \
 pub(crate) const REHASH_PASSWORD: &str =
     "UPDATE users SET password_hash = ?2 WHERE name = ?1 AND password_hash = ?3";
 
-/// ?1 name, ?2 role code.
-pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1";
+/// ?1 name, ?2 role code. The same role again changes no row.
+pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1 AND role <> ?2";
 
 /// ?1 name.
 pub(crate) const DISABLE_USER: &str = "UPDATE users SET disabled = 1 WHERE name = ?1";

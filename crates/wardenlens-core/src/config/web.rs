@@ -149,6 +149,16 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
 const SESSION_IDLE: &str = "session_idle_secs";
 const SESSION_ABSOLUTE: &str = "session_absolute_secs";
 
+/// The range error of a key that also takes 0.
+fn or_zero(e: ConfigError) -> ConfigError {
+    match e {
+        ConfigError::OutOfRange { key, min, max } => {
+            ConfigError::NotZeroOrInRange { key, min, max }
+        }
+        other => other,
+    }
+}
+
 /// `auth.session_idle_secs` and `auth.session_absolute_secs` (ADR 0020 section 1). An absolute of
 /// 0 is "no absolute limit". The idle default is `min(400 days, absolute)`, so a config that sets
 /// only the absolute limit still starts; an explicit idle above it is refused.
@@ -162,7 +172,8 @@ fn session_limits(auth: &Table) -> Result<(u32, u32), ConfigError> {
             MIN_SESSION_ABSOLUTE_SECS,
             MAX_SESSION_ABSOLUTE_SECS,
             DEFAULT_SESSION_ABSOLUTE_SECS,
-        )?,
+        )
+        .map_err(or_zero)?,
     };
     let idle_default = match absolute {
         0 => DEFAULT_SESSION_IDLE_SECS,

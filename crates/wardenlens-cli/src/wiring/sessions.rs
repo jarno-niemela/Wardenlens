@@ -68,11 +68,12 @@ impl From<SessionSetupError> for KeyError {
 }
 
 /// The one `error` line of a service whose session routes are disabled: a fixed code only, never
-/// the text of an underlying error.
+/// the text of an underlying error. Nothing tries again while the service runs.
 pub(super) fn log_disabled(e: KeyError) {
     tracing::error!(
         reason = e.code(),
-        "session routes are disabled and answer 503; recording and the token API continue"
+        "session routes are disabled and answer 503 until the service is restarted; \
+         recording and the token API continue"
     );
 }
 

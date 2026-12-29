@@ -364,13 +364,10 @@ fn session_lifetime_ranges_and_order() {
         ));
         assert_eq!(r.is_ok(), ok, "absolute {v}: {r:?}");
         if !ok {
+            let e = r.unwrap_err();
             assert_eq!(
-                r,
-                Err(out_of_range(
-                    "auth.session_absolute_secs",
-                    3_600,
-                    34_560_000
-                ))
+                e.to_string(),
+                "key auth.session_absolute_secs must be 0 (no limit) or in the range 3600 to 34560000"
             );
         }
     }

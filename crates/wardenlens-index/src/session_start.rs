@@ -31,7 +31,8 @@ fn millis(d: wardenlens_core::time::DurationMs) -> i64 {
 impl Index {
     /// Applies the limits to every stored session, in one transaction: ends the old rows as `old`
     /// says, lowers each end to what `limits` allow (never raises one: only a use does) and
-    /// deletes the ended rows. Returns how many sessions were deleted.
+    /// deletes the ended rows. Returns how many sessions were deleted. When no row changes nothing
+    /// is committed, so a start with nothing to do also works on a full disk.
     ///
     /// `now` is `None` when the wall clock is outside the supported range. Then nothing is known
     /// to have ended and the ends are only lowered.
@@ -45,7 +46,8 @@ impl Index {
         old: OldSessions,
     ) -> Result<u64, IndexError> {
         const OP: &str = "apply session limits";
-        sql::write_tx(&mut self.conn, OP, |w| {
+        let mut removed = 0;
+        sql::write_tx_opt(&mut self.conn, OP, |w| {
             let mut deleted = 0;
             // Before the ends are lowered: afterwards an old row no longer looks like one.
             if let (Some(now), OldSessions::EndByOldDefaults) = (now, old) {
@@ -57,14 +59,19 @@ impl Index {
                     )
                     .map_err(IndexError::sqlite(OP))?;
             }
-            w.write(sql::LOWER_TO_IDLE_LIMIT, [millis(limits.idle())])
+            let mut lowered = w
+                .write(sql::LOWER_TO_IDLE_LIMIT, [millis(limits.idle())])
                 .map_err(IndexError::sqlite(OP))?;
             if let Some(absolute) = limits.absolute() {
-                w.write(sql::LOWER_TO_ABSOLUTE_LIMIT, [millis(absolute)])
+                let n = w
+                    .write(sql::LOWER_TO_ABSOLUTE_LIMIT, [millis(absolute)])
                     .map_err(IndexError::sqlite(OP))?;
+                lowered = lowered.saturating_add(n);
             }
             let ended = now.map_or(Ok(0), |now| delete_ended(w, now, OP))?;
-            Ok(ended.saturating_add(u64::try_from(deleted).unwrap_or(u64::MAX)))
-        })
+            removed = ended.saturating_add(u64::try_from(deleted).unwrap_or(u64::MAX));
+            Ok((removed > 0 || lowered > 0).then_some(()))
+        })?;
+        Ok(removed)
     }
 }

@@ -315,27 +315,49 @@ of `[auth]` shorten that; `serve` logs both at start.
 
 Before, a login ended after 12 h without use and after 7 days at the latest.
 
+**Check the clock of the host first** (`timedatectl`). If it is behind at the first start, logins that had already ended stay and can be used again.
+
 * **Neither key is set:** nothing to do. Logins that still worked go on and last 400 days from their next use. A login that had already ended stays ended.
   A device that was not used since the update can be logged out once by a later restart. That is on purpose: its 12 h are over.
 * **One or both keys are set:** they keep their meaning, also when the values are the old defaults (43200 and 604800). With only `session_idle_secs` set, the old limit of
-  7 days is gone; set `session_absolute_secs = 604800` to keep it. To get the 400 days, **start the new version once with the old lines, then remove them** and restart.
-  Without that first start, logins that had already ended can come back.
+  7 days is gone; set `session_absolute_secs = 604800` to keep it.
+* **To change the keys at the update:** start the new version once with the old lines, or with neither key if none was set. **Only then** set new values, or remove the lines to
+  get the 400 days, and restart. If the first start already has other values, logins that had already ended can come back.
+* **After the lines are removed,** a device that was not used in the 12 h before that restart may have to log in once more. This happens to logins whose end was exactly 7 days after
+  the login: they look like logins of the old version. It can happen when either key was 604800.
 
 ### Going back a version
 
 1. Remove `session_absolute_secs = 0` and any `session_idle_secs` above 604800 or `session_absolute_secs` above 2592000 from the config. The previous version refuses to start with
    them. It also refuses `session_absolute_secs` below 43200 without a `session_idle_secs`.
-2. Start the previous version. It reads the logins of the new one, but only its 12 h without use end them (or your `session_idle_secs`), not its 7 days: such a login can go on for up
-   to 400 days while it is used. To end them all, give every user a new password with `user passwd`.
+2. Start the previous version. It reads the logins of the new one, but it does not move their end:
+   * **`session_idle_secs` was not set:** its 12 h without use end them, not its 7 days. Such a login can go on for up to 400 days while it is used.
+   * **`session_idle_secs` was set:** each login ends once, also when it is in use, at the latest that long after its last use in the new version. Then people log in again.
+
+   To end them all, stop the service and give every user a new password, as in step 3 below.
 
 ### After restoring an old index
 
 An old copy of the index brings back what was ended or changed since: logins, now with up to 400 days, old passwords, old roles, disabled or deleted users and revoked tokens. Do this **before the
-restored service starts**:
+restored service starts**. The service is stopped, so each command runs in a container of its own, with the volumes and the config of the service:
 
-1. `wardenlens user passwd <name>` for every user. This also ends the logins of that user.
-2. `wardenlens user list`: disable or delete who should not be there, and check each role.
-3. `wardenlens token list`: revoke what should not be there.
+1. `docker compose run --rm wardenlens user list` shows every user and role.
+2. For who should not be there: `docker compose run --rm wardenlens user disable <name>`, or `user delete <name>`. For a wrong role: `user role <name> <viewer|admin>`.
+3. `docker compose run --rm wardenlens user passwd <name>` for every user that is left. It asks for the new password and ends the logins of that user.
+4. `docker compose run --rm wardenlens token list`, then `token revoke <id>` in the same form for what should not be there.
+5. `docker compose up -d`.
+
+### The web login answers 503 after a start
+
+If `serve` cannot apply the limits to the stored logins, it switches the web login off, because a login past its limit could still work. Recording and the API with tokens go on. The
+log has one line "session routes are disabled" with the reason:
+
+| reason | meaning | do |
+|---|---|---|
+| `sessions_busy` | another program held the index for longer than 5 s | end that program, then restart the service |
+| `sessions_not_updated` | the index could not be changed, for example because its disk is full | free space or repair the disk, then restart the service |
+
+`serve` does not try again by itself: `docker compose restart wardenlens`.
 
 ## Volumes
 

@@ -460,7 +460,13 @@ fn delete_removes_the_user_and_sessions_and_role_changes_the_role() {
     assert_eq!(site.user("alice").unwrap().role, Role::Admin);
     assert!(!has_session(&site, &a), "a role change ends the session");
     assert!(has_session(&site, &b), "and only that user's");
+    assert!(text(&out.stderr).contains("alice is now admin; ended its sessions"));
     let a = sign_in(&site, "alice", 3);
+    // The same role again ends nothing and does not say so.
+    let out = site.run(&["user", "role", "alice", "admin"]);
+    assert_eq!(code(&out), 0);
+    assert!(text(&out.stderr).contains("alice already is admin; nothing changed"));
+    assert!(has_session(&site, &a));
     assert_eq!(code(&site.run(&["user", "delete", "alice"])), 0);
     assert!(site.user("alice").is_none());
     assert!(site.user("bob").is_some());

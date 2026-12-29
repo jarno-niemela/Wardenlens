@@ -101,6 +101,27 @@ fn count(db: &sql::Db, stmt: sql::ReadSql, arg: Option<&str>) -> Result<i64, Ind
     r.map_err(IndexError::sqlite("count users"))
 }
 
+/// What [`Index::set_user_role`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleChange {
+    /// The user has the new role, and their sessions are deleted.
+    Changed,
+    /// The user already had this role; nothing changed and the sessions stay.
+    Same,
+    /// No such user; nothing changed.
+    NotFound,
+}
+
+impl From<RoleChange> for ChangeOutcome {
+    /// For the port, whose callers ask only whether the user has the role now.
+    fn from(c: RoleChange) -> Self {
+        match c {
+            RoleChange::Changed | RoleChange::Same => Self::Changed,
+            RoleChange::NotFound => Self::NotFound,
+        }
+    }
+}
+
 fn outcome(changed: usize) -> ChangeOutcome {
     if changed > 0 {
         ChangeOutcome::Changed
@@ -300,13 +321,9 @@ impl Index {
     ///
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn set_user_role(
-        &mut self,
-        name: &Username,
-        role: Role,
-    ) -> Result<ChangeOutcome, IndexError> {
+    pub fn set_user_role(&mut self, name: &Username, role: Role) -> Result<RoleChange, IndexError> {
         const OP: &str = "set role";
-        let mut out = ChangeOutcome::NotFound;
+        let mut out = RoleChange::Changed;
         sql::write_tx_opt(&mut self.conn, OP, |w| {
             // Sessions first: afterwards the old role is gone and nothing says it was another one.
             w.write(
@@ -317,7 +334,14 @@ impl Index {
             let n = w
                 .write(sql::SET_ROLE, rusqlite::params![name.as_str(), role.code()])
                 .map_err(IndexError::sqlite(OP))?;
-            out = outcome(n);
+            if n == 0 {
+                let known = count(w.read_conn(), sql::USER_NAME_EXISTS, Some(name.as_str()))? > 0;
+                out = if known {
+                    RoleChange::Same
+                } else {
+                    RoleChange::NotFound
+                };
+            }
             Ok((n > 0).then_some(()))
         })?;
         Ok(out)
@@ -595,7 +619,7 @@ impl UserAdmin for TokenIndex {
         role: Role,
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
         std::future::ready(
-            self.with(|i| i.set_user_role(name, role))
+            self.with(|i| i.set_user_role(name, role).map(ChangeOutcome::from))
                 .map_err(|e| store_error(&e)),
         )
     }

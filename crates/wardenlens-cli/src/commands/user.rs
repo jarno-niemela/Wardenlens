@@ -29,7 +29,7 @@ use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{
     InvalidPassword, InvalidUsername, MAX_PASSWORD_LEN, Role, UserRecord, Username, check_password,
 };
-use wardenlens_index::{Index, IndexError};
+use wardenlens_index::{Index, IndexError, RoleChange};
 use zeroize::Zeroizing;
 
 use super::{Context, report_error};
@@ -234,11 +234,14 @@ fn apply(
             notice(term, &format!("deleted {n}"));
         }
         Parsed::SetRole(n, role) => {
-            changed(index.set_user_role(&n, role).map_err(UserError::Index)?, &n)?;
-            notice(
-                term,
-                &format!("{n} is now {role}; a changed role ends its sessions"),
-            );
+            let out = index.set_user_role(&n, role).map_err(UserError::Index)?;
+            changed(out.into(), &n)?;
+            let text = if out == RoleChange::Same {
+                format!("{n} already is {role}; nothing changed")
+            } else {
+                format!("{n} is now {role}; ended its sessions")
+            };
+            notice(term, &text);
         }
     }
     Ok(())

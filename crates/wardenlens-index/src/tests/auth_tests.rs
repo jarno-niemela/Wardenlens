@@ -20,10 +20,10 @@ use wardenlens_core::token_store::{NewToken, TokenAdmin, TokenId, TokenName, Tok
 use wardenlens_core::user::{MAX_USERS, PasswordHash, Role, UserId, Username};
 
 use super::*;
-use crate::TokenIndex;
 use crate::error::IndexError;
 use crate::migrate::MIGRATIONS;
 use crate::sql;
+use crate::{RoleChange, TokenIndex};
 
 const T0: i64 = 1_700_000_000_000;
 const HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g";
@@ -534,7 +534,7 @@ fn a_change_to_an_unknown_name_changes_and_deletes_nothing() {
     );
     assert_eq!(
         idx.set_user_role(&ghost, Role::Admin).unwrap(),
-        ChangeOutcome::NotFound
+        RoleChange::NotFound
     );
     assert_eq!(idx.disable_user(&ghost).unwrap(), ChangeOutcome::NotFound);
     assert_eq!(idx.delete_user(&ghost).unwrap(), ChangeOutcome::NotFound);
@@ -551,14 +551,16 @@ fn set_role_changes_only_the_role_and_ends_the_sessions_of_that_user() {
     sign_in(&mut idx, a, 2, T0);
     sign_in(&mut idx, b, 3, T0);
     // The same role again is no change of rights: nobody is logged out.
+    let before = (auth_gen(&idx), index_gen(&idx));
     assert_eq!(
         idx.set_user_role(&uname("alice"), Role::Viewer).unwrap(),
-        ChangeOutcome::Changed
+        RoleChange::Same
     );
     assert_eq!(n(&idx, "sessions"), 3);
+    assert_eq!((auth_gen(&idx), index_gen(&idx)), before);
     assert_eq!(
         idx.set_user_role(&uname("alice"), Role::Admin).unwrap(),
-        ChangeOutcome::Changed
+        RoleChange::Changed
     );
     let u = idx.find_user(a).unwrap().unwrap();
     assert_eq!(u.role, Role::Admin);
