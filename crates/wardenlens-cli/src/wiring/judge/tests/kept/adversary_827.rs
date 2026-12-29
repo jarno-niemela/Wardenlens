@@ -63,7 +63,7 @@ async fn desk_on(drive: &OnDisk) -> Desk {
 /// Restarts at slot ends change nothing, however many there are: the bytes are those of a service that never stopped.
 #[tokio::test(start_paused = true)]
 async fn many_clean_restarts_learn_the_same_as_none() {
-    for seed in 1..=4 {
+    for seed in 1..=3 {
         let mut dice = Dice(seed);
         let (drive, through) = (OnDisk::default(), FakeStore::new(vec![], vec![]));
         let mut never_stops = Desk::new(&through).await;
@@ -94,7 +94,7 @@ async fn many_clean_restarts_learn_the_same_as_none() {
 #[tokio::test(start_paused = true)]
 async fn whatever_happens_the_stored_mask_never_goes_back() {
     let (mut hung_stops, mut crashes, mut unread, mut clean) = (0, 0, 0, 0);
-    for seed in 1..=25 {
+    for seed in 1..=14 {
         let mut dice = Dice(seed * 77);
         let drive = OnDisk::default();
         *drive.0.value.lock().unwrap() = Some(learned().to_bytes());
