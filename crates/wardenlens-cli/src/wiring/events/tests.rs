@@ -61,6 +61,7 @@ pub(super) fn ev(id: u64, camera: &str, start: i64, end: Option<(i64, EndReason)
         started_at: ms(start),
         end,
         updated_at: ms(updated),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }

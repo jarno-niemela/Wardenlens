@@ -69,6 +69,7 @@ fn ev(id: u64, camera: &str, start: i64, end: Option<i64>, updated: i64) -> Even
         started_at: ms(start),
         end,
         updated_at: ms(updated),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }
@@ -307,6 +308,7 @@ fn a_writer_between_sweep_steps_never_loses_a_fresh_or_kept_row() {
                         reason: EndReason::Stopped,
                     },
                     updated_at: ms(now),
+                    verdict: wardenlens_core::events::Verdict::None,
                 })
                 .unwrap(),
             );

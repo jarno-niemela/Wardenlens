@@ -19,11 +19,89 @@ fn clamp(end: i64, start: i64) -> i64 {
         .min(MAX_WALL_OFF)
 }
 
+/// Verdict codes: `(code, filter reason)`.
+type V = (u8, Option<u8>);
+const NONE: V = (0, None);
+const PENDING: V = (1, None);
+
+/// True when, at instant `t`, the analysis whose newest frame is `frame` counts as lost.
+fn lost(frame: Option<u64>, t: u64) -> bool {
+    frame.is_none_or(|f| t >= f.saturating_add(5000))
+}
+
+/// What asking for `to` does to `from` (ADR 0017 section 6, "Allowed changes"), written out again.
+fn allowed(from: V, to: V) -> bool {
+    matches!((from.0, to.0), (1, 0 | 2 | 3) | (0, 2) | (3, 0 | 2))
+}
+
 struct Open {
+    /// How many events the key had opened before.
+    nth: usize,
+    v: V,
+    om: u64,
+    look: bool,
     seen: u8,
     sw: i64,
     sm: u64,
     hold: Option<(u64, i64)>,
+}
+
+impl Open {
+    /// When the verdict changes by itself, with the newest frame `frame`.
+    fn runs_out(&self, frame: Option<u64>) -> Option<u64> {
+        let lease = frame.map_or(0, |f| f.saturating_add(5000));
+        match self.v.0 {
+            1 => Some(
+                lease.min(
+                    self.om
+                        .saturating_add(if self.look { 30_000 } else { 10_000 }),
+                ),
+            ),
+            3 => Some(lease),
+            _ => None,
+        }
+    }
+}
+
+/// A closed motion event; never dropped, `cm` tells how long it can change.
+struct Shut {
+    e: Open,
+    end: i64,
+    reason: u8,
+    cm: u64,
+    /// The analysis had seen the last 2 s before the close.
+    seen_to_end: bool,
+    /// Sources that this close latched.
+    silenced: u8,
+}
+
+impl Shut {
+    fn rec(&self, id: (char, u8)) -> Rec {
+        Rec {
+            change: UPDATED,
+            end: Some(self.end),
+            reason: Some(self.reason),
+            ..self.e.rec(id, UPDATED)
+        }
+    }
+    fn alive(&self, t: u64) -> bool {
+        t < self.cm.saturating_add(30_000)
+    }
+}
+
+impl Open {
+    fn rec(&self, id: (char, u8), change: u8) -> Rec {
+        Rec {
+            cam: id.0,
+            kind: id.1,
+            change,
+            srcs: self.seen,
+            start: self.sw,
+            end: None,
+            reason: None,
+            verdict: self.v,
+        }
+    }
 }
 
 struct Pend {
@@ -42,6 +120,8 @@ struct Key {
     tokens: u64,
     refill_at: u64,
     burst: u64,
+    opened: usize,
+    shut: Vec<Shut>,
 }
 
 impl Key {
@@ -54,6 +134,8 @@ impl Key {
             tokens: burst,
             refill_at: 0,
             burst,
+            opened: 0,
+            shut: Vec::new(),
         }
     }
     fn refill(&mut self, t: u64) {
@@ -91,6 +173,10 @@ pub(super) struct Oracle {
     max: u64,
     last: u64,
     burst: u64,
+    /// Newest valid frame per camera.
+    frames: BTreeMap<char, u64>,
+    /// Verdicts for an unknown event, for another kind, and refused.
+    pub(super) ignored: [u64; 3],
 }
 
 impl Oracle {
@@ -101,38 +187,91 @@ impl Oracle {
             max,
             last: 0,
             burst,
+            frames: BTreeMap::new(),
+            ignored: [0; 3],
         }
     }
 
-    fn open(k: &mut Key, id: (char, u8), srcs: u8, sw: i64, sm: u64, out: &mut Vec<Rec>) {
-        k.ev = Some(Open {
+    /// `now` is the instant of the open and the newest frame of the camera.
+    fn open(
+        k: &mut Key,
+        id: (char, u8),
+        srcs: u8,
+        (sw, sm): (i64, u64),
+        now: (u64, Option<u64>),
+        out: &mut Vec<Rec>,
+    ) {
+        let e = Open {
+            nth: k.opened,
+            v: if id.1 == 1 && !lost(now.1, now.0) {
+                PENDING
+            } else {
+                NONE
+            },
+            om: now.0,
+            look: false,
             seen: srcs,
             sw,
             sm,
             hold: None,
-        });
-        out.push(Rec {
-            cam: id.0,
-            kind: id.1,
-            change: OPENED,
-            srcs,
-            start: sw,
-            end: None,
-            reason: None,
-        });
+        };
+        out.push(e.rec(id, OPENED));
+        k.opened += 1;
+        k.ev = Some(e);
     }
 
-    fn close(k: &mut Key, id: (char, u8), end: i64, r: EndReason, out: &mut Vec<Rec>) {
-        if let Some(e) = k.ev.take() {
+    /// `now` as for `open`.
+    fn close(
+        k: &mut Key,
+        id: (char, u8),
+        end: i64,
+        r: EndReason,
+        now: (u64, Option<u64>),
+        out: &mut Vec<Rec>,
+    ) {
+        if let Some(mut e) = k.ev.take() {
+            let at = now.0.max(e.om);
+            let seen_to_end = now.1.is_some_and(|f| at.saturating_sub(f) <= 2000);
+            if e.v.0 == 3 && !seen_to_end {
+                e.v = NONE;
+            }
+            let end = clamp(end, e.sw);
+            let shut = Shut {
+                e,
+                end,
+                reason: r.code(),
+                cm: at,
+                seen_to_end,
+                silenced: 0,
+            };
             out.push(Rec {
-                cam: id.0,
-                kind: id.1,
                 change: CLOSED,
-                srcs: e.seen,
-                start: e.sw,
-                end: Some(clamp(end, e.sw)),
-                reason: Some(r.code()),
+                ..shut.rec(id)
             });
+            if id.1 == 1 {
+                k.shut.push(shut);
+                assert!(
+                    k.shut.iter().filter(|s| s.alive(at)).count() <= 14,
+                    "the open limit bounds the kept events"
+                );
+            }
+        }
+    }
+
+    /// Sets `None` where the verdict has run out at instant `t`.
+    fn run_out(k: &mut Key, id: (char, u8), t: u64, frame: Option<u64>, out: &mut Vec<Rec>) {
+        let over = |e: &Open| e.runs_out(frame).is_some_and(|x| x <= t);
+        for s in &mut k.shut {
+            if (s.e.v == PENDING || s.alive(t)) && over(&s.e) {
+                s.e.v = NONE;
+                out.push(s.rec(id));
+            }
+        }
+        if let Some(e) = &mut k.ev
+            && over(e)
+        {
+            e.v = NONE;
+            out.push(e.rec(id, UPDATED));
         }
     }
 
@@ -141,7 +280,18 @@ impl Oracle {
         // Keys are independent, so scanning them in key order (not global deadline order) gives the
         // same set of records; the comparison sorts.
         for (id, k) in &mut self.keys {
+            let frame = self.frames.get(&id.0).copied().filter(|_| id.1 == 1);
             loop {
+                // The verdict goes first when several deadlines are at one instant.
+                let soon = k
+                    .shut
+                    .iter()
+                    .filter_map(|s| {
+                        let x = s.e.runs_out(frame)?;
+                        (s.e.v == PENDING || s.alive(x)).then_some(x)
+                    })
+                    .chain(k.ev.as_ref().and_then(|e| e.runs_out(frame)))
+                    .min();
                 // (deadline, type): 0 hold, 1 max, 2 token
                 let mut due: Option<(u64, u8)> = None;
                 if let Some(e) = &k.ev {
@@ -153,6 +303,10 @@ impl Oracle {
                 } else if !k.pend.is_empty() {
                     due = Some((k.token_at(), 2));
                 }
+                if let Some(x) = soon.filter(|x| *x <= m && due.is_none_or(|(d, _)| *x <= d)) {
+                    Self::run_out(k, *id, x, frame, out);
+                    continue;
+                }
                 let Some((d, ty)) = due else { break };
                 if d > m {
                     break;
@@ -160,20 +314,30 @@ impl Oracle {
                 let holding = k.ev.as_ref().is_some_and(|e| e.hold.is_some());
                 if ty < 2 && holding {
                     let stop = k.ev.as_ref().unwrap().hold.unwrap().1;
-                    Self::close(k, *id, stop, EndReason::Stopped, out);
+                    Self::close(k, *id, stop, EndReason::Stopped, (d, frame), out);
                 } else if ty == 1 {
                     let e = k.ev.as_ref().unwrap();
                     let end = e.sw + i64::try_from(max).unwrap();
+                    let latched = k.latched;
                     k.latched |= k.active;
                     k.active = 0;
-                    Self::close(k, *id, end, EndReason::MaxDuration, out);
+                    Self::close(k, *id, end, EndReason::MaxDuration, (d, frame), out);
+                    // Only a shown event may keep its sources silent.
+                    if let Some(s) = k.shut.last_mut() {
+                        s.silenced = k.latched & !latched;
+                        if s.e.v.0 == 3 {
+                            let (b, sw, at) = (s.silenced, s.end, s.cm);
+                            k.latched = latched;
+                            Self::activity(k, *id, b, sw, (at, frame), hold, out);
+                        }
+                    }
                 } else {
                     k.take(d);
                     let p = k.pend.remove(0);
-                    Self::open(k, *id, p.srcs, p.sw, p.sm, out);
+                    Self::open(k, *id, p.srcs, (p.sw, p.sm), (d, frame), out);
                     match (p.stop, p.lost) {
                         (Some((sw, _)), true) => {
-                            Self::close(k, *id, sw, EndReason::SourceLost, out);
+                            Self::close(k, *id, sw, EndReason::SourceLost, (d, frame), out);
                         }
                         (Some((sw, sm)), false) => {
                             if let Some(e) = &mut k.ev {
@@ -200,13 +364,14 @@ impl Oracle {
                 let id = (cam, code);
                 let k = self.keys.entry(id).or_insert_with(|| Key::new(burst));
                 let b = bit(src);
+                let frame = self.frames.get(&cam).copied();
                 for st in match op {
                     Op::Active => vec![true],
                     Op::Inactive => vec![false],
                     Op::Pulse => vec![true, false],
                 } {
                     if st {
-                        Self::active(k, id, b, wall, m, hold, out);
+                        Self::active(k, id, b, wall, (m, frame), hold, out);
                     } else {
                         Self::inactive(k, b, wall, m, hold);
                     }
@@ -214,6 +379,7 @@ impl Oracle {
             }
             In::Lost { cam, src } => {
                 let b = bit(src);
+                let frame = self.frames.get(&cam).copied();
                 for (id, k) in self.keys.iter_mut().filter(|(id, _)| id.0 == cam) {
                     k.latched &= !b;
                     if k.ev.as_ref().is_some_and(|e| e.hold.is_some()) {
@@ -222,7 +388,7 @@ impl Oracle {
                     k.active &= !b;
                     if k.active == 0 {
                         if k.ev.is_some() {
-                            Self::close(k, *id, wall, EndReason::SourceLost, out);
+                            Self::close(k, *id, wall, EndReason::SourceLost, (m, frame), out);
                         } else if let Some(p) = k.pend.last_mut()
                             && p.stop.is_none()
                         {
@@ -234,8 +400,19 @@ impl Oracle {
             }
             In::Tick => {}
             In::Shutdown => {
+                // Nothing is analysed any more: closed events first, then the open one closes as none.
+                self.frames.clear();
                 for (id, k) in &mut self.keys {
-                    Self::close(k, *id, wall, EndReason::Restart, out);
+                    let open = k.ev.take();
+                    Self::run_out(k, *id, m, None, out);
+                    k.ev = open;
+                    if let Some(e) = &mut k.ev
+                        && e.v.0 != 2
+                    {
+                        e.v = NONE;
+                    }
+                    Self::close(k, *id, wall, EndReason::Restart, (m, None), out);
+                    k.shut.clear();
                     k.pend.clear();
                     k.active = 0;
                 }
@@ -244,32 +421,98 @@ impl Oracle {
         self.expire(m, out);
     }
 
+    /// The analysis of `cam` saw a frame that arrived at `mono`.
+    pub(super) fn frame(&mut self, cam: char, mono: u64, out: &mut Vec<Rec>) {
+        self.step(In::Tick, 0, mono, out);
+        let f = self.frames.entry(cam).or_insert(mono);
+        *f = mono.max(*f);
+    }
+
+    /// A verdict for the event that is `back` events before the newest one the key has opened.
+    pub(super) fn judge(
+        &mut self,
+        id: (char, u8),
+        back: usize,
+        to: V,
+        mono: u64,
+        out: &mut Vec<Rec>,
+    ) {
+        let nth = self
+            .keys
+            .get(&id)
+            .and_then(|k| k.opened.checked_sub(back + 1));
+        self.step(In::Tick, 0, mono, out);
+        let (m, wall) = (self.last, i64::try_from(mono).unwrap());
+        let Some((k, nth)) = self.keys.get_mut(&id).zip(nth) else {
+            self.ignored[0] += 1;
+            return;
+        };
+        let open = k.ev.as_mut().filter(|e| e.nth == nth);
+        let shut = k.shut.iter_mut().find(|s| s.e.nth == nth && s.alive(m));
+        if id.1 != 1 {
+            self.ignored[usize::from(open.is_some())] += 1;
+            return;
+        }
+        let is_open = open.is_some();
+        let Some(e) = open.or(shut.map(|s| &mut s.e)) else {
+            self.ignored[0] += 1;
+            return;
+        };
+        if e.v == to {
+            e.look |= to == PENDING;
+        } else if allowed(e.v, to) && is_open {
+            e.v = to;
+            out.push(e.rec(id, UPDATED));
+        } else if allowed(e.v, to) {
+            let s = k.shut.iter_mut().find(|s| s.e.nth == nth).unwrap();
+            if to.0 == 3 && !s.seen_to_end {
+                self.ignored[2] += 1;
+                return;
+            }
+            s.e.v = to;
+            out.push(s.rec(id));
+            let silent = s.silenced & k.latched;
+            if to.0 == 3 && silent != 0 {
+                let from = wall.max(s.end);
+                k.latched &= !silent;
+                let frame = self.frames.get(&id.0).copied();
+                Self::activity(k, id, silent, from, (m, frame), self.hold, out);
+            }
+        } else {
+            self.ignored[2] += 1;
+        }
+    }
+
     fn active(
         k: &mut Key,
         id: (char, u8),
         b: u8,
         wall: i64,
-        m: u64,
+        (m, frame): (u64, Option<u64>),
         hold: u64,
         out: &mut Vec<Rec>,
     ) {
-        if k.latched & b != 0 {
-            return;
+        if k.latched & b == 0 {
+            Self::activity(k, id, b, wall, (m, frame), hold, out);
         }
+    }
+
+    /// Activity of the sources `b`, none of them latched.
+    fn activity(
+        k: &mut Key,
+        id: (char, u8),
+        b: u8,
+        wall: i64,
+        (m, frame): (u64, Option<u64>),
+        hold: u64,
+        out: &mut Vec<Rec>,
+    ) {
         k.active |= b;
         if let Some(e) = &mut k.ev {
             e.hold = None;
-            if e.seen & b == 0 {
+            if e.seen & b != b {
                 e.seen |= b;
-                out.push(Rec {
-                    cam: id.0,
-                    kind: id.1,
-                    change: UPDATED,
-                    srcs: e.seen,
-                    start: e.sw,
-                    end: None,
-                    reason: None,
-                });
+                out.push(e.rec(id, UPDATED));
             }
         } else if !k.pend.is_empty() {
             let full = k.pend.len() >= MAX_PEND;
@@ -295,7 +538,7 @@ impl Oracle {
                 last.lost = false;
             }
         } else if k.take(m) {
-            Self::open(k, id, b, wall, m, out);
+            Self::open(k, id, b, (wall, m), (m, frame), out);
         } else {
             k.pend.push(Pend {
                 sw: wall,

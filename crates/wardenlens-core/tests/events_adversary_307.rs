@@ -41,6 +41,7 @@ fn ev(start: i64, end: Option<i64>) -> Event {
             reason: EndReason::Stopped,
         }),
         updated_at: t(end.unwrap_or(start)),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }
@@ -250,6 +251,7 @@ fn event_at_the_wall_clock_edges() {
             started_at: s,
             end,
             updated_at: u,
+            verdict: wardenlens_core::events::Verdict::None,
         })
     };
     assert!(mk(top, EventEnd::Open, top).is_ok());
@@ -308,6 +310,7 @@ fn every_kind_and_every_source_set_builds_or_refuses_by_the_one_predicate() {
                 started_at: t(0),
                 end: EventEnd::Open,
                 updated_at: t(0),
+                verdict: wardenlens_core::events::Verdict::None,
             });
             assert_eq!(r.is_ok(), k.is_event_kind(), "{k:?} {bits}");
             assert_eq!(

@@ -50,6 +50,7 @@ pub(super) fn ev(
         started_at: ms(start),
         end,
         updated_at: ms(updated),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }
@@ -433,6 +434,7 @@ fn every_kind_source_set_and_reason_round_trips_through_core_codes() {
                         reason,
                     },
                     updated_at: ms(T + 5),
+                    verdict: wardenlens_core::events::Verdict::None,
                 })
                 .unwrap();
                 idx.apply_event(&tr(e.clone())).unwrap();

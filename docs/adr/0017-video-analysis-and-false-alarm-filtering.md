@@ -250,8 +250,14 @@ Everything else is ignored and counted.
 
 **After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps **every** closed `motion` event for 30 s after its
 close, with its `pending` deadline; at most 14 per camera (the open limit gives 10 + 3 in 30 s, and one was open before). A verdict for a kept event emits `Updated` with the end
-unchanged. Any other id is counted and dropped. An event closes as `filtered` only if the newest valid frame is at most 2 s old at the close, else as `none`; what the judge finds
-in those last 2 s or in a second look still changes it.
+unchanged. Any other id is counted and dropped. An event closes as `filtered` only if the newest valid frame is at most 2 s old at the close, else as `none`. The same limit holds
+afterwards: if that frame was older, a late `filtered` is refused and counted, and `pending` runs out to `none`. Otherwise what the judge finds in those last 2 s or in a second
+look still changes it.
+
+**At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources that
+are still active open a **new** event at once: it starts where the old one ends, costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old
+event becomes later does not matter to it. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched
+are released and count as active from that verdict on.
 
 **Store.** Next free migration: `verdict INTEGER NOT NULL DEFAULT 0` and `filter_reason INTEGER`, with CHECKs (a verdict other than 0 only for kind 1, a reason exactly for code
 3), and the partial indexes `events_filtered (camera_id, started_at_ms, id) WHERE verdict = 3` and `events_pending (id) WHERE verdict = 1`. Old rows get 0 and stay visible. The

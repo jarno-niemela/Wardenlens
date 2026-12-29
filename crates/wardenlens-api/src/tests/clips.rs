@@ -507,6 +507,7 @@ impl Env {
             started_at: UnixMs::new(start).unwrap(),
             end,
             updated_at: UnixMs::new(start).unwrap(),
+            verdict: wardenlens_core::events::Verdict::None,
         })
         .unwrap();
         self.events.events.lock().unwrap().push(ev);
