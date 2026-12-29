@@ -113,6 +113,33 @@ docker compose restart wardenlens
 Areas drawn by hand are deleted with it. The camera, its login, its recordings and its events stay, and it learns its usual motion again. The other
 cameras keep theirs.
 
+### Motion detection per camera
+
+Wardenlens can look for motion in the video itself, for cameras that send no motion events of their own (ADR 0019). **This version only stores the settings for
+that; the service does not detect motion itself yet** (#849). They belong to the camera and are in the index (`index.db`), not in the configuration file:
+
+```sh
+docker compose exec wardenlens wardenlens camera motion <camera id>                        # show
+docker compose exec wardenlens wardenlens camera motion <camera id> --detect on            # change one
+docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivity high --method census
+```
+
+| option | values | default | meaning |
+|---|---|---|---|
+| `--detect` | `auto`, `on`, `off` | `auto` | `auto` is on if the camera's model has no entry in the catalogue, or its entry lists no motion events that the service gets. If they are listed but cannot be received (no port, no channel number, no password), it stays off, because that is a fault to repair |
+| `--method` | `difference`, `average`, `mixture`, `census`, `flow` | `average` | how movement is found |
+| `--sensitivity` | `low`, `medium`, `high` | `medium` | how large something must be to count; `high` finds the smallest |
+| `--device` | `auto`, `cpu`, `gpu` | `auto` | where it is computed; `auto` is the CPU for now |
+
+* So far only the method `average` and the CPU exist. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
+* An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.
+* Each change is logged with `by="cli"`, the camera id, the setting, the old and the new value. The line is in the output of the command, **not in the log of the service**
+  (`docker compose logs`), and `RUST_LOG=warn` hides it.
+* An import and a new address keep the settings. `camera remove` deletes them: a camera that is added again under the same id starts with the defaults.
+
+**Before the update** that brings these settings, stop the service and copy its state directory (`index.db` and `vault.db`, with any file beside them). The update
+changes the index, and an older version then refuses it; see "Going back a version".
+
 To see by hand why a decoder does not start:
 
 ```sh
@@ -379,6 +406,12 @@ Before, a login ended after 12 h without use and after 7 days at the latest.
   the login: they look like logins of the old version. It can happen when either key was 604800.
 
 ### Going back a version
+
+**The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings does (schema version 9). An older version then stops with
+`index schema version 9 is newer than the supported 8` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
+copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is.
+
+For the logins:
 
 1. Remove `session_absolute_secs = 0` and any `session_idle_secs` above 604800 or `session_absolute_secs` above 2592000 from the config. The previous version refuses to start with
    them. It also refuses `session_absolute_secs` below 43200 without a `session_idle_secs`.

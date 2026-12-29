@@ -1941,6 +1941,29 @@ key_file = "/srv/wl/keys/secrets.key"
         }
     }
 
+    /// Also when the address changes, so that the mask is dropped (#848).
+    #[test]
+    fn an_import_keeps_the_motion_settings() {
+        use wardenlens_core::motion::{MotionDetect, MotionSettingsEdit};
+        let (_dir, config, _) = masked_site();
+        let id = CameraId::new("agentdvr-1").unwrap();
+        let edit = MotionSettingsEdit {
+            detect: Some(MotionDetect::Off),
+            ..Default::default()
+        };
+        let mut index = Index::open(config.database_path()).unwrap();
+        let set = index.edit_motion_settings(&id, edit, now().unwrap());
+        let set = set.unwrap().unwrap().new;
+        drop(index);
+        for at in [AT, "198.51.100.8:8554/stream2"] {
+            let d = camera_at(at, "Second", "pass-two-2");
+            import_one(&config, &d, default_model().unwrap()).unwrap();
+            let index = Index::open(config.database_path()).unwrap();
+            let stored = index.motion_settings(&id).unwrap().unwrap();
+            assert_eq!(stored.settings, set, "{at}");
+        }
+    }
+
     /// The run stops after the vault has the new host and before the row is written (here: the
     /// registry refuses the path). The rerun sees the same host, so the mask must be gone already.
     #[test]

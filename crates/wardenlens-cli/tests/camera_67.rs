@@ -168,3 +168,54 @@ fn discover_refuses_a_zero_timeout_before_probing() {
         assert_eq!(out.status.code(), Some(2), "{t}");
     }
 }
+
+/// #848: `main` hides what clap says about values, so the command itself has to list the valid ones.
+#[test]
+fn camera_motion_lists_the_valid_values_and_logs_a_change_to_stderr() {
+    use wardenlens_core::camera::{CameraId, ModelRef, RtspPath, StreamSet};
+    let site = Site::new();
+    let record = wardenlens_index::CameraRecord::new(
+        CameraId::new("cam-a").unwrap(),
+        ModelRef::new("acme", "none").unwrap(),
+        std::num::NonZeroU16::MIN,
+        StreamSet::new(RtspPath::new("/main").unwrap(), None),
+    );
+    let at = wardenlens_core::time::UnixMs::new(1_700_000_000_000).unwrap();
+    let mut index = wardenlens_index::Index::open(&site.dir.path().join("state/index.db")).unwrap();
+    index.insert_camera(&record, &[], at).unwrap();
+    drop(index);
+
+    let out = site.run(&["camera", "motion", "cam-a", "--method", "sentinel"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        "error: unknown value for `--method`; the valid ones are: difference, average, mixture, census, flow\n"
+    );
+
+    let out = site.run(
+        &[
+            "--log-format",
+            "json",
+            "camera",
+            "motion",
+            "cam-a",
+            "--detect",
+            "off",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text(&out.stdout).contains("detect       off\n"));
+    let err = text(&out.stderr);
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("was changed")).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    for part in [
+        r#""by":"cli""#,
+        r#""camera":"cam-a""#,
+        r#""old":"auto""#,
+        r#""new":"off""#,
+    ] {
+        assert!(lines[0].contains(part), "{part}: {err}");
+    }
+}

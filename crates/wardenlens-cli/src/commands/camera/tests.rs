@@ -173,20 +173,20 @@ fn cam(main_uri: &str, sub_uri: &str) -> FakeCamera {
 }
 
 /// A port that nothing listens on: every connect is refused at once.
-fn closed_port() -> NonZeroU16 {
+pub(super) fn closed_port() -> NonZeroU16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     NonZeroU16::new(l.local_addr().unwrap().port()).unwrap()
 }
 
 // ---- the site ----
 
-struct Site {
+pub(super) struct Site {
     _dir: tempfile::TempDir,
-    config: Config,
+    pub(super) config: Config,
 }
 
 impl Site {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let t = dir.path().display().to_string();
         for d in ["state", "keys"] {
@@ -224,7 +224,7 @@ impl Site {
             .unwrap()
     }
 
-    fn files(&self) -> Vec<String> {
+    pub(super) fn files(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.config.database_path().parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -247,14 +247,14 @@ fn ip(s: &str) -> IpAddr {
 }
 
 /// The machine owns nothing, so loopback is the fake camera.
-fn foreign() -> Fake {
+pub(super) fn foreign() -> Fake {
     Fake {
         own: Vec::new(),
         names: Vec::new(),
     }
 }
 
-fn args(id: &str, host: &str, model: &str, onvif_port: Option<NonZeroU16>) -> AddArgs {
+pub(super) fn args(id: &str, host: &str, model: &str, onvif_port: Option<NonZeroU16>) -> AddArgs {
     AddArgs {
         id: id.to_owned(),
         host: host.to_owned(),
@@ -266,14 +266,14 @@ fn args(id: &str, host: &str, model: &str, onvif_port: Option<NonZeroU16>) -> Ad
     }
 }
 
-struct Outcome {
-    result: Result<(), CameraCmdError>,
+pub(super) struct Outcome {
+    pub(super) result: Result<(), CameraCmdError>,
     out: String,
     err: String,
     input_left: usize,
 }
 
-fn run_add(site: &Site, net: &Fake, a: &AddArgs, stdin: &str) -> Outcome {
+pub(super) fn run_add(site: &Site, net: &Fake, a: &AddArgs, stdin: &str) -> Outcome {
     let mut term = Scripted::piped(stdin);
     let services = Services {
         network: net,
@@ -289,7 +289,7 @@ fn run_add(site: &Site, net: &Fake, a: &AddArgs, stdin: &str) -> Outcome {
     }
 }
 
-fn pw() -> String {
+pub(super) fn pw() -> String {
     format!("{PASSWORD}\n")
 }
 
@@ -744,7 +744,7 @@ fn the_password_cannot_be_given_on_the_command_line() {
 
 // ---- list and remove ----
 
-fn add_closed(site: &Site, id: &str, model: &str) {
+pub(super) fn add_closed(site: &Site, id: &str, model: &str) {
     let a = args(id, "127.0.0.1", model, Some(closed_port()));
     run_add(site, &foreign(), &a, &pw()).result.unwrap();
 }

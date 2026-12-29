@@ -1,4 +1,4 @@
-//! `wardenlens camera discover|add|list|set|learn-again|remove` (#67): the ONVIF driver wired into the registry.
+//! `wardenlens camera discover|add|list|set|motion|learn-again|remove` (#67): the ONVIF driver wired into the registry.
 //!
 //! | command | what it does |
 //! |---|---|
@@ -6,6 +6,7 @@
 //! | `add` | probes a camera over ONVIF (catalogue paths if it is unreachable), stores it ([`add`]) |
 //! | `list` | id, model, Basic authentication allowed or refused, and host of every registered camera; never a login |
 //! | `set` | `--allow-basic-auth true\|false`: the per-camera Basic opt-in, in the registry row (ADR 0002 item 15) |
+//! | `motion` | shows or changes how motion is detected in the video, in the registry row (ADR 0019, [`motion`]) |
 //! | `learn-again` | deletes the motion mask of a camera that was turned, learned and drawn (ADR 0017); the camera stays |
 //! | `remove` | the registry row first, then the camera's vault entries; recordings are kept |
 //!
@@ -26,6 +27,9 @@ mod add;
 mod catalogue;
 mod discover;
 mod guard;
+mod motion;
+#[cfg(test)]
+mod motion_tests;
 mod password;
 #[cfg(test)]
 mod tests;
@@ -94,6 +98,13 @@ pub(crate) enum CameraCmdError {
     /// The id is registered already.
     #[error("that id is already registered; `camera remove` it first")]
     AlreadyRegistered,
+    /// A setting has no such value.
+    #[error("unknown value for `{option}`; the valid ones are: {valid}")]
+    UnknownSetting {
+        option: &'static str,
+        /// The valid values.
+        valid: String,
+    },
     /// Nothing is registered under that id.
     #[error("no camera with that id")]
     NotFound,
@@ -151,6 +162,7 @@ impl CameraCmdError {
             | Self::Password(_)
             | Self::Credential(_)
             | Self::AlreadyRegistered
+            | Self::UnknownSetting { .. }
             | Self::NotFound
             | Self::Onvif(_)
             | Self::NoCataloguePaths
@@ -202,6 +214,7 @@ fn run(
         }
         CameraCommand::List => list(&config, term),
         CameraCommand::Set(args) => set(&config, args, term),
+        CameraCommand::Motion(args) => motion::motion(&config, args, term),
         CameraCommand::LearnAgain { id } => learn_again(&config, id, term),
         CameraCommand::Remove { id } => remove(&config, id, term),
     }

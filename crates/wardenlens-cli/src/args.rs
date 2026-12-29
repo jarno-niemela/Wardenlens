@@ -503,6 +503,13 @@ pub(crate) enum CameraCommand {
     /// for a camera that offers nothing better, on a network you trust. Takes effect when the
     /// service next starts.
     Set(CameraSetArgs),
+    /// Show or change how motion is detected in the video of a camera.
+    ///
+    /// Without options the settings are shown. A change is stored in the registry and logged; a value
+    /// that this version cannot use yet is stored too, and the output says what is used instead. This
+    /// version only stores the settings: the service does not detect motion itself yet. Exits 1 for an
+    /// unknown camera or value.
+    Motion(CameraMotionArgs),
     /// Forget what was learned of the usual motion of a camera, for example after it was turned.
     ///
     /// Areas drawn by hand are deleted too. The camera, its login and its recordings stay. Restart the
@@ -537,6 +544,26 @@ pub(crate) struct CameraSetArgs {
     /// Allow (`true`) or refuse (`false`) answering a Basic-only authentication challenge.
     #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
     pub(crate) allow_basic_auth: bool,
+}
+
+/// Arguments of `camera motion`. The values are text here, because an error of clap would not list the
+/// valid ones (`main` hides what it says about values).
+#[derive(Debug, Args)]
+pub(crate) struct CameraMotionArgs {
+    /// The camera id.
+    pub(crate) id: String,
+    /// Detect motion in the video: `auto` does so if the camera sends no motion events itself.
+    #[arg(long, value_name = "auto|on|off")]
+    pub(crate) detect: Option<String>,
+    /// How movement is found. `average` is the default.
+    #[arg(long, value_name = "difference|average|mixture|census|flow")]
+    pub(crate) method: Option<String>,
+    /// How large something must be to count: `high` finds the smallest. `medium` is the default.
+    #[arg(long, value_name = "low|medium|high")]
+    pub(crate) sensitivity: Option<String>,
+    /// Where it is computed. `auto` is the default, and the CPU for now.
+    #[arg(long, value_name = "auto|cpu|gpu")]
+    pub(crate) device: Option<String>,
 }
 
 /// Arguments of `camera add`.
