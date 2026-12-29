@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use wardenlens_core::events::{
-    Engine, EnginePolicy, EventFeed, EventSubscribe, FilterReason, OpenTimes, SignalState, Verdict,
+    Engine, EnginePolicy, EventFeed, EventSources, EventSubscribe, FilterReason, OpenTimes,
+    SignalState, Verdict,
 };
 use wardenlens_core::time::{DurationMs, MonotonicClock};
 use wardenlens_ingest::InstantClock;
@@ -115,7 +116,12 @@ impl Rig {
 fn opened_at(id: u64, started: u64, opened: u64) -> Notice {
     let [started, opened] = [started, opened].map(MonoMs::from_millis);
     let times = OpenTimes { started, opened };
-    Notice::Opened { id: eid(id), times }
+    let sources = EventSources::of(EventSource::Onvif);
+    Notice::Opened {
+        id: eid(id),
+        times,
+        sources,
+    }
 }
 
 fn closed_at(id: u64, at: u64) -> Notice {
@@ -162,7 +168,7 @@ async fn an_event_that_opens_and_closes_in_one_step_is_told_with_its_first_activ
     tokio::time::sleep(Duration::from_secs(11)).await;
     let last = drain(&mut told);
     assert!(
-        matches!(last[..], [Notice::Opened { id, times }, Notice::Closed { id: closed, at }]
+        matches!(last[..], [Notice::Opened { id, times, .. }, Notice::Closed { id: closed, at }]
             if id == eid(11) && closed == id && times.started.as_millis() == 30
                 && times.opened.as_millis() == 10_000 && at >= times.opened),
         "{last:?}"

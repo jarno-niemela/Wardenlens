@@ -148,8 +148,8 @@ impl Task {
         self.step(EngineInput::Tick(at(self.now())));
         if self.hears.is_some_and(|due| due <= self.now()) {
             self.hears = None;
-            let open = self.engine.open_events().next().map(|event| event.id.get());
-            self.stage.follow(open);
+            let open = open_events(&self.engine);
+            self.stage.rules.follow(open, &mut self.stage.out);
             self.send();
         }
     }
@@ -737,9 +737,9 @@ fn the_rules_hold_with_the_real_verdicts() {
 
 // --------------------------------------------------------- not from the spike
 
-/// As many events as there can be: at most 40 in the first hour, then 30.
+/// As many events as there can be. The limit is 40 in the first hour, then 30.
 #[test]
-fn a_flood_gives_40_events_in_the_first_hour_and_then_30() {
+fn a_flood_gives_39_events_in_the_first_hour_and_then_30() {
     let (mut task, mut limited) = (Task::usual(), 0);
     while task.now() < 3 * 3_600_000 {
         task.frames(3, true);
@@ -782,6 +782,37 @@ fn blind_and_then_silence_ends_within_the_crash_window() {
             110_000..=127_000
         } else {
             6_800..=6_800
+        };
+        assert!(expected.contains(&late), "{late}");
+        assert!(!task.is_event_open());
+    }
+}
+
+/// Half of the reports are lost in a picture without a sight. The missing ones count,
+/// or it would take twice as long.
+#[test]
+fn a_blind_picture_with_holes_ends_within_the_crash_window() {
+    for is_limited in [false, true] {
+        let mut task = Task::usual();
+        if is_limited {
+            task.empty_bucket();
+            while task.is_event_open() {
+                task.frame(false);
+            }
+        }
+        task.frames(3, true);
+        for _ in 0..330 {
+            task.before(FRAME_MS);
+            task.stage.number += 1;
+            task.see(with_spread(STILL, 100));
+        }
+        assert_eq!(task.last_reason(), Some(EndReason::SourceLost));
+        let ends = task.all(Change::Closed).last().unwrap();
+        let late = signed(ends.0) - end(&ends.1);
+        let expected = if is_limited {
+            110_000..=LATEST_END
+        } else {
+            5_200..=5_200
         };
         assert!(expected.contains(&late), "{late}");
         assert!(!task.is_event_open());

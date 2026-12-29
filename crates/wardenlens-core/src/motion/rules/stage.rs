@@ -9,6 +9,7 @@ use super::super::grid::CellSet;
 use super::super::picture::Mode;
 use super::super::scene::block;
 use super::*;
+use crate::events::{Engine, EventSource};
 use crate::time::UnixMs;
 
 pub(super) const FRAME_MS: u64 = 200;
@@ -82,6 +83,28 @@ impl Picture {
     }
 }
 
+/// The open events: always one that only the camera reports, and ours, if it is open.
+pub(super) fn snapshot(ours: Option<u64>) -> impl Iterator<Item = (EventId, EventSources)> {
+    let theirs = (999, EventSources::of(EventSource::Onvif));
+    let ours = ours.map(|id| (id, EventSources::EMPTY.with_analysis()));
+    let open = [Some(theirs), ours].into_iter().flatten();
+    open.map(|(id, sources)| (EventId::new(id).unwrap(), sources))
+}
+
+/// The open events of the engine. `Cgi` stands in for the analysis there.
+pub(super) fn open_events(engine: &Engine) -> Vec<(EventId, EventSources)> {
+    let as_analysis = |sources: EventSources, source| match source {
+        EventSource::Cgi => sources.with_analysis(),
+        source => sources.with(source),
+    };
+    let open = engine.open_events();
+    open.map(|event| {
+        let sources = event.sources.iter().fold(EventSources::EMPTY, as_analysis);
+        (event.id, sources)
+    })
+    .collect()
+}
+
 /// The rules with a clock. Every frame comes 200 ms after the last one.
 #[derive(Debug, Clone)]
 pub(super) struct Stage {
@@ -92,7 +115,15 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    /// With rules that have sent their first `Lost` long ago.
     pub(super) fn new() -> Self {
+        let mut stage = Self::fresh();
+        stage.rules.is_new = false;
+        stage
+    }
+
+    /// With new rules.
+    pub(super) fn fresh() -> Self {
         Self {
             rules: MotionRules::new(HOLD),
             now: 0,
@@ -132,15 +163,20 @@ impl Stage {
     }
 
     pub(super) fn follow(&mut self, open: Option<u64>) {
-        let open = open.map(|id| EventId::new(id).unwrap());
-        self.rules.follow(open, &mut self.out);
+        self.rules.follow(snapshot(open), &mut self.out);
     }
 
     /// Time without frames, with a tick at its end.
     pub(super) fn wait(&mut self, ms: u64) {
         self.now += ms;
-        let now = MonoMs::from_millis(self.now);
-        self.rules.tick(now, &mut self.out);
+        self.rules
+            .tick(at(self.now), Reports::AllRead, &mut self.out);
+    }
+
+    /// The next `missing` reports are lost.
+    pub(super) fn miss(&mut self, missing: u64) {
+        self.number += missing;
+        self.now += missing * FRAME_MS;
     }
 
     pub(super) fn is_open(&self) -> bool {

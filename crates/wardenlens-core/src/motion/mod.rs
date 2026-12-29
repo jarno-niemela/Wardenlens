@@ -85,7 +85,7 @@ pub use grid::{Cell, CellSet};
 pub use mask::{Blocked, MASK_BYTES, MaskBytesError, MotionMask, Passing, SlotEnd, Untrained};
 pub use method::{Method, Order};
 pub use picture::Mode;
-pub use rules::{MotionRules, MotionSignal, NotWatching, Sensitivity, Watch};
+pub use rules::{MotionRules, MotionSignal, NotWatching, Reports, Sensitivity, Watch};
 pub use smooth::Smooth;
 pub use track::{Blob, EndedTrack, JoinedTracks, TrackId};
 pub use verdict::{ANALYSIS_DELAY_MS, Finding, Judgement, MaskUse, MotionJudge, RaisedBy};

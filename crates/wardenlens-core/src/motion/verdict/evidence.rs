@@ -157,24 +157,22 @@ impl Evidence {
 
     /// What decides an event of these sources whose frames begin with `first`.
     pub(super) fn since(&self, first: u64, raised_by: RaisedBy) -> Option<Finding> {
-        let is_ours = raised_by != RaisedBy::Camera;
         let is_usual = raised_by.inside_cells() < INSIDE_CELLS && self.any_usual >= Some(first);
         // The usual motion comes after everything else that can be found.
-        let found = self.findings.since(first, is_ours);
+        let found = self.findings.since(first, raised_by.is_ours());
         found.or_else(|| is_usual.then_some(Finding::UsualMotion))
     }
 
     /// Looks at what the raising method says about the frame that
-    /// [`observe`](Self::observe) gets next.
+    /// [`observe`](Self::observe) got last.
     pub(super) fn observe_detector(
         &mut self,
         report: &Report<'_>,
         sensitivity: Sensitivity,
         mask: &MotionMask,
     ) {
-        let next = Some(self.frame.saturating_add(1));
         if is_further_step(report) {
-            self.findings.add(Finding::LightSeries, next);
+            self.found(Finding::LightSeries);
         }
         let Activity::Valid(frame) = report.activity else {
             return;
@@ -182,7 +180,7 @@ impl Evidence {
         let area = mask.area(report.mode);
         let is_outside = |blob: CellSet| blob.count_in(&area) < blob.len();
         if frame.is_wide_change() || moving_blobs(&frame, sensitivity).any(is_outside) {
-            self.findings.add(Finding::OnlyDetector, next);
+            self.found(Finding::OnlyDetector);
         }
     }
 

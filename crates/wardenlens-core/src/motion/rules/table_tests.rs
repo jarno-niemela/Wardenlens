@@ -12,6 +12,7 @@ use super::super::scene::{Picture, block, union};
 use super::MotionSignal::{Active, Connected, Inactive, Lost};
 use super::stage::{Picture as Shown, *};
 use super::*;
+use crate::events::EventSource;
 use crate::time::UnixMs;
 
 /// The signals of these frames. Frame `n` arrives at `200 n`, from 1 on.
@@ -72,7 +73,7 @@ fn an_event_ends_after_10_quiet_frames_and_at_the_last_moving_one() {
 
 /// Whether a frame with these cells is a moving one.
 fn moves(cells: CellSet, sensitivity: Sensitivity) -> bool {
-    let mut rules = MotionRules::new(HOLD);
+    let mut rules = Stage::new().rules;
     let mut out = Vec::new();
     for number in 0..3 {
         let report = clear(Shot::Cells(cells)).report(number);
@@ -143,7 +144,7 @@ fn a_wide_change_is_movement() {
 
 #[test]
 fn the_sensitivity_can_change_with_any_frame() {
-    let (mut rules, mut out) = (MotionRules::new(HOLD), Vec::new());
+    let (mut rules, mut out) = (Stage::new().rules, Vec::new());
     let one_cell = clear(Shot::Cells(block(3, 3, 1, 1)));
     let play = [
         Sensitivity::High,
@@ -211,7 +212,7 @@ fn a_coat_that_takes_the_colour_away_again_and_again_starts_an_event() {
     let grey = Picture::wall();
     let pictures = [grey.clone().with_chroma(140), grey];
     for (frames_each, is_seen) in [(1, true), (2, true), (3, false)] {
-        let (mut analyser, mut rules) = (MotionAnalyser::new(), MotionRules::new(HOLD));
+        let (mut analyser, mut rules) = (MotionAnalyser::new(), Stage::new().rules);
         let mut out = Vec::new();
         for number in 0..41_u64 {
             let coat = number.max(26) - 26;
@@ -294,20 +295,156 @@ fn no_frame_for_2_s_is_lost_video() {
     assert_eq!(stage.out, []);
 }
 
-/// A reader that was too slow, or a frame that was never finished.
+/// A reader that was too slow. Over more than 1 s the analyser does not see on either.
 #[test]
-fn a_missing_report_is_lost_video() {
+fn reports_that_are_missing_for_over_1_s_are_lost_video() {
     let mut stage = Stage::new();
     stage.show("mmm.....");
-    stage.number += 1;
+    stage.miss(5); // 1.2 s from frame to frame
     stage.show(".");
     assert_eq!(stage.out, [Active(frame(1)), Lost(frame(8))]);
     stage.show(".");
-    assert_eq!(stage.out[2..], [Connected(frame(10))]);
+    assert_eq!(stage.out[2..], [Connected(frame(15))]);
     stage.show("mm");
-    stage.number += 1;
+    stage.miss(5);
     stage.show("m");
     assert_eq!(stage.out.len(), 3);
+    // The limit itself, for a movement and with one missing report.
+    for (step, is_kept) in [(1_000, true), (1_001, false)] {
+        let mut stage = Stage::new();
+        stage.show("mm");
+        stage.number += 1;
+        stage.now += step - FRAME_MS;
+        stage.show("m");
+        assert_eq!(stage.is_open(), is_kept, "{step}");
+    }
+    // A number that comes again is another count, not a hole.
+    let mut stage = Stage::new();
+    stage.show("mm");
+    stage.number = 0;
+    stage.show("m");
+    assert!(!stage.is_open());
+}
+
+/// Every way to lose reports of 12 frames, all with movement: the third one that is
+/// heard starts the event, with the time of the first.
+#[test]
+fn no_pattern_of_lost_reports_drops_a_start() {
+    for heard in 0..1_u32 << 12 {
+        let mut stage = Stage::new();
+        stage.show("....");
+        let mut frames = vec![];
+        for number in 5..17_u64 {
+            if heard >> (number - 5) & 1 == 0 {
+                stage.miss(1);
+                continue;
+            }
+            stage.show("m");
+            if frames.last().is_some_and(|last| number - last > 5) {
+                frames.clear(); // lost video
+            }
+            frames.push(number);
+            if frames.len() == 3 {
+                break;
+            }
+        }
+        let expected = match frames[..] {
+            [first, _, _] => vec![Active(frame(first))],
+            _ => vec![],
+        };
+        assert_eq!(stage.out, expected, "{heard:012b}");
+    }
+}
+
+/// Nothing is known of the missing frames, so they are not among 10 quiet ones, but
+/// they are among the 25 without an end in sight.
+#[test]
+fn a_hole_starts_the_quiet_frames_anew_and_is_no_sight_itself() {
+    let mut stage = Stage::new();
+    stage.show("mmm.........");
+    stage.miss(1);
+    stage.show(".........");
+    assert_eq!(stage.take(), [Active(frame(1))]);
+    stage.show(".");
+    assert_eq!(stage.take(), [Inactive(frame(3))]);
+
+    // Every second one is lost, so there are never two in a row.
+    let mut stage = Stage::new();
+    stage.show("mmm");
+    for _ in 0..12 {
+        stage.miss(1);
+        stage.show(".");
+    }
+    assert_eq!(stage.take(), [Active(frame(1))]);
+    stage.miss(1);
+    stage.show(".");
+    assert_eq!(
+        stage.take(),
+        [Lost(frame(29))],
+        "26 frames, 13 of them heard"
+    );
+
+    // An end that waits stays what it is.
+    let mut stage = Stage::new();
+    stage.use_all_starts();
+    stage.miss(1);
+    stage.show(".");
+    stage.wait(120_000);
+    assert!(matches!(stage.take()[..], [Inactive(_)]));
+}
+
+/// While reports wait, the newest frame may be younger than it seems.
+#[test]
+fn a_tick_while_reports_wait_is_no_silence() {
+    let mut stage = Stage::new();
+    stage.show("mmm");
+    let tick = |stage: &mut Stage, reports| {
+        let now = at(stage.now + 60_000);
+        stage.rules.tick(now, reports, &mut stage.out);
+    };
+    tick(&mut stage, Reports::Waiting);
+    assert_eq!(stage.take(), [Active(frame(1))]);
+    assert_eq!(stage.rules.watch(), Watch::Watching);
+    tick(&mut stage, Reports::AllRead);
+    assert_eq!(stage.take(), [Lost(frame(3))]);
+    assert_eq!(
+        stage.rules.watch(),
+        Watch::NotWatching(NotWatching::NoFrames)
+    );
+}
+
+/// Late or lost is told by the frames themselves: how long after the last one they
+/// arrived, not when they are read.
+#[test]
+fn a_tick_does_not_forget_the_frames() {
+    for (step, starts) in [(FRAME_MS, true), (1_000, true), (1_001, false)] {
+        let mut stage = Stage::new();
+        stage.show("mm");
+        let now = at(stage.now + 2_200);
+        stage.rules.tick(now, Reports::AllRead, &mut stage.out);
+        stage.now += step - FRAME_MS;
+        stage.show("m");
+        assert_eq!(stage.is_open(), starts, "{step}");
+    }
+}
+
+/// The source may still be active from the rules before.
+#[test]
+fn the_first_signal_of_new_rules_is_a_lost() {
+    let mut stage = Stage::fresh();
+    stage.show("w.");
+    assert_eq!(stage.out, [Lost(frame(1)), Connected(frame(2))]);
+    let mut stage = Stage::fresh();
+    stage.show("mmm");
+    let expected = [Lost(frame(1)), Connected(frame(1)), Active(frame(1))];
+    assert_eq!(stage.out, expected);
+    // Also if no frame comes, whether or not reports wait.
+    for reports in [Reports::AllRead, Reports::Waiting] {
+        let mut stage = Stage::fresh();
+        stage.rules.tick(at(7), reports, &mut stage.out);
+        stage.rules.tick(at(9), reports, &mut stage.out);
+        assert_eq!(stage.out, [Lost(at(7))]);
+    }
 }
 
 /// Who holds the rules may think in the order of the signals.
@@ -709,12 +846,33 @@ fn a_waiting_end_goes_out_when_the_engine_closes_the_event() {
         (vec![Inactive(end)], vec![Inactive(end)])
     );
     assert!(!stage.is_open() && !gone.is_open());
-    // Not even a waiting `Lost` keeps the source.
+    // A waiting `Lost` stays one. It releases the source too.
     let mut stage = Stage::new();
     stage.use_all_starts();
     stage.show("mw");
+    let end = stage.now - FRAME_MS;
     stage.follow(None);
-    assert!(matches!(stage.take()[..], [Inactive(_)]));
+    assert_eq!(stage.take(), [Lost(at(end))]);
+}
+
+/// The camera opened an event of its own after the engine had closed ours: it is not
+/// ours, so our source is released. Once the analysis has joined it, it is.
+#[test]
+fn an_event_of_the_camera_is_never_taken_for_ours() {
+    let of = |source| EventSources::of(source);
+    let theirs = [EventSource::Onvif, EventSource::Cgi].map(of);
+    let event = |id, sources| (EventId::new(id).unwrap(), sources);
+    let mut stage = Stage::new();
+    stage.show("mmm");
+    stage.follow(Some(1));
+    let mut shared = stage.clone();
+    let both = theirs[0].with_analysis();
+    let open = [event(2, theirs[1]), event(1, both)];
+    shared.rules.follow(open, &mut shared.out);
+    assert_eq!(shared.take(), [Active(frame(1))], "joined by the camera");
+    let open = theirs.map(|sources| event(2, sources));
+    stage.rules.follow(open, &mut stage.out);
+    assert_eq!(stage.take(), [Active(frame(1)), Inactive(frame(3))]);
 }
 
 /// The close of an event that our own end closed is no news, however late it is.
@@ -762,7 +920,7 @@ fn a_time_that_goes_back_does_not_undo_what_has_passed() {
 #[test]
 fn a_wall_clock_that_jumps_changes_nothing_but_the_stamps() {
     let run = |jumps: bool| {
-        let (mut rules, mut out) = (MotionRules::new(HOLD), Vec::new());
+        let (mut rules, mut out) = (Stage::new().rules, Vec::new());
         for (number, frame) in (0..4_000).zip("mmmm...................w...bbbbb".chars().cycle()) {
             let picture = match frame {
                 'm' => clear(moving()),

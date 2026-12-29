@@ -22,6 +22,8 @@ enum Past {
         moves: bool,
         is_quiet: bool,
     },
+    /// So many reports are missing.
+    Hole(usize),
     /// A first light step.
     Cleared,
     /// Lost video, or the engine closed the event.
@@ -50,6 +52,7 @@ struct Model {
     hold_until: Option<u64>,
     event: Option<u64>,
     needs_connected: bool,
+    has_begun: bool,
     next: Option<u64>,
     newest: Option<u64>,
     watch: Option<Watch>,
@@ -69,6 +72,7 @@ impl Model {
             hold_until: None,
             event: None,
             needs_connected: false,
+            has_begun: false,
             next: None,
             newest: None,
             watch: None,
@@ -103,10 +107,18 @@ impl Model {
             })
     }
 
-    /// Those in which nothing moved, up to the last that moved.
-    fn still(&self) -> impl Iterator<Item = bool> {
-        let all = self.since(|p| matches!(p, Past::Forgotten));
-        all.take_while(|f| !f.1).map(|f| f.2)
+    /// The frames since the last that moved, and the quiet ones since the last hole.
+    fn still(&self) -> (usize, usize) {
+        let moves = |p: &Past| matches!(p, Past::Forgotten | Past::Counted { moves: true, .. });
+        let still = self.past.iter().rev().take_while(|p| !moves(p));
+        let frames = still.clone().map(|p| match *p {
+            Past::Hole(missing) => missing,
+            Past::Counted { .. } => 1,
+            _ => 0,
+        });
+        let quiet = still.take_while(|p| !matches!(p, Past::Hole(_)));
+        let quiet = quiet.filter(|p| matches!(p, Past::Counted { is_quiet: true, .. }));
+        (frames.sum(), quiet.count())
     }
 
     fn is_blind(&self) -> bool {
@@ -120,6 +132,11 @@ impl Model {
     }
 
     fn lose(&mut self) {
+        self.end_as_lost();
+        self.past.push(Past::Forgotten);
+    }
+
+    fn end_as_lost(&mut self) {
         if self.phase == Phase::Open {
             let last = self.past.iter().rev().find_map(|p| match *p {
                 Past::Counted {
@@ -131,7 +148,6 @@ impl Model {
             });
             self.phase = Phase::WaitsLost(last.unwrap());
         }
-        self.past.push(Past::Forgotten);
     }
 
     fn end(&mut self, out: &mut Vec<MotionSignal>) {
@@ -155,11 +171,17 @@ impl Model {
 
     fn observe(&mut self, picture: Picture, number: u64, at: Arrival, out: &mut Vec<MotionSignal>) {
         self.pass(at.mono.as_millis());
-        self.newest = self.newest.max(Some(at.mono.as_millis()));
-        let is_gap = self.next.is_some_and(|next| next != number);
+        self.begin(at, out);
+        let step = self.newest.map(|newest| at.mono.as_millis() - newest);
+        self.newest = Some(at.mono.as_millis());
+        let missing = number - self.next.unwrap_or(number);
+        let is_gap = missing > 0;
         self.next = Some(number + 1);
-        if is_gap {
+        if step.is_some_and(|step| step > 1_000) {
             self.lose();
+        } else if is_gap {
+            self.past
+                .push(Past::Hole(usize::try_from(missing).unwrap()));
         }
         self.spreads.push(picture.spread);
         self.equal = if picture.is_repeat && !is_gap && self.equal > 0 {
@@ -200,7 +222,7 @@ impl Model {
         });
 
         let latest: Vec<_> = self
-            .since(|p| !matches!(p, Past::Counted { .. }))
+            .since(|p| matches!(p, Past::Cleared | Past::Forgotten))
             .take(5)
             .collect();
         let moving: Vec<_> = latest.iter().filter(|f| f.1).collect();
@@ -220,11 +242,11 @@ impl Model {
             _ => {}
         }
         if self.phase == Phase::Open {
-            let quiet = self.still().filter(|is_quiet| *is_quiet).count();
+            let (still, quiet) = self.still();
             if quiet >= 10 {
                 self.phase = Phase::WaitsCalm(self.last_moving());
-            } else if self.still().count() >= 25 {
-                self.lose();
+            } else if still >= 25 {
+                self.end_as_lost();
             }
         }
         self.end(out);
@@ -241,14 +263,21 @@ impl Model {
         .unwrap()
     }
 
-    fn tick(&mut self, now: u64, out: &mut Vec<MotionSignal>) {
-        self.pass(now);
-        if self
-            .newest
-            .is_some_and(|newest| self.now - newest.min(self.now) >= 2_000)
-        {
+    /// Rules that have said nothing yet begin with a loss.
+    fn begin(&mut self, now: Arrival, out: &mut Vec<MotionSignal>) {
+        if !std::mem::replace(&mut self.has_begun, true) {
+            self.needs_connected = true;
+            out.push(MotionSignal::Lost(now));
+        }
+    }
+
+    fn tick(&mut self, now: Arrival, reports: Reports, out: &mut Vec<MotionSignal>) {
+        self.pass(now.mono.as_millis());
+        self.begin(now, out);
+        let is_silent = self.newest.is_some_and(|newest| self.now - newest >= 2_000);
+        if is_silent && reports == Reports::AllRead {
             self.watch = None;
-            self.lose();
+            self.end_as_lost();
         }
         self.end(out);
     }
@@ -260,7 +289,12 @@ impl Model {
         let known = self.event;
         self.event = open.or(known);
         if open.is_none() {
-            out.push(MotionSignal::Inactive(self.last_moving()));
+            let end = match self.phase {
+                Phase::WaitsLost(at) => MotionSignal::Lost(at),
+                _ => MotionSignal::Inactive(self.last_moving()),
+            };
+            self.needs_connected |= matches!(end, MotionSignal::Lost(_));
+            out.push(end);
             self.phase = Phase::Closed;
             self.hold_until = None;
             self.past.push(Past::Forgotten);
@@ -331,16 +365,20 @@ impl Pair {
 
     fn tick(&mut self, wait: u64) {
         self.now += wait;
+        self.tick_at(self.now, Reports::AllRead);
+    }
+
+    /// `now` can be later than the frames that follow.
+    fn tick_at(&mut self, now: u64, reports: Reports) {
         self.compare(|pair, [told, expected]| {
-            pair.rules.tick(MonoMs::from_millis(pair.now), told);
-            pair.model.tick(pair.now, expected);
+            pair.rules.tick(at(now), reports, told);
+            pair.model.tick(at(now), reports, expected);
         });
     }
 
     fn follow(&mut self, open: Option<u64>) {
         self.compare(|pair, [told, expected]| {
-            pair.rules
-                .follow(open.map(|id| EventId::new(id).unwrap()), told);
+            pair.rules.follow(snapshot(open), told);
             pair.model.follow(open, expected);
         });
     }
@@ -355,6 +393,7 @@ fn random_run(dice: &mut Dice, counts: &mut BTreeMap<&'static str, usize>) {
         told: vec![],
         counts: std::mem::take(counts),
     };
+    let mut is_lossy = false;
     for _ in 0..25 {
         // A stretch in which things go on in one way.
         let share = [2, 10, 30, 60, 95][usize::try_from(dice.roll(5)).unwrap()];
@@ -369,13 +408,21 @@ fn random_run(dice: &mut Dice, counts: &mut BTreeMap<&'static str, usize>) {
         for _ in 0..frames {
             match dice.roll(400) {
                 0 => pair.tick(u64::from(dice.roll(4_000))),
-                1 => pair.number += 1,
+                1 => pair.number += 1 + u64::from(dice.roll(6)),
                 2 => pair.follow(None),
                 3 | 4 => pair.follow(Some(1 + u64::from(dice.roll(2)))),
                 5 => (0..dice.roll(26)).for_each(|_| pair.see(clear(Shot::WarmUp), 200)),
                 6 => pair.tick(u64::from(dice.roll(150_000))),
+                7 => is_lossy = !is_lossy,
+                8 | 9 => {
+                    let reports = [Reports::AllRead, Reports::Waiting];
+                    let reports = reports[usize::try_from(dice.roll(2)).unwrap()];
+                    // The frames that follow are late.
+                    pair.tick_at(pair.now + u64::from(dice.roll(5_000)), reports);
+                }
                 _ => {}
             }
+            pair.number += u64::from(is_lossy && dice.roll(3) == 0);
             let shot = match dice.roll(100) {
                 0 => Shot::Step,
                 1 | 2 => Shot::FurtherStep,
@@ -445,8 +492,9 @@ proptest! {
         for (kind, at, number, spread) in steps {
             let shot = [Shot::WarmUp, Shot::Step, Shot::FurtherStep, STILL];
             match kind {
-                0 => rules.tick(at.mono, &mut out),
-                1 => rules.follow(EventId::new(number).ok(), &mut out),
+                0 if spread % 2 == 0 => rules.tick(at, Reports::AllRead, &mut out),
+                0 => rules.tick(at, Reports::Waiting, &mut out),
+                1 => rules.follow(snapshot(Some(number).filter(|n| EventId::new(*n).is_ok())), &mut out),
                 _ => {
                     let shot = shot.get(usize::from(kind) - 2).copied().unwrap_or_else(moving);
                     let picture = Picture { shot, spread, is_repeat: kind % 2 == 0 };
@@ -457,6 +505,9 @@ proptest! {
             }
         }
         let mut is_open = false;
+        let mut out = out.into_iter();
+        // New rules begin with a loss, and only they send one without a start.
+        prop_assert!(matches!(out.next(), None | Some(MotionSignal::Lost(_))));
         for signal in out {
             match signal {
                 MotionSignal::Active(_) => prop_assert!(!std::mem::replace(&mut is_open, true)),

@@ -96,9 +96,9 @@ fn gap_somebody_as_dark_as_the_ground_beside_a_cloth_is_filtered() {
                     picture.fill(300 - (k - 50) * 2, 90, 20, 60, level);
                 }
             });
-            judge.observe(&report, at, &mask, &mut out);
+            judge.observe(&report, None, at, &mask, &mut out);
             if k == 45 {
-                judge.open(id(1), at_once(at), &mut out);
+                judge.open(id(1), at_once(at), CAMERA, &mut out);
             }
         }
         assert_eq!(out.last().map(|j| j.verdict()), Some(expected), "{level}");

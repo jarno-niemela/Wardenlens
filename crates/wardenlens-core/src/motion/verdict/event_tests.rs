@@ -378,7 +378,7 @@ impl Service {
                     Change::Opened => {
                         let times = self.engine.open_times(&camera(), id(event)).unwrap();
                         let judge = &mut self.stage.judge;
-                        judge.open(id(event), times, &mut self.stage.out);
+                        judge.open(id(event), times, CAMERA, &mut self.stage.out);
                     }
                     Change::Closed => self.stage.close_at(event, ms),
                     _ => {}

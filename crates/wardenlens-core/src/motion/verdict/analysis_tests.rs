@@ -13,7 +13,6 @@ use super::super::grid::CellSet;
 use super::super::mask::scenes::{QUIET, area, mask_of};
 use super::super::rules::{MotionRules, MotionSignal};
 use super::super::scene::{Dice, Picture, block, union};
-use super::RaisedBy::{Analysis, Both, Camera};
 use super::Sensitivity::{High, Low, Medium};
 use super::stage::*;
 use super::*;
@@ -25,17 +24,17 @@ use crate::events::{
 use crate::time::UnixMs;
 
 const ALL: [RaisedBy; 5] = [
-    Camera,
-    Both,
-    Analysis(Low),
-    Analysis(Medium),
-    Analysis(High),
+    CAMERA,
+    BOTH,
+    analysis(Low),
+    analysis(Medium),
+    analysis(High),
 ];
 
 fn open(stage: &mut Stage, raised_by: RaisedBy) {
     let times = at_once(MonoMs::from_millis(stage.now));
     let out = &mut stage.out;
-    stage.judge.open_by(id(1), times, raised_by, out);
+    stage.judge.open(id(1), times, raised_by, out);
 }
 
 /// A leaf: one cell inside the mask, in every other frame.
@@ -48,6 +47,26 @@ fn leaf(frame: usize) -> CellSet {
 }
 
 // ------------------------------------------------------- R4 with min(2, s)
+
+/// The sources decide, whatever sensitivity comes with them.
+#[test]
+fn the_sources_say_who_raised_an_event() {
+    for bits in 1..=7 {
+        let sources = EventSources::from_bits(bits).unwrap();
+        for sensitivity in [Low, Medium, High] {
+            let raised_by = RaisedBy::of(sources, sensitivity);
+            assert!(!raised_by.is_ours() && raised_by.inside_cells() == 2);
+            let raised_by = RaisedBy::of(sources.with_analysis(), sensitivity);
+            assert!(raised_by.is_ours() && raised_by.inside_cells() == 2);
+        }
+    }
+    let cells = [Low, Medium, High].map(|sensitivity| {
+        let raised_by = analysis(sensitivity);
+        assert!(raised_by.is_ours());
+        raised_by.inside_cells()
+    });
+    assert_eq!(cells, [2, 2, 1]);
+}
 
 #[test]
 fn a_plant_is_filtered_whoever_raised_the_event() {
@@ -68,7 +87,7 @@ fn one_cell_is_enough_only_for_the_analysis_at_high_sensitivity() {
             assert_eq!(stage.verdict(1), Verdict::Pending, "{frame}");
             stage.play(&[leaf(frame)]);
         }
-        let is_high = raised_by == Analysis(High);
+        let is_high = raised_by == analysis(High);
         let expected = if is_high { USUAL } else { Verdict::Pending };
         assert_eq!(stage.verdict(1), expected, "{raised_by:?}: 3 frames");
         for frame in 5..60 {
@@ -79,14 +98,14 @@ fn one_cell_is_enough_only_for_the_analysis_at_high_sensitivity() {
     }
 }
 
-/// Two cells in the look-back do not count, as for every other event.
+/// The look-back ends 15 frames before the event, as for every other one.
 #[test]
 fn one_cell_counts_from_the_first_frame_of_the_event_on() {
     for (before, expected) in [(15, USUAL), (16, Verdict::Pending)] {
         let mut stage = Stage::ready(plant_mask());
         stage.play(&[leaf(0); 3]);
         stage.play(&vec![QUIET; before - 3]);
-        open(&mut stage, Analysis(High));
+        open(&mut stage, analysis(High));
         stage.play(&[QUIET]);
         assert_eq!(stage.verdict(1), expected, "{before}");
     }
@@ -95,7 +114,7 @@ fn one_cell_counts_from_the_first_frame_of_the_event_on() {
 #[test]
 fn tracks_of_one_cell_that_join_have_the_frames_of_both() {
     let mut stage = Stage::ready(plant_mask());
-    open(&mut stage, Analysis(High));
+    open(&mut stage, analysis(High));
     stage.play(&[block(4, 10, 1, 1), block(7, 10, 1, 1)]);
     assert_eq!(stage.verdict(1), Verdict::Pending);
     stage.play(&[block(5, 10, 2, 1)]);
@@ -107,7 +126,7 @@ fn tracks_of_one_cell_that_join_have_the_frames_of_both() {
 fn only_cells_inside_the_mask_count_for_usual_motion() {
     for (column, expected) in [(9, USUAL), (10, Verdict::Pending)] {
         let mut stage = Stage::ready(plant_mask());
-        open(&mut stage, Analysis(High));
+        open(&mut stage, analysis(High));
         stage.play(&[block(9, 12, 1, 1); 2]);
         stage.play(&[block(column, 12, 1, 1)]);
         assert_eq!(stage.verdict(1), expected, "{column}");
@@ -119,7 +138,7 @@ fn only_cells_inside_the_mask_count_for_usual_motion() {
 fn high_sensitivity_hides_nothing_outside_the_mask() {
     for (cells, frames, expected) in [(2, 3, REAL), (1, 3, NONE), (3, 1, NONE), (1, 2, USUAL)] {
         let mut stage = Stage::ready(plant_mask());
-        open(&mut stage, Analysis(High));
+        open(&mut stage, analysis(High));
         stage.play(&[leaf(0); 3]);
         for _ in 0..frames {
             stage.play(&[union(&[leaf(0), block(20, 4, cells, 1)])]);
@@ -133,18 +152,18 @@ fn high_sensitivity_hides_nothing_outside_the_mask() {
 #[test]
 fn a_camera_that_joins_brings_the_two_cells_back() {
     let mut stage = Stage::ready(plant_mask());
-    open(&mut stage, Analysis(High));
+    open(&mut stage, analysis(High));
     stage.play(&[leaf(0); 5]);
     assert_eq!(stage.verdict(1), USUAL);
-    stage.judge.join(id(2), &mut stage.out);
+    stage.judge.join(id(2), BOTH, &mut stage.out);
     assert_eq!(stage.verdict(1), USUAL, "another event");
-    stage.judge.join(id(1), &mut stage.out);
+    stage.judge.join(id(1), BOTH, &mut stage.out);
     assert_eq!(stage.last(1), Some(Finding::NoEvidence));
     assert_eq!(stage.verdict(1), NONE);
     // For good, unless it is real.
     let told = stage.out.len();
     stage.play(&plant(20));
-    stage.judge.join(id(1), &mut stage.out);
+    stage.judge.join(id(1), BOTH, &mut stage.out);
     assert_eq!(stage.out.len(), told);
     stage.play(&[block(20, 4, 2, 1); 3]);
     assert_eq!(stage.verdict(1), REAL);
@@ -155,18 +174,18 @@ fn a_join_leaves_what_holds_for_both() {
     // A plant stays hidden, also long after the 10 s in which R4 is decided.
     for frames in [5, 80] {
         let mut stage = Stage::ready(plant_mask());
-        open(&mut stage, Analysis(High));
+        open(&mut stage, analysis(High));
         stage.play(&plant(frames));
         let told = stage.out.len();
-        stage.judge.join(id(1), &mut stage.out);
+        stage.judge.join(id(1), BOTH, &mut stage.out);
         stage.play(&plant(20));
         assert_eq!((stage.out.len(), stage.verdict(1)), (told, USUAL));
     }
     // One that is still being judged goes on, with the limit for both.
     let mut stage = Stage::ready(plant_mask());
-    open(&mut stage, Analysis(High));
+    open(&mut stage, analysis(High));
     stage.play(&[leaf(0); 2]);
-    stage.judge.join(id(1), &mut stage.out);
+    stage.judge.join(id(1), BOTH, &mut stage.out);
     stage.play(&[leaf(0); 2]);
     assert_eq!(stage.out, []);
     stage.play(&plant(3));
@@ -199,10 +218,7 @@ fn with_detector(raised_by: RaisedBy, sensitivity: Sensitivity, cells: CellSet) 
     stage.play(&plant(8));
     assert_eq!(stage.verdict(1), USUAL);
     let report = report(77, valid(cells));
-    let mask = stage.mask.clone();
-    stage.judge.observe_detector(&report, sensitivity, &mask);
-    assert_eq!(stage.verdict(1), USUAL, "with the frame, not before it");
-    stage.play(&plant(1));
+    stage.show_with(Shot::Cells(plant(1)[0]), Some((&report, sensitivity)));
     stage.last(1)
 }
 
@@ -240,21 +256,20 @@ fn a_blob_outside_the_mask_that_only_the_detector_sees_is_doubt() {
         ("a wide change", Low, block(0, 0, 32, 5), doubt),
     ];
     for (name, sensitivity, cells, expected) in table {
-        let found = with_detector(Analysis(sensitivity), sensitivity, cells);
+        let found = with_detector(analysis(sensitivity), sensitivity, cells);
         assert_eq!(found, expected, "{name}");
     }
 }
 
-/// It belongs to the frame that comes next, so to the events with that frame.
+/// It belongs to its frame, so to the events with that frame.
 #[test]
 fn what_the_detector_sees_counts_from_its_own_frame_on() {
     for (frames, expected) in [(15, Finding::OnlyDetector), (16, Finding::UsualMotion)] {
         let mut stage = Stage::ready(plant_mask());
-        let mask = stage.mask.clone();
         let person = report(0, valid(block(20, 4, 2, 5)));
-        stage.judge.observe_detector(&person, Medium, &mask);
-        stage.play(&plant(frames));
-        open(&mut stage, Analysis(Medium));
+        stage.show_with(Shot::Cells(QUIET), Some((&person, Medium)));
+        stage.play(&plant(frames - 1));
+        open(&mut stage, analysis(Medium));
         stage.play(&plant(3));
         assert_eq!(stage.last(1), Some(expected), "{frames}");
     }
@@ -265,23 +280,21 @@ fn what_the_detector_sees_counts_from_its_own_frame_on() {
 fn what_the_detector_sees_says_nothing_about_an_event_of_the_camera() {
     let person = block(20, 4, 2, 5);
     assert_eq!(
-        with_detector(Camera, Medium, person),
+        with_detector(CAMERA, Medium, person),
         Some(Finding::UsualMotion)
     );
     assert_eq!(
-        with_detector(Both, Medium, person),
+        with_detector(BOTH, Medium, person),
         Some(Finding::OnlyDetector)
     );
     // Until the analysis joins it.
     let mut stage = Stage::ready(plant_mask());
     stage.open(1);
-    let mask = stage.mask.clone();
-    stage
-        .judge
-        .observe_detector(&report(0, valid(person)), Medium, &mask);
+    let person = report(0, valid(person));
+    stage.show_with(Shot::Cells(QUIET), Some((&person, Medium)));
     stage.play(&plant(8));
     assert_eq!(stage.verdict(1), USUAL);
-    stage.judge.join(id(1), &mut stage.out);
+    stage.judge.join(id(1), BOTH, &mut stage.out);
     assert_eq!(stage.last(1), Some(Finding::OnlyDetector));
     assert_eq!(stage.verdict(1), NONE);
 }
@@ -302,7 +315,7 @@ fn after_a_step(raised_by: RaisedBy, shot: Shot, after: usize) -> Option<Finding
 fn a_further_light_step_is_a_doubt_of_its_own_for_the_analysis() {
     let (series, change) = (Some(Finding::LightSeries), Some(Finding::LightChange));
     for raised_by in ALL {
-        let expected = if raised_by == Camera { change } else { series };
+        let expected = if raised_by == CAMERA { change } else { series };
         assert_eq!(after_a_step(raised_by, Shot::FurtherStep, 1), expected);
         assert_eq!(after_a_step(raised_by, Shot::LightStep, 1), change);
     }
@@ -313,7 +326,7 @@ fn a_further_light_step_is_a_doubt_of_its_own_for_the_analysis() {
 /// one before.
 #[test]
 fn the_doubt_belongs_to_the_events_that_the_step_is_in() {
-    let find = |after| after_a_step(Analysis(Medium), Shot::FurtherStep, after);
+    let find = |after| after_a_step(analysis(Medium), Shot::FurtherStep, after);
     assert_eq!(find(14), Some(Finding::LightSeries), "in the look-back");
     assert_eq!(find(15), Some(Finding::UsualMotion));
 }
@@ -322,7 +335,7 @@ fn the_doubt_belongs_to_the_events_that_the_step_is_in() {
 fn a_further_step_that_only_the_detector_sees_is_doubt() {
     for (is_further, expected) in [(true, Finding::LightSeries), (false, Finding::UsualMotion)] {
         let mut stage = Stage::ready(plant_mask());
-        open(&mut stage, Analysis(Medium));
+        open(&mut stage, analysis(Medium));
         stage.play(&plant(8));
         let step = Activity::LightStep(LightStep {
             cause: StepCause::ModeChange,
@@ -330,9 +343,7 @@ fn a_further_step_that_only_the_detector_sees_is_doubt() {
         });
         let mut report = report(5, step);
         report.is_step_while_settling = is_further;
-        let mask = stage.mask.clone();
-        stage.judge.observe_detector(&report, Medium, &mask);
-        stage.play(&plant(1));
+        stage.show_with(Shot::Cells(plant(1)[0]), Some((&report, Medium)));
         assert_eq!(stage.last(1), Some(expected));
     }
 }
@@ -381,16 +392,18 @@ impl Chain {
         self.engine.step(input, &mut self.log);
         for transition in &self.log[from..] {
             let event = transition.event.id();
+            assert_eq!(
+                transition.event.sources(),
+                EventSources::of(EventSource::Cgi)
+            );
+            // Our source stands for the analysis.
+            let raised_by = analysis(self.sensitivity);
             match transition.change {
                 Change::Opened => {
                     let times = self.engine.open_times(&Self::camera(), event).unwrap();
-                    let raised_by = Analysis(self.sensitivity);
-                    self.judge.open_by(event, times, raised_by, &mut found);
+                    self.judge.open(event, times, raised_by, &mut found);
                 }
                 Change::Closed => self.judge.close(event, MonoMs::from_millis(ms), &mut found),
-                _ if transition.event.sources() != EventSources::of(EventSource::Cgi) => {
-                    self.judge.join(event, &mut found);
-                }
                 _ => {}
             }
         }
@@ -418,14 +431,12 @@ impl Chain {
             let (camera, at) = (Self::camera(), Self::at(ms));
             self.step(ms, EngineInput::Analysis { camera, at });
         }
-        // The doubt of a frame first, then the event it starts.
-        if let Some(detector) = detector {
-            self.judge
-                .observe_detector(detector, self.sensitivity, &self.mask);
-        }
+        // The judge first, then the event that the frame starts.
         let mut found = vec![];
         let at = MonoMs::from_millis(ms);
-        self.judge.observe(average, at, &self.mask, &mut found);
+        let other = detector.map(|report| (report, self.sensitivity));
+        self.judge
+            .observe(average, other, at, &self.mask, &mut found);
         self.tell(ms, &found);
         let mut signals = vec![];
         let raising = detector.unwrap_or(average);

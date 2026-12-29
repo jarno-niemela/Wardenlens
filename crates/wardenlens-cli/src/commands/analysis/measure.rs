@@ -3,10 +3,10 @@
 //! Everything is read from what the mask, the judge and the analyser say. No rule is repeated here.
 
 use serde_json::{Value, json};
-use wardenlens_core::events::{EnginePolicy, EventId, OpenTimes};
+use wardenlens_core::events::{EnginePolicy, EventId, EventSource, EventSources, OpenTimes};
 use wardenlens_core::motion::{
     ANALYSIS_DELAY_MS, Activity, CELLS, Finding, Judgement, Mode, MotionJudge, MotionMask, Passing,
-    Report, SlotEnd, Untrained,
+    RaisedBy, Report, Sensitivity, SlotEnd, Untrained,
 };
 use wardenlens_core::time::{MonoMs, UnixMs};
 
@@ -224,8 +224,11 @@ impl Probe {
             self.count = self.count.saturating_add(1);
             let id = EventId::new(self.count).ok()?;
             let (started, opened) = (mono(at), mono(at));
+            // As if the camera had reported it.
+            let raised_by =
+                RaisedBy::of(EventSources::of(EventSource::Onvif), Sensitivity::default());
             self.judge
-                .open(id, OpenTimes { started, opened }, &mut self.out);
+                .open(id, OpenTimes { started, opened }, raised_by, &mut self.out);
             self.running = Some(Running {
                 id,
                 close: at.saturating_add(PROBE_MS),
@@ -233,7 +236,8 @@ impl Probe {
                 found: Finding::NoEvidence,
             });
         }
-        self.judge.observe(report, mono(at), mask, &mut self.out);
+        self.judge
+            .observe(report, None, mono(at), mask, &mut self.out);
         let running = self.running.as_mut()?;
         for judged in self.out.drain(..) {
             running.found = judged.finding;

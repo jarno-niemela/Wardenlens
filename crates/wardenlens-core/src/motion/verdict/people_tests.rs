@@ -215,7 +215,7 @@ fn filmed(mask: &MotionMask, paint: impl Fn(usize, &mut Picture)) -> Verdict {
             arrival: MonoMs::from_millis(at),
         };
         match number {
-            40 => judge.open(id(1), at_once(time.arrival), &mut out),
+            40 => judge.open(id(1), at_once(time.arrival), CAMERA, &mut out),
             75 => judge.close(id(1), time.arrival, &mut out),
             _ => {}
         }
@@ -226,7 +226,7 @@ fn filmed(mask: &MotionMask, paint: impl Fn(usize, &mut Picture)) -> Verdict {
         let report = analyser.push(picture.frame(), time);
         let is_valid = matches!(report.activity, Activity::Valid(_) | Activity::LightStep(_));
         assert_eq!(is_valid, number >= 25);
-        judge.observe(&report, time.arrival, mask, &mut out);
+        judge.observe(&report, None, time.arrival, mask, &mut out);
     }
     out.last().map_or(Verdict::Pending, |last| last.verdict())
 }

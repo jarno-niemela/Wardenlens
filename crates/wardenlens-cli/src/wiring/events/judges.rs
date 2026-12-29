@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::events::{Change, Engine, EventId, OpenTimes, Transition, Verdict};
+use wardenlens_core::events::{
+    Change, Engine, EventId, EventSources, OpenTimes, Transition, Verdict,
+};
 use wardenlens_core::time::MonoMs;
 
 /// The openings and closings that wait for one judge.
@@ -49,12 +51,11 @@ pub(crate) enum Notice {
     Opened {
         id: EventId,
         times: OpenTimes,
+        /// All it has at the open.
+        sources: EventSources,
     },
     /// `at`: when the step that closed it was taken.
-    Closed {
-        id: EventId,
-        at: MonoMs,
-    },
+    Closed { id: EventId, at: MonoMs },
 }
 
 /// The judges that joined.
@@ -82,9 +83,9 @@ impl Judges {
     /// shown.
     pub(super) fn tell(&mut self, engine: &Engine, step: &[Transition], now: MonoMs) {
         for t in step.iter().filter(|t| t.change == Change::Opened) {
-            let (id, camera) = (t.event.id(), t.event.camera());
+            let (id, camera, sources) = (t.event.id(), t.event.camera(), t.event.sources());
             if let Some(times) = engine.open_times(camera, id) {
-                self.send(camera, Notice::Opened { id, times });
+                self.send(camera, Notice::Opened { id, times, sources });
             }
         }
         let closed = step.iter().filter(|t| t.change == Change::Closed);

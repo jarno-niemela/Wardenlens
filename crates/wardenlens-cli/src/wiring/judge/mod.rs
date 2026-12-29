@@ -29,7 +29,9 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::motion::{Activity, Judgement, Mode, MotionJudge, MotionMask};
+use wardenlens_core::motion::{
+    Activity, Judgement, Mode, MotionJudge, MotionMask, RaisedBy, Sensitivity,
+};
 use wardenlens_core::time::{DurationMs, MonoMs};
 use wardenlens_index::Registration;
 use wardenlens_ingest::CancelToken;
@@ -192,7 +194,11 @@ impl Judge {
     fn heed(&mut self, notice: Notice, out: &mut Vec<FromJudge>) {
         let mut found = Vec::new();
         match notice {
-            Notice::Opened { id, times } => self.events.open(id, times, &mut found),
+            Notice::Opened { id, times, sources } => {
+                // No event has the analysis as a source yet (#849), so its sensitivity plays no part.
+                let raised_by = RaisedBy::of(sources, Sensitivity::default());
+                self.events.open(id, times, raised_by, &mut found);
+            }
             Notice::Closed { id, at } => self.events.close(id, at, &mut found),
         }
         self.tell(&found, out);
@@ -203,7 +209,7 @@ impl Judge {
         self.mode = Some(report.mode);
         let mut found = Vec::new();
         self.events
-            .observe(&report, at, self.kept.usable(), &mut found);
+            .observe(&report, None, at, self.kept.usable(), &mut found);
         self.tell(&found, out);
         if let Some(end) = self.kept.observe(&report)
             && !end.newly_learned.is_empty()

@@ -152,11 +152,14 @@ async fn a_judge_waits_for_a_full_queue_and_drops_nothing() {
         started: at,
         opened: at,
     };
+    let sources = wardenlens_core::events::EventSources::of(EventSource::Onvif);
     let id = EventId::new(7).unwrap();
     // The inbox is full of leases while all this happens.
     push(&plant(10));
     tokio::time::sleep(FRAME).await;
-    notices.try_send(Notice::Opened { id, times }).unwrap();
+    notices
+        .try_send(Notice::Opened { id, times, sources })
+        .unwrap();
     push(&plant_and_person(10));
     let mut verdicts = Vec::new();
     while let Ok(Some(message)) = tokio::time::timeout(FRAME, inbox.recv()).await {
@@ -201,9 +204,12 @@ async fn a_judge_that_is_behind_reads_its_notices_before_the_frames() {
         started: at,
         opened: at,
     };
+    let sources = wardenlens_core::events::EventSources::of(EventSource::Onvif);
     for id in 1..=10 {
         let id = EventId::new(id).unwrap();
-        notices.try_send(Notice::Opened { id, times }).unwrap();
+        notices
+            .try_send(Notice::Opened { id, times, sources })
+            .unwrap();
         push(Some(&still));
     }
     tokio::time::sleep(FRAME).await;
