@@ -989,4 +989,5 @@ async fn a_real_decoder_shows_what_moves() {
 
 mod adversary;
 mod adversary_r2;
+mod adversary_r3;
 mod refusals;
