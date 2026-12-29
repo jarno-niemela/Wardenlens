@@ -423,9 +423,11 @@ So only a filtered light change shows up and goes away. The alternative, hiding 
 wait acts at once, for an open or a closed event: `filtered` removes the card; `real` and `none` put it back at the place of its start time. A page that loads later shows a
 pending event without waiting. A client that ignores the new fields shows every event the socket sends and gets the default list without filtered ones.
 
-**The live grid after a gap (#829).** A verdict given while the socket was away is learnt from the events listing, which leaves false alarms out: a closed event that was being
-judged before the listing was asked for, and that a complete listing does not hold, is dropped. As in Recent, the listing after a gap is repeated once after 5 s, because the server
-tells the socket before it writes the store. For the same reason a tile asks for a recap 1 s after the live message that made the event eligible (its close, or a later verdict).
+**The live grid after a gap (#829).** What changed while the socket was away is learnt from the events listing. Every snapshot counts as the end of a gap, also the first after the
+page has loaded, so the listing is read again after it, and once more 5 s later, because the server tells the socket before it writes the store. The listing leaves false alarms out,
+but an event can also be missing because it was deleted or is not stored yet. So a closed event that was being judged before the listing was asked for, and that a complete listing
+does not have, stays; one more read with `show=filtered` looks for it, and it leaves the tile only if its verdict there is `filtered`. Because the store can be behind, a tile also asks for a
+recap 1 s after the live message that made the event eligible (its close, or a later verdict).
 
 **A new learned area is announced.** When learned cells come into `E`, Recent and the Cameras page show "New ignored area on <camera>: check" until an admin has opened the mask page,
 where the area can be locked or removed. A viewer sees the text without the link. The notice never delays or blocks the filtering; with `filter` off there is none.

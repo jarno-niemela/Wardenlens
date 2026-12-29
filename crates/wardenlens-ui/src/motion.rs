@@ -21,8 +21,9 @@
 //! ([`MotionStore::take_live`], [`MotionStore::reveal`]) and until then is only on the timeline; after the wait it counts as
 //! any other, but has no recap. Everything is worked out from the events held, so a tile whose event becomes a false alarm is
 //! back where its other events put it, and one whose event turns out real acts as for a new event. The later verdict of two copies
-//! wins (`crate::verdict`). A verdict missed while the socket was away is learnt from the listing, which leaves false
-//! alarms out ([`MotionStore::drop_unlisted`]).
+//! wins (`crate::verdict`). A verdict missed while the socket was away is learnt from the listing. That leaves false
+//! alarms out, so an event it does not have is looked up among them, and leaves the tile only if it is there
+//! ([`MotionStore::take_listing`], [`MotionStore::take_false_alarms`]).
 //!
 //! **Recap.** The tile's recap is keyed to the camera's latest *eligible* closed event (ADR 0008 section 10: `stopped`,
 //! `max_duration` and `source_lost` are; `restart` and `abandoned` are not, and an unknown reason is treated as not) that ended
@@ -265,8 +266,21 @@ impl ListingRead {
     }
 
     /// Whether every event of the window was read: the bound left nothing out, and no page failed (its cursor would be left).
-    pub const fn complete(&self) -> bool {
+    const fn complete(&self) -> bool {
         self.pages > 0 && !self.capped && self.cursor.is_none()
+    }
+
+    /// The read that asks for the false alarms of the same time, to look up `omitted` in; `None` when there is nothing to look up.
+    pub fn false_alarms(&self, omitted: &BTreeSet<u64>) -> Option<Self> {
+        if omitted.is_empty() {
+            return None;
+        }
+        let mut base = self.base.clone()?;
+        base.push(("show", "filtered".to_owned()));
+        Some(Self {
+            base: Some(base),
+            ..Self::default()
+        })
     }
 
     /// The number of pages taken.
@@ -372,14 +386,17 @@ impl RecapLedger {
         }
     }
 
-    /// Puts the first ask for `(camera, event)` off by [`RECAP_SETTLE_MS`]: the socket has just made it eligible.
+    /// Puts the next ask for `(camera, event)` off by [`RECAP_SETTLE_MS`]: the socket has just made it eligible. A longer wait
+    /// after a failure goes on.
     pub fn defer(&mut self, camera: &str, event: u64, now_ms: u64) {
         let key = (camera.to_owned(), event);
         if self.gave_up.contains(&key) {
             return;
         }
-        self.attempts.entry(key.clone()).or_default().retry_at =
-            now_ms.saturating_add(RECAP_SETTLE_MS);
+        let attempts = self.attempts.entry(key.clone()).or_default();
+        attempts.retry_at = attempts
+            .retry_at
+            .max(now_ms.saturating_add(RECAP_SETTLE_MS));
         self.touch(&key);
         self.enforce_cap(&key);
     }
@@ -502,6 +519,15 @@ pub fn recap_attribute(status: RecapStatus, given_up: bool) -> &'static str {
         "gave-up"
     } else {
         status.attribute()
+    }
+}
+
+/// What a tile that must wait before it asks shows, after `failures` failed asks: a first ask that was put off has not failed.
+pub const fn waiting_status(failures: u32) -> RecapStatus {
+    if failures == 0 {
+        RecapStatus::Loading
+    } else {
+        RecapStatus::Failed
     }
 }
 
@@ -704,7 +730,7 @@ impl MotionStore {
         self.cameras.get_mut(camera)?.get_mut(&event)
     }
 
-    /// The closed events whose verdict is not known yet. Read before a listing is asked for, for [`MotionStore::drop_unlisted`].
+    /// The closed events whose verdict is not known yet. Read before a listing is asked for, for [`MotionStore::take_listing`].
     pub fn unjudged_closes(&self) -> BTreeSet<u64> {
         self.cameras
             .values()
@@ -714,16 +740,42 @@ impl MotionStore {
             .collect()
     }
 
-    /// Drops the events that were `unjudged` before a complete listing, still are, and are not in it: the server lists every event
-    /// but the false alarms, so they became that (or were deleted since) while the socket was away.
-    pub fn drop_unlisted(&mut self, unjudged: &BTreeSet<u64>, listed: &[EventDto]) {
-        let listed: BTreeSet<u64> = listed.iter().map(|e| e.id).collect();
-        for events in self.cameras.values_mut() {
-            events.retain(|id, e| {
-                e.verdict != Verdict::Pending || !unjudged.contains(id) || listed.contains(id)
-            });
+    /// Takes what a listing read, all of it or part. `unjudged` is [`MotionStore::unjudged_closes`] from before it was asked for,
+    /// `synced` as for [`MotionStore::apply_listing`]. Returns those of them that a complete listing leaves out and that are still
+    /// not judged: they may be false alarms, which the listing never has, but also deleted or not stored yet. So they stay as they
+    /// are, and the page asks for the false alarms ([`ListingRead::false_alarms`]).
+    pub fn take_listing(
+        &mut self,
+        read: &ListingRead,
+        unjudged: &BTreeSet<u64>,
+        synced: bool,
+    ) -> BTreeSet<u64> {
+        self.apply_listing(&read.events, synced);
+        if !read.complete() {
+            return BTreeSet::new();
         }
-        self.cameras.retain(|_, events| !events.is_empty());
+        let listed: BTreeSet<u64> = read.events.iter().map(|e| e.id).collect();
+        let still = self.unjudged_closes();
+        unjudged
+            .intersection(&still)
+            .copied()
+            .filter(|id| !listed.contains(id))
+            .collect()
+    }
+
+    /// Takes the answer about the events `asked` for ([`MotionStore::take_listing`]): the ones that the server says are false alarms
+    /// become that. Only the verdict counts, because a server that does not know the question may answer with other events. An
+    /// event that is not in the answer stays as it is.
+    pub fn take_false_alarms(&mut self, asked: &BTreeSet<u64>, read: &ListingRead) {
+        for event in read.events.iter().filter(|e| asked.contains(&e.id)) {
+            let copy = Tracked::of(event);
+            if copy.verdict.is_filtered()
+                && let Some(held) = self.held_mut(&event.camera, event.id)
+                && held.started == copy.started
+            {
+                held.take(copy);
+            }
+        }
     }
 
     /// Takes the open events of a complete snapshot: an event held as open that the snapshot does not list has closed
@@ -759,8 +811,9 @@ impl MotionStore {
         }
     }
 
-    /// Takes what the event socket's session handed over. Returns whether the page must list again: after a snapshot that
-    /// dropped an open event, and after one the session flagged (`requery`: the socket may have missed closed events).
+    /// Takes what the event socket's session handed over. Returns whether this step alone shows that the page must list again: a
+    /// snapshot that dropped an open event, or one the session flagged (`requery`: the socket may have missed closed events). The
+    /// live page lists again after every snapshot, because the store cannot tell what was missed before the first one.
     pub fn apply_step(&mut self, step: &Step) -> bool {
         match step {
             Step::Nothing => false,

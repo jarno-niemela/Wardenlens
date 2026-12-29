@@ -181,17 +181,31 @@ impl MotionLink {
     }
 }
 
-/// Takes the answer of the listing. A plain function, not part of the async block: the page may be gone by the time the answer
-/// comes, so every reactive access is a `try_*` form (`tests/source_scan.rs`). `unjudged` is `MotionStore::unjudged_closes` from
-/// before the listing was asked for.
+/// Puts what the listing read into the store, and returns the events to look up among the false alarms
+/// (`MotionStore::take_listing`): none when the page is gone. A plain function, for the reason that `finish_listing` is one.
+fn take_listing(
+    link: &MotionLink,
+    m: Motions,
+    read: &ListingRead,
+    unjudged: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    if !link.is_alive() {
+        return BTreeSet::new();
+    }
+    let synced = link.synced.get();
+    m.store
+        .try_update(|s| s.take_listing(read, unjudged, synced))
+        .unwrap_or_default()
+}
+
+/// Ends the listing. A plain function, not part of the async block: the page may be gone by the time the answer
+/// comes, so every reactive access is a `try_*` form (`tests/source_scan.rs`). The store has taken what was read.
 fn finish_listing(
     link: &Rc<MotionLink>,
     m: Motions,
     session: RwSignal<SessionState>,
     read: ListingRead,
-    unjudged: &BTreeSet<u64>,
 ) {
-    let complete = read.complete();
     let result = read.into_result();
     let after = link
         .listings
@@ -200,15 +214,8 @@ fn finish_listing(
     if !link.alive.get() {
         return;
     }
-    // A `401` already ended the session (`authed_client`). A listing whose first page failed leaves the store as it is.
-    if let Some(events) = result {
-        let synced = link.synced.get();
-        let _ = m.store.try_update(|s| {
-            s.apply_listing(&events, synced);
-            if complete {
-                s.drop_unlisted(unjudged, &events);
-            }
-        });
+    // A `401` already ended the session (`authed_client`). A listing whose first page failed leaves everything as it is.
+    if result.is_some() {
         // The ledger forgets the events that left the recap window (or the store), so they do not crowd out the ones that
         // can still be asked for.
         let now = now_ms();
@@ -255,10 +262,11 @@ fn on_motion_step(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionSt
         }
         return;
     }
-    if let Step::Snapshot { requery: true, .. } = step {
+    let _ = m.store.try_update(|s| s.apply_step(step));
+    // Every snapshot follows a time without the socket, the first one too: what changed since the last listing is only on the
+    // server, and the server's list can be behind the snapshot, so it is read again now and once more later.
+    if let Step::Snapshot { .. } = step {
         link.listings.borrow_mut().missed();
-    }
-    if m.store.try_update(|s| s.apply_step(step)) == Some(true) {
         list_motion(link, m, session, Pass::First);
     }
 }
@@ -268,7 +276,8 @@ fn on_motion_step(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionSt
 /// with the cursor added: the server binds a cursor to its filter), the bound and what to log (one `warn` line when the bound is
 /// hit, or when a page after the first fails: the cameras whose events are only in the unread rest load as idle). A page that
 /// fails ends the read and the pages before it are kept. One listing at a time: a request made while one runs is run once more
-/// after it, and one after a gap, or that listed an event that is being judged, is repeated some seconds later (`Requeries`). The
+/// after it, and one after a snapshot, or that listed an event that is being judged, is repeated some seconds later (`Requeries`). One
+/// more read looks up the events whose verdict the listing cannot tell (`MotionStore::take_listing`), if there are any. The
 /// loop stops when the page is gone; every reactive access after an `.await` is a `try_*` form.
 fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState>, pass: Pass) {
     if !link.listings.borrow_mut().start(pass) {
@@ -278,35 +287,37 @@ fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState
         .store
         .try_with_untracked(MotionStore::unjudged_closes)
         .unwrap_or_default();
-    let mut read = ListingRead::new();
-    // The first page's query is built here, from this clock reading, and every later page repeats it (`ListingRead::query`).
-    let Some(first) = read.query(now_ms()) else {
-        let _ = link.listings.borrow_mut().ended(false);
-        let _ = m.answered.try_set(true);
-        return;
-    };
     let link = Rc::clone(link);
     spawn_local(async move {
-        let mut pairs = first;
-        loop {
-            let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let result = authed_client(session)
-                .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
-                .await;
-            // The page may be gone: stop at once (`finish_listing` sees it too).
-            if !link.is_alive() || !read.accept(result) {
-                break;
-            }
-            match read.query(now_ms()) {
-                Some(next) => pairs = next,
-                None => break,
-            }
-        }
+        let mut read = ListingRead::new();
+        read_pages(&link, session, &mut read).await;
         if let Some(line) = read.warning() {
             web_sys::console::warn_1(&line.into());
         }
-        finish_listing(&link, m, session, read, &unjudged);
+        let omitted = take_listing(&link, m, &read, &unjudged);
+        if let Some(mut alarms) = read.false_alarms(&omitted) {
+            read_pages(&link, session, &mut alarms).await;
+            let _ = m
+                .store
+                .try_update(|s| s.take_false_alarms(&omitted, &alarms));
+        }
+        finish_listing(&link, m, session, read);
     });
+}
+
+/// Reads the pages of `read`. The first page's query is built from the clock then, and every later page repeats it
+/// (`ListingRead::query`).
+async fn read_pages(link: &MotionLink, session: RwSignal<SessionState>, read: &mut ListingRead) {
+    while let Some(pairs) = read.query(now_ms()) {
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let result = authed_client(session)
+            .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
+            .await;
+        // The page may be gone: stop at once (`finish_listing` sees it too).
+        if !link.is_alive() || !read.accept(result) {
+            break;
+        }
+    }
 }
 
 /// How much longer than the cache's backoff the page waits before it asks for the capabilities again, so the ask is due when it

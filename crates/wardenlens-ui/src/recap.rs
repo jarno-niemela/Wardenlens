@@ -24,7 +24,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use web_sys::{AbortController, HtmlVideoElement};
 
-use crate::motion::{Ask, Failure, RecapLedger, RecapStatus, recap_is_asked_again};
+use crate::motion::{Ask, Failure, RecapLedger, RecapStatus, recap_is_asked_again, waiting_status};
 use crate::recorded::{ClipSource, fetch_recap};
 use crate::session::SessionState;
 use crate::web::{monotonic_ms, sleep_ms};
@@ -264,15 +264,10 @@ impl RecapPlayer {
                     }
                     Ask::Wait(millis) => {
                         inner.phase.set(Phase::Cooling);
-                        // A first ask that was put off has not failed.
                         let failures = inner
                             .ledger
                             .try_with_untracked(|l| l.failures(&inner.camera, key));
-                        inner.set_status(if failures == Some(0) {
-                            RecapStatus::Loading
-                        } else {
-                            RecapStatus::Failed
-                        });
+                        inner.set_status(waiting_status(failures.unwrap_or(0)));
                         wake_after(inner, inner.generation.get(), millis);
                     }
                     Ask::Now => ask_now(inner, run, gate_free),

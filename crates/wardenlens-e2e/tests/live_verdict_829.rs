@@ -31,7 +31,9 @@ const STREAK: Verdict = Verdict::Filtered(FilterReason::Streak);
 /// What every tile says, in the order shown: camera, motion, outline.
 const TILES: &str = "[...document.querySelectorAll('.live-tile')].sort((a, b) => a.dataset.position - b.dataset.position).map((t) => `${t.dataset.cameraId} ${t.dataset.motion} ${getComputedStyle(t).outlineStyle}`).join()";
 /// Writes down every motion state the tiles take from now on.
-const WATCH: &str = "(() => { window.__seen = []; window.__recent_at = 0; new MutationObserver((all) => { for (const m of all) { window.__seen.push(`${m.target.dataset.cameraId} ${m.target.dataset.motion}`); if (m.target.dataset.motion === 'recent') window.__recent_at = performance.now(); } }).observe(document.getElementById('live-page'), { attributes: true, attributeFilter: ['data-motion'], subtree: true }); return true; })()";
+const WATCH: &str = "(() => { window.__seen = []; new MutationObserver((all) => { for (const m of all) window.__seen.push(`${m.target.dataset.cameraId} ${m.target.dataset.motion}`); }).observe(document.getElementById('live-page'), { attributes: true, attributeFilter: ['data-motion'], subtree: true }); return true; })()";
+/// How many times the page has read the events list: at the load, after the first snapshot, and the repeat of that.
+const LISTINGS: &str = "performance.getEntriesByType('resource').filter((e) => e.name.includes('/api/v1/events?')).length";
 const QUIET: &str = "cam-1 idle none,cam-2 idle none,cam-3 idle none";
 
 fn motion(id: u64, camera: &'static str, start: i64) -> EventSeed<'static> {
@@ -126,27 +128,22 @@ async fn a_false_alarm_leaves_the_grid_as_it_was_and_a_real_one_comes_back() {
             assert_eq!(recaps(f), 0, "a false alarm has no recap");
 
             // It turns out real after its close: the outline, the place and the recap come.
+            // (The page's own listings are over first, so it hears of this from the socket alone.)
+            f.wait_for(&format!("{LISTINGS} >= 3")).await.unwrap();
+            page.evaluate("window.__before = performance.now()").await.unwrap();
             f.world().judge_event(1, Verdict::Real).unwrap();
             shows(f, "cam-1 active solid,cam-2 recent dashed,cam-3 idle none").await;
             f.wait_for("document.querySelector('.live-tile[data-camera-id=\"cam-2\"]').dataset.recap === 'playing'")
                 .await
                 .unwrap();
             assert_eq!(recaps(f), 1);
-            // Asked for a second after the news, when the server has stored the verdict. (A slow page only waits longer.)
+            // Asked for a second after the news, when the server has stored the verdict. `before` is from before the news was sent,
+            // so a slow page or host only makes this longer. (The page counts whole milliseconds, hence `floor`.)
             let waited = page
-                .evaluate("performance.getEntriesByType('resource').find((e) => e.name.includes('/recap')).startTime - window.__recent_at > 500")
+                .evaluate("performance.getEntriesByType('resource').find((e) => e.name.includes('/recap')).startTime - Math.floor(window.__before)")
                 .await
                 .unwrap();
-            assert_eq!(waited, true);
-
-            // A page that loads shows what is still being judged. What the server no longer lists when the page looks again, some
-            // seconds later, was a false alarm: the tile is let go although no message said so.
-            f.world().open_judged_event(&motion(4, "cam-3", STARTED), Verdict::Pending).unwrap();
-            f.world().close_event(4, ENDED).unwrap();
-            f.open("/live").await.unwrap();
-            shows(f, "cam-1 active solid,cam-2 recent dashed,cam-3 recent dashed").await;
-            f.world().delete_event(4);
-            shows(f, "cam-1 active solid,cam-2 recent dashed,cam-3 idle none").await;
+            assert!(waited.as_f64().unwrap() >= 1_000.0, "{waited}");
 
             // The full-screen timeline: a mark for the real event, none for the false alarm.
             for (camera, marks) in [("cam-1", 1), ("cam-3", 0)] {

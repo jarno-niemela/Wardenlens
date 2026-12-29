@@ -2007,34 +2007,144 @@ mod verdicts {
         );
         // Told after the listing was asked for, so the listing may not have it yet.
         s.apply(&closed(7, "pending"));
-        let listed = [closed(1, "real"), closed(3, "real")];
-        s.apply_listing(&listed, true);
-        s.drop_unlisted(&asked, &listed);
+        let read = read_all(vec![closed(1, "real"), closed(3, "real")]);
+        let omitted = s.take_listing(&read, &asked, true);
+        assert_eq!(omitted, BTreeSet::from([2]));
+        assert_eq!(marks(&s), [1, 2, 3, 5, 7, 6], "2 stays until it is known");
+        s.take_false_alarms(&omitted, &read_all(vec![closed(2, "filtered")]));
         assert_eq!(marks(&s), [1, 3, 5, 7, 6]);
-        assert_eq!(s.event_count("a"), 6, "4 is still held as a false alarm");
+        assert_eq!(s.event_count("a"), 7, "the false alarms are still held");
 
-        // Listed and still being judged: it stays.
+        // Listed and still being judged, or judged by the socket while the listing was on its way: nothing to look up.
         let mut s = store(&[closed(1, "pending")]);
-        s.drop_unlisted(&s.unjudged_closes(), &[closed(1, "pending")]);
-        assert_eq!(marks(&s), [1]);
-        // Judged by the socket while the listing was on its way: that counts.
         let asked = s.unjudged_closes();
+        let listed = read_all(vec![closed(1, "pending")]);
+        assert_eq!(s.take_listing(&listed, &asked, true), BTreeSet::new());
         s.take_live(&closed(1, "real"));
-        s.drop_unlisted(&asked, &[]);
+        let none = read_all(vec![]);
+        assert_eq!(s.take_listing(&none, &asked, true), BTreeSet::new());
         assert_eq!(marks(&s), [1]);
-        // A camera whose last event goes is not held.
-        let mut s = store(&[closed(1, "pending")]);
-        s.drop_unlisted(&s.unjudged_closes(), &[]);
-        assert_eq!(s, MotionStore::new());
+
+        // An event the listing calls open: the socket knows better once it has its snapshot, and only then.
+        let open = read_all(vec![ev(1, NOW - 9_000, None, None)]);
+        for (synced, count) in [(true, 0), (false, 1)] {
+            let mut s = MotionStore::new();
+            s.take_listing(&open, &BTreeSet::new(), synced);
+            assert_eq!(s.event_count("a"), count, "synced: {synced}");
+        }
+    }
+
+    fn list(events: Vec<EventDto>, next: Option<&str>) -> EventList {
+        EventList {
+            events,
+            next_cursor: next.map(str::to_owned),
+        }
+    }
+
+    fn read_all(events: Vec<EventDto>) -> ListingRead {
+        let mut read = ListingRead::new();
+        read.query(NOW).unwrap();
+        read.take(list(events, None));
+        read
+    }
+
+    /// Only a complete listing says that it leaves an event out. The pages of any other are taken, and nothing is looked up.
+    #[test]
+    fn a_capped_or_half_failed_listing_leaves_nothing_out() {
+        let pending = ev(1, NOW - 9_000, Some(NOW - 5_000), Some("pending"));
+        let other = ev(2, NOW - 9_000, Some(NOW - 5_000), None);
+        let complete = read_all(vec![other.clone()]);
+        let mut half = ListingRead::new();
+        half.take(list(vec![other.clone()], Some("c")));
+        half.accept(Err::<EventList, _>(()));
+        let mut capped = ListingRead::new();
+        for _ in 0..LIST_MAX_PAGES {
+            capped.take(list(vec![other.clone()], Some("c")));
+        }
+        assert!(capped.capped());
+        let mut failed = ListingRead::new();
+        failed.accept(Err::<EventList, _>(()));
+        for (name, read, marked, looked_up) in [
+            ("complete", complete, vec![1, 2], vec![1]),
+            ("half failed", half, vec![1, 2], vec![]),
+            ("capped", capped, vec![1, 2], vec![]),
+            ("failed", failed, vec![1], vec![]),
+        ] {
+            let mut s = store(std::slice::from_ref(&pending));
+            let omitted = s.take_listing(&read, &s.unjudged_closes(), true);
+            assert_eq!(omitted, BTreeSet::from_iter(looked_up), "{name}");
+            assert_eq!(marks(&s), marked, "{name}");
+        }
+    }
+
+    /// Doubt means shown: of the events looked up, only what the answer calls a false alarm leaves the tile.
+    #[test]
+    fn only_an_event_that_the_server_calls_a_false_alarm_leaves_the_tile() {
+        let closed = |id, verdict| ev(id, NOW - 9_000, Some(NOW - 5_000), verdict);
+        let filtered = closed(1, Some("filtered"));
+        let another = EventDto {
+            started_at: NOW - 90_000,
+            ..filtered.clone()
+        };
+        let rows = [
+            ("a false alarm", vec![filtered.clone()], false),
+            ("not in the answer", vec![], true),
+            ("a server without verdicts", vec![closed(1, None)], true),
+            ("still judged", vec![closed(1, Some("pending"))], true),
+            ("real by now", vec![closed(1, Some("real"))], true),
+            ("another event with its id", vec![another], true),
+            ("another camera's", vec![on("b", filtered)], true),
+        ];
+        for (name, answer, stays) in rows {
+            let mut s = store(&[closed(1, Some("pending"))]);
+            // Nothing else of the answer is taken.
+            let answer = [answer, vec![closed(9, Some("filtered")), closed(8, None)]].concat();
+            s.take_false_alarms(&BTreeSet::from([1]), &read_all(answer));
+            assert_eq!(state(&s) == Motion::Recent, stays, "{name}");
+            assert_eq!(marks(&s).is_empty(), !stays, "{name}");
+            assert_eq!((s.event_count("a"), s.camera_count()), (1, 1), "{name}");
+            let before = store(&[closed(1, Some("pending"))]);
+            assert_eq!(
+                s == before,
+                stays,
+                "{name}: an event that stays is as it was"
+            );
+        }
+        // An event that was not looked up is left to the next listing.
+        let mut s = store(&[closed(1, Some("pending")), closed(2, Some("pending"))]);
+        let both = read_all(vec![
+            closed(1, Some("filtered")),
+            closed(2, Some("filtered")),
+        ]);
+        s.take_false_alarms(&BTreeSet::from([1]), &both);
+        assert_eq!(marks(&s), [2]);
+        // Judged real by the socket while the answer was on its way.
+        let mut s = store(&[closed(1, Some("real"))]);
+        let answer = read_all(vec![closed(1, Some("filtered"))]);
+        s.take_false_alarms(&BTreeSet::from([1]), &answer);
+        assert_eq!(marks(&s), [1]);
+    }
+
+    /// One more read, for the same time as the listing, and only when there is something to look up.
+    #[test]
+    fn the_false_alarms_are_asked_for_with_the_listings_own_query() {
+        let mut read = ListingRead::new();
+        let first = read.query(NOW).unwrap();
+        read.take(list(vec![], None));
+        assert_eq!(read.false_alarms(&BTreeSet::new()), None);
+        let mut more = read.false_alarms(&BTreeSet::from([1])).unwrap();
+        let mut want = first;
+        want.push(("show", "filtered".to_owned()));
+        assert_eq!(more.query(NOW + MIN).unwrap(), want);
+        more.take(list(vec![], Some("c")));
+        want.push(("cursor", "c".to_owned()));
+        assert_eq!(more.query(NOW + MIN).unwrap(), want);
     }
 
     /// Only a listing that was read to its end says that an event is not in it.
     #[test]
     fn a_listing_is_complete_only_when_every_page_was_read() {
-        let page = |next: Option<&str>| EventList {
-            events: vec![],
-            next_cursor: next.map(str::to_owned),
-        };
+        let page = |next| list(vec![], next);
         let mut read = ListingRead::new();
         assert!(!read.complete(), "nothing read");
         read.take(page(Some("c")));
@@ -2089,8 +2199,17 @@ mod verdicts {
         assert_eq!(g.failures("a", 1), 0);
         assert_eq!(g.fail("a", 1, true, 6_000), Failure::Retry(RECAP_RETRY_MS));
         assert_eq!(g.failures("a", 1), 1);
-        // A failure count is kept, and what was given up on stays so.
-        g.defer("a", 1, 7_000);
+        // The wait after a failure is not cut short, only made longer near its end; the failure count is kept, and what was given
+        // up on stays so.
+        let retry = 6_000 + u64::from(RECAP_RETRY_MS);
+        for (at, until) in [
+            (7_000, retry),
+            (retry - RECAP_SETTLE_MS, retry),
+            (retry - 1, retry - 1 + RECAP_SETTLE_MS),
+        ] {
+            g.defer("a", 1, at);
+            assert_eq!(g.ask("a", 1, at), Ask::Wait(until - at), "{at}");
+        }
         assert_eq!(g.failures("a", 1), 1);
         g.give_up("a", 1);
         g.defer("a", 1, 8_000);
@@ -2103,6 +2222,17 @@ mod verdicts {
         assert_eq!(g.len(), MAX_LEDGER_ENTRIES);
         for (id, kept) in [(0, true), (1_000, true), (1_999, false)] {
             assert_eq!(g.ask("b", id, 0) != Ask::Now, kept, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_first_ask_that_was_put_off_shows_loading_and_a_failed_one_failed() {
+        for (failures, want) in [
+            (0, RecapStatus::Loading),
+            (1, RecapStatus::Failed),
+            (RECAP_RETRIES, RecapStatus::Failed),
+        ] {
+            assert_eq!(waiting_status(failures), want, "{failures}");
         }
     }
 }
