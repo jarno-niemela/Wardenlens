@@ -763,7 +763,11 @@ fn one_failed_read_and_failures_with_another_cause_delete_nothing() {
 
 /// Other files take `bytes` more of the main disk, or give them back.
 fn other_files(w: &World, bytes: i64) {
-    let path = w.env.hot.join("other");
+    other_files_of(&w.env.hot, bytes);
+}
+
+fn other_files_of(disk: &std::path::Path, bytes: i64) {
+    let path = disk.join("other");
     let len = std::fs::metadata(&path).unwrap().len();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(len.checked_add_signed(bytes).unwrap())
@@ -855,6 +859,35 @@ fn an_unreadable_file_that_cannot_be_deleted_is_passed_over() {
         failed += w.tick().delete_failed;
     }
     assert_eq!((w.lost, failed), (0, 3));
+}
+
+#[test]
+fn an_unreadable_file_that_refuses_is_tried_once_in_a_tick() {
+    // The archive is below its own floor, so the reserve is looked at before and after that.
+    let env = Env::new();
+    for n in 0..20 {
+        env.add("cam-1", n, SEG, Tier::Archive);
+    }
+    env.add("cam-9", 20, SEG, Tier::Hot);
+    let start = Start {
+        hot_free: 4_500,
+        hot_floor: 2,
+        arch_free: 120_000,
+        actions: 64,
+        ..ARCHIVE_FLOOR
+    };
+    let mut w = World::over_with(env, &start, 21, |mut cfg| {
+        cfg.policy.emergency_reserve_bytes = 5_000;
+        cfg
+    });
+    let file = w.env.hot_file("cam-9", 20);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    w.state.lock().unwrap().pinned = vec![(Tier::Hot, "cam-9")];
+    assert_eq!(w.tick().unverified, 1);
+    other_files_of(&w.env.arch, 20_000);
+    let r = w.tick();
+    assert!(r.unverified == 1 && r.deleted > 0, "{r:?}");
+    assert_eq!(r.delete_failed, 1, "{r:?}");
 }
 
 #[test]
