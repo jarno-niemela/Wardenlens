@@ -16,6 +16,14 @@
 //! **Merging.** An event's end is final: once an event is known closed no later message reopens it, so a listing that
 //! was read before a live close and answers after it cannot undo the close, and a replayed `opened` cannot either.
 //!
+//! **False alarms** (ADR 0017 section 7, #829). An event judged to be a false alarm is held and counts for nothing: no outline, no
+//! place, no recap, no mark on the timeline. An event that arrives live while it is being judged waits for its verdict
+//! ([`MotionStore::take_live`], [`MotionStore::reveal`]) and until then is only on the timeline; after the wait it counts as
+//! any other, but has no recap. Everything is worked out from the events held, so a tile whose event becomes a false alarm is
+//! back where its other events put it, and one whose event turns out real acts as for a new event. The later verdict of two copies
+//! wins (`crate::verdict`). A verdict missed while the socket was away is learnt from the listing, which leaves false
+//! alarms out ([`MotionStore::drop_unlisted`]).
+//!
 //! **Recap.** The tile's recap is keyed to the camera's latest *eligible* closed event (ADR 0008 section 10: `stopped`,
 //! `max_duration` and `source_lost` are; `restart` and `abandoned` are not, and an unknown reason is treated as not) that ended
 //! inside the user's window and inside the server's recap window ([`MotionStore::recap_window_ms`]: the server's
@@ -32,7 +40,8 @@
 //! leaves the top four and comes back keeps its failures, its cooldown and its give-up.
 //!
 //! **Bounds.** At most [`MAX_CAMERAS`] cameras and [`MAX_EVENTS_PER_CAMERA`] events per camera are held; the closed event
-//! that ended first goes first, then the open one that started first. A camera id over [`MAX_CAMERA_ID_BYTES`] is not held.
+//! that ended first goes first, then the open one that started first; false alarms go before all others. A camera id
+//! over [`MAX_CAMERA_ID_BYTES`] is not held.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +50,7 @@ use crate::api::types::{CameraDto, EventDto, EventList};
 use crate::event_stream::Step;
 use crate::preferences::Field;
 use crate::timeline::{Notice, rfc3339};
+use crate::verdict::Verdict;
 
 /// The recent-motion window when no preference says otherwise, minutes (the server's default, 10).
 pub const DEFAULT_RECENT_MINUTES: u32 = 10;
@@ -85,6 +95,11 @@ pub const RECAP_WINDOW_FALLBACK_MS: i64 = 600_000;
 pub const RECAP_RETRY_MS: u32 = 30_000;
 /// How many times a tile asks again for one event's recap: 8 times 30 s covers the 240 s of the known limitation.
 pub const RECAP_RETRIES: u32 = 8;
+
+/// How long a tile waits before it asks for the recap of an event that the socket has just made eligible, milliseconds. The
+/// server tells the socket before it writes its store (normally 50 ms before), and the recap is cut from the store: asked at once
+/// it would be refused for good, or be that of an older event.
+pub const RECAP_SETTLE_MS: u64 = 1_000;
 
 const MS_PER_MINUTE: i64 = 60_000;
 
@@ -249,6 +264,11 @@ impl ListingRead {
         next
     }
 
+    /// Whether every event of the window was read: the bound left nothing out, and no page failed (its cursor would be left).
+    pub const fn complete(&self) -> bool {
+        self.pages > 0 && !self.capped && self.cursor.is_none()
+    }
+
     /// The number of pages taken.
     pub const fn pages(&self) -> u32 {
         self.pages
@@ -350,6 +370,18 @@ impl RecapLedger {
             Some(a) if a.retry_at > now_ms => Ask::Wait(a.retry_at.saturating_sub(now_ms)),
             _ => Ask::Now,
         }
+    }
+
+    /// Puts the first ask for `(camera, event)` off by [`RECAP_SETTLE_MS`]: the socket has just made it eligible.
+    pub fn defer(&mut self, camera: &str, event: u64, now_ms: u64) {
+        let key = (camera.to_owned(), event);
+        if self.gave_up.contains(&key) {
+            return;
+        }
+        self.attempts.entry(key.clone()).or_default().retry_at =
+            now_ms.saturating_add(RECAP_SETTLE_MS);
+        self.touch(&key);
+        self.enforce_cap(&key);
     }
 
     /// Records a failed ask at `now_ms`. `retry` is [`recap_is_asked_again`] of the notice. The failure count is this event's, over
@@ -513,6 +545,50 @@ struct Tracked {
     ended: Option<i64>,
     /// Closed for a reason whose recap the server serves ([`recap_eligible`]).
     eligible: bool,
+    verdict: Verdict,
+    /// It arrived live and waits for its verdict.
+    waiting: bool,
+}
+
+impl Tracked {
+    fn of(event: &EventDto) -> Self {
+        Self {
+            started: event.started_at,
+            ended: event.ended_at,
+            eligible: event.ended_at.is_some() && recap_eligible(event.end_reason.as_deref()),
+            verdict: Verdict::of(event),
+            waiting: false,
+        }
+    }
+
+    /// Takes another copy of the event: the end is final, the later verdict stays and ends the wait.
+    fn take(&mut self, copy: Self) {
+        if self.ended.is_none() {
+            self.ended = copy.ended;
+            self.eligible = copy.eligible;
+        }
+        self.verdict = self.verdict.later(copy.verdict);
+        self.waiting &= self.verdict == Verdict::Pending;
+    }
+
+    /// Whether the event counts for the tile.
+    const fn counts(&self) -> bool {
+        !self.waiting && !self.verdict.is_filtered()
+    }
+
+    /// Whether the server cuts a recap of it.
+    const fn has_recap(&self) -> bool {
+        self.eligible && self.verdict.recap_eligible()
+    }
+}
+
+/// What the page does after a live event ([`MotionStore::take_live`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Told {
+    /// The event now begins to wait for its verdict: call [`MotionStore::reveal`] when the wait is over.
+    pub waits: bool,
+    /// The event has just become one with a recap: call [`RecapLedger::defer`].
+    pub recap: bool,
 }
 
 /// One event on the full-screen timeline.
@@ -586,25 +662,68 @@ impl MotionStore {
             return false;
         }
         let events = self.cameras.entry(event.camera.clone()).or_default();
-        if let Some(held) = events.get_mut(&event.id) {
-            if held.ended.is_none() {
-                held.ended = event.ended_at;
-                held.eligible =
-                    event.ended_at.is_some() && recap_eligible(event.end_reason.as_deref());
+        let copy = Tracked::of(event);
+        match events.get_mut(&event.id) {
+            Some(held) if held.started == copy.started => held.take(copy),
+            // Not held, or another event: a server that was set back to an older store gives ids out again.
+            _ => {
+                events.insert(event.id, copy);
+                evict(events);
             }
-        } else {
-            events.insert(
-                event.id,
-                Tracked {
-                    started: event.started_at,
-                    ended: event.ended_at,
-                    eligible: event.ended_at.is_some()
-                        && recap_eligible(event.end_reason.as_deref()),
-                },
-            );
-            evict(events);
         }
         true
+    }
+
+    /// [`MotionStore::apply`] for an event the socket has just told. One that is being judged and was not known waits: it does not
+    /// count until its verdict is there or the page ends the wait. (A snapshot and the listing show such an event at once.)
+    pub fn take_live(&mut self, event: &EventDto) -> Told {
+        let before = self
+            .held_mut(&event.camera, event.id)
+            .filter(|held| held.started == event.started_at)
+            .copied();
+        self.apply(event);
+        let Some(held) = self.held_mut(&event.camera, event.id) else {
+            return Told::default();
+        };
+        let waits = before.is_none() && held.verdict == Verdict::Pending;
+        held.waiting |= waits;
+        Told {
+            waits,
+            recap: held.has_recap() && !before.is_some_and(|b| b.has_recap()),
+        }
+    }
+
+    /// The wait of an event for its verdict is over: it counts as it is.
+    pub fn reveal(&mut self, camera: &str, event: u64) {
+        if let Some(held) = self.held_mut(camera, event) {
+            held.waiting = false;
+        }
+    }
+
+    fn held_mut(&mut self, camera: &str, event: u64) -> Option<&mut Tracked> {
+        self.cameras.get_mut(camera)?.get_mut(&event)
+    }
+
+    /// The closed events whose verdict is not known yet. Read before a listing is asked for, for [`MotionStore::drop_unlisted`].
+    pub fn unjudged_closes(&self) -> BTreeSet<u64> {
+        self.cameras
+            .values()
+            .flatten()
+            .filter(|(_, e)| e.ended.is_some() && e.verdict == Verdict::Pending)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Drops the events that were `unjudged` before a complete listing, still are, and are not in it: the server lists every event
+    /// but the false alarms, so they became that (or were deleted since) while the socket was away.
+    pub fn drop_unlisted(&mut self, unjudged: &BTreeSet<u64>, listed: &[EventDto]) {
+        let listed: BTreeSet<u64> = listed.iter().map(|e| e.id).collect();
+        for events in self.cameras.values_mut() {
+            events.retain(|id, e| {
+                e.verdict != Verdict::Pending || !unjudged.contains(id) || listed.contains(id)
+            });
+        }
+        self.cameras.retain(|_, events| !events.is_empty());
     }
 
     /// Takes the open events of a complete snapshot: an event held as open that the snapshot does not list has closed
@@ -668,10 +787,11 @@ impl MotionStore {
         let Some(events) = self.cameras.get(camera) else {
             return Motion::Idle;
         };
-        if events.values().any(|e| e.ended.is_none()) {
+        let counted = || events.values().filter(|e| e.counts());
+        if counted().any(|e| e.ended.is_none()) {
             return Motion::Active;
         }
-        match events.values().filter_map(|e| e.ended).max() {
+        match counted().filter_map(|e| e.ended).max() {
             Some(end) if is_recent(end, now_ms, window_ms) => Motion::Recent,
             _ => Motion::Idle,
         }
@@ -701,8 +821,8 @@ impl MotionStore {
             if grid.is_some_and(|g| !g.contains(camera)) {
                 continue;
             }
-            let newest_open = events
-                .values()
+            let counted = || events.values().filter(|e| e.counts());
+            let newest_open = counted()
                 .filter(|e| e.ended.is_none())
                 .map(|e| e.started)
                 .max();
@@ -710,7 +830,7 @@ impl MotionStore {
                 active.push((Reverse(start), camera));
                 continue;
             }
-            if let Some(end) = events.values().filter_map(|e| e.ended).max()
+            if let Some(end) = counted().filter_map(|e| e.ended).max()
                 && is_recent(end, now_ms, window_ms)
             {
                 recent.push((Reverse(end), camera));
@@ -733,6 +853,7 @@ impl MotionStore {
         self.cameras
             .get(camera)?
             .iter()
+            .filter(|(_, e)| e.counts())
             .filter_map(|(id, e)| {
                 e.ended.map(|ended_at| RecentEvent {
                     id: *id,
@@ -754,7 +875,8 @@ impl MotionStore {
             .map(|e| e.started_at)
     }
 
-    /// The events of `camera` that overlap `from_ms..=to_ms`, in start order (then id); an open event ends at `now_ms`.
+    /// The events of `camera` that overlap `from_ms..=to_ms`, in start order (then id); an open event ends at `now_ms`. False
+    /// alarms are left out; what is being judged is not.
     pub fn markers(&self, camera: &str, from_ms: i64, to_ms: i64, now_ms: i64) -> Vec<Marker> {
         let Some(events) = self.cameras.get(camera) else {
             return Vec::new();
@@ -762,6 +884,7 @@ impl MotionStore {
         // The map is by id, so ties on the start stay in id order.
         let mut out: Vec<Marker> = events
             .iter()
+            .filter(|(_, e)| !e.verdict.is_filtered())
             .map(|(id, e)| Marker {
                 id: *id,
                 start: e.started,
@@ -788,7 +911,7 @@ impl MotionStore {
         self.cameras
             .get(camera)?
             .iter()
-            .filter(|(_, e)| e.eligible)
+            .filter(|(_, e)| e.has_recap())
             .filter_map(|(id, e)| {
                 e.ended.map(|ended_at| RecentEvent {
                     id: *id,
@@ -872,13 +995,17 @@ impl MotionStore {
     }
 }
 
-/// Drops events until at most [`MAX_EVENTS_PER_CAMERA`] remain: closed before open, then the earliest end (the start for an
+/// Drops events until at most [`MAX_EVENTS_PER_CAMERA`] remain: false alarms before the rest (or wind would push out the event
+/// that makes the camera recent), closed before open, then the earliest end (the start for an
 /// open one), then the lowest id. A long event that ended last is the one that makes the camera recent, so it goes last.
 fn evict(events: &mut BTreeMap<u64, Tracked>) {
     while events.len() > MAX_EVENTS_PER_CAMERA {
         let victim = events
             .iter()
-            .min_by_key(|(id, e)| (e.ended.is_none(), e.ended.unwrap_or(e.started), **id))
+            .min_by_key(|(id, e)| {
+                let end = e.ended.unwrap_or(e.started);
+                (!e.verdict.is_filtered(), e.ended.is_none(), end, **id)
+            })
             .map(|(id, _)| *id);
         match victim {
             Some(id) => {

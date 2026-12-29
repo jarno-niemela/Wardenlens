@@ -264,7 +264,15 @@ impl RecapPlayer {
                     }
                     Ask::Wait(millis) => {
                         inner.phase.set(Phase::Cooling);
-                        inner.set_status(RecapStatus::Failed);
+                        // A first ask that was put off has not failed.
+                        let failures = inner
+                            .ledger
+                            .try_with_untracked(|l| l.failures(&inner.camera, key));
+                        inner.set_status(if failures == Some(0) {
+                            RecapStatus::Loading
+                        } else {
+                            RecapStatus::Failed
+                        });
                         wake_after(inner, inner.generation.get(), millis);
                     }
                     Ask::Now => ask_now(inner, run, gate_free),
