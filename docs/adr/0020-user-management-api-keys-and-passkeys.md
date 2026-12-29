@@ -2,7 +2,7 @@
 
 - Status: proposed
 - Date: 2026-12-29
-- Ticket: #876 (epic #875). The owner accepted the plan and its recommendations on 2026-12-29. The passkey code (section 8) still needs the owner's approval.
+- Ticket: #876 (epic #875). The owner accepted the plan and its recommendations on 2026-12-29. The passkey code (section 8) was approved by the owner on 2026-12-29: own checks on `aws-lc-rs`.
 - Replaces in ADR 0009: section 1 "no API to mint tokens", "only through the CLI" and the principal key of a token; 2.6 "CLI-only", "no API that creates a user"; 3.3 `Max-Age`; 3.4 lifetimes and what `expires_at_ms`
   means; 3.5 which session is evicted; 3.6 what ends a session and the clearing cookie of a `401`; 6.2 what a bearer token may reach; 7 the statement that writes `last_seen_ms`; 8.2 the defaults of the two session keys; "Tokens still never expire" (Consequences). The rest of ADR 0009 stands.
 - Amends: ADR 0004 section 9 (tokens), ADR 0005 section 5 (`api_tokens`: rows can be deleted), ADR 0007 section 9 and ADR 0008 sections 6 and 7 (principal of a key, early re-validation), ADR 0012 section 10 and ADR 0014 section 5 (which routes a
@@ -24,7 +24,7 @@ flusher do not exist yet. `last_seen` is written by the request, at most once a 
 ## Decision
 
 A login lasts while it is used (1) and can be ended at once (2, 3). Admins manage users in the web UI, and what gives access needs a second secret that a copied cookie does not have (4, 5). Keys have an owner and
-limited rights; existing tokens belong to the host (6). Passkeys work for one configured name (7), with **own checks on `aws-lc-rs` that still need the owner's approval** (8). Changes are logged (9).
+limited rights; existing tokens belong to the host (6). Passkeys work for one configured name (7), with **own checks on `aws-lc-rs`, approved by the owner on 2026-12-29** (8). Changes are logged (9).
 
 ## 1. Lasting login (#877)
 
@@ -63,6 +63,8 @@ With no absolute limit the bootstrap field `absolute_expires_at_ms` repeats `idl
 rows with `expires_at = created_at + 7 days` and `last_seen + 12 h <= now`. The new version never writes such a row under its defaults.
 A device that was not used since the update still has the old row, so a later restart can log it out too, once. If `idle` is set, that value applies to old and new rows alike. **Residual:** if
 only `absolute` is set, old and new rows look the same, so such a session can be used again until its absolute end.
+**Residual:** a configured limit can also give a new row an end of exactly login + 7 days (either key at 604800). When the keys are removed later, the next start takes such a row for an old one and deletes it if it
+was not used for 12 h, although its own limit allowed more. That device logs in once more; nothing that ended comes back. `docs/deploy.md` says so.
 A cookie from before the update keeps its 7 days from the login until the page is loaded once.
 
 **Limits: 8 per user, 512 in total, as today.** A ninth login first removes ended rows, then that user's session with the oldest `last_seen` (then the oldest row), never the new one. Today
@@ -340,10 +342,10 @@ Not verified for the four: use of `unsafe`, and exact numbers of new crates (bot
 (SubjectPublicKeyInfo) in plain form, so **no CBOR is parsed** (5.2.1.1). What is left is a fixed binary header of 37 bytes, a small JSON, comparisons, and one signature check by `aws-lc-rs`.
 Its documentation (docs.rs, 1.20.0; we have 1.19.0) takes this key format for RSA; for P-256 and Ed25519 it names the raw key, so a fixed prefix (RFC 5480, RFC 8410) is compared and cut off. `cli`, `dahua` and `baichuan` already use that crate directly; `api` would be the fourth.
 
-SEC-7 says "never hand-roll" cryptography. No primitive is written here, but the order of checks is security code, so the owner decides. Conditions if approved: one module without I/O, in the
+SEC-7 says "never hand-roll" cryptography. No primitive is written here, but the order of checks is security code, so the owner decided: **approved on 2026-12-29, as an exception to SEC-7 for this check only.** Conditions: one module without I/O, in the
 order of [WebAuthn] 7.1 and 7.2 with the step in a comment; the specification's own test vectors (16.2 to 16.6, 16.10, 16.11; those without the UV bit run with that one check off, and are refused with it on); one changed field per refusal, by name: wrong `type`, wrong `rpIdHash`, UP missing, UV missing, RSA under 2048 bits, **another user's valid passkey in a
 fresh check**; the algorithm comes from the stored key, never from the request; a property test on random and truncated input. The registration takes the browser's word for the key; that is as good as the rest of that page, and a wrong key only gives a passkey that does not work.
-**If the owner prefers a library:** webauthn-rs, with an MPL-2.0 exception and its feature `conditional-ui`. Sections 1 to 7 do not change.
+The library that was not chosen: webauthn-rs, with an MPL-2.0 exception and its feature `conditional-ui`.
 
 ## 9. Change log (#886)
 
@@ -414,7 +416,7 @@ These commands do not exist yet, and no ticket has them (see "Downstream tasks")
 ## Consequences
 
 - Easier: one login per browser; admins need no shell; a key for one camera is possible; the command line works during service.
-- Harder: every new route must state three more things; the passkey name is a setting that must not change; some security code is ours, if approved.
+- Harder: every new route must state three more things; the passkey name is a setting that must not change; some security code is ours.
 
 ## Open risks
 
@@ -424,8 +426,8 @@ These commands do not exist yet, and no ticket has them (see "Downstream tasks")
 
 ## Owner actions
 
-1. **Approve the passkey code** (section 8): own checks on `aws-lc-rs`, no new crate, `aws-lc-rs` 1.19 (features as in `wardenlens-dahua`) as a direct dependency of `wardenlens-api`. Or choose `webauthn-rs`
-   0.6.3 with an MPL-2.0 exception for it and its sibling crates. **Not given yet. It blocks #884 and #885, not #877 to #883.** #886 is blocked by #884 only through its ticket; its other parts are free.
+1. **Passkey code** (section 8): **approved by the owner on 2026-12-29**, as an exception to SEC-7 for this check only. Own checks on `aws-lc-rs`, no new crate, `aws-lc-rs` 1.19 (features as in `wardenlens-dahua`) as a direct dependency of `wardenlens-api`.
+   It no longer blocks #884 and #885. #886 is blocked by #884 only through its ticket; its other parts are free.
 2. After #877: if the live config sets `auth.session_idle_secs` or `auth.session_absolute_secs`, start the new version **once with the old lines**, then remove them to get the 400 days. That
    first start deletes the sessions that had already ended under them.
 3. Before #885: choose the one name for passkeys and set `auth.passkey_origin`.
@@ -440,7 +442,7 @@ These commands do not exist yet, and no ticket has them (see "Downstream tasks")
 | #881, then #880 | 4, 5 | #881 is the page only. #880 is blocked by it, or new users would have no page to change their password |
 | #882 | 6, 11 | + the command line, `owner_kind`, shared principal, `CameraScope`; `--revoke-keys` and `revoke_keys` start to act; fills the key lists |
 | #883 | 6 | keys of a disabled user come back when the user is enabled |
-| #884 | 5, 7, 8, 11 | blocked by Owner action 1; + the two-user test, the throttle table, the share of 16; `remove_passkeys` starts to act; fills the passkey lists; `passkey_id` of a new session; two requests at once |
+| #884 | 5, 7, 8, 11 | + the two-user test, the throttle table, the share of 16; `remove_passkeys` starts to act; fills the passkey lists; `passkey_id` of a new session; two requests at once |
 | #885 | 7 | + name and certificate in `docs/deploy.md`; checks the unverified points of Open risk 1 |
 | #886 | 9, 11 | + the limits per acting user, merged rows |
 | #569 | 4 | without `user`, `token` and `auth` |
