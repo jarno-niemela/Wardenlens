@@ -27,14 +27,14 @@
 //! **False alarms** (ADR 0017 section 7, #823). Unless the filter asks for them ([`Show::All`]), events judged to be false
 //! alarms are kept out of the list by [`Feed::merge`], the one way in, before the card cap is applied, so they never use up a
 //! card. Verdicts change, also after the close, and the copies of an event race: the socket tells before the store has written.
-//! The later verdict of two copies wins whichever came first (`crate::verdict`), and the verdicts of events without a card are
-//! and of those the socket has told are remembered (at most [`MAX_JUDGED`]). A page can also leave out an event that was a false
-//! alarm when the page was read and is none now: such an event is added from that memory (`Feed::add_told`), and because the
-//! server may have deleted it, a requery some seconds later has to list it, or it goes again. An event that arrives live while it is being judged waits at most [`PENDING_WAIT_MS`]
-//! for its verdict ([`Feed::take_live`], [`Feed::reveal`]). The list itself leaves false alarms out of its pages, but a requery
-//! asks for all events: only so does the page learn what became a false alarm, and what the server has deleted since
-//! ([`Feed::drop_deleted`]). After a reconnect or a resync it is repeated once ([`Requeries`]), because the first answer can be
-//! older than the snapshot.
+//! The later verdict of two copies wins whichever came first (`crate::verdict`). The verdicts that the socket has told, and those
+//! of false alarms that are no cards, are remembered (at most [`MAX_JUDGED`]). A page can also leave out an event that was a
+//! false alarm when the page was read and is none now: such an event is added from that memory (`Feed::add_told`). The server may
+//! have deleted it, so a requery some seconds later looks for it, and it goes once the store is shown to be past it
+//! ([`Feed::drop_deleted`]). An event that arrives live while it is being judged waits at most [`PENDING_WAIT_MS`] for its
+//! verdict ([`Feed::take_live`], [`Feed::reveal`]). The list itself leaves false alarms out of its pages, but a requery asks for
+//! all events: only so does the page learn what became a false alarm, and what the server has deleted since. After a reconnect
+//! or a resync it is repeated once ([`Requeries`]), because the first answer can be older than the snapshot.
 //!
 //! **Times are UTC.** The day and zone helpers of task #310 are not on main yet, so cards show UTC, labelled as such.
 
@@ -615,7 +615,8 @@ pub struct Feed {
     next: Option<String>,
     pages: usize,
     cut: bool,
-    /// Closes that arrived for events not listed yet, oldest first, one per id; applied when the event is listed. Survives a
+    /// Closes of events that are not listed, the one told longest ago first, one per id; applied when the event is listed: a page
+    /// read before one must not show the event as open. At most [`MAX_HELD`], after a [`Feed::restart`] [`MAX_JUDGED`]. Survives a
     /// [`Feed::clear`]: a close is a fact about the event, not about one load.
     held: Vec<EventDto>,
     /// The ids the socket says are open: the last snapshot, then each opened or closed message. `None` before any snapshot and
@@ -775,9 +776,10 @@ impl Feed {
     }
 
     /// Makes the kept base the pending one: the repeat is due. `false` before the load's first page, which is on its way or
-    /// failed: then there is nothing to repeat, as that page is read later than the requery was.
+    /// failed: then the requery follows that page ([`Feed::take_deferred_requery`]), which can have been read too early as well.
     pub fn begin_repeat(&mut self) -> bool {
         if matches!(self.first, FirstPage::Waiting | FirstPage::WaitingDeferred) {
+            self.first = FirstPage::WaitingDeferred;
             return false;
         }
         match std::mem::take(&mut self.repeat_base) {
@@ -793,7 +795,7 @@ impl Feed {
         self.cut = true;
     }
 
-    /// Empties the list: a filter changed.
+    /// Empties the list.
     pub fn clear(&mut self) {
         *self = Self {
             held: std::mem::take(&mut self.held),
@@ -806,10 +808,20 @@ impl Feed {
         };
     }
 
-    /// Empties the list for a load that shows `show`.
+    /// Empties the list for a load that shows `show`: a filter changed. What the list knows and the load's pages may not is kept:
+    /// a requery that waits for a first page waits for this load's, and the events that ended stay so.
     pub fn restart(&mut self, show: Show) {
+        let owed = self.first == FirstPage::WaitingDeferred;
+        for event in self.judged.iter().chain(self.cards.iter().rev()) {
+            if event.ended_at.is_some() {
+                remember_one(&mut self.held, event.clone(), MAX_JUDGED);
+            }
+        }
         self.clear();
         self.show = show;
+        if owed {
+            self.first = FirstPage::WaitingDeferred;
+        }
     }
 
     /// Says which query the load asks. The live events and the snapshot bring it too, but the first page can be quicker.
@@ -871,14 +883,15 @@ impl Feed {
             // One that is not over and not open on the socket either has closed since: how, only the server knows.
             .filter(|e| e.ended_at.is_some() || self.may_be_open(e.id))
             .filter(|e| self.query.as_ref().is_none_or(|q| q.matches_live(e)))
-            .filter(|e| !self.cards.iter().any(|c| c.id == e.id))
+            .filter(|e| !self.cards.iter().any(|c| same_event(c, e)))
             .cloned()
             .collect();
         let Some(oldest) = left_out.iter().map(|e| e.started_at).min() else {
             return;
         };
         if self.query.is_none() {
-            // Whether they belong to the list is not known, so a requery and its repeat, which reaches the oldest, look for them.
+            // Whether they belong to the list is not known (the page always calls `asks`; a list used without it must not lose an
+            // event silently), so a requery and its repeat, which reaches the oldest, look for them.
             self.keep_repeat_base(Some(oldest), false);
             self.first = FirstPage::TakenRequeryDue;
             self.unlisted.look_again = true;
@@ -919,6 +932,29 @@ impl Feed {
         std::mem::replace(&mut self.unlisted.look_again, false)
     }
 
+    /// Makes the look due again when `event`, just told, is new and can prove once it is stored that an added card is deleted
+    /// ([`proves_past`]).
+    fn look_if_proof(&mut self, event: &EventDto) {
+        if self.knows(event) {
+            return;
+        }
+        let added = || {
+            self.cards
+                .iter()
+                .filter(|c| self.unlisted.ids.contains(&c.id))
+        };
+        if added().any(|c| proves_past(event.started_at, c)) {
+            let oldest = added().map(|c| c.started_at).min();
+            self.keep_repeat_base(oldest, false);
+            self.unlisted.look_again = true;
+        }
+    }
+
+    /// Gives the look up: more events than a requery can read are newer than the added cards. They stay until the next load.
+    pub fn stop_looking(&mut self) {
+        self.unlisted = Unlisted::default();
+    }
+
     /// Whether cards wait for a requery that lists them.
     pub fn has_unlisted(&self) -> bool {
         !self.unlisted.ids.is_empty()
@@ -939,15 +975,15 @@ impl Feed {
             if let Some(told) = self.judged.iter().find(|j| same_event(j, &incoming)) {
                 take_later_verdict(&mut incoming, told);
             }
-            if let Some(waiting) = self.waiting.iter_mut().find(|w| w.id == incoming.id) {
+            if let Some(waiting) = self.waiting.iter_mut().find(|w| same_event(w, &incoming)) {
                 combine(waiting, incoming.clone());
                 if Verdict::of(waiting) == Verdict::Pending {
                     continue;
                 }
                 incoming = waiting.clone();
-                self.waiting.retain(|w| w.id != incoming.id);
+                self.waiting.retain(|w| !same_event(w, &incoming));
             }
-            match self.cards.iter_mut().find(|c| c.id == incoming.id) {
+            match self.cards.iter_mut().find(|c| same_event(c, &incoming)) {
                 Some(held) => combine(held, incoming),
                 None => self.cards.push(incoming),
             }
@@ -1037,10 +1073,12 @@ impl Feed {
     pub fn apply_live(&mut self, query: &Query, event: EventDto) -> bool {
         self.note_open(&event);
         self.asks(query);
+        self.look_if_proof(&event);
         self.remember(event.clone());
         // The server has just spoken of it, so it is not deleted.
         self.unlisted.ids.remove(&event.id);
         if !query.matches_live(&event) {
+            self.hold_close(event);
             return false;
         }
         // An event already shown is never older than the oldest card, so this only ever keeps out one that is not shown. The
@@ -1054,10 +1092,7 @@ impl Feed {
                 .min()
                 .is_some_and(|end| (event.started_at, event.id) < end);
         if past_the_end {
-            // Its page may have been read before it closed: remember the close for when that page is taken.
-            if event.ended_at.is_some() {
-                remember_one(&mut self.held, event, MAX_HELD);
-            }
+            self.hold_close(event);
             return false;
         }
         if self.must_wait(&event) {
@@ -1067,14 +1102,26 @@ impl Feed {
         self.merge(vec![event])
     }
 
+    /// Remembers the close of an event that is not listed: its page may have been read before it.
+    fn hold_close(&mut self, event: EventDto) {
+        if event.ended_at.is_some() {
+            remember_one(&mut self.held, event, MAX_HELD);
+        }
+    }
+
     /// Whether `event`, just told by the socket, waits for its verdict: it is being judged, the list neither shows it nor
     /// knows better, and there is room.
     fn must_wait(&self, event: &EventDto) -> bool {
-        let known = [&self.cards, &self.waiting]
+        Verdict::of(event) == Verdict::Pending
+            && !self.knows(event)
+            && self.waiting.len() < MAX_WAITING
+    }
+
+    /// Whether the event is a card, waits, or has a remembered verdict.
+    fn knows(&self, event: &EventDto) -> bool {
+        [&self.cards, &self.waiting, &self.judged]
             .into_iter()
-            .any(|list| list.iter().any(|e| e.id == event.id))
-            || self.judged.iter().any(|j| same_event(j, event));
-        Verdict::of(event) == Verdict::Pending && !known && self.waiting.len() < MAX_WAITING
+            .any(|list| list.iter().any(|e| same_event(e, event)))
     }
 
     /// [`Feed::apply_live`] for the page: the id of the event if it now begins to wait for its verdict. The page calls
@@ -1125,20 +1172,32 @@ impl Feed {
     }
 
     /// Takes the cards out that a complete requery shows to be deleted: they were `deletable` before it and still are, `query`
-    /// asked for their time, and they are not among the ids it `listed`.
+    /// asked for their time, and they are not among the ids it `listed`. A card that a page left out goes only if the store is
+    /// past it ([`proves_past`]): it is no false alarm, and a store that is behind or cannot write does not list it either.
     pub fn drop_deleted(
         &mut self,
         query: &Query,
         deletable: &BTreeSet<u64>,
         listed: &BTreeSet<u64>,
     ) {
+        // A listed false alarm is no card, but it is remembered.
+        let newest_listed = self
+            .cards
+            .iter()
+            .chain(&self.judged)
+            .filter(|e| listed.contains(&e.id))
+            .map(|e| e.started_at)
+            .max();
+        let deleted = |c: &EventDto| {
+            self.unlisted.ids.contains(&c.id)
+                && self.is_over(c)
+                && newest_listed.is_some_and(|at| proves_past(at, c))
+        };
         let gone: Vec<u64> = self
             .cards
             .iter()
             .filter(|c| deletable.contains(&c.id) && !listed.contains(&c.id))
-            .filter(|c| {
-                self.may_be_deleted(c) || (self.unlisted.ids.contains(&c.id) && self.is_over(c))
-            })
+            .filter(|c| self.may_be_deleted(c) || deleted(c))
             .filter(|c| query.spans(c))
             .map(|c| c.id)
             .collect();
@@ -1234,6 +1293,17 @@ fn combine(held: &mut EventDto, mut incoming: EventDto) {
 /// again.
 fn same_event(a: &EventDto, b: &EventDto) -> bool {
     a.id == b.id && a.started_at == b.started_at && a.camera == b.camera
+}
+
+/// Whether the store, once it holds an event that began at `started_at`, must have held `card` before. The server writes in the
+/// order it tells the socket (`wardenlens-cli`, `wiring/events/queue.rs`), and it has told the end of an event at most
+/// [`REQUERY_SLACK_MS`] after it. The time that has passed proves nothing: the server repeats a failed write for ever. An event
+/// whose end is not known has lasted [`MAX_EVENT_DURATION_MS`] at most.
+fn proves_past(started_at: i64, card: &EventDto) -> bool {
+    let end = card
+        .ended_at
+        .unwrap_or_else(|| card.started_at.saturating_add(MAX_EVENT_DURATION_MS));
+    started_at > end.saturating_add(REQUERY_SLACK_MS)
 }
 
 /// Puts `event` into a memory of at most `max` events, one per id; the one told longest ago goes first.

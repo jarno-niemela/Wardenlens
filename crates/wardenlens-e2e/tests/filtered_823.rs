@@ -292,20 +292,22 @@ async fn a_requery_that_lists_a_filtered_event_is_repeated_once_for_all_events()
     .await;
 }
 
-/// An event that the socket told is in the list although the page leaves it out, as the store can be behind. If the server does
-/// not list it some seconds later either, it was deleted, and it goes.
+/// An event that the socket told is in the list although the page leaves it out, as the store can be behind. That a requery does
+/// not list it either proves nothing yet. Once the store holds an event that began long after it, it was deleted, and it goes.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
-async fn an_event_that_a_new_load_leaves_out_stays_until_a_requery_shows_it_deleted() {
+async fn an_event_that_a_new_load_leaves_out_stays_until_the_store_is_shown_to_be_past_it() {
     on_recent(world(), async |f| {
         shows(f, "5,1").await;
-        f.world().open_event(&motion(6, T0 - 3_000, None)).unwrap();
+        f.world()
+            .open_event(&motion(6, T0 - 4 * MIN, None))
+            .unwrap();
         shows(f, "6,5,1").await;
-        f.world().close_event(6, T0 - 500).unwrap();
+        f.world().close_event(6, T0 - 4 * MIN + 2_000).unwrap();
         f.wait_for(&format!("{CARD_6}?.dataset.state === 'closed'"))
             .await
             .unwrap();
-        // The requeries of the start are over, so the one that takes the event out is its own.
+        // The requeries of the start are over, so those that follow are for this event.
         f.wait_for(&format!("{REQUERIES} === 2")).await.unwrap();
         f.world().delete_event(6);
         f.page()
@@ -313,14 +315,17 @@ async fn an_event_that_a_new_load_leaves_out_stays_until_a_requery_shows_it_dele
             .await
             .unwrap();
         shows(f, "6,5,4,3,2,1").await;
-        shows(f, "5,4,3,2,1").await;
-        assert_eq!(f.page().evaluate(REQUERIES).await.unwrap(), 3);
+        f.wait_for(&format!("{REQUERIES} === 3")).await.unwrap();
+        f.world().open_event(&motion(7, T0 - 1_000, None)).unwrap();
+        shows(f, "7,6,5,4,3,2,1").await;
+        shows(f, "7,5,4,3,2,1").await;
+        assert_eq!(f.page().evaluate(REQUERIES).await.unwrap(), 4);
         // Nor does the next load bring it back.
         f.page()
             .evaluate(&format!("{SWITCH}.click()"))
             .await
             .unwrap();
-        shows(f, "5,1").await;
+        shows(f, "7,5,1").await;
     })
     .await;
 }

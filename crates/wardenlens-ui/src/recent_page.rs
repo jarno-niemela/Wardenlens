@@ -249,6 +249,7 @@ fn on_step(link: &Rc<Link>, ctx: Ctx, step: Step) {
                 if let Some(id) = waits.flatten() {
                     reveal_later(link, ctx, id);
                 }
+                look_again_later(link, ctx);
             }
         }
         Step::Snapshot { open, requery } => {
@@ -360,7 +361,9 @@ fn run_pass(link: &Rc<Link>, ctx: Ctx, pass: Pass) {
             }
             // The repeat looks only for what the list may have wrong. It is no news that there is more than it can read, and a cut
             // would end the paging.
-            RequeryEnd::MarkCut if pass == Pass::Repeat => {}
+            RequeryEnd::MarkCut if pass == Pass::Repeat => {
+                let _ = ctx.feed.try_update(Feed::stop_looking);
+            }
             RequeryEnd::MarkCut => {
                 let _ = ctx.feed.try_update(Feed::mark_cut);
             }
@@ -429,7 +432,7 @@ fn repeat_later(link: &Rc<Link>, ctx: Ctx, number: u64) {
     });
 }
 
-/// Plans the requery that looks for the events a page left out, if the feed has just added any.
+/// Plans the requery that looks for the events a page left out, if the feed says it is due.
 fn look_again_later(link: &Rc<Link>, ctx: Ctx) {
     if !link.alive.get() || ctx.feed.try_update(Feed::take_look_again) != Some(true) {
         return;
