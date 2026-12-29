@@ -77,12 +77,11 @@ proptest! {
         let mut seen = HashSet::new();
         for a in &p.actions {
             let id = match a { Action::MoveToArchive(id) | Action::Delete(id) => *id };
-            // Twice only in this order: moved into an archive that cannot keep everything, then
-            // deleted there as the oldest (#900).
-            let passed = matches!(a, Action::Delete(_))
-                && p.archive == ArchiveStatus::Full
-                && p.actions.contains(&Action::MoveToArchive(id));
-            prop_assert!(seen.insert(id) || passed, "segment in two actions");
+            // At most one move and one deletion, in this order: moved into an archive that cannot
+            // keep everything, then deleted there as the oldest (#900).
+            let is_move = matches!(a, Action::MoveToArchive(_));
+            prop_assert!(seen.insert((id, is_move)), "the same action twice");
+            prop_assert!(!seen.contains(&(id, !is_move)) || (!is_move && p.archive == ArchiveStatus::Full));
         }
         let (hot_after, arch_after, _) = simulate(hot.free_bytes, archive.map(|a| a.free_bytes), &segs, &p);
 

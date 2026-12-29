@@ -352,12 +352,13 @@ proptest! {
         let st = archive.map_or(ArchiveState::Unavailable, ArchiveState::Available);
         let p = run(hot, st, &segs, policy, 1_000, ingested).unwrap();
 
-        // Every id exists, no repeats, but that a segment may pass through a full archive (#900).
+        // Every id exists, at most one move and then one deletion of it, through a full archive (#900).
         let mut seen = HashSet::new();
         for a in &p.actions {
-            let passed = matches!(a, Action::Delete(_)) && p.archive == ArchiveStatus::Full
-                && p.actions.contains(&Action::MoveToArchive(id_of(a)));
-            prop_assert!(seen.insert(id_of(a)) || passed);
+            let is_move = matches!(a, Action::MoveToArchive(_));
+            prop_assert!(seen.insert((id_of(a), is_move)));
+            let both = seen.contains(&(id_of(a), !is_move));
+            prop_assert!(!both || (!is_move && p.archive == ArchiveStatus::Full));
             prop_assert!(segs.iter().any(|s| s.id == id_of(a)));
         }
 

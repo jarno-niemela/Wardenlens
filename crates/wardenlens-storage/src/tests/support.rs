@@ -33,6 +33,8 @@ pub(crate) struct IdxFaults {
     pub(crate) get: bool,
     pub(crate) delete: bool,
     pub(crate) oldest: bool,
+    /// Times the hot rows were read from their start: how often the loop loaded all rows.
+    pub(crate) loads: u32,
     pub(crate) newest: bool,
     pub(crate) totals: bool,
     /// The next `n` inserts fail.
@@ -131,6 +133,9 @@ impl SegmentIndex for TestIndex {
         n: usize,
     ) -> Result<Vec<StoredSegment>, Self::Error> {
         self.faulty(|f| f.oldest)?;
+        if tier == Tier::Hot && after.is_none() {
+            self.faults.lock().unwrap().loads += 1;
+        }
         Ok(self.with(|i| i.oldest(tier, after, n))?)
     }
     fn newest(&self, tier: Tier) -> Result<Option<StoredSegment>, Self::Error> {

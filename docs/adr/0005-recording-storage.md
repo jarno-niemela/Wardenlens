@@ -627,8 +627,18 @@ actions, and the hot volume would fill meanwhile.
   causes this: aged video that the archive cannot keep stays where it is.
 - *Files that cannot be deleted* (quarantined ones too) are left out of the plan and do not count as space to win back;
   the next file goes instead, in the same tick. They are tried again in one tick of 16, those with the fewest failures
-  first; one success frees all. After 10 ticks in which deletions of a kind (video or quarantine, per volume) only failed,
-  nothing of that kind counts as deletable until a retry works, so the hot volume falls back to case 3 below in time.
+  first; one success frees all, and so does an archive that comes or goes. A tick plans again at most twice for this.
+- *An archive that deletes nothing.* After 10 ticks in which deletions of a kind (video or quarantine) only failed,
+  nothing of that kind counts as deletable, so the hot volume falls back to case 3 below in time. For archive video half
+  of the actions (with one action: every second tick) then still go to files never tried, oldest first, so that a long
+  run of such files ends. The hot volume's own video never stops being tried.
+- *The hot volume never waits for the archive.* While deletions there only fail, a hot segment is deleted without looking
+  for its copy on the archive; if that look fails, only the hot file goes. When the archive's writes have failed until it
+  counted as unavailable, one hot segment is deleted before each further try, until a move works.
+- *Hot files that cannot be read* cannot move. One the archive could not keep anyway is deleted at once; any other stays,
+  and after two failures the next segments move instead.
+- *Skipped.* After a deletion on the archive was skipped (it went away, or the index failed), nothing more is deleted
+  there in that tick.
 
 **Eviction order**, always oldest first by `ended_at_ms`, ties by `id`, across cameras (every camera keeps the same
 depth of history; Phase 2 adds retention by event and age):

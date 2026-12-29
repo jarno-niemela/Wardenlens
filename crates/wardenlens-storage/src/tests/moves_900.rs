@@ -31,6 +31,7 @@ struct World {
 }
 
 /// What a world starts with. `free` is what is left on the disk once the video is there.
+#[derive(Debug)]
 struct Start {
     hot: usize,
     hot_cap: u64,
@@ -132,6 +133,15 @@ impl World {
         rows.filter(|r| r.tier == Tier::Archive)
             .map(|r| (r.record.started_at_ms.as_i64() - T0) / 60_000)
             .collect()
+    }
+
+    /// How many segments from number `first` on are gone, those that never fitted included.
+    fn gone_since(&self, first: i64) -> usize {
+        let rows = self.env.rows_of("cam-1");
+        let left = rows
+            .iter()
+            .filter(|r| (r.record.started_at_ms.as_i64() - T0) / 60_000 >= first);
+        usize::try_from(self.next - first).unwrap() - left.count()
     }
 
     /// Whether every archived segment is older than every one on the main disk, and nothing was
@@ -597,11 +607,12 @@ fn a_file_that_cannot_be_deleted_from_the_main_disk_is_replaced_by_the_next() {
 
 #[test]
 fn a_video_file_in_use_by_the_index_only_is_not_counted_as_undeletable() {
-    // The index refuses: that says nothing about the files, and they go once it works again.
+    // The index refuses: that says nothing about the files, and they go once it works again. Until
+    // then a tick tries one deletion there, not more.
     let mut w = World::new(&Start { hot: 0, ..RAISED });
     w.env.index.faults.lock().unwrap().delete = true;
     let r = w.tick();
-    assert_eq!((r.index_errors, r.deleted), (4, 0), "{r:?}");
+    assert_eq!((r.index_errors, r.deleted), (1, 0), "{r:?}");
     w.env.index.faults.lock().unwrap().delete = false;
     let r = w.tick();
     assert_eq!(r.deleted, 4, "{r:?}");
@@ -848,7 +859,8 @@ fn a_move_that_failed_is_not_tried_again_by_the_next_plan_of_the_tick() {
         "{r:?}"
     );
     assert_eq!(w.env.find("cam-1", 20).unwrap().tier, Tier::Hot);
-    assert_eq!(r.deleted, 1, "{r:?}");
+    // One for the moves, one for the archive's own floor.
+    assert_eq!((r.deleted, w.arch_free()), (2, 26_500), "{r:?}");
 }
 
 #[test]
@@ -1013,3 +1025,6 @@ fn no_quarantined_file_is_deleted_from_an_archive_that_went_away() {
     assert_eq!(Env::quarantined(&w.env.arch).len(), 10);
     assert!(r.skipped > 0);
 }
+
+mod adv;
+mod refusals;

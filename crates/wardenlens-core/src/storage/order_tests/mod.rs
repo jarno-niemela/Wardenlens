@@ -4,9 +4,11 @@
 
 mod before_900;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 use crate::time::{DurationMs, Timestamp};
 
@@ -200,11 +202,36 @@ fn a_reserve_that_only_undeletable_video_could_restore_is_out_of_reach() {
 }
 
 #[test]
+fn what_cannot_be_moved_stays_unless_the_archive_is_too_small() {
+    let stuck = |ids: &[u64]| Carried {
+        unmovable: ids.iter().copied().map(SegmentId::new).collect(),
+        ..Carried::default()
+    };
+    // Room for all: the next ones move, and nothing is deleted.
+    let segs = archive_and_hot(2, 8);
+    let pin = input(vol(1000, 245), vol(1000, 400), &segs);
+    let p = plan_carried(&pin, &stuck(&[2, 4])).unwrap();
+    assert_eq!((p.actions, p.kept_moves), (vec![mv(3), mv(5)], 2));
+    let p = plan_carried(&pin, &stuck(&[2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
+    assert_eq!(p.actions, []);
+    // Room for 30 and 50 have to go: 3, 5 and 6 are kept, 2 and 4 are given up and cannot pass.
+    let pin = input(vol(1000, 210), vol(1000, 260), &segs);
+    let p = plan_carried(&pin, &stuck(&[2, 4])).unwrap();
+    assert_eq!(p.kept_moves, 3);
+    let want = [mv(3), del(0), mv(5), del(1), mv(6), del(2), del(4)];
+    assert_eq!(p.actions, want);
+    // Only what cannot pass is given up: what moved in stays.
+    let p = plan_carried(&pin, &stuck(&[2, 3, 4, 5, 6])).unwrap();
+    assert!(!p.actions.contains(&del(7)), "{:?}", p.actions);
+}
+
+#[test]
 fn what_cannot_be_deleted_is_not_chosen_and_gives_no_space() {
     let segs = archive_and_hot(4, 5);
     let carried = |ids: &[u64]| Carried {
         room_made: 0,
         undeletable: ids.iter().copied().map(SegmentId::new).collect(),
+        ..Carried::default()
     };
     // The archive's rows: the next one goes instead.
     let pin = input(vol(1000, 255), vol(1000, 250), &segs);
@@ -237,6 +264,16 @@ fn volume() -> impl Strategy<Value = VolumeSpace> {
     (1_u64..=1_000_000).prop_flat_map(|c| (Just(c), 0..=c).prop_map(|(c, f)| vol(c, f)))
 }
 
+type World = (
+    VolumeSpace,
+    ArchiveState,
+    Vec<StoredSegment>,
+    Policy,
+    u64,
+    Option<u64>,
+    Option<u64>,
+);
+
 prop_compose! {
     fn world()(
         hot in volume(),
@@ -252,7 +289,7 @@ prop_compose! {
             prop::option::of(0_u64..200_000),
             prop::option::of(0_u64..200_000),
         ),
-    ) -> (VolumeSpace, ArchiveState, Vec<StoredSegment>, Policy, u64, Option<u64>, Option<u64>) {
+    ) -> World {
         let segs = segs
             .into_iter()
             .enumerate()
@@ -353,20 +390,31 @@ fn check_steps(p: &Plan, pin: &PlanInput<'_>, room_made: u64) -> Result<(), Test
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1500))]
-
-    /// Compared with the planner of before: the same states, the same video leaves the hot
-    /// volume in the same order, and while the archive can keep what moves, the very same
-    /// actions, only ordered anew. When it cannot, what was deleted from the hot volume passes
-    /// through the archive.
-    #[test]
-    fn only_the_order_differs_from_before(
-        (hot, archive, segments, policy, ingested_bytes, rolling_budget, rolling_ceiling) in world(),
-    ) {
+/// Compared with the planner of before: the same states, the same video leaves the hot volume in the
+/// same order, and while the archive can keep what moves, the very same actions, only ordered anew.
+/// When it cannot, what was deleted from the hot volume passes through the archive.
+#[test]
+fn only_the_order_differs_from_before() {
+    // How many cases had moves with deletions on the archive, and how many passed video through.
+    let (reordered, passed) = (Cell::new(0_u32), Cell::new(0_u32));
+    let one = |(
+        hot,
+        archive,
+        segments,
+        policy,
+        ingested_bytes,
+        rolling_budget,
+        rolling_ceiling,
+    ): World| {
         let pin = PlanInput {
-            hot, archive, segments: &segments, now: Timestamp::from_unix_millis(2_000_000),
-            policy, ingested_bytes, rolling_budget, rolling_ceiling,
+            hot,
+            archive,
+            segments: &segments,
+            now: Timestamp::from_unix_millis(2_000_000),
+            policy,
+            ingested_bytes,
+            rolling_budget,
+            rolling_ceiling,
         };
         let old = before_900::plan(&pin).unwrap();
         let new = plan(&pin).unwrap();
@@ -383,10 +431,22 @@ proptest! {
         prop_assert_eq!(new.kept_moves, old_moves.len());
         prop_assert_eq!(&new_moves[..new.kept_moves], &old_moves[..]);
         if new_moves.len() == old_moves.len() {
+            reordered
+                .set(reordered.get() + u32::from(!evicted.is_empty() && !new_moves.is_empty()));
             prop_assert_eq!(evicted, old_evicted);
+        } else {
+            passed.set(passed.get() + 1);
         }
-        check_steps(&new, &pin, 0)?;
-    }
+        check_steps(&new, &pin, 0)
+    };
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(1500));
+    runner.run(&world(), one).unwrap();
+    assert!(reordered.get() > 0, "no case with moves and deletions");
+    assert!(passed.get() > 0, "no case passed video through the archive");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1500))]
 
     /// The same step rules with room carried over and files that cannot be deleted.
     #[test]
@@ -394,6 +454,7 @@ proptest! {
         (hot, archive, segments, policy, ingested_bytes, rolling_budget, rolling_ceiling) in world(),
         room_made in 0_u64..60_000,
         stuck in prop::collection::hash_set(0_u64..40, 0..10),
+        unreadable in prop::collection::hash_set(0_u64..40, 0..10),
     ) {
         let pin = PlanInput {
             hot, archive, segments: &segments, now: Timestamp::from_unix_millis(2_000_000),
@@ -402,10 +463,14 @@ proptest! {
         let carried = Carried {
             room_made,
             undeletable: stuck.into_iter().map(SegmentId::new).collect(),
+            unmovable: unreadable.into_iter().map(SegmentId::new).collect(),
         };
         let p = plan_carried(&pin, &carried).unwrap();
         check_steps(&p, &pin, room_made)?;
         let moved = moves(&p.actions);
+        for id in &carried.unmovable {
+            prop_assert!(!moved.contains(&Action::MoveToArchive(*id)));
+        }
         for id in &carried.undeletable {
             prop_assert!(!p.actions.contains(&Action::Delete(*id)) || moved.contains(&Action::MoveToArchive(*id)));
         }

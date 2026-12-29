@@ -376,7 +376,7 @@ pub fn plan_carried(input: &PlanInput<'_>, carried: &Carried) -> Result<Plan, Pl
         .map(|space| ArchiveSide::new(input, space, carried))
         .transpose()?;
     let moves = match &side {
-        Some(side) => choose_moves(input, side, &hot, &need)?,
+        Some(side) => choose_moves(input, side, &hot, &need, &carried.unmovable)?,
         None => Moves {
             count: 0,
             bytes: 0,
@@ -386,12 +386,15 @@ pub fn plan_carried(input: &PlanInput<'_>, carried: &Carried) -> Result<Plan, Pl
     let below_floor = side.as_ref().is_some_and(|s| s.room < s.floor);
     let archive_cannot_help = side.is_none() || moves.archive_full || below_floor;
     let given_up = give_up(&hot, &need, &moves, archive_cannot_help, carried);
-    let kept = hot.iter().take(moves.count).copied();
+    let kept = hot.iter().filter(|s| !carried.unmovable.contains(&s.id));
+    let kept = kept.take(moves.count).copied();
     let leaving = kept.chain(given_up.segments.iter().copied());
     let (actions, archive_account) = match side {
         Some(side) => {
-            let passing = given_up.segments.iter().any(|s| side.fits_alone(s.bytes));
-            side.order(leaving, passing, carried.room_made)?
+            let passes =
+                |s: &&StoredSegment| side.fits_alone(s.bytes) && !carried.unmovable.contains(&s.id);
+            let passing = given_up.segments.iter().any(passes);
+            side.order(leaving, passing, carried)?
         }
         None => (leaving.map(|s| Action::Delete(s.id)).collect(), None),
     };
@@ -485,18 +488,21 @@ impl<'a> ArchiveSide<'a> {
         self,
         leaving: impl Iterator<Item = &'a StoredSegment> + Clone,
         passing: bool,
-        room_made: u64,
+        carried: &Carried,
     ) -> Result<(Vec<Action>, Option<ArchiveAccount>), PlanError> {
+        let can_move =
+            |s: &StoredSegment| self.fits_alone(s.bytes) && !carried.unmovable.contains(&s.id);
         let moved = leaving
             .clone()
-            .filter(|s| self.fits_alone(s.bytes))
+            .filter(|s| can_move(s))
             .fold(0_u64, |sum, s| sum.saturating_add(s.bytes));
-        let start = ArchiveAccount::new(self.free, self.floor, self.goal(moved)?, room_made);
+        let start =
+            ArchiveAccount::new(self.free, self.floor, self.goal(moved)?, carried.room_made);
         let mut account = start;
         let mut evictable = Evictable::new(self.evictable.iter().copied().collect());
         let mut actions = Vec::new();
         for seg in leaving {
-            if !self.fits_alone(seg.bytes) {
+            if !can_move(seg) {
                 actions.push(Action::Delete(seg.id));
                 continue;
             }
@@ -530,13 +536,14 @@ fn choose_moves(
     side: &ArchiveSide<'_>,
     hot: &[&StoredSegment],
     need: &HotNeed,
+    unmovable: &HashSet<SegmentId>,
 ) -> Result<Moves, PlanError> {
     let mut moves = Moves {
         count: 0,
         bytes: 0,
         archive_full: false,
     };
-    for seg in hot {
+    for seg in hot.iter().filter(|s| !unmovable.contains(&s.id)) {
         let aged = input.now.saturating_duration_since(seg.ended_at) > input.policy.hot_max_age;
         if !aged && moves.bytes >= need.needed {
             break;
@@ -597,9 +604,15 @@ fn give_up<'a>(
     if !archive_cannot_help {
         return out;
     }
+    let mut kept = moves.count;
     let candidates = hot
         .iter()
-        .skip(moves.count)
+        .filter(move |s| {
+            // The first movable ones move and stay in the archive.
+            let moves = kept > 0 && !carried.unmovable.contains(&s.id);
+            kept = kept.saturating_sub(usize::from(moves));
+            !moves
+        })
         .filter(|s| !carried.undeletable.contains(&s.id));
     if need.unsatisfiable {
         let mut remaining = need.hot_total.saturating_sub(moves.bytes);

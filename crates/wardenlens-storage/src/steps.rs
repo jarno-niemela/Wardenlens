@@ -21,11 +21,15 @@ pub(crate) type Subjects = HashMap<SegmentId, (Place, u64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Move,
+    /// Move a row of the hot tier. With `given_up` the archive cannot keep what comes in, so the
+    /// segment, or an older one, is lost in any case.
+    Move {
+        given_up: bool,
+    },
     /// Delete a row of the hot tier.
     DeleteHot,
     /// Delete a row of the archive. With `after_move` it is on the hot tier until this plan has
-    /// moved it: it must not be deleted when that move failed.
+    /// moved it.
     DeleteArchived {
         after_move: bool,
     },
@@ -98,7 +102,8 @@ pub(crate) fn steps(plan: &Plan, subjects: &Subjects, limits: Limits) -> Vec<Ste
             on_hot.remove(&id);
             moves = moves.saturating_add(1);
             let made_for_it = std::mem::take(&mut waiting);
-            if limits.hold || (limits.refuse_hot && moves > plan.kept_moves) {
+            let given_up = moves > plan.kept_moves;
+            if limits.hold || (limits.refuse_hot && given_up) {
                 continue;
             }
             let reason = if no_moves {
@@ -108,7 +113,7 @@ pub(crate) fn steps(plan: &Plan, subjects: &Subjects, limits: Limits) -> Vec<Ste
             };
             out.extend(made_for_it.into_iter().map(|s| Step { reason, ..s }));
             if !no_moves {
-                out.push(step(Kind::Move));
+                out.push(step(Kind::Move { given_up }));
             }
             continue;
         }
@@ -129,12 +134,12 @@ pub(crate) fn steps(plan: &Plan, subjects: &Subjects, limits: Limits) -> Vec<Ste
     out
 }
 
-/// Bytes of hot video that `plan` gives up: deleted, or moved into an archive that cannot keep them.
-pub(crate) fn given_up_bytes(plan: &Plan, steps: &[Step]) -> u64 {
-    let deleted = steps.iter().filter(|s| s.kind == Kind::DeleteHot);
-    let moves = steps.iter().filter(|s| s.kind == Kind::Move);
-    deleted
-        .chain(moves.skip(plan.kept_moves))
+/// Bytes of hot video that a plan gives up: deleted, or moved into an archive that cannot keep them.
+pub(crate) fn given_up_bytes(steps: &[Step]) -> u64 {
+    let given_up = |s: &&Step| matches!(s.kind, Kind::DeleteHot | Kind::Move { given_up: true });
+    steps
+        .iter()
+        .filter(given_up)
         .fold(0, |sum, s| sum.saturating_add(s.bytes))
 }
 
@@ -199,7 +204,7 @@ mod tests {
     fn short(steps: &[Step]) -> Vec<String> {
         let one = |s: &Step| {
             let kind = match s.kind {
-                Kind::Move => "m",
+                Kind::Move { .. } => "m",
                 Kind::DeleteHot => "h",
                 Kind::DeleteArchived { after_move: true } => "p",
                 Kind::DeleteArchived { after_move: false } => "a",
@@ -242,20 +247,30 @@ mod tests {
         let plan = planned(0, 220);
         assert_eq!(plan.kept_moves, 1);
         let all = steps(&plan, &subjects(), Limits::default());
-        assert_eq!(given_up_bytes(&plan, &all), 20);
-        assert_eq!(all.iter().filter(|s| s.kind == Kind::Move).count(), 3);
+        assert_eq!(given_up_bytes(&all), 20);
+        assert_eq!(
+            all.iter()
+                .filter(|s| matches!(s.kind, Kind::Move { .. }))
+                .count(),
+            3
+        );
         let refuse = Limits {
             hold: false,
             refuse_hot: true,
         };
         let kept = steps(&plan, &subjects(), refuse);
-        assert_eq!(kept.iter().filter(|s| s.kind == Kind::Move).count(), 1);
-        assert_eq!(given_up_bytes(&plan, &kept), 0);
+        assert_eq!(
+            kept.iter()
+                .filter(|s| matches!(s.kind, Kind::Move { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(given_up_bytes(&kept), 0);
         // Without room on the archive the hot tier deletes, unless that is refused.
         let plan = planned(0, 100);
         let all = steps(&plan, &subjects(), Limits::default());
         assert_eq!(short(&all), ["h4", "h5", "h6"]);
-        assert_eq!(given_up_bytes(&plan, &all), 30);
+        assert_eq!(given_up_bytes(&all), 30);
         assert_eq!(steps(&plan, &subjects(), refuse), []);
     }
 

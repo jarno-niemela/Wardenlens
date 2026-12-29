@@ -14,6 +14,10 @@ pub struct Carried {
     /// Segments whose deletion failed: they are not chosen for deletion, and what they hold does
     /// not count as space that can be won back. They can still be moved.
     pub undeletable: HashSet<SegmentId>,
+    /// Segments of the hot volume that could not be moved for a reason of their own (the file
+    /// cannot be read). The others move instead; when the archive cannot keep what has to leave,
+    /// these are deleted from the hot volume, in their turn.
+    pub unmovable: HashSet<SegmentId>,
 }
 
 /// The archive's space while a plan is made or carried out. The planner and the adapter both
