@@ -661,6 +661,7 @@ async fn a_decoder_that_cannot_be_started_gives_the_session_back() {
 #[tokio::test]
 async fn a_lost_main_stream_ends_a_running_analysis() {
     for with_viewer in [false, true] {
+        let log = ThreadLog::start();
         let decoder = FakeDecoder::new(LOCKSTEP);
         let mut camera = Lockstep::new(&decoder);
         camera.second().await;
@@ -690,6 +691,10 @@ async fn a_lost_main_stream_ends_a_running_analysis() {
             eventually("the session ends", || async { camera.bench.is_over() }).await;
         }
         assert_eq!(camera.bench.is_over(), !with_viewer);
+        // The end of the video is no reason of its own.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let lines = log.matching(&["WARN", "\"source_down\""]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
         drop(viewer);
         camera.bench.stop().await;
     }

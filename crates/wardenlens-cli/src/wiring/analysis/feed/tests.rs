@@ -189,3 +189,19 @@ fn each_miss_has_its_state_and_its_rest() {
         "the camera refused the sub stream; it may have no room for a second session"
     );
 }
+
+/// The main stream can be lost while the session is asked for, when there is no lease yet to give up.
+#[tokio::test(start_paused = true)]
+async fn a_main_stream_lost_before_the_lease_came_ends_it_too() {
+    let (_main, main) = watch::channel(ConnectionState::INITIAL);
+    let camera = CameraId::new("cam-a").unwrap();
+    let decoder = DecoderCommand::new("/bin/false", "/bin/true").unwrap();
+    let (status, _state) = Status::new(camera.clone(), State::SourceDown);
+    let feed = Feed::new(camera, sub(), main, (decoder, SETTLED), status);
+    let asked = Instant::now();
+    assert!(feed.join().await.is_err());
+    assert_eq!(asked.elapsed(), NONE);
+    let hold = feed.hold();
+    assert!(hold.lease.is_none());
+    assert_eq!((hold.grown, hold.grown_after_main), (0, 1));
+}

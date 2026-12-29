@@ -137,5 +137,107 @@ async fn viewers_who_come_and_go_replace_an_attempt_once() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(rig.bench.sessions(), 2);
+    // Long after the linger time the analysis tries again, and the next visit counts anew.
+    rig.at(100).await;
+    assert_eq!((rig.bench.sessions(), rig.bench.sub.leases()), (3, 1));
+    let _viewer = rig.bench.sub.acquire().await.unwrap();
+    assert_eq!(rig.bench.sessions(), 4);
+    rig.end().await;
+}
+
+/// The session had video once, but its connection is gone.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_after_a_break_gets_a_new_session() {
+    let rig = rig(&crashing(), breaking(100, Answer::Hang));
+    rig.bench.main.send_replace(RUNS);
+    rig.at(105).await;
+    assert_eq!((rig.bench.sessions(), rig.bench.sub.leases()), (1, 1));
+    let _viewer = rig.bench.sub.acquire().await.unwrap();
+    assert_eq!(rig.bench.sessions(), 2);
+    rig.end().await;
+}
+
+/// What the camera said to the last session is no answer to this one.
+#[tokio::test(start_paused = true)]
+async fn a_camera_that_takes_the_login_again_is_analysed_after_the_rest() {
+    let rig = rig(&crashing(), |at| {
+        if at < secs(500) { LOGIN } else { Answer::Video }
+    });
+    rig.bench.main.send_replace(RUNS);
+    rig.at(900).await;
+    assert_eq!((rig.opens_since(0).len(), rig.bench.sub.leases()), (1, 0));
+    rig.at(980).await;
+    assert_eq!((rig.opens_since(0).len(), rig.bench.sub.leases()), (2, 1));
+    rig.end().await;
+}
+
+/// A viewer has the session, and each of his attempts is refused. The analysis comes and leaves at once.
+#[tokio::test(start_paused = true)]
+async fn the_analysis_does_not_stay_in_a_session_that_is_refused_already() {
+    let rig = rig(&crashing(), breaking(0, LOGIN));
+    let _viewer = rig.bench.sub.acquire().await.unwrap();
+    rig.at(3).await;
+    rig.bench.main.send_replace(RUNS);
+    rig.at(13).await;
+    let opens = rig.opens_since(0).len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rig.opens_since(0).len(), opens, "no news from the camera");
+    assert_eq!(
+        (rig.bench.sub.leases(), rig.bench.state()),
+        (1, State::SourceDown)
+    );
+    rig.end().await;
+}
+
+/// The analysis waits for the first video in the session of a viewer when the main stream is lost. Then it wants none.
+#[tokio::test]
+async fn no_decoder_starts_for_a_session_that_was_given_up() {
+    let decoder = FakeDecoder::new("cat >/dev/null");
+    let (camera, frames_of_it) = mpsc::unbounded_channel();
+    let tuning = decoder.tuning(Path::new("/bin/true"));
+    let bench = Bench::new(Script::Frames(Some(frames_of_it)), &tuning);
+    let _viewer = bench.sub.acquire().await.unwrap();
+    bench.main.send_replace(RUNS);
+    eventually("the analysis joins", || async { bench.sub.leases() == 2 }).await;
+    bench.main.send_replace(DOWN);
+    eventually("it leaves", || async { bench.sub.leases() == 1 }).await;
+    for f in frames(0, 3, base()) {
+        camera.send(f).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(decoder.starts(), [""; 0]);
+    bench.stop().await;
+}
+
+/// The program is back at once, but the rest that began when it went counts.
+#[tokio::test(start_paused = true)]
+async fn a_decoder_that_comes_back_does_not_cut_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("ffmpeg");
+    fs::write(&program, "").unwrap();
+    let tuning = analysis::Tuning {
+        decoder: Some(DecoderCommand::new("/none/launcher", &program).unwrap()),
+        ..analysis::Tuning::default()
+    };
+    let rig = rig(&tuning, |_| Answer::Video);
+    rig.bench.main.send_replace(RUNS);
+    let until = async |leases| {
+        let from = Instant::now();
+        while rig.bench.sub.leases() != leases {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        from.elapsed().as_secs()
+    };
+    for rest in [60, 120, 240] {
+        until(1).await;
+        fs::remove_file(&program).unwrap();
+        until(0).await;
+        fs::write(&program, "").unwrap();
+        let waited = until(1).await;
+        assert!(
+            (rest - 1..rest + 61).contains(&waited),
+            "{waited}, not {rest}"
+        );
+    }
     rig.end().await;
 }
