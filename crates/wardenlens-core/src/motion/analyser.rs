@@ -180,7 +180,11 @@ impl<'a> Pending<'a> {
         self.order
     }
 
-    /// Says what the active `cells` of the frame mean. Any set is safe.
+    /// Says what the active `cells` of the frame mean.
+    ///
+    /// No set can cause a panic. If the method failed, drop the `Pending`:
+    /// never finish with an empty set or with the cells of another frame,
+    /// because that would read as "nothing moved" or as a false movement.
     pub fn finish(self, cells: CellSet) -> Report<'a> {
         let Self {
             analyser, number, ..
