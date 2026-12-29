@@ -45,6 +45,7 @@ const PARSED_SECTIONS: &[&str] = &[
     "clip",
     "recap",
     "mode",
+    "analysis",
 ];
 
 /// Keys an ADR table names that no parser accepts yet, each with its row. A key leaves this list

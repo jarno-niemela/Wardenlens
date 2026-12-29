@@ -5,14 +5,14 @@
 //! ```
 //!
 //! One task per camera. It joins the sub session that live view uses too, supervises one decoder child
-//! ([`wardenlens_decode::supervise`]) and keeps the latest [reports](Reports) and the [`State`] of the camera.
+//! ([`supervise`]) and keeps the latest [reports](Reports) and the [`State`] of the camera.
 //! Nothing here judges an event or learns a mask.
 //!
 //! **What it can disturb.** Nothing waits for this task: the hub never waits for a subscriber, and the reports go
 //! into a ring. When the analysis is too slow, its own subscription ends. The one thing it takes is the second
 //! session of the camera; [`feed`] says when it asks for that and when it gives it back.
 //!
-//! **How many children.** At most one per camera: [`supervise`](wardenlens_decode::supervise) reaps a child before
+//! **How many children.** At most one per camera: [`supervise`] reaps a child before
 //! it starts the next. The waits after a failure belong to the camera, so one that fails all the time costs the
 //! others nothing. There is no limit over all cameras. The launcher limits their threads together, and a child
 //! that finds no room ends and is tried again.
