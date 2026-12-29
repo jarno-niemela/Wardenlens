@@ -1,0 +1,11 @@
+[package]
+name = "software-motion-rules"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+wardenlens-core = { path = "../../../crates/wardenlens-core" }
+
+# Spike only: not a member of the Wardenlens workspace.
+[workspace]
