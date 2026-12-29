@@ -29,7 +29,7 @@ struct Pair {
 struct Told {
     frame: u64,
     mode: Mode,
-    light: (bool, u16, bool),
+    light: (bool, u16, bool, bool),
     cells: Result<(CellSet, bool), Option<LightStep>>,
 }
 
@@ -42,6 +42,7 @@ impl From<Report<'_>> for Told {
                 report.is_plain,
                 report.spread,
                 report.is_step_while_settling,
+                report.is_repeat,
             ),
             cells: match report.activity {
                 Activity::WarmingUp => Err(None),

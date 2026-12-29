@@ -117,6 +117,7 @@ impl Film {
             is_plain: false,
             spread: 0,
             is_step_while_settling: false,
+            is_repeat: false,
             ended: &ended,
             activity: match shot {
                 Some(_) => Activity::Valid(ValidFrame::for_test(cells, false, &blobs, &[])),

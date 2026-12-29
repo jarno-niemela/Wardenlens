@@ -137,6 +137,7 @@ impl Analyser {
 
         self.smooth.advance(frame.luma());
         let sums = CellSums::of(frame);
+        let is_repeat = self.smooth.is_repeat();
         Pending {
             analyser: self,
             time,
@@ -146,6 +147,8 @@ impl Analyser {
             is_mode_change,
             is_plain: sums.is_plain(),
             spread: sums.spread(),
+            // Before the first frame there is nothing to repeat.
+            is_repeat: number > 0 && is_repeat,
         }
     }
 }
@@ -167,6 +170,7 @@ pub struct Pending<'a> {
     is_mode_change: bool,
     is_plain: bool,
     spread: u16,
+    is_repeat: bool,
 }
 
 impl<'a> Pending<'a> {
@@ -230,6 +234,7 @@ impl<'a> Pending<'a> {
             is_plain: self.is_plain,
             spread: self.spread,
             is_step_while_settling: cause.is_some() && matches!(phase, Phase::Settling(_)),
+            is_repeat: self.is_repeat,
             ended: tracker.ended(),
             activity,
         }

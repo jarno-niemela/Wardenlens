@@ -30,6 +30,10 @@ pub struct Report<'a> {
     /// another one, because it is one of the 15 frames after that. Both can
     /// have either [`StepCause`]. Never in a warm-up.
     pub is_step_while_settling: bool,
+    /// Whether the brightness of every pixel is that of the frame before, over
+    /// a gap too. Noise and the encoder change some pixels all the time, so
+    /// many repeats in a row are a stream that is stuck, not a calm view.
+    pub is_repeat: bool,
     /// The tracks that end here. After a light step, gap or restart these are
     /// all that were left.
     pub ended: &'a [EndedTrack],
@@ -125,6 +129,7 @@ pub struct KeptReport {
     is_plain: bool,
     spread: u16,
     is_step_while_settling: bool,
+    is_repeat: bool,
     ended: Box<[EndedTrack]>,
     activity: KeptActivity,
 }
@@ -149,6 +154,7 @@ impl From<Report<'_>> for KeptReport {
             is_plain: report.is_plain,
             spread: report.spread,
             is_step_while_settling: report.is_step_while_settling,
+            is_repeat: report.is_repeat,
             ended: report.ended.into(),
             activity: match report.activity {
                 Activity::WarmingUp => KeptActivity::WarmingUp,
@@ -174,6 +180,7 @@ impl KeptReport {
             is_plain: self.is_plain,
             spread: self.spread,
             is_step_while_settling: self.is_step_while_settling,
+            is_repeat: self.is_repeat,
             ended: &self.ended,
             activity: match &self.activity {
                 KeptActivity::WarmingUp => Activity::WarmingUp,

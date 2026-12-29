@@ -221,6 +221,7 @@ fn a_damaged_frame_does_not_shorten_the_longest_movement_silently() {
             is_plain: false,
             spread: 0,
             is_step_while_settling: false,
+            is_repeat: false,
             ended: &[],
             activity,
         };
@@ -249,6 +250,7 @@ fn a_slot_that_ends_at_midnight_belongs_to_the_day_it_was_filmed() {
             is_plain: false,
             spread: 0,
             is_step_while_settling: false,
+            is_repeat: false,
             ended: &[],
             activity,
         };

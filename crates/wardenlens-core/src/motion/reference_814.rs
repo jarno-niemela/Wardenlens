@@ -35,6 +35,8 @@ pub(super) struct OldAnalyser {
     /// The time of the last frame; `None` when the next one starts anew.
     last: Option<FrameTime>,
     next_frame: u64,
+    /// Not from #814: the brightness of the last frame, for `is_repeat`.
+    luma: Vec<u8>,
 }
 
 impl OldAnalyser {
@@ -47,6 +49,7 @@ impl OldAnalyser {
             mode: None,
             last: None,
             next_frame: 0,
+            luma: Vec::new(),
         }
     }
 
@@ -91,6 +94,9 @@ impl OldAnalyser {
             self.background.replace();
         }
 
+        let is_repeat = self.luma == frame.luma();
+        self.luma = frame.luma().to_vec();
+
         let phase = self.phase;
         self.phase = phase.after(cause.is_some());
         let activity = match (phase, cause) {
@@ -119,9 +125,10 @@ impl OldAnalyser {
             frame: number,
             mode,
             is_plain: is_plain(frame),
-            // These two are not from #814.
+            // These three are not from #814.
             spread: spread(frame),
             is_step_while_settling: cause.is_some() && matches!(phase, Phase::Settling(_)),
+            is_repeat,
             ended: self.tracker.ended(),
             activity,
         }

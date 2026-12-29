@@ -93,6 +93,7 @@ fn measured(moves: &[bool], unknown: &[bool]) -> Value {
             is_plain: false,
             spread: 0,
             is_step_while_settling: false,
+            is_repeat: false,
             ended: &[],
             activity,
         };

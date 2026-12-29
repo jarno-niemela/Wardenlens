@@ -46,6 +46,17 @@ impl Smooth {
     pub fn before(&self) -> &[f32] {
         &self.before
     }
+
+    /// Whether the current frame is the one before it, pixel by pixel.
+    ///
+    /// Both are here anyway, so no other picture is kept. In live video the
+    /// first few pixels already differ; only a repeat costs a whole pass (well
+    /// under 0.1 ms). The mean hides no real change: it gives equal results only
+    /// if, in every line that changed, each third column is the same and the two
+    /// between went up and down by one amount, across the whole width.
+    pub(super) fn is_repeat(&self) -> bool {
+        self.levels == self.before
+    }
 }
 
 /// The mean of each pixel and its neighbours inside the picture.

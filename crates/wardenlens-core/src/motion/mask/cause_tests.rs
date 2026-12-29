@@ -35,6 +35,7 @@ fn numbered(
             is_plain: false,
             spread: 0,
             is_step_while_settling: false,
+            is_repeat: false,
             ended: tracker.ended(),
             activity: Activity::Valid(frame),
         }));
