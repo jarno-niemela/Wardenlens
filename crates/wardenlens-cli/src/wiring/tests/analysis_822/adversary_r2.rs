@@ -86,6 +86,29 @@ async fn a_decoder_that_fails_after_the_lease_is_gone_is_no_new_reason() {
     camera.bench.stop().await;
 }
 
+/// The lease goes while the launcher still works, and then it says that no decoder can run. That is news.
+#[tokio::test]
+async fn a_decoder_that_cannot_run_is_said_even_after_the_lease_is_gone() {
+    for (code, message, state) in [
+        (120, "sandbox unavailable", State::SandboxUnavailable),
+        (121, "program missing", State::DecoderMissing),
+    ] {
+        // It ends after its input does.
+        let body = format!("cat >/dev/null; echo 'decode-child: {message}: test' >&2; exit {code}");
+        let decoder = FakeDecoder::new(&body);
+        let mut camera = Lockstep::new(&decoder);
+        camera.send();
+        eventually("the launcher works", || async {
+            !decoder.starts().is_empty()
+        })
+        .await;
+        lose_main(&mut camera);
+        camera.bench.until(state).await;
+        assert_eq!(camera.bench.sub.leases(), 0);
+        camera.bench.stop().await;
+    }
+}
+
 /// Hours of everything at once, then a camera that works. No viewer loses his session, the first one of a visit gets video
 /// at once from a camera that has it, and the analysis comes back by itself.
 #[tokio::test(start_paused = true)]
