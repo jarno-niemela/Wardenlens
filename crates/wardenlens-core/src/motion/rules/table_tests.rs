@@ -663,6 +663,7 @@ fn an_event_that_is_gone_is_released_and_started_again_after_3_frames() {
     assert_eq!(stage.take(), []);
     stage.show("m");
     assert_eq!(stage.take(), [Active(frame(6))]);
+    assert_eq!(starts(&stage), 8, "a new event, although within the hold");
 }
 
 #[test]

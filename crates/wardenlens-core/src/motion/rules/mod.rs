@@ -16,18 +16,6 @@
 //! The rules are pure: the times are inputs, durations are counted in frames or on
 //! the monotonic clock, and the wall clock only stamps. They need less than 1 KB
 //! and allocate nothing.
-//!
-//! # How to use it
-//!
-//! 1. Give every report to [`observe`](MotionRules::observe), warm-ups too, and call
-//!    [`tick`](MotionRules::tick) at least once a second.
-//! 2. Send each signal to the engine in this order. Its [`Arrival`] is that of the
-//!    frame it speaks of, so an end that waited is up to 127 s old. Both clocks
-//!    belong to that frame, as the engine demands.
-//! 3. The engine can close an event by itself, above all at `max_open`. Subscribe to
-//!    the event feed **before** the first report, and call
-//!    [`follow`](MotionRules::follow) for each change of a `motion` event of the
-//!    camera that has this source, and after the feed has lagged or ended.
 
 mod bucket;
 mod constants;
@@ -120,7 +108,20 @@ struct Open {
     end: Option<End>,
 }
 
-/// Turns the reports of one camera into signals. See the [module](self).
+/// Turns the reports of one camera into the signals of an event source: when a
+/// movement starts and when it ends (ADR 0019 section 3).
+///
+/// # How to use it
+///
+/// 1. Give every report to [`observe`](Self::observe), warm-ups too, and call
+///    [`tick`](Self::tick) at least once a second.
+/// 2. Send each signal to the engine in this order. Its [`Arrival`] is that of the
+///    frame it speaks of, so an end that waited is up to 127 s old. Both clocks
+///    belong to that frame, as the engine demands.
+/// 3. The engine can close an event by itself, above all at `max_open`. Subscribe to
+///    the event feed **before** the first report, and call
+///    [`follow`](Self::follow) for each change of a `motion` event of the
+///    camera that has this source, and after the feed has lagged or ended.
 #[derive(Debug, Clone)]
 pub struct MotionRules {
     /// How long the engine holds an event after its `Inactive`.
