@@ -37,6 +37,7 @@ pub(super) enum Shot {
     Cells(CellSet),
     Settling(CellSet),
     LightStep,
+    FurtherStep,
     WarmUp,
 }
 
@@ -87,7 +88,7 @@ impl Stage {
                 let (blobs, joined) = (self.tracker.blobs(), self.tracker.joined());
                 Activity::Valid(ValidFrame::for_test(cells, is_settling, blobs, joined))
             }
-            Shot::LightStep => {
+            Shot::LightStep | Shot::FurtherStep => {
                 self.tracker.end_all();
                 Activity::LightStep(LightStep {
                     cause: StepCause::Brightness,
@@ -104,7 +105,8 @@ impl Stage {
             mode: self.mode,
             is_plain: false,
             spread: 0,
-            is_step_while_settling: false,
+            is_step_while_settling: matches!(shot, Shot::FurtherStep),
+            is_repeat: false,
             ended: self.tracker.ended(),
             activity,
         };

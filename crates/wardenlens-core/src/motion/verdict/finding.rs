@@ -13,6 +13,13 @@ pub enum Finding {
     /// Doubt: a frame is missing or came in a warm-up, in the 3 s before the
     /// event or later.
     MissingFrames,
+    /// Doubt, only for an event of the analysis: the light or the mode changed again
+    /// while the picture settled. Such a series can raise an event, and so can
+    /// somebody at the lens.
+    LightSeries,
+    /// Doubt, only for an event of the analysis: the method that raises events saw
+    /// something move outside the mask, and the judge did not.
+    OnlyDetector,
     /// Doubt: the light or the mode of the camera changed.
     LightChange,
     /// Doubt: more than 15 % of the picture changed at once.
@@ -34,6 +41,11 @@ pub enum Finding {
 }
 
 impl Finding {
+    /// Whether it says something only about events of the analysis.
+    const fn needs_analysis(self) -> bool {
+        matches!(self, Self::LightSeries | Self::OnlyDetector)
+    }
+
     /// What the finding makes of the event. The only place that decides it.
     #[must_use]
     pub const fn verdict(self) -> Verdict {
@@ -41,6 +53,8 @@ impl Finding {
             Self::MovedOutside | Self::MuchLarger => Verdict::Real,
             Self::UsualMotion => Verdict::Filtered(FilterReason::UsualMotion),
             Self::MissingFrames
+            | Self::LightSeries
+            | Self::OnlyDetector
             | Self::LightChange
             | Self::WideChange
             | Self::SeenOutside
@@ -57,6 +71,8 @@ impl Finding {
             Self::MovedOutside => "moved_outside",
             Self::MuchLarger => "much_larger",
             Self::MissingFrames => "missing_frames",
+            Self::LightSeries => "light_series",
+            Self::OnlyDetector => "only_detector",
             Self::LightChange => "light_change",
             Self::WideChange => "wide_change",
             Self::SeenOutside => "seen_outside",
@@ -74,7 +90,7 @@ impl Finding {
 /// these frames belongs to the event, so one number per finding answers for
 /// every event, whenever it began.
 #[derive(Debug, Clone)]
-pub(super) struct Findings([(Finding, Option<u64>); 9]);
+pub(super) struct Findings([(Finding, Option<u64>); 11]);
 
 impl Findings {
     /// In the order in which they decide: what is real, then any doubt, then what
@@ -84,6 +100,8 @@ impl Findings {
         (Finding::MovedOutside, None),
         (Finding::MuchLarger, None),
         (Finding::MissingFrames, None),
+        (Finding::LightSeries, None),
+        (Finding::OnlyDetector, None),
         (Finding::LightChange, None),
         (Finding::WideChange, None),
         (Finding::SeenOutside, None),
@@ -100,9 +118,12 @@ impl Findings {
         }
     }
 
-    /// What decides an event whose frames begin with `first`.
-    pub(super) fn since(&self, first: u64) -> Option<Finding> {
-        let mut found = self.0.iter().filter(|(_, from)| *from >= Some(first));
+    /// What decides an event whose frames begin with `first`. `is_ours`: the
+    /// analysis is among its sources.
+    pub(super) fn since(&self, first: u64, is_ours: bool) -> Option<Finding> {
+        let mut found = self.0.iter().filter(|(finding, from)| {
+            *from >= Some(first) && (is_ours || !finding.needs_analysis())
+        });
         found.next().map(|(finding, _)| *finding)
     }
 }

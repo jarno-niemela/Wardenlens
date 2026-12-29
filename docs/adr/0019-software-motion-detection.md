@@ -172,6 +172,18 @@ above 6 (risk 6). ADR 0017's own plain picture (deviation below 5 or mean below 
 **Frozen picture.** After H.264 no scene had more than 2 equal pictures in a row, because noise and every key frame change some pixels. So 60 s of equal planes mean a stuck stream. **Assumption:** this also holds for a camera with
 strong noise reduction; if not, it wrongly reads "not watching" in a still scene, but events still start. A frozen picture that is encoded anew, or has a running clock text, is not found (risk 6).
 
+**As built (#847, `MotionRules` in core).** Where the table left something open:
+- **Both clocks of a signal are those of the frame it speaks of**, not the wall time of that frame and the monotonic time of sending. ADR 0017 section 6 asks for it: the engine counts from one to the other, and with an end that waited two minutes
+  the event that follows at `max_open` would start two minutes early.
+- **A mode change while the picture settles is a further light step.** Something without colour right at the lens makes the analyser report infrared, so it cannot be told from the camera switching over. The price: a camera that hunts for its exposure
+  when it switches can give an event at dusk and dawn, always shown.
+- **One empty cell between cells of a blob** is one more than the tracks of ADR 0017 bridge within a frame. It stays, because all numbers of section 2 were measured with it. If the parts are different tracks with one cell each, R4 finds nothing, so the event is shown.
+- `Lost` is sent only for an open event, and `Connected` only after a `Lost`; without an event only the state changes. A report that is missing by its number is lost video too.
+- The spread counts in every frame, warm-ups and light steps included, so a covered lens is known as soon as the camera is back.
+- Frozen: each picture is compared with the one before it, which the analyser holds anyway after the 3x3 mean. In live video the first pixels differ; a repeat costs 0.04 ms. Nothing else is kept.
+- A start within the hold after an earlier end, but after a `Lost`, is a new event and takes a start.
+- The rules know their event by its id. The task asks for a new snapshot after every change of such an event, not only after its close.
+
 **As a source.** `EventSource` gains `Analysis`, name `analysis`, code 8 (reserved in ADR 0007 section 1; the CHECK already allows it, so no migration). A catalogue entry that names it is refused: the
 catalogue says what a camera sends. The kind is always `motion`. The task sends the lease of ADR 0017 section 6 before the `Active`, on the same queue, so the event opens as `pending`. If a camera also has events of its own, both sources share one event.
 
@@ -203,6 +215,9 @@ do not show is neither raised nor judged. Only the recording has it.
 | R3 light change | one step while something usual moves. A series of steps can raise an event, but that is doubt (b), or a person walking under a flashing lamp would be hidden as `light_change` |
 | R4 `usual_motion` | the normal end of a plant. **Amended:** while the event's sources are exactly `{analysis}`, a track needs `min(2, s)` cells inside `E`; otherwise 2, as before. Without this, high sensitivity raises one-cell events that no rule can filter. If a camera's own source joins, R4 is checked again with 2, and `filtered` becomes `none` if it fails |
 | R5 streak | rare: one insect of 2 frames does not start an event |
+
+**As built (#847).** The judge finds (b) itself, in the reports: a further light step in any frame from the look-back on, of the average or of the raising method. That is a little more than the moving frames that started the event, and a new event of the engine begins without the
+doubt of the last one, except for its look-back. For (a) it gets the report of the raising method too. A wide change that only this method sees counts as well.
 
 **Does (a) cost much?** Not in the scenes: with a swaying plant or a clock text in `E` no method had a blob outside it in 875 and 300 frames. With a person in the dark beside them, the average had none either and flow 26 and 28 frames, so without (a)
 R4 would have hidden a person whom flow had seen. `E` was a stand-in there: cells of the average, grown by one.

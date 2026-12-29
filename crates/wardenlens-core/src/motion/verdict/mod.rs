@@ -19,7 +19,7 @@
 //!   is one.
 //!
 //! The judge is pure: the times are inputs, and the same inputs give the same
-//! judgements. It needs about 140 KB, allocated when it is made. The history is
+//! judgements. It needs about 160 KB, allocated when it is made. The history is
 //! not kept but reduced to the newest frame from which on each finding holds, so
 //! an event of an hour costs no more than one of a second.
 //!
@@ -31,7 +31,9 @@
 //! 2. Call [`open`](MotionJudge::open) for each motion event the engine opens
 //!    (not for each signal: the engine can open one by itself) with the times that
 //!    [`Engine::open_times`](crate::events::Engine::open_times) gives after that
-//!    step, and [`close`](MotionJudge::close) when it closes, with the time of the
+//!    step ([`open_by`](MotionJudge::open_by) if the analysis raised it, and
+//!    [`join`](MotionJudge::join) when the other source comes to it), and
+//!    [`close`](MotionJudge::close) when it closes, with the time of the
 //!    step. One step can do both.
 //! 3. Send each judgement to the engine as `EngineInput::Judged`, and log its
 //!    [`Finding`].
@@ -53,6 +55,8 @@ mod adversary_r2_tests;
 #[cfg(test)]
 mod adversary_tests;
 #[cfg(test)]
+mod analysis_tests;
+#[cfg(test)]
 mod event_tests;
 #[cfg(test)]
 mod naive_tests;
@@ -71,9 +75,10 @@ use std::collections::VecDeque;
 use super::activity::Report;
 use super::mask::MotionMask;
 use super::picture::Mode;
+use super::rules::Sensitivity;
 use crate::events::{EventId, FRESH_MS, OpenTimes, PENDING_MS, Verdict};
 use crate::time::{DurationMs, MonoMs};
-use constants::{KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS};
+use constants::{INSIDE_CELLS, KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS};
 use evidence::Evidence;
 
 const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
@@ -104,6 +109,29 @@ impl MaskUse {
     }
 }
 
+/// Which sources an event has. The cells an event of the analysis comes from are the
+/// ones it is judged by, so it is judged a little differently (ADR 0019 section 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RaisedBy {
+    /// Only the camera itself.
+    Camera,
+    /// Only the analysis, at this sensitivity.
+    Analysis(Sensitivity),
+    /// Both.
+    Both,
+}
+
+impl RaisedBy {
+    /// Cells of a track inside the mask that count for R4. At high sensitivity one
+    /// cell raises an event, so one must be enough to filter it.
+    fn inside_cells(self) -> u32 {
+        match self {
+            Self::Analysis(sensitivity) => sensitivity.cells().min(INSIDE_CELLS),
+            Self::Camera | Self::Both => INSIDE_CELLS,
+        }
+    }
+}
+
 /// A new verdict on an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "the engine has to hear of it"]
@@ -127,6 +155,7 @@ impl Judgement {
 struct JudgedEvent {
     id: EventId,
     times: OpenTimes,
+    raised_by: RaisedBy,
     closed: Option<MonoMs>,
     /// The first frame that belongs to it, once there are frames up to the open.
     first: Option<u64>,
@@ -179,6 +208,25 @@ impl MotionJudge {
         self.events.retain(|event| !event.is_over(at));
     }
 
+    /// What the method that raises the events says about the frame that
+    /// [`observe`](Self::observe) gets next, if that is not the running average. The
+    /// judge always works with the average, so what only the other one sees outside
+    /// the mask is doubt about an event of the analysis.
+    pub fn observe_detector(
+        &mut self,
+        report: &Report<'_>,
+        sensitivity: Sensitivity,
+        mask: &MotionMask,
+    ) {
+        self.evidence.observe_detector(report, sensitivity, mask);
+    }
+
+    /// The engine opened motion event `id`, and only the camera is a source of it:
+    /// [`open_by`](Self::open_by).
+    pub fn open(&mut self, id: EventId, times: OpenTimes, out: &mut Vec<Judgement>) {
+        self.open_by(id, times, RaisedBy::Camera, out);
+    }
+
     /// The engine opened motion event `id`. If the frames up to now decide it, the
     /// judgement is appended to `out` at once.
     ///
@@ -188,7 +236,13 @@ impl MotionJudge {
     /// (45 s), or when 15 events are being judged already. It gets
     /// [`Finding::MissingFrames`] at once and is always shown, but it never becomes
     /// `Real`, whatever is seen later.
-    pub fn open(&mut self, id: EventId, times: OpenTimes, out: &mut Vec<Judgement>) {
+    pub fn open_by(
+        &mut self,
+        id: EventId,
+        times: OpenTimes,
+        raised_by: RaisedBy,
+        out: &mut Vec<Judgement>,
+    ) {
         let before = self.events.iter().find(|event| event.closed.is_none());
         if let Some(before) = before.map(|event| event.id) {
             self.close(before, times.opened, out);
@@ -196,6 +250,7 @@ impl MotionJudge {
         let mut event = JudgedEvent {
             id,
             times,
+            raised_by,
             closed: None,
             first: None,
             verdict: Verdict::Pending,
@@ -210,6 +265,15 @@ impl MotionJudge {
         }
         out.extend(event.judge(&self.evidence, &self.arrivals));
         self.events.push(event);
+    }
+
+    /// Event `id` now has both the camera and the analysis as sources. A filtered one
+    /// is looked at again with all it showed so far, as [`RaisedBy::Both`].
+    pub fn join(&mut self, id: EventId, out: &mut Vec<Judgement>) {
+        for event in self.events.iter_mut().filter(|event| event.id == id) {
+            event.raised_by = RaisedBy::Both;
+            out.extend(event.recheck(&self.evidence));
+        }
     }
 
     /// The engine closed event `id` at `at`. It is judged up to the first frame
@@ -265,7 +329,7 @@ impl JudgedEvent {
         let deadline = opened.saturating_add(DurationMs::from_millis(PENDING_MS));
         let is_late = newest >= deadline;
         let is_last = self.is_over(newest);
-        let finding = match evidence.since(first) {
+        let finding = match evidence.since(first, self.raised_by) {
             None | Some(Finding::UsualMotion) if is_late => Finding::NoEvidence,
             None if is_last => Finding::NoEvidence,
             finding => finding?,
@@ -276,6 +340,17 @@ impl JudgedEvent {
         } else {
             self.verdict.may_become(finding.verdict())
         };
+        is_change.then(|| self.found(finding))
+    }
+}
+
+impl JudgedEvent {
+    /// Whether it is still filtered now that its sources have changed.
+    fn recheck(&mut self, evidence: &Evidence) -> Option<Judgement> {
+        self.verdict.filter_reason()?;
+        let found = evidence.since(self.first?, self.raised_by);
+        let finding = found.unwrap_or(Finding::NoEvidence);
+        let is_change = self.verdict.may_become(finding.verdict());
         is_change.then(|| self.found(finding))
     }
 }

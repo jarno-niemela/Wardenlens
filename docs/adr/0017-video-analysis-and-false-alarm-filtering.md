@@ -339,7 +339,7 @@ R4 and R5 wait.
   events. The Rust judge therefore filters the same or less.
 - The first verdict comes when a frame has arrived that is at most 0.4 s older than the open. R4 counts only until 10 s after the open, when the engine gives up as well.
 - **Built in steps.** #820 builds R0, R1, R2 and R4. Until #828 adds R3 and R5, every light step, the 15 frames after it and every streak are doubt, so these events are shown. The cases
-  of ADR 0019 follow with its source (#847).
+  of ADR 0019 (events that the analysis raised) were added by #847.
 - R1 and R2 do not count the 15 frames after a step.
 - **Entering and leaving** are R1: a track that enters or leaves has frames outside. The look-back covers what came in before the camera reported.
 - **A lamp is often switched on by a person.** Two of the three real events in the data began with a light step. With the warm-up frames of their clips admitted (`--set WARM=0`),

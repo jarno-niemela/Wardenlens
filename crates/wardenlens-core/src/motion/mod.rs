@@ -41,6 +41,10 @@
 //! places the picture usually moves (ADR 0017 section 4). [`MotionJudge`] is the
 //! second. It compares the frames around an event with the mask and says whether
 //! the event is a false alarm (section 5).
+//!
+//! [`MotionRules`] raise events instead of judging them: for a camera that has no
+//! motion events of its own, they say when a movement starts and ends (ADR 0019
+//! section 3).
 
 mod activity;
 mod analyser;
@@ -52,6 +56,7 @@ mod grid;
 mod mask;
 mod method;
 mod picture;
+mod rules;
 mod smooth;
 mod track;
 mod verdict;
@@ -80,6 +85,7 @@ pub use grid::{Cell, CellSet};
 pub use mask::{Blocked, MASK_BYTES, MaskBytesError, MotionMask, Passing, SlotEnd, Untrained};
 pub use method::{Method, Order};
 pub use picture::Mode;
+pub use rules::{MotionRules, MotionSignal, NotWatching, Sensitivity, Watch};
 pub use smooth::Smooth;
 pub use track::{Blob, EndedTrack, JoinedTracks, TrackId};
-pub use verdict::{ANALYSIS_DELAY_MS, Finding, Judgement, MaskUse, MotionJudge};
+pub use verdict::{ANALYSIS_DELAY_MS, Finding, Judgement, MaskUse, MotionJudge, RaisedBy};
