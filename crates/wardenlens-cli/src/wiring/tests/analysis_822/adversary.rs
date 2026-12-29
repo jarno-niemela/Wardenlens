@@ -9,6 +9,8 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Answer {
     Video,
+    /// Video, but the connection takes a moment, as on a network.
+    LateVideo,
     Refuse(IngestError),
     /// Connects, or tries to, for ever.
     Hang,
@@ -35,8 +37,12 @@ impl StreamSource for Planned {
     async fn open(&mut self, _: Duration) -> Result<PlannedStream, IngestError> {
         let at = self.zero.elapsed();
         self.opens.lock().unwrap().push(at);
-        match (self.plan)(at) {
-            Answer::Video => Ok(PlannedStream {
+        let answer = (self.plan)(at);
+        if matches!(answer, Answer::LateVideo) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match answer {
+            Answer::Video | Answer::LateVideo => Ok(PlannedStream {
                 plan: Arc::clone(&self.plan),
                 zero: self.zero,
                 next: 0,
@@ -53,7 +59,10 @@ impl FrameSource for PlannedStream {
         if self.next > 0 {
             tokio::time::sleep(secs(1)).await;
         }
-        if !matches!((self.plan)(self.zero.elapsed()), Answer::Video) {
+        if !matches!(
+            (self.plan)(self.zero.elapsed()),
+            Answer::Video | Answer::LateVideo
+        ) {
             return Err(IngestError::StreamFailed);
         }
         self.next += 1;

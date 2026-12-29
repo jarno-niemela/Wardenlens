@@ -161,7 +161,11 @@ async fn a_viewer_after_a_break_gets_a_new_session() {
 #[tokio::test(start_paused = true)]
 async fn a_camera_that_takes_the_login_again_is_analysed_after_the_rest() {
     let rig = rig(&crashing(), |at| {
-        if at < secs(500) { LOGIN } else { Answer::Video }
+        if at < secs(500) {
+            LOGIN
+        } else {
+            Answer::LateVideo
+        }
     });
     rig.bench.main.send_replace(RUNS);
     rig.at(900).await;

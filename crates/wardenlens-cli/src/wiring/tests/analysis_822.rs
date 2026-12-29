@@ -156,9 +156,9 @@ impl Bench {
         }
     }
 
-    /// With the waits of the product, and a decoder that no test here gets to.
+    /// With the waits of the product, and a decoder that cannot be started: paused time does not wait for a child.
     fn paused(script: Script) -> Self {
-        let decoder = Some(DecoderCommand::new("/bin/false", "/bin/true").unwrap());
+        let decoder = Some(DecoderCommand::new("/none/launcher", "/bin/true").unwrap());
         let tuning = analysis::Tuning {
             decoder,
             ..analysis::Tuning::default()
@@ -267,7 +267,7 @@ fn the_end_of_the_main_supervisor_ends_the_sub_session_and_nothing_spins() {
     });
 }
 
-/// The decoder crashes all the time here (it is `/bin/false`). That is not the fault of the camera: its session goes
+/// The decoder crashes all the time here (it cannot be started). That is not the fault of the camera: its session goes
 /// on. After a loss of the main stream only an hour with both streams makes the next rest the shortest again.
 #[tokio::test(start_paused = true)]
 async fn an_hour_with_both_streams_makes_the_next_rest_short_whatever_the_decoder_does() {
