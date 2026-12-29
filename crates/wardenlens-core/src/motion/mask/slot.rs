@@ -208,8 +208,9 @@ pub(super) struct Slot {
     marks: Marks,
     /// There were too many tracks to follow.
     is_crowded: bool,
-    /// What passed, only to explain the slot.
-    blockers: Blockers,
+    /// What passed, only to explain the slot. Boxed: it is 12 KB, and a mask is
+    /// moved around.
+    blockers: Box<Blockers>,
 }
 
 /// What a slot leads to.
@@ -226,7 +227,7 @@ impl Slot {
             tracks: Vec::with_capacity(MOST_TRACKS),
             marks: Marks::NONE,
             is_crowded: false,
-            blockers: Blockers::NONE,
+            blockers: Box::new(Blockers::NONE),
         }
     }
 
@@ -235,7 +236,7 @@ impl Slot {
         self.tracks.clear();
         self.marks = Marks::NONE;
         self.is_crowded = false;
-        self.blockers = Blockers::NONE;
+        *self.blockers = Blockers::NONE;
     }
 
     /// Adds a frame that lies in window number `window`.
@@ -318,7 +319,7 @@ impl Slot {
             track.marks = Marks::NONE;
         }
         let marks = core::mem::replace(&mut self.marks, Marks::NONE);
-        let blockers = core::mem::replace(&mut self.blockers, Blockers::NONE);
+        let blockers = core::mem::replace(&mut *self.blockers, Blockers::NONE);
         let mut hits = [[0; COLUMNS]; ROWS];
         if core::mem::take(&mut self.is_crowded) {
             return Finished {
