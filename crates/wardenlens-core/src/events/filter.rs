@@ -7,6 +7,7 @@ use crate::camera::CameraId;
 use crate::catalogue::EventKind;
 use crate::time::UnixMs;
 
+use super::Verdict;
 use super::model::Event;
 
 /// Largest page, in events (ADR 0007 section 12: more than 1,000 is refused, never clamped).
@@ -69,6 +70,34 @@ fn check_kind(kind: EventKind) -> Result<EventKind, EventFilterError> {
     }
 }
 
+/// Whether a listing has the filtered events (ADR 0017 section 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EventShow {
+    /// Every event, whatever its verdict.
+    #[default]
+    All,
+    /// Every event but the filtered ones.
+    Shown,
+    /// Only the filtered events.
+    Filtered,
+}
+
+impl EventShow {
+    /// Every choice.
+    pub const ALL: [Self; 3] = [Self::All, Self::Shown, Self::Filtered];
+
+    /// Whether an event with `verdict` is selected.
+    #[must_use]
+    pub const fn selects(self, verdict: Verdict) -> bool {
+        let filtered = matches!(verdict, Verdict::Filtered(_));
+        match self {
+            Self::All => true,
+            Self::Shown => !filtered,
+            Self::Filtered => filtered,
+        }
+    }
+}
+
 /// Which events a listing selects: an optional camera, a set of kinds (empty means every kind) and
 /// an optional range. `from` and `to` select events overlapping `[from, to)`: the range is half-open,
 /// but an event's end is inclusive. An event overlaps when it starts strictly before `to` and its
@@ -86,10 +115,11 @@ pub struct EventFilter {
     kinds: Vec<EventKind>,
     from: Option<UnixMs>,
     to: Option<UnixMs>,
+    show: EventShow,
 }
 
 impl EventFilter {
-    /// A validated filter.
+    /// A validated filter over every verdict; [`with_show`](Self::with_show) narrows it.
     ///
     /// # Errors
     /// [`EventFilterError::InvertedRange`] when `from > to` (`from == to` is accepted and selects the
@@ -122,7 +152,24 @@ impl EventFilter {
             kinds: sorted,
             from,
             to,
+            show: EventShow::All,
         })
+    }
+
+    /// The same filter with this choice of verdicts.
+    ///
+    /// ADR 0017 section 8.
+    #[must_use]
+    pub fn with_show(self, show: EventShow) -> Self {
+        Self { show, ..self }
+    }
+
+    /// Which verdicts are selected.
+    ///
+    /// ADR 0017 section 8.
+    #[must_use]
+    pub fn show(&self) -> EventShow {
+        self.show
     }
 
     /// The camera, when the filter names one.
@@ -168,7 +215,8 @@ impl EventFilter {
     /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn matches(&self, event: &Event) -> bool {
-        self.camera.as_ref().is_none_or(|c| c == event.camera())
+        self.show.selects(event.verdict())
+            && self.camera.as_ref().is_none_or(|c| c == event.camera())
             && (self.kinds.is_empty() || self.kinds.contains(&event.kind()))
             && self.to.is_none_or(|to| event.started_at() < to)
             && self

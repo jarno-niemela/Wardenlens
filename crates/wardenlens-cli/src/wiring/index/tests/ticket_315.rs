@@ -319,3 +319,49 @@ async fn quiesce_waits_for_an_abandoned_closure_and_the_index_is_then_reopenable
         assert!(reopened.is_ok(), "no handle is left: {:?}", reopened.err());
     }
 }
+
+/// Start-up through the handle: the verdicts of a crash are reset in as many statements as it takes,
+/// and retention reports the filtered events it deleted (#819).
+#[tokio::test]
+async fn the_recovery_resets_unwatched_verdicts_and_the_prune_reports_filtered_events() {
+    use wardenlens_core::events::{FilterReason, Verdict};
+    let fx = Fixture::new(spin);
+    let judged = |id: u64, end: i64, verdict| {
+        let mut parts = event(id, end - 10, Some(end)).into_parts();
+        parts.verdict = verdict;
+        tr(Event::new(parts).unwrap())
+    };
+    let filtered = Verdict::Filtered(FilterReason::Streak);
+    // 300 pending ones, 30 filtered ones that are too old to reset, and the newest one.
+    let pending = (1..=300).map(|id| judged(id, T, Verdict::Pending));
+    let old = (301..=330).map(|id| judged(id, T + 1_000, filtered));
+    let batch: Vec<Transition> = pending
+        .chain(old)
+        .chain([judged(331, T + 200_000, filtered)])
+        .collect();
+    fx.index.apply_batch(&batch).await.unwrap();
+    let now = UnixMs::new(T + 201_000).unwrap();
+    assert_eq!(
+        fx.index.recover_open(now).await.unwrap(),
+        0,
+        "none was open"
+    );
+    let verdict = async |id| {
+        let e = EventLister::get(&fx.index, EventId::new(id).unwrap()).await;
+        e.unwrap().unwrap().verdict()
+    };
+    for (id, want) in [
+        (1, Verdict::None),
+        (300, Verdict::None),
+        (301, filtered),
+        (330, filtered),
+        (331, Verdict::None),
+    ] {
+        assert_eq!(verdict(id).await, want, "{id}");
+    }
+    // Nothing newer is stored, but the second start knows the time of the first.
+    fx.index.recover_open(now).await.unwrap();
+    assert_eq!(verdict(330).await, filtered);
+    let report = fx.index.prune(&PrunePolicy::default(), now).await.unwrap();
+    assert_eq!((report.filtered, report.camera_cap), (10, 0));
+}

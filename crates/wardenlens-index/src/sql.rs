@@ -267,28 +267,42 @@ pub(crate) const FLUSH_LAST_SEEN: &str =
     "UPDATE sessions SET last_seen_ms = MAX(last_seen_ms, ?2) WHERE digest = ?1";
 
 // The events (ticket #312, ADR 0007 section 8). The column list is repeated in `GET_EVENT` and the
-// two `LIST_EVENTS` on purpose, in the order `events::decode_event` reads it.
+// four listings on purpose, in the order `events::decode_event` reads it.
 
 /// The monotonic upsert, the only writer of event rows. ?1 id, ?2 camera, ?3 kind code, ?4 source
-/// bits, ?5 start, ?6 end or NULL, ?7 end reason code or NULL, ?8 the wall clock of the write.
+/// bits, ?5 start, ?6 end or NULL, ?7 end reason code or NULL, ?8 the wall clock of the write, ?9
+/// verdict code, ?10 filter reason code or NULL.
 /// `MAX(?8, ?5)` keeps a backward wall-clock step from breaking `updated_at >= started_at`. A row
-/// that has an end is never touched, and `camera_id`, `kind` and `started_at_ms` never change.
+/// that has an end is never touched (0 rows changed), and `camera_id`, `kind` and `started_at_ms`
+/// never change. A stored verdict 2 (`real`) is final.
 pub(crate) const UPSERT_EVENT: &str = "INSERT INTO events \
-    (id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms) \
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, MAX(?8, ?5)) \
+    (id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason) \
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, MAX(?8, ?5), ?9, ?10) \
     ON CONFLICT (id) DO UPDATE SET sources = events.sources | excluded.sources, \
     ended_at_ms = excluded.ended_at_ms, end_reason = excluded.end_reason, \
-    updated_at_ms = MAX(events.updated_at_ms, excluded.updated_at_ms) \
+    updated_at_ms = MAX(events.updated_at_ms, excluded.updated_at_ms), \
+    verdict = CASE WHEN events.verdict = 2 THEN 2 ELSE excluded.verdict END, \
+    filter_reason = CASE WHEN events.verdict = 2 THEN NULL ELSE excluded.filter_reason END \
     WHERE events.ended_at_ms IS NULL";
+
+/// A late verdict on a closed row. ?1 id, ?2 verdict code, ?3 filter reason code or NULL. Only the
+/// two verdict columns change, and only as core's `Verdict::may_become` allows (a test compares
+/// them): 1 to any other, 0 to 2, 3 to 2 or 0.
+pub(crate) const LATE_VERDICT: &str = "UPDATE events SET verdict = ?2, filter_reason = ?3 \
+    WHERE id = ?1 AND ended_at_ms IS NOT NULL AND ((verdict = 1 AND ?2 <> 1) \
+    OR (verdict = 0 AND ?2 = 2) OR (verdict = 3 AND ?2 IN (0, 2)))";
 
 /// ?1 id, ?2 the instant. Only an open row changes and `updated_at_ms` never goes down.
 pub(crate) const TOUCH_EVENT: &str = "UPDATE events SET updated_at_ms = MAX(updated_at_ms, ?2) \
     WHERE id = ?1 AND ended_at_ms IS NULL";
 
 /// ?1 end reason code, ?2 the row count: closes up to ?2 open rows at
-/// `min(updated_at, started_at + 3,600,000)`.
+/// `min(updated_at, started_at + 3,600,000)`. Nobody judged them to the end, so a verdict other than
+/// 2 (`real`) becomes 0, which is shown.
 pub(crate) const CLOSE_OPEN_EVENTS: &str = "UPDATE events SET \
-    ended_at_ms = MIN(updated_at_ms, started_at_ms + 3600000), end_reason = ?1 \
+    ended_at_ms = MIN(updated_at_ms, started_at_ms + 3600000), end_reason = ?1, \
+    verdict = CASE WHEN verdict = 2 THEN 2 ELSE 0 END, filter_reason = NULL \
     WHERE id IN (SELECT id FROM events INDEXED BY events_open WHERE ended_at_ms IS NULL LIMIT ?2)";
 
 /// ?1 the cut-off (`updated_at_ms` below it), ?2 the id to continue after, ?3 the row count. The
@@ -301,46 +315,110 @@ pub(crate) const STALE_OPEN_EVENTS: ReadSql = ReadSql(
 /// ?1 id, ?2 the cut-off, ?3 end reason code. The same close as [`CLOSE_OPEN_EVENTS`], for one row
 /// that is still open and still not updated since the cut-off.
 pub(crate) const CLOSE_STALE_EVENT: &str = "UPDATE events SET \
-    ended_at_ms = MIN(updated_at_ms, started_at_ms + 3600000), end_reason = ?3 \
+    ended_at_ms = MIN(updated_at_ms, started_at_ms + 3600000), end_reason = ?3, \
+    verdict = CASE WHEN verdict = 2 THEN 2 ELSE 0 END, filter_reason = NULL \
     WHERE id = ?1 AND ended_at_ms IS NULL AND updated_at_ms < ?2";
+
+/// ?1 the start of this run. The newest stored time of the run before it: the latest end, not after
+/// ?1, of any segment or filtered event; NULL when there is none. The segments are two lookups in
+/// `segments_tier_end`; the filtered events are few (retention keeps 20 per camera).
+pub(crate) const NEWEST_STORED_TIME: ReadSql = ReadSql(
+    "SELECT MAX(ended) FROM ( \
+    SELECT MAX(ended_at_ms) AS ended FROM segments WHERE tier = 0 AND ended_at_ms <= ?1 \
+    UNION ALL SELECT MAX(ended_at_ms) FROM segments WHERE tier = 1 AND ended_at_ms <= ?1 \
+    UNION ALL SELECT MAX(ended_at_ms) FROM events INDEXED BY events_filtered \
+    WHERE verdict = 3 AND ended_at_ms <= ?1)",
+);
+
+/// The stored crash window; `crash::Recovery` decodes it and tells a damaged one.
+pub(crate) const EVENT_RECOVERY: ReadSql =
+    ReadSql("SELECT newest_ms, unfinished, seal FROM event_recovery WHERE id = 1");
+
+/// ?1 the newest stored time or NULL, ?2 whether the recovery is unfinished, ?3 the seal.
+pub(crate) const SET_EVENT_RECOVERY: &str = "INSERT INTO event_recovery \
+    (id, newest_ms, unfinished, seal) VALUES (1, ?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET \
+    newest_ms = excluded.newest_ms, unfinished = excluded.unfinished, seal = excluded.seal";
+
+/// 1 when [`RESET_UNWATCHED`] with the same ?1 and ?2 would change a row.
+pub(crate) const ANY_UNWATCHED: ReadSql = ReadSql(
+    "SELECT EXISTS (SELECT 1 FROM events INDEXED BY events_pending WHERE verdict = 1) \
+    OR EXISTS (SELECT 1 FROM events INDEXED BY events_filtered WHERE verdict = 3 \
+    AND (ended_at_ms > ?1 OR ((sources & 8) <> 0 AND ended_at_ms > ?2)))",
+);
+
+/// Start-up, after [`CLOSE_OPEN_EVENTS`]: up to ?3 rows whose verdict nobody watched to its end
+/// become 0. These are the pending ones, and the filtered ones that ended after ?1, or after the
+/// earlier ?2 when the video analysis is among their sources (bit 8 of `sources`, ADR 0019 section 3).
+pub(crate) const RESET_UNWATCHED: &str = "UPDATE events SET verdict = 0, filter_reason = NULL \
+    WHERE id IN (SELECT id FROM events INDEXED BY events_pending WHERE verdict = 1 \
+    UNION ALL SELECT id FROM events INDEXED BY events_filtered WHERE verdict = 3 \
+    AND (ended_at_ms > ?1 OR ((sources & 8) <> 0 AND ended_at_ms > ?2)) LIMIT ?3)";
 
 pub(crate) const EVENT_SEQUENCE: ReadSql =
     ReadSql("SELECT seq FROM sqlite_sequence WHERE name = 'events'");
 
 pub(crate) const GET_EVENT: ReadSql = ReadSql(
-    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms \
-    FROM events WHERE id = ?1",
+    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason FROM events WHERE id = ?1",
 );
 
 /// The listing of one camera, newest first. ?1 camera, ?2 `from` minus the longest event (the
 /// bound of the **closed** rows), ?3 `to`, ?4 `from`, ?5 and ?6 the position `(started_at_ms, id)`
-/// to continue before, ?7 the kind mask (bit `code`), ?8 the row count. The first select is the
+/// to continue before, ?7 the kind mask (bit `code`), ?8 the row count, ?9 1 to leave out the
+/// filtered events and 0 to have them (few, so passing over them is cheap). The first select is the
 /// closed rows (a range of `events_camera_start`); the second is every open row, however long ago
 /// it started, read through the partial index `events_open` (named, so the planner cannot walk the
 /// camera's whole history for them), so a stale open row is never hidden by the bound.
 pub(crate) const LIST_EVENTS_CAMERA: ReadSql = ReadSql(
-    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms \
-    FROM events WHERE camera_id = ?1 AND started_at_ms >= ?2 AND started_at_ms < ?3 \
+    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason FROM events WHERE camera_id = ?1 AND started_at_ms >= ?2 AND started_at_ms < ?3 \
     AND ended_at_ms >= ?4 AND (started_at_ms, id) < (?5, ?6) AND (?7 & (1 << kind)) != 0 \
+    AND (?9 = 0 OR verdict <> 3) \
     UNION ALL \
-    SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms \
-    FROM events INDEXED BY events_open WHERE camera_id = ?1 AND ended_at_ms IS NULL \
+    SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason FROM events INDEXED BY events_open WHERE camera_id = ?1 AND ended_at_ms IS NULL \
     AND started_at_ms < ?3 \
     AND (started_at_ms, id) < (?5, ?6) AND (?7 & (1 << kind)) != 0 \
+    AND (?9 = 0 OR verdict <> 3) \
     ORDER BY started_at_ms DESC, id DESC LIMIT ?8",
 );
 
 /// [`LIST_EVENTS_CAMERA`] over every camera (`events_start`), without `?1`: ?1 `from` minus the
-/// longest event, ?2 `to`, ?3 `from`, ?4 and ?5 the position, ?6 the kind mask, ?7 the row count.
+/// longest event, ?2 `to`, ?3 `from`, ?4 and ?5 the position, ?6 the kind mask, ?7 the row count, ?8 1 to
+/// leave out the filtered events.
 pub(crate) const LIST_EVENTS_ALL: ReadSql = ReadSql(
-    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms \
-    FROM events WHERE started_at_ms >= ?1 AND started_at_ms < ?2 \
+    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason FROM events WHERE started_at_ms >= ?1 AND started_at_ms < ?2 \
     AND ended_at_ms >= ?3 AND (started_at_ms, id) < (?4, ?5) AND (?6 & (1 << kind)) != 0 \
+    AND (?8 = 0 OR verdict <> 3) \
     UNION ALL \
-    SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms \
-    FROM events INDEXED BY events_open WHERE ended_at_ms IS NULL AND started_at_ms < ?2 \
+    SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason FROM events INDEXED BY events_open WHERE ended_at_ms IS NULL AND started_at_ms < ?2 \
+    AND (started_at_ms, id) < (?4, ?5) AND (?6 & (1 << kind)) != 0 \
+    AND (?8 = 0 OR verdict <> 3) \
+    ORDER BY started_at_ms DESC, id DESC LIMIT ?7",
+);
+
+/// The filtered events of one camera, open and closed, newest first, in the order of the partial
+/// index. ?1 camera, ?2 `to`, ?3 `from`, ?4 and ?5 the position, ?6 the kind mask, ?7 the row count.
+pub(crate) const LIST_FILTERED_CAMERA: ReadSql = ReadSql(
+    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason FROM events INDEXED BY events_filtered \
+    WHERE camera_id = ?1 AND verdict = 3 AND started_at_ms < ?2 \
+    AND (ended_at_ms IS NULL OR ended_at_ms >= ?3) \
     AND (started_at_ms, id) < (?4, ?5) AND (?6 & (1 << kind)) != 0 \
     ORDER BY started_at_ms DESC, id DESC LIMIT ?7",
+);
+
+/// [`LIST_FILTERED_CAMERA`] over every camera, without its ?1. It reads the whole partial index
+/// and sorts it: retention bounds that to at most 64 closed rows per camera.
+pub(crate) const LIST_FILTERED_ALL: ReadSql = ReadSql(
+    "SELECT id, camera_id, kind, sources, started_at_ms, ended_at_ms, end_reason, updated_at_ms, \
+    verdict, filter_reason FROM events INDEXED BY events_filtered \
+    WHERE verdict = 3 AND started_at_ms < ?1 \
+    AND (ended_at_ms IS NULL OR ended_at_ms >= ?2) \
+    AND (started_at_ms, id) < (?3, ?4) AND (?5 & (1 << kind)) != 0 \
+    ORDER BY started_at_ms DESC, id DESC LIMIT ?6",
 );
 
 /// ?1 the row count, ?2 the camera id to continue after (`''` for the start: no id is empty).
@@ -366,6 +444,19 @@ pub(crate) const EVENTS_BEFORE_SEGMENT: ReadSql = ReadSql(
 pub(crate) const ANY_OPEN_EVENT: ReadSql = ReadSql(
     "SELECT EXISTS (SELECT 1 FROM events INDEXED BY events_open WHERE ended_at_ms IS NULL)",
 );
+
+/// ?1 camera. 1 when [`PRUNE_FILTERED`] would delete a row.
+pub(crate) const EXCESS_FILTERED: ReadSql = ReadSql(
+    "SELECT EXISTS (SELECT 1 FROM events INDEXED BY events_filtered \
+    WHERE camera_id = ?1 AND verdict = 3 AND ended_at_ms IS NOT NULL LIMIT 1 OFFSET 20)",
+);
+
+/// Retention rule 0 (ADR 0017 section 6). ?1 camera, ?2 the row count: closed filtered rows of the
+/// camera beyond its 20 newest, counted in this statement.
+pub(crate) const PRUNE_FILTERED: &str = "DELETE FROM events WHERE id IN \
+    (SELECT id FROM events INDEXED BY events_filtered \
+    WHERE camera_id = ?1 AND verdict = 3 AND ended_at_ms IS NOT NULL \
+    ORDER BY started_at_ms DESC, id DESC LIMIT ?2 OFFSET 20)";
 
 /// Retention rule 1. ?1 camera, ?2 the row count. Closed rows that ended before the camera's oldest
 /// segment starts, read in this statement (`ended < NULL` is false: a camera without segments is

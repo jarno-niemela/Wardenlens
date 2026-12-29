@@ -10,7 +10,8 @@
 //!
 //! The events table of ADR 0007 section 8 (migration 5) has its synchronous store and lister methods
 //! in `events` (apply, touch, recovery, the orphan sweep, list, get, the start-up count repair) and
-//! its retention in `prune`; the cli wraps them in the async core ports.
+//! its retention in `prune`; the cli wraps them in the async core ports. The verdicts of ADR 0017
+//! section 6 (migration 7) are written and listed there too; `crash` resets those that a crash cut off.
 //!
 //! The users, sessions, `auth_keys` and `auth_generation` tables and the token role of ADR 0009
 //! section 2.7 (migration 6) are in `auth` and `tokens`: plain data access, no secret is hashed or
@@ -24,6 +25,7 @@
 
 mod auth;
 mod cameras;
+mod crash;
 mod cursor;
 mod error;
 mod events;
@@ -49,6 +51,7 @@ use wardenlens_fsutil::FileLock;
 
 pub use auth::store_error;
 pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
+pub use crash::CrashWindow;
 pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use open::BUSY_TIMEOUT;

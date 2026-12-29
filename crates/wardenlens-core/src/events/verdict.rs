@@ -7,6 +7,9 @@ use super::EventKind;
 pub(super) const JUDGED_KIND: EventKind = EventKind::Motion;
 
 /// Why an event was filtered (ADR 0017 sections 5 and 6; stored codes are append-only).
+///
+/// A new reason needs a new migration of the index that at least raises its schema version, so that
+/// an older build refuses the file as too new instead of reporting a corrupt row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FilterReason {

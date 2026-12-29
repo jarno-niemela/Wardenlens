@@ -77,6 +77,8 @@ impl Default for PrunePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct PruneReport {
+    /// Rule 0: a closed filtered event beyond the newest 20 of its camera (ADR 0017 section 6).
+    pub filtered: u64,
     /// Rule 1: the event ended before its camera's oldest remaining segment.
     pub recording_rule: u64,
     /// Rule 2: the camera was over its row cap.
@@ -93,7 +95,9 @@ pub trait EventStore {
 
     /// Monotonic upsert of the transition's event: inserts a new row, ORs the sources and moves
     /// `ended_at`/`end_reason` of a row that is still open, never touches a closed row and never
-    /// changes `camera`, `kind` or `started_at` (section 8).
+    /// changes `camera`, `kind` or `started_at` (section 8). The verdict is written with an open row;
+    /// of a row that is already closed only the verdict changes, and only as
+    /// [`Verdict::may_become`](super::Verdict::may_become) allows (ADR 0017 section 6).
     ///
     /// # Errors
     /// The implementation's storage failure.
@@ -134,7 +138,12 @@ pub trait EventStore {
         at: UnixMs,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Start-up recovery: closes every open row as `restart` and returns how many.
+    /// Start-up recovery: closes every open row as `restart` and returns how many. A verdict that
+    /// nobody watched to its end becomes `None`: that of every open or pending event, and that of a
+    /// filtered event which closed shortly before the last run ended (ADR 0017 section 6).
+    ///
+    /// `now` is the time at which this run of the service started, the same for every retry: what is
+    /// stored with a later end was recorded by this run and says nothing about the last one.
     ///
     /// # Errors
     /// The implementation's storage failure.
@@ -164,7 +173,7 @@ pub trait EventStore {
     /// The implementation's storage failure.
     fn next_id(&self) -> impl Future<Output = Result<EventId, Self::Error>> + Send;
 
-    /// Runs retention (section 8 rules 1 to 3). An open event is never pruned.
+    /// Runs retention (section 8 rules 1 to 3, and rule 0 of ADR 0017 section 6). An open event is never pruned.
     ///
     /// # Errors
     /// The implementation's storage failure.

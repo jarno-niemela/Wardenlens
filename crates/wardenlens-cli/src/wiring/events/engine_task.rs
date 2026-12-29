@@ -14,7 +14,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::events::{Arrival, Engine, EngineInput, EventSource, SourceItem, Transition};
+use wardenlens_core::events::{
+    Arrival, Engine, EngineCounters, EngineInput, EventSource, SourceItem, Transition,
+};
 use wardenlens_core::time::{Clock, MonotonicClock};
 
 use super::hub::Hub;
@@ -88,9 +90,10 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
 
 /// The counters already logged, so each increase is logged once.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     latches: u64,
     invalid: u64,
+    evicted: u64,
 }
 
 fn step(
@@ -103,7 +106,11 @@ fn step(
     out.clear();
     engine.step(input, out);
     hub.publish(std::mem::take(out));
-    let counters = engine.counters();
+    report(engine.counters(), seen);
+}
+
+/// Logs each counter that says something is wrong, once per increase.
+pub(super) fn report(counters: EngineCounters, seen: &mut Seen) {
     if counters.latches_set > seen.latches {
         seen.latches = counters.latches_set;
         tracing::warn!(
@@ -116,6 +123,13 @@ fn step(
         tracing::error!(
             invalid = counters.invalid_transitions,
             "the event engine built an invalid transition"
+        );
+    }
+    if counters.kept_evicted > seen.evicted {
+        seen.evicted = counters.kept_evicted;
+        tracing::error!(
+            evicted = counters.kept_evicted,
+            "the event engine gave up closed events before their time for a late verdict was over"
         );
     }
 }
