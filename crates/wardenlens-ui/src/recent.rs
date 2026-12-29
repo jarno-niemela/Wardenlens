@@ -966,7 +966,7 @@ impl Feed {
     }
 
     /// Takes `events` into the list: an id already shown is replaced by the incoming copy unless that would reopen a closed
-    /// event or take back a verdict ([`combine`]); the rest are added, but for the false alarms unless they are asked for and
+    /// event or take back a verdict (`combine`); the rest are added, but for the false alarms unless they are asked for and
     /// the events that wait for their verdict; the list is sorted and cut at [`MAX_CARDS`]. Does not touch the page count or the
     /// cursor. Returns whether the list changed.
     pub fn merge(&mut self, events: Vec<EventDto>) -> bool {
@@ -1173,7 +1173,7 @@ impl Feed {
 
     /// Takes the cards out that a complete requery shows to be deleted: they were `deletable` before it and still are, `query`
     /// asked for their time, and they are not among the ids it `listed`. A card that a page left out goes only if the store is
-    /// past it ([`proves_past`]): it is no false alarm, and a store that is behind or cannot write does not list it either.
+    /// past it (`proves_past`): it is no false alarm, and a store that is behind or cannot write does not list it either.
     pub fn drop_deleted(
         &mut self,
         query: &Query,
