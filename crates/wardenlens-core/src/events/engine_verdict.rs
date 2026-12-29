@@ -238,21 +238,24 @@ impl Shared {
     /// released at once; otherwise a late `filtered` within its 30 s releases them.
     ///
     /// `wall` is `d` on the clock of the input that fired the close, not the stored end, which is
-    /// counted from the old start: a step of the wall clock would never heal in endless motion.
+    /// counted from the old start: a step of the wall clock would never heal in endless motion. It is
+    /// `None` if that clock is broken; then the stored end is the better start, because an event of the
+    /// year 2000 is pruned at once.
     pub(super) fn latched_by_last(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
         sources: u8,
-        (wall, d): (UnixMs, u64),
+        (wall, d): (Option<UnixMs>, u64),
     ) {
         let Some(kept) = k.kept.back_mut() else {
             return; // not a judged kind
         };
         if kept.ev.verdict.filter_reason().is_some() {
             // It was judged after its open, so `d` is after the open too.
-            self.unlatch(out, who, k, sources, wall, d);
+            let start = wall.unwrap_or(kept.end.0);
+            self.unlatch(out, who, k, sources, start, d);
         } else {
             kept.latched = sources;
         }

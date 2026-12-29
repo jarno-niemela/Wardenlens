@@ -2,18 +2,38 @@
 
 use std::future::Future;
 
+use super::engine_rules::{is_clamp, wall_before};
 use crate::camera::CameraId;
 use crate::catalogue::{EventKind, EventSource};
 use crate::time::{MonoMs, UnixMs};
 
 /// When a driver read a message (ADR 0007 section 3): both clocks, stamped immediately after the
 /// read that completed it. Wall time is stored; monotonic time drives every deadline.
+///
+/// **Both belong to the same instant**, for every input of the engine: it counts from one to the other
+/// (ADR 0017 section 6). [`at`](Self::at) gives the pair of an earlier instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arrival {
     /// Wall-clock arrival, proven inside 2000 to 2099.
     pub wall: UnixMs,
     /// Monotonic arrival.
     pub mono: MonoMs,
+}
+
+impl Arrival {
+    /// The pair of the instant `mono` on the same clocks; this one if `mono` is later. A wall time that
+    /// only says that the clock is broken ([`UnixMs::MIN`] or [`UnixMs::MAX`]) stays as it is.
+    #[must_use]
+    pub fn at(self, mono: MonoMs) -> Self {
+        let mono = mono.min(self.mono);
+        let before = self.mono.saturating_duration_since(mono).as_millis();
+        let wall = if is_clamp(self.wall) {
+            self.wall
+        } else {
+            wall_before(self.wall, before)
+        };
+        Self { wall, mono }
+    }
 }
 
 /// The state a signal reports.
