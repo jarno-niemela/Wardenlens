@@ -33,6 +33,8 @@ mod adversary_tests;
 #[cfg(test)]
 mod bytes_tests;
 #[cfg(test)]
+mod cause_oracle_tests;
+#[cfg(test)]
 mod cause_tests;
 #[cfg(test)]
 mod people_tests;
@@ -106,7 +108,8 @@ pub struct SlotEnd {
     /// For how many cells it made the hour one with motion (their third slot).
     pub hour_cells: u32,
     /// The cells that moved often enough, but something that passed kept them
-    /// from training. A slot can train elsewhere all the same.
+    /// from training. A slot can train elsewhere all the same. `None` after a change
+    /// of the mode, which kept everything from training.
     pub blocked: Option<Blocked>,
     /// Why the slot taught nothing; `None` when it did.
     pub untrained: Option<Untrained>,
@@ -202,7 +205,7 @@ impl MotionMask {
             is_hour_end,
             hit_cells,
             hour_cells,
-            blocked,
+            blocked: blocked.filter(|_| !is_mixed),
             untrained,
         }
     }

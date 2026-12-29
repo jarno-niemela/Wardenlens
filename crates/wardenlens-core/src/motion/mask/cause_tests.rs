@@ -75,6 +75,35 @@ fn a_place_that_moved_in_3_windows_moved_too_little() {
     assert_eq!(told(end), (Some(Untrained::TooLittleMotion), 0, None));
 }
 
+/// A track of 2 frames never trains, so a large one keeps nothing from training by its own cells. It crosses all the same.
+#[test]
+fn a_large_track_blocks_only_from_3_frames_on() {
+    let large = |frames| vec![block(8, 8, 5, 5); frames];
+    let end = slot(&in_windows(5, &large(2)));
+    assert_eq!(told(end), (Some(Untrained::TooLittleMotion), 0, None));
+    let by = Passing::Size;
+    let end = slot(&in_windows(5, &large(3)));
+    assert_eq!(told(end), (Some(Untrained::Passing(by)), 0, Some((by, 25))));
+    // Cloth trains here, and drops of 2 frames cross it once.
+    let mut clips = in_windows(5, &vec![PLACE(); 5]);
+    clips.push((1000, large(2)));
+    assert_eq!(
+        told(slot(&clips)),
+        (Some(Untrained::Passing(by)), 0, Some((by, 4)))
+    );
+}
+
+/// The mode changed, so the slot teaches nothing whatever passed in it: nothing else is told as the cause.
+#[test]
+fn a_change_of_the_mode_is_the_only_cause() {
+    let frames = play(1, &in_windows(5, &vec![block(8, 8, 5, 5); 5]));
+    let mode = |n| if n < 700 { Mode::Day } else { Mode::Infrared };
+    assert_eq!(
+        told(slots(&frames, mode)[0]),
+        (Some(Untrained::ModeChange), 0, None)
+    );
+}
+
 #[test]
 fn each_way_to_pass_is_told_apart() {
     // Grows from 4 to 12 cells around one centre.

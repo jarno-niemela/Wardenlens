@@ -181,10 +181,13 @@ impl Track {
     /// training is told to `blockers`.
     fn judge(&mut self, blockers: &mut Blockers) {
         let passing = self.way.passing();
+        let is_short = self.way.frames() < HIT_FRAMES;
         if let Some(by) = passing {
-            blockers.add(by, &self.marks.windows, &self.cells);
+            // A short track hits nothing, so only its way across is told.
+            let windows = (!is_short).then_some(&self.marks.windows);
+            blockers.add(by, windows, &self.cells);
         }
-        if passing.is_some() || self.way.frames() < HIT_FRAMES {
+        if passing.is_some() || is_short {
             self.marks = Marks {
                 crossed: passing.map_or(CellSet::EMPTY, |_| self.cells),
                 ..Marks::NONE
@@ -442,7 +445,7 @@ impl Slot {
         if extent.passes() {
             self.marks.crossed.add(&track.cells);
             self.blockers
-                .add(Passing::Chain, &track.marks.windows, &track.cells);
+                .add(Passing::Chain, Some(&track.marks.windows), &track.cells);
         } else {
             self.marks.add(&track.marks);
         }

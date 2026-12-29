@@ -40,7 +40,7 @@ pub(super) const LARGEST_AREA_CELLS: u32 = 192;
 /// and until one has arrived that is this much later than its close: 2 frames, the
 /// delay of the analysis (`LAG` of the prototype in
 /// `spikes/video-analysis/rules.py`).
-pub(super) const ANALYSIS_DELAY_MS: u64 = 400;
+pub const ANALYSIS_DELAY_MS: u64 = 400;
 /// Frames whose arrival is remembered, to find where an event began (45 s). Not
 /// from the ADR: an event waits up to 40 s for a token of the engine (ADR 0007
 /// section 4, rule 7), and the rest is reserve.

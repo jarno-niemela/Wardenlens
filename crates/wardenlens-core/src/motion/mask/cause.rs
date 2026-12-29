@@ -8,6 +8,10 @@ use super::slot::Hits;
 
 /// By what a track never teaches the mask (ADR 0017 section 4, "Passing track" and
 /// "Chain").
+///
+/// A track has the first of these that is true, in this order. What is told as
+/// [`Size`](Self::Size) can have moved or swelled as well, so a place need not be
+/// learned when only the rule that is told is relaxed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Passing {
@@ -65,11 +69,13 @@ impl Blockers {
         Blocker::none(Passing::Chain),
     ]);
 
-    /// A track with these marks and cells does not train because of `by`.
-    pub(super) fn add(&mut self, by: Passing, windows: &PerCell<u32>, cells: &CellSet) {
+    /// A track with these cells does not train because of `by`. `windows` are its
+    /// marks, if it was long enough to hit.
+    pub(super) fn add(&mut self, by: Passing, windows: Option<&PerCell<u32>>, cells: &CellSet) {
         for blocker in self.0.iter_mut().filter(|blocker| blocker.by == by) {
             let own = blocker.windows.as_flattened_mut().iter_mut();
-            for (own, new) in own.zip(windows.as_flattened()) {
+            let new = windows.into_iter().flat_map(|w| w.as_flattened());
+            for (own, new) in own.zip(new) {
                 *own |= new;
             }
             blocker.crossed.add(cells);
