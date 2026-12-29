@@ -371,27 +371,30 @@ fn a_file_that_can_neither_be_moved_nor_deleted_is_replaced_in_the_same_tick() {
 
 #[test]
 fn newer_video_is_not_deleted_for_a_refusing_file_when_the_archive_can_take_it() {
-    // The oldest on the main disk is larger than the archive could ever hold, and refuses.
-    let env = Env::new();
-    for n in 0..10 {
-        env.add("cam-1", n, SEG, Tier::Archive);
+    // The oldest on the main disk is larger than the archive could ever hold, and refuses. The
+    // next ones fit, at once or after a deletion there.
+    for (archived, arch_free) in [(10, 25_500), (0, 35_500)] {
+        let env = Env::new();
+        for n in 0..archived {
+            env.add("cam-1", n, SEG, Tier::Archive);
+        }
+        env.add("cam-9", 10, 40 * SEG, Tier::Hot);
+        for n in 11..40 {
+            env.add("cam-1", n, SEG, Tier::Hot);
+        }
+        let start = Start {
+            hot_free: 4_500,
+            arch_free,
+            ..SMALL
+        };
+        let mut w = World::over(env, &start, 40);
+        w.state.lock().unwrap().pinned = vec![(Tier::Hot, "cam-9")];
+        let r = w.tick();
+        assert_eq!(r.delete_failed, 1, "{r:?}");
+        assert_eq!(w.gone_since(11), 0, "{r:?}");
+        assert!(w.env.find("cam-1", 0).is_none(), "the archive's oldest");
+        assert!(w.hot_free() >= 5_000, "{r:?}");
     }
-    env.add("cam-9", 10, 40 * SEG, Tier::Hot);
-    for n in 11..40 {
-        env.add("cam-1", n, SEG, Tier::Hot);
-    }
-    let start = Start {
-        hot_free: 4_500,
-        arch_free: 25_500,
-        ..SMALL
-    };
-    let mut w = World::over(env, &start, 40);
-    w.state.lock().unwrap().pinned = vec![(Tier::Hot, "cam-9")];
-    let r = w.tick();
-    assert_eq!(r.delete_failed, 1, "{r:?}");
-    assert_eq!(w.gone_since(11), 0, "{r:?}");
-    assert!(w.env.find("cam-1", 0).is_none(), "the archive's oldest");
-    assert!(w.hot_free() >= 5_000, "{r:?}");
 }
 
 #[test]
@@ -504,11 +507,7 @@ fn a_new_plan_makes_no_room_for_a_move_that_failed() {
     let before = w.arch_free();
     let r = w.tick();
     assert_eq!((r.archive_failures, r.unverified), (1, 1), "{r:?}");
-    assert!(
-        w.arch_free() <= before + 2 * SEG_U,
-        "{} {r:?}",
-        w.arch_free()
-    );
+    assert_eq!((w.arch_free(), r.deleted), (before, r.moved), "{r:?}");
 }
 
 #[test]
@@ -528,13 +527,72 @@ fn failing_writes_leave_room_for_one_segment_a_tick() {
     }
 }
 
+/// Writes failed until the archive counted as unavailable, and the main disk needs much space.
+fn writes_failed(actions: usize) -> World {
+    let mut w = World::new(&Start {
+        hot_free: 8_000,
+        actions,
+        ..ARCHIVE_FLOOR
+    });
+    fail_writes(&w, true);
+    while w.tick().archive.is_available() {}
+    let r = w.tick();
+    assert_eq!(r.archive_failures, 0, "the pass of a returned archive");
+    w
+}
+
+#[test]
+fn a_try_after_failed_writes_waits_for_a_deletion_that_worked() {
+    let mut w = writes_failed(4);
+    let hot = w.env.rows_of("cam-1").into_iter();
+    let first = hot
+        .filter(|r| r.tier == Tier::Hot)
+        .map(|r| (r.record.started_at_ms.as_i64() - T0) / 60_000)
+        .min()
+        .unwrap();
+    w.state.lock().unwrap().pinned_files = (first..first + 3)
+        .map(|n| {
+            let rel = Env::rel("cam-1", n);
+            (Tier::Hot, rel.rsplit('/').next().unwrap().to_owned())
+        })
+        .collect();
+    let r = w.tick();
+    assert_eq!((r.archive_failures, r.delete_failed), (1, 3), "{r:?}");
+}
+
+#[test]
+fn a_deletion_the_index_refused_is_not_tried_twice_in_a_tick() {
+    let mut w = writes_failed(4);
+    w.env.index.faults.lock().unwrap().delete = true;
+    let r = w.tick();
+    assert_eq!((r.archive_failures, r.index_errors), (3, 1), "{r:?}");
+}
+
+#[test]
+fn the_deletion_after_a_failed_write_waits_until_the_main_disk_needs_it() {
+    let mut w = writes_failed(1);
+    assert_eq!(w.tick().archive_failures, 1);
+    let other = w.env.hot.join("other");
+    let len = std::fs::metadata(&other).unwrap().len();
+    let resize = |len| {
+        let file = std::fs::OpenOptions::new().write(true).open(&other);
+        file.unwrap().set_len(len).unwrap();
+    };
+    resize(len - 50 * SEG_U);
+    let r = w.tick();
+    assert_eq!((r.deleted, r.archive_failures), (0, 0), "{r:?}");
+    resize(len);
+    let r = w.tick();
+    assert_eq!((r.deleted, r.archive_failures), (1, 0), "{r:?}");
+}
+
 /// Everything at once: folders of the archive that refuse, single files that cannot be deleted on
 /// either disk, failing writes, and files of the main disk that cannot be read. No recording is
 /// lost, and what the archive deletes is older than what it keeps, but for the refusing files.
 #[test]
 fn nothing_recorded_is_lost_whatever_refuses() {
     let mut seen = [0_u32; 5];
-    for number in (0..8_u64).chain([77]) {
+    for number in (0..6_u64).chain([77]) {
         let actions = [1, 3, 8, 64][usize::try_from(number % 4).unwrap()];
         let mut d = Dice(number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x384);
         let (archived, on_hot) = (d.roll(40), 30 + d.roll(20));

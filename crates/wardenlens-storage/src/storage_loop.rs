@@ -1168,8 +1168,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 }
             }
             let moves = todo.iter().any(|s| matches!(s.kind, Kind::Move { .. }));
-            let actions_left = *executed < self.cfg.max_actions_per_tick;
-            if (moves || hold) && actions_left && self.writes == Writes::FailedLast {
+            if (moves || hold) && self.writes == Writes::FailedLast {
                 self.writes = Writes::TryAgain;
                 let mode = PlanMode {
                     held: true,
@@ -1456,10 +1455,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 let outcome = self.execute(step.id, true, available);
                 self.account(outcome, report);
                 match outcome {
-                    Outcome::Moved | Outcome::MovedHotLeft => {
-                        self.stuck.moves.record(&step.id, true);
-                        Effect::MovedIn
-                    }
+                    Outcome::Moved | Outcome::MovedHotLeft => Effect::MovedIn,
                     Outcome::Unverified | Outcome::IndexError if given_up => {
                         // Not the archive's fault, and the archive could not keep it anyway: the
                         // main disk gets its space in this very action.
