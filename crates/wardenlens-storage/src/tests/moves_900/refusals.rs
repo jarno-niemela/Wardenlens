@@ -588,6 +588,10 @@ fn the_deletion_after_a_failed_write_waits_until_the_main_disk_needs_it() {
 
 /// The emergency reserve is 5,000, below the floor of 20,000.
 fn with_reserve(start: &Start) -> World {
+    with_reserve_of(start, 5_000)
+}
+
+fn with_reserve_of(start: &Start, reserve: u64) -> World {
     let env = Env::new();
     for n in 0..10 {
         env.add("cam-1", n, SEG, Tier::Archive);
@@ -596,7 +600,7 @@ fn with_reserve(start: &Start) -> World {
         env.add("cam-1", n, SEG, Tier::Hot);
     }
     World::over_with(env, start, 50, |mut cfg| {
-        cfg.policy.emergency_reserve_bytes = 5_000;
+        cfg.policy.emergency_reserve_bytes = reserve;
         cfg
     })
 }
@@ -755,6 +759,191 @@ fn one_failed_read_and_failures_with_another_cause_delete_nothing() {
             assert_eq!((r.deleted, r.moved), (0, 0), "{descriptors} {r:?}");
         }
     }
+}
+
+/// Other files take `bytes` more of the main disk, or give them back.
+fn other_files(w: &World, bytes: i64) {
+    let path = w.env.hot.join("other");
+    let len = std::fs::metadata(&path).unwrap().len();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(len.checked_add_signed(bytes).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn known_failures_that_are_over_delete_nothing_below_the_reserve() {
+    for actions in [1, 64] {
+        let mut w = with_reserve(&Start { actions, ..ROOMY });
+        unreadable(&w, 10..50);
+        // Every file has failed twice, above the reserve.
+        for _ in 0..90 {
+            assert_eq!(w.tick().deleted, 0);
+        }
+        readable(&w, 10..50);
+        other_files(&w, 11_000);
+        let r = w.tick();
+        assert!(r.deleted == 0 && r.moved > 0, "{actions} actions: {r:?}");
+        for _ in 0..40 {
+            assert_eq!(w.tick().deleted, 0);
+        }
+        assert!(w.hot_free() >= 20_000, "{actions}: {}", w.hot_free());
+    }
+}
+
+#[test]
+fn a_file_the_next_plan_can_move_goes_before_one_that_cannot_be_read() {
+    let mut w = with_reserve(&Start {
+        actions: 64,
+        ..ROOMY
+    });
+    unreadable(&w, 10..20);
+    w.tick();
+    // The others went: back on the main disk come newer ones, of which only the last can be read.
+    for _ in 0..2 {
+        other_files(&w, 15_000);
+        w.tick();
+    }
+    let known = w.next;
+    for _ in 0..30 {
+        record_unreadable(&mut w);
+        other_files(&w, -1_000);
+    }
+    for _ in 0..10 {
+        w.record(SEG);
+        other_files(&w, -1_000);
+    }
+    let free = i64::try_from(w.hot_free()).unwrap();
+    other_files(&w, free - 4_000);
+    let r = w.tick();
+    assert!(r.deleted == 0 && r.moved > 0, "{known} {r:?}");
+}
+
+#[test]
+fn while_an_archive_that_came_back_is_checked_nothing_is_deleted_for_the_reserve() {
+    let mut w = with_reserve(&Start {
+        actions: 64,
+        ..ROOMY
+    });
+    unreadable(&w, 10..20);
+    w.tick();
+    other_files(&w, 15_000);
+    w.tick();
+    let free = i64::try_from(w.hot_free()).unwrap();
+    other_files(&w, free - 4_000);
+    w.lp.set_initial_archive_state(false);
+    let r = w.tick();
+    assert!(r.archive_returned && r.deleted == 0, "{r:?}");
+}
+
+#[test]
+fn an_unreadable_file_that_cannot_be_deleted_is_passed_over() {
+    let mut w = with_reserve(&Start {
+        hot_free: 4_000,
+        actions: 8,
+        ..ROOMY
+    });
+    unreadable(&w, 10..50);
+    w.state.lock().unwrap().pinned_files = (10..13)
+        .map(|n| {
+            let rel = Env::rel("cam-1", n);
+            (Tier::Hot, rel.rsplit('/').next().unwrap().to_owned())
+        })
+        .collect();
+    let mut failed = 0;
+    for _ in 0..12 {
+        record_unreadable(&mut w);
+        failed += w.tick().delete_failed;
+    }
+    assert_eq!((w.lost, failed), (0, 3));
+}
+
+#[test]
+fn a_long_run_of_unreadable_files_leaves_an_action_for_the_reserve() {
+    let env = Env::new();
+    for n in 0..150 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    let start = Start {
+        hot_cap: 400_000,
+        hot_free: 4_000,
+        hot_floor: 25,
+        arch_free: 300_000,
+        actions: 1,
+        ..ARCHIVE_FLOOR
+    };
+    let mut w = World::over_with(env, &start, 150, |mut cfg| {
+        cfg.policy.emergency_reserve_bytes = 5_000;
+        cfg
+    });
+    unreadable(&w, 0..150);
+    let r = w.tick();
+    assert_eq!((r.unverified, r.deleted), (65, 0), "{r:?}");
+    let r = w.tick();
+    assert_eq!((r.unverified, r.deleted), (64, 1), "{r:?}");
+}
+
+#[test]
+fn only_a_failed_read_below_the_reserve_costs_no_action() {
+    let start = Start {
+        actions: 1,
+        ..ROOMY
+    };
+    let mut w = with_reserve(&start);
+    unreadable(&w, 10..50);
+    assert_eq!(w.tick().unverified, 1, "above the reserve");
+    let mut w = with_reserve(&Start {
+        hot_free: 4_000,
+        ..start
+    });
+    for n in 10..50 {
+        let file = put(&w.env.arch, &Env::rel("cam-1", n), &[0; SEG]);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    assert_eq!(w.tick().unverified, 1, "another cause");
+}
+
+#[test]
+fn a_reserve_out_of_reach_leaves_the_percentage_floor() {
+    // The reserve is more than all the video would free. The floor is 20,000.
+    let start = Start {
+        actions: 64,
+        ..ROOMY
+    };
+    let mut w = with_reserve_of(&start, 100_000);
+    unreadable(&w, 10..50);
+    assert_eq!(w.tick().deleted, 0);
+    other_files(&w, -6_000);
+    for _ in 0..20 {
+        assert_eq!(w.tick().deleted, 0, "above the floor");
+    }
+    other_files(&w, 3_000);
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert_eq!((w.hot_free(), w.gone_since(10)), (20_000, 2));
+}
+
+#[test]
+fn a_failure_with_another_cause_is_not_one_of_the_two_failed_reads() {
+    let mut w = with_reserve(&Start {
+        hot_free: 4_000,
+        actions: 64,
+        ..ROOMY
+    });
+    let copies: Vec<_> = (10..50)
+        .map(|n| put(&w.env.arch, &Env::rel("cam-1", n), &[0; SEG]))
+        .collect();
+    for file in &copies {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    assert_eq!(w.tick().deleted, 0);
+    unreadable(&w, 10..50);
+    assert_eq!(w.tick().deleted, 0, "the first failed read");
+    let mut deleted = 0;
+    for _ in 0..20 {
+        deleted += w.tick().deleted;
+    }
+    assert_eq!((deleted, w.hot_free()), (1, 5_000));
 }
 
 #[test]

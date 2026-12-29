@@ -385,6 +385,22 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_that_left_takes_its_failed_reads_along() {
+        let [one, two] = [1, 2].map(SegmentId::new);
+        let mut s = StuckFiles::default();
+        for id in [one, two] {
+            s.not_moved(id, true);
+            s.not_moved(id, true);
+        }
+        assert!(s.often_unread(one) && s.often_unread(two));
+        assert_eq!(s.unmovable([two].iter(), true), HashSet::from([two]));
+        assert_eq!(s.unread.len(), 1);
+        s.read_again(two);
+        assert!(!s.often_unread(two));
+        assert_eq!(s.unmovable([two].iter(), true), HashSet::new());
+    }
+
+    #[test]
     fn a_file_that_is_gone_is_forgotten_but_only_by_a_complete_listing() {
         let mut s = Stuck::<u32>::default();
         s.record(&1, false);

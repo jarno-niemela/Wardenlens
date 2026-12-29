@@ -593,3 +593,26 @@ impl<F: Fs, I: SegmentIndex> Mover<'_, F, I> {
 fn gone(e: &FsError) -> bool {
     e.is_not_found() || e.errno() == Some(Errno::NOTDIR)
 }
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_reason_of_the_file_itself_makes_it_unreadable() {
+        let io = |source| FsError::Io { op: "open", source };
+        assert!(cannot_be_read(&FsError::NotRegular));
+        for errno in [Errno::ACCESS, Errno::PERM, Errno::IO] {
+            assert!(cannot_be_read(&io(errno)), "{errno:?}");
+        }
+        for errno in [
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOMEM,
+            Errno::NOENT,
+            Errno::STALE,
+        ] {
+            assert!(!cannot_be_read(&io(errno)), "{errno:?}");
+        }
+    }
+}

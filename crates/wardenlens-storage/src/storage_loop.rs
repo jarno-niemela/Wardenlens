@@ -1243,11 +1243,6 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             };
             report.hot_alert = needs_hot_alert(planned.hot, planned.archive, reserve_unreachable);
             report.archive_full = planned.archive == ArchiveStatus::Full;
-            let hot_video = if truncated.hot {
-                self.hot_video_bytes()
-            } else {
-                hot_total
-            };
             let failed = &tick.failed;
             let excluded = |id| carried.undeletable.contains(&id) || failed.contains(&(id, false));
             let mut run = Run {
@@ -1258,7 +1253,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 refused: false,
                 planned_available,
                 max_actions: self.cfg.max_actions_per_tick,
-                reserve: self.reserve(current, hot_video),
+                reserve: self.reserve(current, hot_total),
                 tick: &mut tick,
                 current,
                 executed,
@@ -1414,8 +1409,8 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         carried: &Carried,
         run: &mut Run<'_>,
     ) -> Result<(), Ended> {
-        // Without the archive, or before its pass of section 9, no move was tried.
-        if !run.below_reserve() || !run.current.archive.is_available() || self.returned_pending {
+        // Before the pass of section 9 no move was tried.
+        if !run.below_reserve() || self.returned_pending {
             return Ok(());
         }
         if run.refused && run.may_replan() {
