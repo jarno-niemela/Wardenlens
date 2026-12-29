@@ -18,6 +18,7 @@ mod lookup_420;
 mod lookup_420_adv_r2;
 mod loop_tests;
 mod matrix;
+mod moves_900;
 mod reconcile_cells;
 mod reconcile_more;
 mod status_63;

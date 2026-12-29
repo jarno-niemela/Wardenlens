@@ -1,20 +1,20 @@
 //! `StorageLoop::tick`: probe, plan, execute, re-probe after each action, at most N actions.
 
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use wardenlens_core::storage::{
-    Action, ArchiveState, ArchiveStatus, HotState, MAX_OLDEST, PlanInput, SegmentId, SegmentIndex,
-    StorageSnapshot, StoredSegment, TickErrorKind, Tier, VolumeSpace, hot_floor, plan,
+    ArchiveAccount, ArchiveState, ArchiveStatus, Carried, HotState, MAX_OLDEST, Plan, PlanInput,
+    SegmentId, SegmentIndex, StorageSnapshot, StoredSegment, TickErrorKind, Tier, hot_floor,
+    plan_carried,
 };
 use wardenlens_core::time::Timestamp;
 use wardenlens_fsutil::RootDir;
 
 use crate::config::StorageConfig;
 use crate::error::{StorageError, TickError};
-use crate::evict::{self, Candidate};
+use crate::evict::{self, Candidate, SizedQuarantine};
 use crate::files::{RequestFiles, SegmentLookup, StorageFiles};
 use crate::fs::{ArchiveSlot, Fs, RealFs};
 use crate::index::SharedIndex;
@@ -22,6 +22,8 @@ use crate::mover::{Mover, Outcome, Skip};
 use crate::probe::{ArchiveProbe, Probe, ProbeResult, VolumeUsage};
 use crate::reconcile::{Mode, ReconcileReport, Reconciled, Reconciler};
 use crate::status::{self, TierRows};
+use crate::steps::{Kind, Limits, Place, Reason, Step, Subjects, given_up_bytes, steps};
+use crate::stuck::StuckFiles;
 
 /// The cap on segment rows (SEC-2; ADR 0005 section 6). It bounds the memory of one plan (about
 /// 40 MB per tier) and is enforced as a retention bound, after the plan's actions and with its
@@ -104,9 +106,10 @@ pub struct TickReport {
     pub twins_left: u32,
     /// Deletes that could not unlink or fsync.
     pub delete_failed: u32,
-    /// Quarantined files deleted first.
+    /// Quarantined files deleted: before the video of their volume.
     pub quarantine_evicted: u32,
-    /// Actions skipped for a stale plan or an unavailable archive.
+    /// Actions skipped for a stale plan or an unavailable archive, and moves for which no room
+    /// could be made (a deletion failed).
     pub skipped: u32,
     /// The plan held more actions than the per-tick bound; the rest waits for the next tick.
     pub truncated: bool,
@@ -181,6 +184,10 @@ pub struct StorageLoop<I, F, U> {
     /// Ticks, and ticks with a failed cap delete, since the cursors were last cleared.
     cap_cycle_ticks: u32,
     cap_cycle_failures: u32,
+    /// Files whose deletion failed: left out of the plan until a rare retry.
+    stuck: StuckFiles,
+    /// Bytes deleted from the archive for a move that has not succeeded yet.
+    room_made: u64,
     observer: Box<dyn Observer>,
     /// What the API reads (ticket #63): rebuilt after every tick.
     snapshot: StorageSnapshot,
@@ -200,6 +207,47 @@ struct PlanMode {
     held: bool,
     /// Plan with the hot video out of sight (only the archive's own floor).
     archive_only: bool,
+}
+
+/// The archive's quarantine as one tick sees it; a file that was tried is `None`.
+type ArchiveQuarantine = Vec<Option<(Candidate, u64)>>;
+
+/// What the plans of one tick share.
+#[derive(Default)]
+struct TickState {
+    /// Actions `(segment, is a move)` that did not succeed. They are never retried within the tick.
+    /// A failed move does not forbid the delete that the floor then demands (a different action).
+    failed: HashSet<(SegmentId, bool)>,
+    replans: u32,
+    /// The hot quarantine is evicted for a plan's deletes once per tick.
+    hot_quarantine_done: bool,
+    /// Listed once per tick, when a plan first needs space on the archive.
+    archive_quarantine: Option<ArchiveQuarantine>,
+    /// The observer has been told about the archive's quarantine.
+    announced: bool,
+}
+
+/// How the steps of a plan ended.
+enum Executed {
+    Done,
+    /// The archive came or went, or something the plan counted on did not happen (a file could not
+    /// be deleted, a move failed): plan again.
+    Replan,
+    /// The hot volume cannot be probed: the tick stops.
+    HotProbeFailed,
+}
+
+/// What one step did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    /// Nothing, and nothing is known about the file (or it is a move that failed).
+    None,
+    /// The file could not be deleted: it is left out of the next plans.
+    Undeletable,
+    /// The file or row is gone from where it was.
+    Done,
+    /// The segment is in the archive and takes up space there.
+    MovedIn,
 }
 
 /// Which tiers were cut to their oldest-first prefix by the segment cap.
@@ -342,6 +390,8 @@ impl Storage {
             cap_after: CapCursors::default(),
             cap_cycle_ticks: 0,
             cap_cycle_failures: 0,
+            stuck: StuckFiles::default(),
+            room_made: 0,
             observer: Box::new(NoObserver),
             snapshot: StorageSnapshot::initial(),
             quarantine_count,
@@ -389,11 +439,14 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
     }
 
     /// Probe, plan and execute at most `max_actions_per_tick` actions, probing again after each.
+    /// What has to leave the hot volume goes first, each move right after the archive deletions it
+    /// needs; the archive's own deletions get the actions that are left (section 6).
     /// Quarantine evictions count toward that bound. After the plan the row cap (retention, see
     /// [`MAX_SEGMENTS`]) runs, each of its two tier passes on a bound of its own (the same
     /// `max_actions_per_tick` again), so a tick executes at most three times the bound and the cap
-    /// never takes the plan's actions. A segment whose action did not succeed is never retried within the tick and the rest of
-    /// the plan still runs.
+    /// never takes the plan's actions. A segment whose action did not succeed is never retried within the tick;
+    /// the rest of the plan still runs, planned again when a file could not be deleted, and that file
+    /// is left out of the next ticks until a rare retry.
     ///
     /// **Archive returned.** When any probe sees the archive change from unavailable to
     /// available, [`TickReport::archive_returned`] is reported and no move runs until the
@@ -456,8 +509,8 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         let mut executed = 0_usize;
         let mut current = first;
 
-        // Quarantined files go first, when their volume is below its floor.
-        self.evict_quarantine(&mut current, &mut executed, &mut report);
+        // Quarantined files of the hot volume go first, when it is below its floor.
+        self.evict_hot_quarantine(&mut current, &mut executed, &mut report);
 
         let result = self.run_plan(now, &mut current, &mut executed, &mut report);
         report.archive = current.archive;
@@ -763,7 +816,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         now: Timestamp,
         hot_total: u64,
         mode: PlanMode,
-    ) -> Result<wardenlens_core::storage::Plan, TickError> {
+    ) -> Result<Plan, TickError> {
         let PlanMode {
             archive_unknown,
             held,
@@ -794,7 +847,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         // Held ticks plan with the archive unavailable: the planner's reserve floor and, when the
         // floor is unreachable, the rolling buffer apply.
         let policy = self.cfg.policy;
-        plan(&PlanInput {
+        let input = PlanInput {
             hot: hot_space,
             archive: if archive_unknown || held {
                 ArchiveState::Unavailable
@@ -807,26 +860,61 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             ingested_bytes: ingested,
             rolling_budget: self.rolling_budget,
             rolling_ceiling: self.rolling_ceiling,
-        })
-        .map_err(TickError::Plan)
+        };
+        plan_carried(&input, &self.carried(segments)).map_err(TickError::Plan)
     }
 
-    /// Bytes of each tier's video that `actions` delete.
-    fn delete_bytes(segments: &[StoredSegment], actions: &[Action]) -> (u64, u64) {
-        let by_id: HashMap<SegmentId, &StoredSegment> =
-            segments.iter().map(|s| (s.id, s)).collect();
-        let (mut hot, mut arch) = (0_u64, 0_u64);
-        for a in actions {
-            if let Action::Delete(id) = a
-                && let Some(s) = by_id.get(id)
-            {
-                match s.tier {
-                    Tier::Hot => hot = hot.saturating_add(s.bytes),
-                    _ => arch = arch.saturating_add(s.bytes),
-                }
-            }
+    /// What earlier ticks left for the next plan.
+    fn carried(&self, segments: &[StoredSegment]) -> Carried {
+        let of = |tier| {
+            segments
+                .iter()
+                .filter(move |s| s.tier == tier)
+                .map(|s| &s.id)
+        };
+        let mut undeletable = self.stuck.hot.excluded(of(Tier::Hot));
+        undeletable.extend(self.stuck.archive.excluded(of(Tier::Archive)));
+        Carried {
+            room_made: self.room_made,
+            undeletable,
         }
-        (hot, arch)
+    }
+
+    /// `segments` plus the archive's quarantined files as its oldest segments, so that the plan
+    /// deletes them before video and counts the space they give back. Returns what every id stands
+    /// for; `standin` is not in it.
+    fn with_quarantine(
+        mut segments: Vec<StoredSegment>,
+        standin: Option<SegmentId>,
+        quarantine: Option<&ArchiveQuarantine>,
+    ) -> (Vec<StoredSegment>, Subjects) {
+        let mut subjects: Subjects = segments
+            .iter()
+            .filter(|s| Some(s.id) != standin)
+            .map(|s| {
+                let place = match s.tier {
+                    Tier::Hot => Place::Hot,
+                    _ => Place::Archive,
+                };
+                (s.id, (place, s.bytes))
+            })
+            .collect();
+        let mut last_id = segments.iter().map(|s| s.id.as_u64()).max().unwrap_or(0);
+        for (at, file) in quarantine.into_iter().flatten().enumerate() {
+            let (Some((_, bytes)), Some(id)) = (file, last_id.checked_add(1)) else {
+                continue;
+            };
+            last_id = id;
+            let id = SegmentId::new(id);
+            segments.push(StoredSegment {
+                id,
+                tier: Tier::Archive,
+                bytes: *bytes,
+                ended_at: Timestamp::from_unix_millis(i64::MIN),
+            });
+            subjects.insert(id, (Place::Quarantine(at), *bytes));
+        }
+        (segments, subjects)
     }
 
     /// The plan and its actions, then the row cap (retention, never a safety action: it runs
@@ -838,7 +926,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         executed: &mut usize,
         report: &mut TickReport,
     ) -> Result<(), TickError> {
-        self.plan_and_execute(now, current, executed, report)?;
+        let planned = self.plan_and_execute(now, current, executed, report);
+        self.stuck.end_tick();
+        planned?;
         if !report.hot_probe_failed {
             self.enforce_row_cap(current, report);
         }
@@ -847,7 +937,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one loop: plan, quarantine first, execute, re-probe, replan"
+        reason = "one loop: plan, quarantine first, execute, replan"
     )]
     fn plan_and_execute(
         &mut self,
@@ -856,12 +946,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         executed: &mut usize,
         report: &mut TickReport,
     ) -> Result<(), TickError> {
-        // An action that did not succeed is never retried within the tick. A failed move does not
-        // forbid the delete that the floor then demands (a different action).
-        let mut failed: HashSet<(SegmentId, bool)> = HashSet::new();
-        let mut replans = 0_u32;
-        // Quarantine is evicted for a tier's planned deletes once per tier and tick.
-        let (mut hot_quarantine_done, mut archive_quarantine_done) = (false, false);
+        let mut tick = TickState::default();
         loop {
             current.hot.map_err(TickError::HotVolume)?;
             let (segments, truncated) = self.load_segments()?;
@@ -876,20 +961,20 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             // planner computes (free plus archive video): see `with_unseen_archive`.
             // If the true total cannot be read, the archive counts as unavailable for this tick's
             // archive-driven decisions (no moves, no archive evictions).
-            let (plan_segments, standin, degraded): (Cow<'_, [StoredSegment]>, _, _) =
-                if truncated.archive && planned_available {
-                    if let Ok((all, id)) = self.with_unseen_archive(&segments) {
-                        (Cow::Owned(all), id, false)
-                    } else {
-                        report.index_errors = report.index_errors.saturating_add(1);
-                        (Cow::Borrowed(&segments[..]), None, true)
-                    }
+            let (loaded, standin, degraded) = if truncated.archive && planned_available {
+                if let Ok((all, id)) = self.with_unseen_archive(&segments) {
+                    (all, id, false)
                 } else {
-                    (Cow::Borrowed(&segments[..]), None, false)
-                };
-            // The loaded rows and their tiers: every executed id must be one of them (the
+                    report.index_errors = report.index_errors.saturating_add(1);
+                    (segments, None, true)
+                }
+            } else {
+                (segments, None, false)
+            };
+            // The loaded rows and the quarantined files: every executed id must be one of them (the
             // `with_unseen_archive` stand-in, or any unloaded id, is never executed).
-            let by_id: HashMap<SegmentId, Tier> = segments.iter().map(|s| (s.id, s.tier)).collect();
+            let (plan_segments, subjects) =
+                Self::with_quarantine(loaded, standin, tick.archive_quarantine.as_ref());
             // While the "archive returned" pass is pending no move runs and no archive video is
             // evicted on behalf of one (only the archive's own floor evictions stay). The hot side
             // keeps its plain plan until a pass has been unfinished; then it is planned as if the
@@ -901,95 +986,62 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             // the recorder cannot fill the volume), still with no move. The first held tick of a
             // healthy return keeps the plain hold: its pass finishes that very tick.
             let hold_degraded = hold && self.returned_unfinished > 0;
-            let planned = self.make_plan(
-                current,
-                &plan_segments,
-                now,
-                hot_total,
-                PlanMode {
-                    archive_unknown: degraded,
-                    held: hold_degraded,
-                    archive_only: false,
-                },
-            )?;
-            // The archive's own-floor evictions stay while held (they are not on behalf of a
-            // move): the same plan with the hot video out of sight and the archive trusted as the
-            // probe saw it.
-            let own_floor: Vec<Action> = if hold {
-                self.make_plan(
-                    current,
-                    &plan_segments,
-                    now,
-                    hot_total,
-                    PlanMode {
-                        archive_unknown: degraded,
-                        held: false,
-                        archive_only: true,
-                    },
-                )?
-                .actions
-                .iter()
-                // Exactly like the plan's actions: a loaded row of the archive, never the
-                // stand-in for the unseen rows or any other unloaded id.
-                .filter(|a| {
-                    matches!(a, Action::Delete(id) if by_id.get(id).is_some_and(|t| *t != Tier::Hot))
-                })
-                .copied()
-                .collect()
-            } else {
-                Vec::new()
+            let mode = PlanMode {
+                archive_unknown: degraded,
+                held: hold_degraded,
+                archive_only: false,
             };
-            // The stand-in is never executed: the room it would free is not there, so the moves
-            // sized on it wait for the next tick (the visible evictions still run).
-            let standin_evicted =
-                standin.is_some_and(|id| planned.actions.contains(&Action::Delete(id)));
-            // From a truncated hot prefix the rolling buffer's budget is understated: refuse its
-            // hot deletes (and say so) rather than delete video on a wrong number. An archive-only
-            // truncation does not touch the hot numbers.
+            let planned = self.make_plan(current, &plan_segments, now, hot_total, mode)?;
+            // From a truncated hot prefix the rolling buffer's budget is understated: refuse the
+            // hot video it gives up (and say so) rather than lose video on a wrong number. An
+            // archive-only truncation does not touch the hot numbers.
             // Degraded (the archive's true total unknown): the plan treated the archive as
             // unavailable, so its floor and reserve hot deletes run (ENOSPC safety outranks a
             // possible move); they are not refused.
             let refuse_hot = truncated.hot && planned.hot == HotState::RollingBuffer;
-            let held_plan: Vec<Action> = planned
-                .actions
-                .iter()
-                .copied()
-                .filter(|a| match a {
-                    Action::MoveToArchive(id) => {
-                        !hold && !standin_evicted && by_id.contains_key(id)
-                    }
-                    Action::Delete(id) => match by_id.get(id) {
-                        Some(Tier::Hot) => !refuse_hot,
-                        // The stand-in for the unseen rows is never executed.
-                        None => false,
-                        // The plan's archive deletes are for the moves it holds back.
-                        _ => !hold,
-                    },
-                    _ => true,
-                })
-                .collect();
-            // The archive's own-floor evictions come first (the plan's own archive deletes are
-            // dropped while held).
-            let actions: Vec<Action> = own_floor.iter().copied().chain(held_plan).collect();
+            let mut todo = steps(&planned, &subjects, Limits { hold, refuse_hot });
+            let mut account = planned.archive_account;
+            let mut archive_status = planned.archive;
+            if hold {
+                // The archive's own-floor evictions stay while held (they are not on behalf of a
+                // move): the same plan with the hot video out of sight and the archive trusted as
+                // the probe saw it. They come after what the hot volume needs.
+                let mode = PlanMode {
+                    archive_unknown: degraded,
+                    held: false,
+                    archive_only: true,
+                };
+                let own = self.make_plan(current, &plan_segments, now, hot_total, mode)?;
+                todo.extend(steps(&own, &subjects, Limits::default()));
+                account = own.archive_account;
+                archive_status = own.archive;
+            }
             report.rolling_deletes_refused |= refuse_hot;
-            // Quarantine first, whenever the plan deletes a tier's video (any planner state): evict
-            // that tier's quarantine, sized to the bytes the plan would delete, then plan again.
-            // This plan is discarded when anything was evicted: nothing of it (budget, state)
-            // is kept, and the replan sees the freed space through the re-probe.
-            let (hot_del, arch_del) = Self::delete_bytes(&segments, &actions);
-            let mut evicted_any = false;
-            if hot_del > 0 && !hot_quarantine_done {
-                hot_quarantine_done = true;
-                evicted_any |=
-                    self.evict_for_deletes(Tier::Hot, hot_del, current, executed, report);
+            // Quarantine before video. The archive's is part of the plan once it is listed, which a
+            // plan that needs space there causes. Of the hot volume, evict as much as the plan would
+            // give up of its video, then plan again. A plan is discarded then: nothing of it
+            // (budget, state) is kept, and the replan sees the freed space through the re-probe.
+            let needs_space = todo
+                .iter()
+                .any(|s| matches!(s.kind, Kind::DeleteArchived { .. }))
+                || matches!(
+                    archive_status,
+                    ArchiveStatus::Full | ArchiveStatus::BelowFloor
+                );
+            if tick.archive_quarantine.is_none() && needs_space {
+                let files = self.quarantine(Tier::Archive, report).files;
+                let found = !files.is_empty();
+                tick.archive_quarantine = Some(files.into_iter().map(Some).collect());
+                if found {
+                    continue;
+                }
             }
-            if arch_del > 0 && !archive_quarantine_done {
-                archive_quarantine_done = true;
-                evicted_any |=
-                    self.evict_for_deletes(Tier::Archive, arch_del, current, executed, report);
-            }
-            if evicted_any {
-                continue;
+            let given_up = given_up_bytes(&planned, &todo);
+            if given_up > 0 && !tick.hot_quarantine_done {
+                tick.hot_quarantine_done = true;
+                if self.evict_hot_for_deletes(given_up, current, executed, report) {
+                    continue;
+                }
             }
             // The plan that is executed: only now are its rolling budget and states kept.
             // Only the budget is withheld when the hot deletes were refused (it was computed from
@@ -1017,57 +1069,202 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             report.hot_alert = needs_hot_alert(planned.hot, planned.archive, reserve_unreachable);
             report.archive_full = planned.archive == ArchiveStatus::Full;
             let mut hot_left = hot_total;
-            let mut replan = false;
-            for action in &actions {
-                if *executed >= self.cfg.max_actions_per_tick {
-                    report.truncated = true;
-                    break;
-                }
-                let (id, is_move) = match *action {
-                    Action::MoveToArchive(id) => (id, true),
-                    Action::Delete(id) => (id, false),
-                    _ => continue,
-                };
-                if failed.contains(&(id, is_move)) {
-                    continue;
-                }
-                if is_move && self.returned_pending {
-                    // The archive just came back: the pass of section 9 runs before any move.
-                    continue;
-                }
-                let tier_bytes = segments
-                    .iter()
-                    .find(|s| s.id == id)
-                    .map(|s| (s.tier, s.bytes));
-                let outcome = self.execute(id, is_move, current.archive.is_available());
-                *executed = executed.saturating_add(1);
-                self.account(outcome, report);
-                if !outcome.succeeded() {
-                    failed.insert((id, is_move));
-                }
-                if let Some((Tier::Hot, bytes)) = tier_bytes
-                    && outcome.removed_hot_copy()
-                {
-                    hot_left = hot_left.saturating_sub(bytes);
-                }
-                // Re-probe after every action.
-                *current = self.probe_now(false);
-                if current.hot.is_err() {
+            let done = self.execute_steps(
+                &todo,
+                account,
+                &mut tick,
+                &mut hot_left,
+                current,
+                executed,
+                report,
+            );
+            self.hot_after_last_tick = Some(hot_left);
+            match done {
+                Executed::Replan => {}
+                Executed::Done => return Ok(()),
+                Executed::HotProbeFailed => {
                     report.hot_probe_failed = true;
-                    self.hot_after_last_tick = Some(hot_left);
                     return Ok(());
                 }
-                if current.archive.is_available() != planned_available && replans < MAX_REPLANS {
-                    replans = replans.saturating_add(1);
-                    report.replans = replans;
-                    replan = true;
-                    break;
+            }
+        }
+    }
+
+    /// Carry out `todo`, probing again after every action. `account` is stepped with what really
+    /// happened: a deletion that is no longer needed (the move it serves failed, or an earlier
+    /// failed move left its room) is left out, and so is a move for which the room could not be made.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of one tick, split off its loop"
+    )]
+    fn execute_steps(
+        &mut self,
+        todo: &[Step],
+        mut account: Option<ArchiveAccount>,
+        tick: &mut TickState,
+        hot_left: &mut u64,
+        current: &mut ProbeResult,
+        executed: &mut usize,
+        report: &mut TickReport,
+    ) -> Executed {
+        let planned_available = current.archive.is_available();
+        let at_start = *executed;
+        let mut arrived: HashSet<SegmentId> = HashSet::new();
+        for (at, step) in todo.iter().enumerate() {
+            if tick.failed.contains(&(step.id, step.kind == Kind::Move))
+                || !self.still_due(step, account.as_ref(), &tick.failed, &arrived)
+            {
+                continue;
+            }
+            if step.kind == Kind::Move && account.is_some_and(|a| a.shortfall(step.bytes) > 0) {
+                if *executed > at_start {
+                    // Something this move counted on did not happen: a plan from here on has other
+                    // room for it. Only after progress, so this ends.
+                    return Executed::Replan;
                 }
+                report.skipped = report.skipped.saturating_add(1);
+                continue;
             }
-            self.hot_after_last_tick = Some(hot_left);
-            if !replan {
-                return Ok(());
+            if *executed >= self.cfg.max_actions_per_tick {
+                report.truncated = true;
+                break;
             }
+            if let Kind::DeleteQuarantined(_) = step.kind
+                && !tick.announced
+            {
+                tick.announced = true;
+                let left = self.cfg.max_actions_per_tick.saturating_sub(*executed);
+                let files = todo.iter().skip(at).take(left);
+                let files = files.filter(|s| matches!(s.kind, Kind::DeleteQuarantined(_)));
+                self.observer
+                    .quarantine_eviction(Tier::Archive, files.count());
+            }
+            *executed = executed.saturating_add(1);
+            let effect = self.execute_step(step, tick, current, report);
+            let worked = matches!(effect, Effect::Done | Effect::MovedIn);
+            match step.kind {
+                Kind::Move | Kind::DeleteHot if worked => {
+                    *hot_left = hot_left.saturating_sub(step.bytes);
+                }
+                // Its id is only good for this plan; the file itself is not tried again.
+                Kind::DeleteQuarantined(_) => {}
+                kind if !worked => {
+                    tick.failed.insert((step.id, kind == Kind::Move));
+                }
+                _ => {}
+            }
+            if let Some(account) = &mut account {
+                match (effect, step.kind, step.reason) {
+                    (Effect::MovedIn, _, _) => {
+                        account.moved_in(step.bytes);
+                        arrived.insert(step.id);
+                    }
+                    (Effect::Done, Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_), r) => {
+                        if r == Reason::OwnFloor {
+                            account.deleted(step.bytes);
+                        } else {
+                            account.deleted_for_move(step.bytes);
+                        }
+                    }
+                    _ => {}
+                }
+                self.room_made = account.room_made();
+            }
+            // Re-probe after every action.
+            *current = self.probe_now(false);
+            if current.hot.is_err() {
+                return Executed::HotProbeFailed;
+            }
+            if current.archive.is_available() != planned_available && tick.replans < MAX_REPLANS {
+                tick.replans = tick.replans.saturating_add(1);
+                report.replans = tick.replans;
+                return Executed::Replan;
+            }
+            if effect == Effect::Undeletable {
+                // Another file goes instead. Each such plan has cost an action, so this ends.
+                return Executed::Replan;
+            }
+        }
+        Executed::Done
+    }
+
+    /// Whether `step` still has its reason, after what the steps before it did.
+    fn still_due(
+        &self,
+        step: &Step,
+        account: Option<&ArchiveAccount>,
+        failed: &HashSet<(SegmentId, bool)>,
+        arrived: &HashSet<SegmentId>,
+    ) -> bool {
+        // The archive just came back: the pass of section 9 runs before any move.
+        let no_moves = self.returned_pending;
+        match step.kind {
+            Kind::Move => !no_moves,
+            Kind::DeleteHot => true,
+            Kind::DeleteArchived { after_move: true } if !arrived.contains(&step.id) => false,
+            Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_) => {
+                account.is_some_and(|a| match step.reason {
+                    Reason::Move(id, bytes) => {
+                        !no_moves && !failed.contains(&(id, true)) && a.shortfall(bytes) > 0
+                    }
+                    Reason::WaitingMoves => !no_moves,
+                    Reason::OwnFloor => a.own_excess_due(),
+                })
+            }
+        }
+    }
+
+    /// One action. A file that could not be deleted is remembered.
+    fn execute_step(
+        &mut self,
+        step: &Step,
+        tick: &mut TickState,
+        current: &ProbeResult,
+        report: &mut TickReport,
+    ) -> Effect {
+        let available = current.archive.is_available();
+        if let Kind::DeleteQuarantined(at) = step.kind {
+            let files = tick.archive_quarantine.as_mut();
+            let Some((file, _)) = files.and_then(|f| f.get_mut(at)).and_then(Option::take) else {
+                return Effect::None;
+            };
+            if !available {
+                report.skipped = report.skipped.saturating_add(1);
+                return Effect::None;
+            }
+            return if self.evict_one(Tier::Archive, &file, report) {
+                Effect::Done
+            } else {
+                Effect::Undeletable
+            };
+        }
+        let outcome = self.execute(step.id, step.kind == Kind::Move, available);
+        self.account(outcome, report);
+        let worked = outcome.succeeded();
+        if step.kind == Kind::Move {
+            return match outcome {
+                Outcome::Moved | Outcome::MovedHotLeft => Effect::MovedIn,
+                _ if worked => Effect::Done,
+                _ => Effect::None,
+            };
+        }
+        if matches!(
+            outcome,
+            Outcome::IndexError | Outcome::Skipped(Skip::ArchiveUnavailable | Skip::NoRow)
+        ) {
+            // This says nothing about the file.
+            return Effect::None;
+        }
+        let stuck = if step.kind == Kind::DeleteHot {
+            &mut self.stuck.hot
+        } else {
+            &mut self.stuck.archive
+        };
+        stuck.record(&step.id, worked);
+        if worked {
+            Effect::Done
+        } else {
+            Effect::Undeletable
         }
     }
 
@@ -1342,10 +1539,23 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         Ok((all, truncated))
     }
 
-    /// Before the plan: delete quarantined files of a volume below its floor, oldest first, when
-    /// reaching the floor is possible at all (section 6 eviction order; the plan may then need to
-    /// delete less video, or none). Counts toward the per-tick bound, failed attempts included.
-    fn evict_quarantine(
+    /// The quarantine of `tier` without what cannot be deleted.
+    fn quarantine(&self, tier: Tier, report: &mut TickReport) -> SizedQuarantine {
+        let sized = evict::scan_sized(&self.fs, tier);
+        report.quarantine_incomplete |= sized.incomplete;
+        let stuck = match tier {
+            Tier::Hot => &self.stuck.hot_quarantine,
+            _ => &self.stuck.archive_quarantine,
+        };
+        let excluded = stuck.excluded(sized.files.iter().map(|(c, _)| c));
+        sized.without(&excluded)
+    }
+
+    /// Before the plan: delete quarantined files of the hot volume when it is below its floor,
+    /// oldest first, when reaching the floor is possible at all (section 6 eviction order; the plan
+    /// may then need to move or delete less video, or none). They never move, so they do not wait
+    /// for the archive. Counts toward the per-tick bound, failed attempts included.
+    fn evict_hot_quarantine(
         &mut self,
         current: &mut ProbeResult,
         executed: &mut usize,
@@ -1357,57 +1567,38 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             report.index_errors = report.index_errors.saturating_add(1);
             return;
         };
-        for tier in [Tier::Hot, Tier::Archive] {
-            let (space, deletable) = match tier {
-                Tier::Hot => (current.hot.ok(), totals.hot.bytes),
-                _ => match current.archive {
-                    ArchiveProbe::Available(s) => (Some(s), totals.archive.bytes),
-                    _ => (None, 0),
-                },
-            };
-            let Some(space) = space else { continue };
-            let policy = self.cfg.policy;
-            if !evict::below_floor(tier, &space, &policy, totals.hot.bytes) {
-                continue;
-            }
-            let Some(sel) = evict::select(
-                &self.fs,
-                tier,
-                &space,
-                &policy,
-                deletable,
-                &mut report.quarantine_incomplete,
-            ) else {
-                continue;
-            };
-            self.evict_files(tier, &sel.files, Some(sel.goal), current, executed, report);
+        let (Ok(space), policy, video) = (current.hot, self.cfg.policy, totals.hot.bytes) else {
+            return;
+        };
+        if !evict::below_floor(Tier::Hot, &space, &policy, video) {
+            return;
+        }
+        let sized = self.quarantine(Tier::Hot, report);
+        if let Some(sel) = evict::select(&sized, &space, &policy, video) {
+            self.evict_files(&sel.files, Some(sel.goal), current, executed, report);
         }
     }
 
-    /// After a plan that deletes `need` bytes of `tier`'s video: delete that tier's quarantine
+    /// After a plan that gives up `need` bytes of hot video: delete the hot quarantine
     /// first, oldest first, up to `need` bytes (all of it when that is less). No reachability
-    /// gate: the plan deletes video anyway, so the evidence goes first. Returns whether anything
+    /// gate: the plan gives up video anyway, so the evidence goes first. Returns whether anything
     /// was deleted (the caller plans again).
-    fn evict_for_deletes(
+    fn evict_hot_for_deletes(
         &mut self,
-        tier: Tier,
         need: u64,
         current: &mut ProbeResult,
         executed: &mut usize,
         report: &mut TickReport,
     ) -> bool {
-        let sized = evict::scan_sized(&self.fs, tier);
-        report.quarantine_incomplete |= sized.incomplete;
-        let files = evict::prefix(&sized.files, need);
-        self.evict_files(tier, &files, None, current, executed, report) > 0
+        let files = evict::prefix(&self.quarantine(Tier::Hot, report).files, need);
+        self.evict_files(&files, None, current, executed, report) > 0
     }
 
-    /// Delete `files` oldest first, stopping early at `goal` free bytes. The observer is told
-    /// before the first deletion, with the number that can actually be attempted within the
+    /// Delete `files` of the hot quarantine oldest first, stopping early at `goal` free bytes. The
+    /// observer is told before the first deletion, with the number that can actually be attempted within the
     /// per-tick bound.
     fn evict_files(
         &mut self,
-        tier: Tier,
         files: &[Candidate],
         goal: Option<u64>,
         current: &mut ProbeResult,
@@ -1423,7 +1614,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             return 0;
         }
         self.observer
-            .quarantine_eviction(tier, files.len().min(room));
+            .quarantine_eviction(Tier::Hot, files.len().min(room));
         let mut evicted = 0_usize;
         for c in files {
             if *executed >= self.cfg.max_actions_per_tick {
@@ -1431,15 +1622,14 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 break;
             }
             *executed = executed.saturating_add(1);
-            if !self.evict_one(tier, c) {
+            if !self.evict_one(Tier::Hot, c, report) {
                 continue;
             }
             evicted = evicted.saturating_add(1);
-            report.quarantine_evicted = report.quarantine_evicted.saturating_add(1);
             *current = self.probe_now(false);
             if let Some(goal) = goal {
-                match tier_space(current, tier) {
-                    Some(s) if s.free_bytes < goal => {}
+                match current.hot {
+                    Ok(s) if s.free_bytes < goal => {}
                     _ => break,
                 }
             }
@@ -1447,12 +1637,20 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         evicted
     }
 
-    fn evict_one(&self, tier: Tier, c: &Candidate) -> bool {
+    fn evict_one(&mut self, tier: Tier, c: &Candidate, report: &mut TickReport) -> bool {
         let dir = c.dir();
-        self.fs.unlink(tier, &dir, &c.name).is_ok() && {
+        let worked = self.fs.unlink(tier, &dir, &c.name).is_ok();
+        if worked {
+            // Best effort: a file that comes back after a power cut is evicted again.
             let _ = self.fs.sync_dir(tier, &dir);
-            true
+            report.quarantine_evicted = report.quarantine_evicted.saturating_add(1);
         }
+        let stuck = match tier {
+            Tier::Hot => &mut self.stuck.hot_quarantine,
+            _ => &mut self.stuck.archive_quarantine,
+        };
+        stuck.record(c, worked);
+        worked
     }
 }
 
@@ -1480,16 +1678,6 @@ impl CapCursors {
             Tier::Hot => self.hot = key,
             _ => self.archive = key,
         }
-    }
-}
-
-fn tier_space(p: &ProbeResult, tier: Tier) -> Option<VolumeSpace> {
-    match tier {
-        Tier::Hot => p.hot.ok(),
-        _ => match p.archive {
-            ArchiveProbe::Available(s) => Some(s),
-            _ => None,
-        },
     }
 }
 

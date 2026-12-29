@@ -64,23 +64,22 @@ fn bytes_of(segs: &[StoredSegment], id: SegmentId) -> u64 {
     segs.iter().find(|s| s.id == id).map_or(0, |s| s.bytes)
 }
 
-/// Bytes leaving the hot volume (moves + hot deletes) and the hot deletes, in order.
+/// Bytes leaving the hot volume and, in order, the segments given up: deleted, or passing through
+/// an archive that cannot keep them (#900).
 fn hot_outflow(segs: &[StoredSegment], p: &Plan) -> (u64, Vec<SegmentId>) {
     let mut out = 0;
-    let mut dels = Vec::new();
+    let mut left = Vec::new();
     for a in &p.actions {
         let id = match a {
             Action::MoveToArchive(id) | Action::Delete(id) => *id,
             _ => unreachable!(),
         };
-        if segs.iter().any(|s| s.id == id && s.tier == Tier::Hot) {
+        if segs.iter().any(|s| s.id == id && s.tier == Tier::Hot) && !left.contains(&id) {
             out += bytes_of(segs, id);
-            if matches!(a, Action::Delete(_)) {
-                dels.push(id);
-            }
+            left.push(id);
         }
     }
-    (out, dels)
+    (out, left.split_off(p.kept_moves))
 }
 
 fn arb_archive() -> impl Strategy<Value = ArchiveState> {
@@ -219,7 +218,11 @@ proptest! {
             let (out, _) = hot_outflow(&segs, &p);
             for a in &p.actions {
                 match a {
-                    Action::Delete(id) => segs.retain(|s| s.id != *id),
+                    Action::Delete(id) => {
+                        let archived = |s: &&StoredSegment| s.id == *id && s.tier == Tier::Archive;
+                        arch_free += segs.iter().find(archived).map_or(0, |s| s.bytes);
+                        segs.retain(|s| s.id != *id);
+                    }
                     Action::MoveToArchive(id) => {
                         let s = segs.iter_mut().find(|s| s.id == *id).unwrap();
                         s.tier = Tier::Archive;
@@ -282,7 +285,7 @@ fn zero_percent_floor_at_enospc_with_archive_space_moves_video() {
 }
 
 /// Reserve of `u64::MAX` on an unreachable floor: every hot segment is deleted, budget 0,
-/// `RollingBuffer`, no panic; a `Full` archive's moves are not also deleted.
+/// `RollingBuffer`, no panic. The archive keeps the newest two; the four oldest go, each once (#900).
 #[test]
 fn max_reserve_with_partial_moves_deletes_rest_once() {
     let segs: Vec<StoredSegment> = (0..6)
@@ -298,18 +301,22 @@ fn max_reserve_with_partial_moves_deletes_rest_once() {
         Some(10_000),
     )
     .unwrap();
-    let moved: Vec<_> = p
-        .actions
-        .iter()
-        .filter(|a| matches!(a, Action::MoveToArchive(_)))
-        .collect();
     let deleted: Vec<_> = p
         .actions
         .iter()
         .filter(|a| matches!(a, Action::Delete(_)))
+        .map(|a| match a {
+            Action::Delete(id) => id.as_u64(),
+            _ => unreachable!(),
+        })
         .collect();
-    assert_eq!(moved.len(), 2);
-    assert_eq!(deleted.len(), 4);
+    assert_eq!(p.kept_moves, 2);
+    assert_eq!(
+        p.actions.len() - deleted.len(),
+        6,
+        "all six leave the volume"
+    );
+    assert_eq!(deleted, vec![0, 1, 2, 3]);
     assert_eq!(p.hot, HotState::RollingBuffer);
     assert_eq!(p.archive, ArchiveStatus::Full);
     assert_eq!(p.rolling_budget, Some(0));

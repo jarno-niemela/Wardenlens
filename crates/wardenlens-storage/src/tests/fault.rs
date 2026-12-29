@@ -63,6 +63,9 @@ pub(crate) struct State {
     pub(crate) log: Vec<Op>,
     /// `list_dir` reports every entry as kind `Other` (a filesystem that gives `DT_UNKNOWN`).
     pub(crate) unknown_kinds: bool,
+    /// Files below these top directories of a tier (a camera, or `_quarantine`) cannot be
+    /// unlinked.
+    pub(crate) pinned: Vec<(Tier, &'static str)>,
 }
 
 pub(crate) type Shared = Arc<Mutex<State>>;
@@ -186,6 +189,18 @@ impl Fs for FaultFs {
     }
     fn unlink(&self, tier: Tier, dir: &[&str], name: &str) -> Result<(), FsError> {
         self.check(Op::Unlink(tier))?;
+        let pinned = {
+            let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.pinned
+                .iter()
+                .any(|(t, top)| *t == tier && dir.first() == Some(top))
+        };
+        if pinned {
+            return Err(FsError::Io {
+                op: "pinned",
+                source: Errno::PERM,
+            });
+        }
         self.inner.unlink(tier, dir, name)
     }
     fn create_part(

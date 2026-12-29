@@ -99,23 +99,8 @@ impl Outcome {
         matches!(self, Self::ArchiveFailure(_))
     }
 
-    /// Whether the segment's row left the hot tier (moved, rolled forward to the archive,
-    /// dropped or deleted): its bytes no longer count as hot video.
-    #[must_use]
-    pub(crate) const fn removed_hot_copy(self) -> bool {
-        matches!(
-            self,
-            Self::Moved
-                | Self::MovedHotLeft
-                | Self::Deleted
-                | Self::DeletedTwinLeft
-                | Self::SourceQuarantined
-                | Self::RolledForward
-                | Self::RowDropped(_)
-        )
-    }
-
-    /// Whether the action took effect (the loop does not exclude the id from the rest of the tick
+    /// Whether the action took effect: the row of a hot segment left the hot tier then, so its
+    /// bytes no longer count as hot video (the loop does not exclude the id from the rest of the tick
     /// on success; every other outcome is never retried within the tick).
     #[must_use]
     pub(crate) const fn succeeded(self) -> bool {

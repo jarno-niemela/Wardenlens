@@ -26,7 +26,9 @@ mod mover;
 mod probe;
 mod reconcile;
 mod status;
+mod steps;
 mod storage_loop;
+mod stuck;
 
 #[cfg(test)]
 #[expect(

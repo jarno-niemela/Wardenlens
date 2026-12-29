@@ -4,6 +4,7 @@
 //! The planner performs no I/O. The storage adapter probes the volumes, calls
 //! [`plan`], and executes the returned actions.
 
+mod archive_side;
 mod files;
 mod index;
 mod lister;
@@ -11,6 +12,12 @@ mod plan;
 mod status;
 mod types;
 
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small bounded values"
+)]
+mod order_tests;
 #[cfg(test)]
 #[expect(
     clippy::arithmetic_side_effects,
@@ -24,6 +31,7 @@ mod proptests;
 )]
 mod tests;
 
+pub use archive_side::{ArchiveAccount, Carried};
 #[cfg(any(test, feature = "test-support"))]
 pub use files::{MemoryHandle, MemorySegmentFiles};
 pub use files::{OpenedSegment, SegmentFiles, SegmentOpenError};
@@ -34,6 +42,7 @@ pub use index::{
 pub use lister::{SegmentListError, SegmentLister};
 pub use plan::{
     Action, ArchiveStatus, HotState, OverflowQuantity, Plan, PlanError, PlanInput, plan,
+    plan_carried,
 };
 pub use status::{
     ArchiveCondition, ArchiveUnavailableCause, StorageSnapshot, StorageStatus, StorageStatusError,
