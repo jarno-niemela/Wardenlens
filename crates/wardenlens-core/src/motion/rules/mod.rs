@@ -309,8 +309,7 @@ impl MotionRules {
         let mut open = open.into_iter();
         let Some((id, _)) = open.find(|(_, sources)| sources.has_analysis()) else {
             self.window = [None; WINDOW];
-            let lost = ours.end.filter(|end| matches!(end, End::Lost(_)));
-            self.close(lost.unwrap_or(End::Calm(ours.last_moving)), out);
+            self.close(ours.end.unwrap_or(End::Calm(ours.last_moving)), out);
             self.joins_until = None;
             return;
         };

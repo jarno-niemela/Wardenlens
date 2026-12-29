@@ -384,6 +384,16 @@ fn a_hole_starts_the_quiet_frames_anew_and_is_no_sight_itself() {
         "26 frames, 13 of them heard"
     );
 
+    // All frames of a hole count: 5 times 4 lost and 1 heard.
+    let mut stage = Stage::new();
+    stage.show("mmm");
+    for _ in 0..5 {
+        assert_eq!(stage.out, [Active(frame(1))]);
+        stage.miss(4);
+        stage.show(".");
+    }
+    assert_eq!(stage.take()[1..], [Lost(frame(28))]);
+
     // An end that waits stays what it is.
     let mut stage = Stage::new();
     stage.use_all_starts();
