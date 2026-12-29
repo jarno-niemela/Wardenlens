@@ -20,7 +20,7 @@ pub(super) const COLUMNS: usize = FRAME_WIDTH / CELL_SIDE;
 /// Rows of the grid. Section 3, "cell".
 pub(super) const ROWS: usize = FRAME_HEIGHT / CELL_SIDE;
 /// Cells of the grid (768). Section 3, "cell".
-pub(super) const CELLS: u32 = 768;
+pub const CELLS: u32 = 768;
 /// Pixels of a cell (100). Section 3, "cell".
 pub(super) const CELL_PIXELS: u64 = 100;
 

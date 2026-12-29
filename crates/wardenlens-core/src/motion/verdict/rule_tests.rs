@@ -96,7 +96,7 @@ fn a_joined_track_has_the_frames_of_both() {
     let outside = [block(20, 4, 1, 2), block(23, 4, 1, 2), block(21, 4, 2, 1)];
     let inside = [block(4, 10, 1, 2), block(7, 10, 1, 2), block(5, 10, 2, 1)];
     let larger = [block(10, 8, 2, 4), block(14, 8, 2, 4), block(12, 8, 2, 4)];
-    let table = [
+    let table = vec![
         (plant_mask(), outside, Finding::MovedOutside),
         (plant_mask(), inside, Finding::UsualMotion),
         (large_mask(1), larger, Finding::MuchLarger),

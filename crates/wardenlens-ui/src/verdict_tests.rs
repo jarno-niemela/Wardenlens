@@ -101,3 +101,12 @@ fn of_two_copies_the_later_verdict_stays_in_either_order() {
         assert!(!Verdict::of(&held).is_filtered());
     }
 }
+
+#[test]
+fn a_false_alarm_and_what_is_being_judged_have_no_recap() {
+    assert!(Verdict::None.recap_eligible() && Verdict::Real.recap_eligible());
+    assert!(!Verdict::Pending.recap_eligible());
+    for (_, reason) in FilterReason::ALL {
+        assert!(!Verdict::Filtered(reason).recap_eligible());
+    }
+}
