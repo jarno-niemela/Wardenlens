@@ -347,15 +347,13 @@ async fn a_camera_that_refuses_is_asked_less_and_less_often() {
     }
 }
 
-/// A camera that connects and sends nothing, or does not answer, is given 30 s.
+/// A camera that connects and sends nothing is given 30 s.
 #[tokio::test(start_paused = true)]
 async fn a_silent_camera_is_given_30_s_and_then_left_alone() {
-    for script in [Script::Idle, Script::Hangs, Script::Fails] {
-        let bench = Bench::paused(script);
-        bench.main.send_replace(RUNS);
-        assert_eq!(bench.session_starts(260).await, [10, 100, 250]);
-        assert_eq!(bench.state(), State::SourceDown);
-    }
+    let bench = Bench::paused(Script::Idle);
+    bench.main.send_replace(RUNS);
+    assert_eq!(bench.session_starts(260).await, [10, 100, 250]);
+    assert_eq!(bench.state(), State::SourceDown);
 }
 
 #[tokio::test(start_paused = true)]
@@ -529,9 +527,14 @@ struct Lockstep {
 
 impl Lockstep {
     fn new(decoder: &FakeDecoder) -> Self {
+        Self::then_refused(decoder, IngestError::OpenFailed)
+    }
+
+    /// After the first connection, each one fails with `error`.
+    fn then_refused(decoder: &FakeDecoder, error: IngestError) -> Self {
         let (camera, frames) = mpsc::unbounded_channel();
         let tuning = decoder.tuning(Path::new("/bin/true"));
-        let bench = Bench::new(Script::Frames(Some(frames)), &tuning);
+        let bench = Bench::new(Script::FramesThen(Some(frames), error), &tuning);
         bench.main.send_replace(RUNS);
         let mut me = Self {
             reader: bench.view.reports.reader(),
@@ -549,6 +552,11 @@ impl Lockstep {
         let frame = frames(self.sent, 1, base()).remove(0);
         self.sent += 1;
         self.camera.send(frame).unwrap();
+    }
+
+    /// The connection breaks off.
+    fn end_stream(&mut self) {
+        self.camera = mpsc::unbounded_channel().0;
     }
 
     /// One more second of video, and what the 5 reports about it say: whether there is a result.
@@ -980,4 +988,5 @@ async fn a_real_decoder_shows_what_moves() {
 }
 
 mod adversary;
+mod adversary_r2;
 mod refusals;

@@ -138,7 +138,7 @@ async fn viewers_who_come_and_go_replace_an_attempt_once() {
     }
     assert_eq!(rig.bench.sessions(), 2);
     // Long after the linger time the analysis tries again, and the next visit counts anew.
-    rig.at(100).await;
+    rig.at(85).await;
     assert_eq!((rig.bench.sessions(), rig.bench.sub.leases()), (3, 1));
     let _viewer = rig.bench.sub.acquire().await.unwrap();
     assert_eq!(rig.bench.sessions(), 4);
@@ -243,5 +243,77 @@ async fn a_decoder_that_comes_back_does_not_cut_the_rest() {
             "{waited}, not {rest}"
         );
     }
+    rig.end().await;
+}
+
+/// Some cameras answer a wrong password by closing the connection, or not at all. So the second failure in a row ends the
+/// lease, although nobody spoke of a login (ADR 0012 section 5.4 has the same limit for the event sources).
+#[tokio::test(start_paused = true)]
+async fn a_camera_that_answers_nothing_is_asked_twice_and_then_left_alone() {
+    for (answer, gives_up) in [
+        // The second attempt comes 2 s or a little more after the first.
+        (Answer::Refuse(IngestError::OpenFailed), 13),
+        // Each open is given 10 s.
+        (Answer::Hang, 33),
+    ] {
+        let log = ThreadLog::start();
+        let rig = rig(&crashing(), breaking(0, answer));
+        rig.bench.main.send_replace(RUNS);
+        rig.at(gives_up).await;
+        assert_eq!((rig.opens_since(0).len(), rig.bench.sub.leases()), (2, 0));
+        assert_eq!(rig.bench.state(), State::SourceDown);
+        let lines = log.matching(&["WARN", "2 connections in a row failed"]);
+        assert_eq!(lines.len(), 1, "{}", log.text());
+        rig.at(3600).await;
+        let first_hour = rig.opens_since(0).len();
+        rig.at(4 * 3600).await;
+        let later_hour = rig.opens_since(3 * 3600).len();
+        assert_eq!((first_hour, later_hour), (14, 8));
+        rig.end().await;
+    }
+}
+
+/// The same after hours of video, and while a viewer is there: his attempts go on, and the analysis leaves.
+#[tokio::test(start_paused = true)]
+async fn failed_connections_after_video_end_the_lease_but_not_a_viewers_session() {
+    for with_viewer in [false, true] {
+        let failing = breaking(4000, Answer::Refuse(IngestError::OpenFailed));
+        let rig = rig(&crashing(), failing);
+        rig.bench.main.send_replace(RUNS);
+        rig.at(3990).await;
+        let viewer = if with_viewer {
+            Some(rig.bench.sub.acquire().await.unwrap())
+        } else {
+            None
+        };
+        rig.at(4030).await;
+        assert_eq!(rig.bench.sub.leases(), usize::from(with_viewer));
+        let attempts = rig.opens_since(4000).len();
+        assert_eq!(attempts > 5, with_viewer, "{attempts}");
+        assert!(with_viewer || attempts == 2, "{attempts}");
+        drop(viewer);
+        rig.end().await;
+    }
+}
+
+/// One failure between two connections is what every camera does now and then.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_opens_sets_the_count_of_failures_back() {
+    // One failed attempt at each break: the next one comes 2 s to 4 s after it.
+    let rig = rig(&crashing(), |at| match at.as_secs() % 400 {
+        390..394 => Answer::Refuse(IngestError::OpenFailed),
+        _ => Answer::Video,
+    });
+    rig.bench.main.send_replace(RUNS);
+    for number in 1..6 {
+        rig.at(number * 400).await;
+        assert_eq!(
+            (rig.bench.sessions(), rig.bench.sub.leases()),
+            (1, 1),
+            "{number}"
+        );
+    }
+    let opens = rig.opens_since(0).len();
+    assert!(opens >= 11, "{opens}: a failure at each break");
     rig.end().await;
 }

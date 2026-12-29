@@ -130,6 +130,8 @@ pub(in crate::wiring) struct SubLink {
     pub(in crate::wiring) video: bool,
     /// How many connections gave video so far.
     pub(in crate::wiring) videos: u32,
+    /// How many attempts of this session failed since one succeeded, for whatever reason and also without an answer.
+    pub(in crate::wiring) failures: u32,
     /// Why the latest attempt of this session was refused; `None` again when one succeeds.
     pub(in crate::wiring) fault: Option<SubFault>,
 }
@@ -257,15 +259,46 @@ impl<S: StreamSource> StreamSource for Shared<S> {
     ) -> impl Future<Output = Result<Self::Stream, IngestError>> + Send {
         let (source, link) = (Arc::clone(&self.source), self.link.clone());
         async move {
+            let attempt = Attempt {
+                link: &link,
+                fault: None,
+                failed: true,
+            };
             let opened = source.lock().await.open(idle_timeout).await;
-            let fault = opened.as_ref().err().copied().and_then(SubFault::of);
-            link.send_modify(|link| link.fault = fault);
+            attempt.ended(opened.as_ref().err().copied());
             opened.map(|stream| Reporting {
                 stream,
                 video: false,
                 link,
             })
         }
+    }
+}
+
+/// An attempt to open the stream. The supervisor drops one that takes too long, and that is a failure too.
+struct Attempt<'a> {
+    link: &'a watch::Sender<SubLink>,
+    fault: Option<SubFault>,
+    failed: bool,
+}
+
+impl Attempt<'_> {
+    fn ended(mut self, error: Option<IngestError>) {
+        self.failed = error.is_some();
+        self.fault = error.and_then(SubFault::of);
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.link.send_modify(|link| {
+            link.fault = self.fault;
+            link.failures = if self.failed {
+                link.failures.saturating_add(1)
+            } else {
+                0
+            };
+        });
     }
 }
 
@@ -322,7 +355,10 @@ impl Session {
         );
         let handle = hub.handle();
         let token = CancelToken::new();
-        link.send_modify(|link| link.fault = None);
+        link.send_modify(|link| {
+            link.fault = None;
+            link.failures = 0;
+        });
         let source = Shared {
             source: Arc::clone(&spec.source),
             link: link.clone(),

@@ -52,7 +52,7 @@ async fn give_up(
         let link = SubLink {
             video: true,
             videos: hold.videos + 1,
-            fault: None,
+            ..SubLink::default()
         };
         assert_eq!(hold.look(link, start + age - video), None);
     }
@@ -124,7 +124,7 @@ async fn the_third_break_without_steady_video_ends_the_lease() {
     let link = |video, videos| SubLink {
         video,
         videos,
-        fault: None,
+        ..SubLink::default()
     };
     hold.keep(sub.acquire_for(Holder::Analysis).await.unwrap(), now);
     // Seen one by one, and the second only by its number.
@@ -159,6 +159,7 @@ fn each_miss_has_its_state_and_its_rest() {
         (Miss::MainLost, down, Rest::AfterMain),
         (Miss::from(SubFault::Refused), down, Rest::Growing),
         (Miss::Silent, down, Rest::Growing),
+        (Miss::NoConnection, down, Rest::Growing),
         (Miss::Unsteady, down, Rest::Growing),
         (
             Miss::from(LiveError::SourceUnavailable),

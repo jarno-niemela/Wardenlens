@@ -9,7 +9,7 @@
 //!   tried here: the main stream would not run. It can become wrong while the main session goes on, so a refusal counts
 //!   whenever it comes ([`SubLink`]): it is one attempt, and then 15 minutes of rest. The login guard of the event
 //!   sources is not used; it is part of the vendor drivers (ADR 0017 section 1 has the consequence).
-//! * After an attempt without video, a refusal, or [`MOST_LOSSES`] breaks without steady video, it gives up the lease and
+//! * After an attempt without video, a refusal, [`MOST_FAILURES`] failed connections in a row, or [`MOST_LOSSES`] breaks without steady video, it gives up the lease and
 //!   rests 1 minute, doubling to 15 ([`Rest::Growing`]), until the video was [`STEADY`]. After a loss of the main stream
 //!   it does the same, but only an hour with both streams starts that row again ([`Rest::AfterMain`]): if the second
 //!   session makes the camera drop the main one, the recording is left alone for longer and longer.
@@ -45,6 +45,9 @@ const MOST_LOSSES: u32 = 3;
 const FIRST_REST: Duration = Duration::from_mins(1);
 /// The same as the wait after unanswered logins of the event sources (ADR 0012 section 5.4).
 pub(super) const LONGEST_REST: Duration = Duration::from_mins(15);
+/// After so many failed connections in a row the camera is left alone. Some close the connection after a wrong
+/// password, or do not answer; the event sources have the same limit (ADR 0012 section 5.4).
+const MOST_FAILURES: u32 = 2;
 /// How often a missing decoder is looked for.
 pub(super) const LOOK_FOR_DECODER: Duration = Duration::from_mins(1);
 
@@ -63,6 +66,8 @@ pub(super) enum Miss {
     BFrames,
     #[error("no video of the sub stream within {} s", WAIT_FOR_VIDEO.as_secs())]
     Silent,
+    #[error("{} connections in a row failed for the sub stream", MOST_FAILURES)]
+    NoConnection,
     #[error("the sub stream breaks off again and again")]
     Unsteady,
     #[error("the sub stream cannot be joined: {0}")]
@@ -97,6 +102,7 @@ impl Miss {
             | Self::LoginRefused
             | Self::Refused
             | Self::Silent
+            | Self::NoConnection
             | Self::Unsteady
             | Self::NotJoined(_) => State::SourceDown,
         }
@@ -106,7 +112,11 @@ impl Miss {
         match self {
             Self::NotH264 | Self::BFrames | Self::LoginRefused => Rest::Longest,
             Self::MainLost => Rest::AfterMain,
-            Self::Refused | Self::Silent | Self::Unsteady | Self::NotJoined(_) => Rest::Growing,
+            Self::Refused
+            | Self::Silent
+            | Self::NoConnection
+            | Self::Unsteady
+            | Self::NotJoined(_) => Rest::Growing,
         }
     }
 }
@@ -160,6 +170,7 @@ impl Hold {
         }
         match link.fault {
             Some(fault) => Some(fault.into()),
+            None if link.failures >= MOST_FAILURES => Some(Miss::NoConnection),
             None if self.losses >= MOST_LOSSES => Some(Miss::Unsteady),
             None => None,
         }
@@ -267,8 +278,6 @@ impl Feed {
         match ended.cause {
             // `give_up` has said why.
             DecodeEnd::NoSubscription(_) => return,
-            DecodeEnd::InputEnded(LiveEndReason::Lagged) => {}
-            DecodeEnd::InputEnded(_) if self.hold().lease.is_none() => return,
             // Nothing that goes away soon, and without a decoder the video is of no use.
             DecodeEnd::SandboxUnavailable => {
                 self.let_go(Rest::Longest);
@@ -277,10 +286,16 @@ impl Feed {
             DecodeEnd::ProgramMissing => {
                 self.let_go(Rest::Growing);
             }
+            // The decoder ended because the lease did, however it took that.
+            _ if !self.has_lease() => return,
             _ => {}
         }
         let cause = &ended.cause;
         self.status.set(State::after(cause), cause.into(), ended);
+    }
+
+    pub(super) fn has_lease(&self) -> bool {
+        self.hold().lease.is_some()
     }
 
     /// Gives the lease back when the camera needs it or does not serve it, also between two sessions of the decoder.

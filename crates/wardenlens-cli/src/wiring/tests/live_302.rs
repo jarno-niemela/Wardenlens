@@ -27,6 +27,9 @@ pub(super) fn base() -> i64 {
 pub(super) enum Script {
     /// Frames pushed by the test.
     Frames(Option<mpsc::UnboundedReceiver<Frame>>),
+    /// Frames pushed by the test. The stream breaks when it drops its sender, and every later `open` fails with this
+    /// error.
+    FramesThen(Option<mpsc::UnboundedReceiver<Frame>>, IngestError),
     /// `open` succeeds every time and the stream never delivers (a connected, silent camera).
     Idle,
     /// `open` fails every time.
@@ -95,6 +98,7 @@ pub(super) struct SrcStream {
 
 enum Kind {
     Live(FakeStream),
+    UntilClosed(mpsc::UnboundedReceiver<Frame>),
     Idle,
     /// The number of the next picture.
     Endless(u32),
@@ -117,6 +121,10 @@ impl FrameSource for SrcStream {
     async fn next_frame(&mut self) -> Result<Option<Frame>, IngestError> {
         match &mut self.kind {
             Kind::Live(s) => s.next_frame().await,
+            Kind::UntilClosed(rx) => match rx.recv().await {
+                Some(frame) => Ok(Some(frame)),
+                None => Err(IngestError::StreamFailed),
+            },
             Kind::Idle => std::future::pending().await,
             Kind::Endless(next) => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -158,6 +166,11 @@ impl StreamSource for Src {
                 rx.take()
                     .map(|rx| stream(Kind::Live(FakeStream(VecDeque::new(), rx))))
                     .ok_or(IngestError::OpenFailed),
+            ),
+            Script::FramesThen(rx, error) => Some(
+                rx.take()
+                    .map(|rx| stream(Kind::UntilClosed(rx)))
+                    .ok_or(*error),
             ),
             Script::Idle => Some(Ok(stream(Kind::Idle))),
             Script::Fails => Some(Err(IngestError::OpenFailed)),

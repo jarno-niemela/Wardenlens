@@ -233,6 +233,12 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
         analyser = back;
         let is_warm_up = matches!(report.report().activity, Activity::WarmingUp);
         reports.push(Arrived { at, report });
+        // The decoder still puts out what it held back when the lease was given up. The state is that of the give-up
+        // then, for the whole rest. Nothing can come between this look and the change of the state: both run without
+        // a wait, in the task that gives up too.
+        if !feed.has_lease() {
+            continue;
+        }
         if !is_warm_up {
             warm_up_since = None;
             status.set(State::Analysing, Reason::Text(""), "");

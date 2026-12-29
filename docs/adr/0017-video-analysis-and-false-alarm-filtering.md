@@ -61,11 +61,16 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
     minutes of video without a break.
   - A refused login or session ends the lease **whenever it comes**, also long after the start and while the decoder waits: one attempt, not a row of them. A refused login, a wrong
     codec, B-frames and a refused sandbox rest 15 minutes at once. A decoder that does not exist gives the lease back as well.
+  - Two failed connections in a row end the lease as well, also if the camera closes them without an answer or does not answer: some cameras do that after a wrong password. The
+    event sources have the same limit (ADR 0012 section 5.4). The growing rest follows. A connection that opens sets the count back. That is at most 14 attempts in the first hour
+    and 8 in each later one.
   - When only the decoder restarts, the lease is kept.
   - **The login guard of the event sources (ADR 0012 section 5.4) is not used**; it is part of the vendor drivers. The event source and the sub stream of a camera therefore count
     refused logins apart. The sub stream adds one at once and then at most 4 an hour, and none if the password is wrong from the start, because then the main stream does not run.
 - **A viewer gets what he would get without the analysis** (#822). He never waits for a rest. If he is the first one since the linger time and the session of the analysis has no
-  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. This is one new session per linger time at
+  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. **One limit:**
+  a connection that has gone silent without an error counts as one with video until the idle timeout of 10 s, and who comes in that time joins it: he sees the last pictures, and
+  the new connection comes up to about 12 s later. This is one new session per linger time at
   most, as many as viewers alone can start. After a refused login his session also tries again every few seconds until the linger time after him is over, as before this ADR.
 - **No verdict, so every event is shown:** no sub stream configured, a codec other than H.264 (H.265 included), B-frames, or a camera whose sub session is down. The analysis
   state names the cause (section 9).
