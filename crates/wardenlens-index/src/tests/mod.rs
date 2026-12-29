@@ -19,6 +19,7 @@ mod mask_tests;
 mod matrix_tests;
 mod migrate_tests;
 mod model;
+mod motion_tests;
 mod open_tests;
 mod ops_tests;
 mod plan_tests;

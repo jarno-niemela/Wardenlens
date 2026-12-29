@@ -110,34 +110,38 @@ fn a_version_7_index_with_data_migrates_and_its_cameras_have_no_mask_yet() {
 }
 
 #[test]
-fn a_build_of_version_7_refuses_a_version_8_index_and_leaves_it_alone() {
+fn a_build_of_an_older_version_refuses_a_version_9_index_and_leaves_it_alone() {
     let (f, mut idx, of) = with_camera();
     idx.save_learned_mask(&of, b"x").unwrap();
     drop(idx);
     let before = snapshot(f.dir.path());
-    let err = Index::open_with(&f.path, &MIGRATIONS[..7], || {}).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            IndexError::SchemaTooNew {
-                found: 8,
-                supported: 7
-            }
-        ),
-        "{err:?}"
-    );
-    assert_eq!(before, snapshot(f.dir.path()));
+    for older in [7, 8] {
+        let err = Index::open_with(&f.path, &MIGRATIONS[..older], || {}).unwrap_err();
+        assert!(
+            matches!(err, IndexError::SchemaTooNew { found: 9, supported }
+                if usize::try_from(supported) == Ok(older)),
+            "{err:?}"
+        );
+        assert_eq!(before, snapshot(f.dir.path()));
+    }
 }
 
-/// Going back without a snapshot, to a build of version 7 or of version 6 (which a system that got
-/// both in one update came from): the masks, and for 6 the verdicts, are lost and the rest stays.
+/// Going back without a snapshot, to a build of version 8, 7 or 6 (for a system that got several in one
+/// update): the motion settings, before 8 also the masks, and before 7 also the verdicts are lost, and
+/// the rest stays.
 /// These are the statements of the pull request.
 #[test]
 fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
+    let to_8 = "ALTER TABLE cameras DROP COLUMN motion_detect; ALTER TABLE cameras DROP COLUMN motion_method; \
+                ALTER TABLE cameras DROP COLUMN motion_sensitivity; ALTER TABLE cameras DROP COLUMN motion_device;";
     let to_7 = "DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration;";
     let to_6 = "DROP TABLE event_recovery; DROP INDEX events_filtered; DROP INDEX events_pending; \
                 ALTER TABLE events DROP COLUMN filter_reason; ALTER TABLE events DROP COLUMN verdict;";
-    for (version, statements) in [(7, to_7.to_owned()), (6, format!("{to_7} {to_6}"))] {
+    for (version, statements) in [
+        (8, to_8.to_owned()),
+        (7, format!("{to_8} {to_7}")),
+        (6, format!("{to_8} {to_7} {to_6}")),
+    ] {
         let (f, mut idx, of) = with_camera();
         idx.save_learned_mask(&of, b"x").unwrap();
         idx.insert(&rec("cam1", BASE, 1000, 5, 1), Tier::Hot)
@@ -164,7 +168,8 @@ fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
             assert_eq!(n, 1, "{table} at {version}");
         }
         // And forward again.
-        assert_eq!(learned(&Index::open(&f.path).unwrap(), "cam1"), None);
+        let mask = (version == 8).then(|| b"x".to_vec());
+        assert_eq!(learned(&Index::open(&f.path).unwrap(), "cam1"), mask);
     }
 }
 

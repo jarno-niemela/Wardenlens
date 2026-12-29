@@ -86,8 +86,8 @@ pub(crate) const LATEST_START: ReadSql =
 // on purpose, in the order `cameras::decode` reads it.
 
 /// ?1 id, ?2 model, ?3 port, ?4 main path, ?5 sub path or NULL, ?6 now, ?7 Basic opt-in (0 or 1). A new row gets `?6` as
-/// both timestamps; an existing row keeps `created_at_ms` and `registration` (see
-/// [`RENEW_REGISTRATION`]).
+/// both timestamps; an existing row keeps `created_at_ms`, `registration` (see
+/// [`RENEW_REGISTRATION`]) and the motion settings.
 pub(crate) const UPSERT_CAMERA: &str = "INSERT INTO cameras \
     (id, model, rtsp_port, main_path, sub_path, created_at_ms, updated_at_ms, allow_basic_auth, \
     registration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, random()) \
@@ -116,6 +116,18 @@ pub(crate) const LIST_CAMERAS: ReadSql = ReadSql(
 /// ?1 id, ?2 Basic opt-in (0 or 1), ?3 now. Only the flag and `updated_at_ms` change.
 pub(crate) const SET_CAMERA_BASIC_AUTH: &str =
     "UPDATE cameras SET allow_basic_auth = ?2, updated_at_ms = ?3 WHERE id = ?1";
+
+/// ?1 id. In the order `motion::read` reads it. Not part of [`GET_CAMERA`], so that a value that is
+/// not known cannot make a camera unreadable.
+pub(crate) const MOTION_SETTINGS: ReadSql = ReadSql(
+    "SELECT motion_detect, motion_method, motion_sensitivity, motion_device \
+    FROM cameras WHERE id = ?1",
+);
+
+/// ?1 id, ?2 to ?5 as [`MOTION_SETTINGS`] reads them, ?6 now.
+pub(crate) const SET_MOTION_SETTINGS: &str = "UPDATE cameras SET motion_detect = ?2, \
+    motion_method = ?3, motion_sensitivity = ?4, motion_device = ?5, updated_at_ms = ?6 \
+    WHERE id = ?1";
 
 pub(crate) const CAMERA_EXISTS: ReadSql = ReadSql("SELECT count(*) FROM cameras WHERE id = ?1");
 

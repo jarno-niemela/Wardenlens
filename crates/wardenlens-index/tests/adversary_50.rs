@@ -148,7 +148,7 @@ fn a_version_1_index_migrates_to_2_keeping_segments_which_are_then_orphans() {
     let v: i64 = raw(&f.path)
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 8);
+    assert_eq!(v, 9);
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn a_refused_stored_path_never_appears_in_the_error_debug_or_display() {
             .unwrap();
         for (n, p) in leaks.iter().enumerate() {
             c.execute(
-                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/plain', ?2, 1, 1, 0, 0)",
+                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/plain', ?2, 1, 1, 0, 0, 'auto', 'average', 'medium', 'auto')",
                 rusqlite::params![format!("cam{n}"), p],
             )
             .unwrap();
@@ -522,6 +522,11 @@ fn stored_registry_bytes_are_exactly_the_registry_fields() {
         "acme/c1".to_owned(),
         "/probe7c1e9a-main".to_owned(),
         LISTED.to_owned(),
+        // The motion settings (migration 9), each one of a closed list of words.
+        "auto".to_owned(),
+        "average".to_owned(),
+        "medium".to_owned(),
+        "auto".to_owned(),
     ];
     want.sort();
     assert_eq!(texts, want);

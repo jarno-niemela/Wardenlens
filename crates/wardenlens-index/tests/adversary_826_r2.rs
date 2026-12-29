@@ -317,7 +317,8 @@ fn a_migration_of_a_full_registry_cut_at_any_frame_numbers_each_camera_once() {
     }
     let c = Connection::open(&f.path).unwrap();
     c.execute_batch(
-        "DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration; \
+        "ALTER TABLE cameras DROP COLUMN motion_detect; ALTER TABLE cameras DROP COLUMN motion_method; ALTER TABLE cameras DROP COLUMN motion_sensitivity; ALTER TABLE cameras DROP COLUMN motion_device; \
+             DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration; \
          PRAGMA user_version = 7; PRAGMA wal_checkpoint(TRUNCATE); BEGIN; SELECT count(*) FROM cameras;",
     )
     .unwrap();

@@ -229,7 +229,7 @@ fn the_registry_is_bounded() {
         c.execute_batch("BEGIN").unwrap();
         for n in 0..MAX_CAMERAS {
             c.execute(
-                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/m', NULL, ?2, ?2, 0, 0)",
+                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/m', NULL, ?2, ?2, 0, 0, 'auto', 'average', 'medium', 'auto')",
                 rusqlite::params![format!("c{n:04}"), T0],
             )
             .unwrap();
@@ -291,7 +291,7 @@ fn insert_camera_respects_the_bound() {
         c.execute_batch("BEGIN").unwrap();
         for n in 0..MAX_CAMERAS {
             c.execute(
-                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/m', NULL, ?2, ?2, 0, 0)",
+                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/m', NULL, ?2, ?2, 0, 0, 'auto', 'average', 'medium', 'auto')",
                 rusqlite::params![format!("c{n:04}"), T0],
             )
             .unwrap();
@@ -515,7 +515,7 @@ fn a_stored_row_is_vetted_again_on_read_for_every_refused_path() {
                 (sql_text(path), "NULL".to_owned())
             };
             c.execute_batch(&format!(
-                "INSERT INTO cameras VALUES ('c{n:04}', 'acme/c1', 554, {main}, {sub}, {T0}, {T0}, 0, 0);"
+                "INSERT INTO cameras VALUES ('c{n:04}', 'acme/c1', 554, {main}, {sub}, {T0}, {T0}, 0, 0, 'auto', 'average', 'medium', 'auto');"
             ))
             .unwrap();
         }
@@ -894,7 +894,7 @@ fn the_schema_checks_refuse_what_the_reader_would() {
     let long = |n: usize| sql_text(&format!("/{}", "a".repeat(n - 1)));
     let row = |r: &Raw| {
         c.execute_batch(&format!(
-            "INSERT INTO cameras VALUES ({}, {}, {}, {}, {}, {}, {}, {}, 0)",
+            "INSERT INTO cameras VALUES ({}, {}, {}, {}, {}, {}, {}, {}, 0, 'auto', 'average', 'medium', 'auto')",
             r.id, r.model, r.port, r.main, r.sub, r.created, r.updated, r.basic
         ))
     };
@@ -1262,6 +1262,10 @@ fn the_cameras_table_is_exactly_the_adr_columns_and_has_no_foreign_key() {
         ("updated_at_ms", "INTEGER", true, false),
         ("allow_basic_auth", "INTEGER", true, false),
         ("registration", "INTEGER", true, false),
+        ("motion_detect", "TEXT", true, false),
+        ("motion_method", "TEXT", true, false),
+        ("motion_sensitivity", "TEXT", true, false),
+        ("motion_device", "TEXT", true, false),
     ];
     let want: Vec<_> = want
         .iter()
@@ -1290,7 +1294,7 @@ fn the_cameras_table_is_exactly_the_adr_columns_and_has_no_foreign_key() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 fn code_of(file: &str) -> String {

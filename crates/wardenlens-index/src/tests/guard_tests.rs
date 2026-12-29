@@ -65,6 +65,7 @@ fn tokens() -> Vec<ReadSql> {
         sql::LATEST_START,
         sql::GET_CAMERA,
         sql::LIST_CAMERAS,
+        sql::MOTION_SETTINGS,
         sql::CAMERA_EXISTS,
         sql::CAMERA_COUNT,
         sql::ORPHAN_CAMERAS,

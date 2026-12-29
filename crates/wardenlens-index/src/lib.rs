@@ -12,7 +12,8 @@
 //! in `events` (apply, touch, recovery, the orphan sweep, list, get, the start-up count repair) and
 //! its retention in `prune`; the cli wraps them in the async core ports. The verdicts of ADR 0017
 //! section 6 (migration 7) are written and listed there too; `crash` resets those that a crash cut off.
-//! The motion mask of each camera (ADR 0017 section 4, migration 8) is in `masks`.
+//! The motion mask of each camera (ADR 0017 section 4, migration 8) is in `masks`, and how motion is
+//! detected in its video (ADR 0019 section 6, migration 9) is in `motion`.
 //!
 //! The users, sessions, `auth_keys` and `auth_generation` tables and the token role of ADR 0009
 //! section 2.7 (migration 6) are in `auth` and `tokens`: plain data access, no secret is hashed or
@@ -33,6 +34,7 @@ mod error;
 mod events;
 mod masks;
 mod migrate;
+mod motion;
 mod open;
 mod ops;
 mod prune;
@@ -59,6 +61,7 @@ pub use crash::CrashWindow;
 pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use masks::{AreasRevision, MAX_AREAS_BYTES, MAX_LEARNED_BYTES, MaskAreas};
+pub use motion::{ChangedSetting, MotionSettingsChange, StoredMotionSettings};
 pub use open::BUSY_TIMEOUT;
 pub use prune::{PrunePlan, PruneRun, STEP_READS};
 pub use reader::{CsrfKey, IndexReader};
