@@ -134,6 +134,12 @@ impl CellSet {
         self.rows.iter().zip(&other.rows).any(|(a, b)| a & b != 0)
     }
 
+    /// The number of cells that are in `other` as well.
+    pub(super) fn count_in(&self, other: &Self) -> u32 {
+        let rows = self.rows.iter().zip(&other.rows);
+        rows.map(|(a, b)| (a & b).count_ones()).sum()
+    }
+
     /// Takes one blob out of the set: the cells connected with the first one,
     /// diagonals included. `None` when the set is empty.
     pub(super) fn take_blob(&mut self) -> Option<Self> {

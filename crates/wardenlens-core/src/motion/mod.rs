@@ -21,7 +21,8 @@
 //! * **Rules against the mask (section 5: R0, R1, R2, R4):** blobs with their
 //!   track per frame, wide changes and plain pictures. Only
 //!   [`Activity::WarmingUp`] is a missing frame; a light step is a seen one.
-//! * **Streaks and light changes (section 5: R3, R5):** the end of each track
+//! * **Streaks and light changes (section 5: R3, R5; not built yet, the judge
+//!   takes both for doubt):** the end of each track
 //!   with its first frame, the light steps with their cause, and the mode.
 //!
 //! Their tests can make reports without pictures, with the `for_test`
@@ -33,8 +34,9 @@
 //! its own per [`TrackId`] and adds two together when a [`JoinedTracks`] says so.
 //!
 //! [`MotionMask`] is the first of them. It learns from the reports in which
-//! places the picture usually moves (ADR 0017 section 4). The verdicts are not
-//! here.
+//! places the picture usually moves (ADR 0017 section 4). [`MotionJudge`] is the
+//! second. It compares the frames around an event with the mask and says whether
+//! the event is a false alarm (section 5).
 
 mod activity;
 mod analyser;
@@ -45,6 +47,7 @@ mod grid;
 mod mask;
 mod picture;
 mod track;
+mod verdict;
 
 #[cfg(test)]
 mod analyser_tests;
@@ -63,3 +66,4 @@ pub use grid::{Cell, CellSet};
 pub use mask::{MASK_BYTES, MaskBytesError, MotionMask, SlotEnd};
 pub use picture::Mode;
 pub use track::{Blob, EndedTrack, JoinedTracks, TrackId};
+pub use verdict::{Finding, Judgement, MaskUse, MotionJudge};
