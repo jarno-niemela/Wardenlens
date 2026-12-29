@@ -104,7 +104,6 @@ impl WriteQueue {
     }
 
     /// Whether nothing waits and nothing is in flight.
-    #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         self.entries.is_empty() && self.in_flight.is_empty()
     }

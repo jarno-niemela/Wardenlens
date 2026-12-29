@@ -6,8 +6,8 @@
 //!                                        +--leases, verdicts (256, for all)--> engine task --> hub --> socket, store
 //! ```
 //!
-//! One task per camera, with the mask and the judge of that camera only. The mask is in memory: after a start the
-//! camera learns again, and nothing is filtered until it has.
+//! One task per camera, with the mask and the judge of that camera only. The mask outlives a restart in the index:
+//! [`kept`] says when it is read and saved, and [`store`] how that stays behind the events.
 //!
 //! **Whatever goes wrong, the event is shown.** The task renews the lease of the engine only with a valid frame in its
 //! hand. No frames, a warm-up, a decoder that hangs, a judge that hangs or has ended: the lease runs out 5 s after the
@@ -15,22 +15,28 @@
 //! numbers of the frames, which the judge takes for doubt. A verdict that comes too late is refused by the engine.
 //! [`events::judges`](super::events) says what happens when one of the queues is full.
 //!
-//! **Stop.** The task ends with the reports of its camera, or with the engine. If that happens, or if it panics, while the
+//! **Stop.** The task ends with the reports of its camera, or with the engine, and gives the mask back, which
+//! [`Service::stop`] saves. If that happens, or if it panics, while the
 //! service runs, one warning names the camera. (The release build ends with the first panic anywhere.)
 
+mod kept;
 mod log;
+mod store;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::motion::{Activity, Judgement, MaskUse, Mode, MotionJudge, MotionMask};
+use wardenlens_core::motion::{Activity, Judgement, Mode, MotionJudge, MotionMask};
 use wardenlens_core::time::{DurationMs, MonoMs};
+use wardenlens_index::Registration;
 use wardenlens_ingest::CancelToken;
 
+use self::kept::Kept;
 use self::log::Lines;
+pub(super) use self::store::Masks;
 use super::analysis::{Arrived, Read, View};
 use super::events::{FromJudge, NOTICE_CAPACITY, Notice};
 use super::within;
@@ -43,12 +49,14 @@ const RENEW_AFTER: DurationMs = DurationMs::from_millis(800);
 pub(super) struct Input {
     pub(super) camera: CameraId,
     pub(super) view: View,
-    /// What is known of its usual motion.
+    /// What is known of its usual motion, unless more is stored.
     pub(super) mask: MotionMask,
+    /// Where the mask is kept; `None`: only in memory.
+    pub(super) home: Option<(Masks, Registration)>,
 }
 
-/// The running judges.
-pub(super) struct Service(Vec<(CameraId, JoinHandle<()>)>);
+/// The running judges. Each gives back its mask.
+pub(super) struct Service(Vec<(CameraId, JoinHandle<Option<Kept>>)>);
 
 /// Starts a judge for each camera. `engine` is [`events::Service::judges`](super::events::Service::judges); a judge that
 /// ends before `stop` is cancelled is reported.
@@ -68,12 +76,13 @@ pub(super) fn start(
 /// Does the `work` of a judge in a task of its own, which ends with this one, and says so if it ends too early.
 async fn watched(
     camera: CameraId,
-    work: impl Future<Output = ()> + Send + 'static,
+    work: impl Future<Output = Kept> + Send + 'static,
     stop: CancelToken,
-) {
+) -> Option<Kept> {
     let mut task = JoinSet::new();
     task.spawn(work);
-    let is_panic = matches!(task.join_next().await, Some(Err(e)) if e.is_panic());
+    let result = task.join_next().await;
+    let is_panic = matches!(&result, Some(Err(e)) if e.is_panic());
     if is_panic || !stop.is_cancelled() {
         tracing::warn!(
             camera = %camera,
@@ -81,6 +90,7 @@ async fn watched(
             "the judge of the motion events has ended; all events of the camera are shown until the next start"
         );
     }
+    result.and_then(Result::ok)
 }
 
 impl Service {
@@ -91,26 +101,34 @@ impl Service {
             if hangs {
                 std::future::pending::<()>().await;
             }
+            None
         });
         Self(vec![(CameraId::new("cam-a").unwrap(), task)])
     }
 
-    /// Waits for every task until `deadline`, and aborts those that overran it. They end when the analysis has.
+    /// Waits for every task until `deadline`, and aborts those that overran it. They end when the analysis has. Then saves
+    /// the masks, if there is time left: call it when the events are stored. A mask that is not saved is logged and does
+    /// not count as an overrun.
     pub(super) async fn stop(self, deadline: Instant) -> bool {
-        let mut on_time = true;
+        let (mut on_time, mut masks) = (true, Vec::new());
         for (id, task) in self.0 {
             let abort = task.abort_handle();
-            if within(deadline, task).await.is_none() {
+            if let Some(kept) = within(deadline, task).await {
+                masks.extend(kept);
+            } else {
                 on_time = false;
                 tracing::error!(camera = %id, "the judge of the motion events did not stop in time");
             }
             abort.abort();
         }
+        for kept in masks {
+            kept.finish(deadline).await;
+        }
         on_time
     }
 }
 
-async fn run(input: Input, engine: mpsc::Sender<FromJudge>) {
+async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
     let (notices, mut told) = mpsc::channel(NOTICE_CAPACITY);
     let mut reports = input.view.reports.reader();
     let camera = input.camera.clone();
@@ -119,7 +137,7 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) {
     loop {
         for message in out.drain(..) {
             if engine.send(message).await.is_err() {
-                return;
+                return judge.kept;
             }
         }
         tokio::select! {
@@ -127,12 +145,13 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) {
             // First, so that the lease is never renewed by a judge that does not know the events.
             notice = told.recv() => match notice {
                 Some(notice) => judge.heed(notice, &mut out),
-                None => return,
+                None => return judge.kept,
             },
+            done = judge.kept.job() => judge.kept.take(done),
             read = reports.next() => match read {
                 Some(Read::Report(arrived)) => judge.observe(&arrived, &mut out),
                 Some(Read::Missed(reports)) => judge.missed(reports),
-                None => return,
+                None => return judge.kept,
             },
         }
     }
@@ -142,7 +161,7 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) {
 struct Judge {
     camera: CameraId,
     view: View,
-    mask: MotionMask,
+    kept: Kept,
     events: MotionJudge,
     /// The mode of the latest frame.
     mode: Option<Mode>,
@@ -152,11 +171,17 @@ struct Judge {
 }
 
 impl Judge {
-    fn new(Input { camera, view, mask }: Input) -> Self {
-        Self {
+    fn new(input: Input) -> Self {
+        let Input {
             camera,
             view,
             mask,
+            home,
+        } = input;
+        Self {
+            kept: Kept::new(camera.clone(), mask, home),
+            camera,
+            view,
             events: MotionJudge::new(),
             mode: None,
             renewed: None,
@@ -177,17 +202,18 @@ impl Judge {
         let (report, at) = (arrived.report.report(), arrived.at);
         self.mode = Some(report.mode);
         let mut found = Vec::new();
-        self.events.observe(&report, at, &self.mask, &mut found);
+        self.events
+            .observe(&report, at, self.kept.usable(), &mut found);
         self.tell(&found, out);
-        if let Some(end) = self.mask.observe(&report)
+        if let Some(end) = self.kept.observe(&report)
             && !end.newly_learned.is_empty()
         {
             tracing::info!(
                 camera = %self.camera,
                 mode = ?end.mode,
                 new_cells = end.newly_learned.len(),
-                learned_cells = self.mask.area(end.mode).len(),
-                mask = text_of(MaskUse::of(&self.mask, end.mode)),
+                learned_cells = self.kept.mask().area(end.mode).len(),
+                mask = self.kept.text(end.mode),
                 "a place with usual motion was learned"
             );
         }
@@ -222,16 +248,7 @@ impl Judge {
     }
 
     fn mask_use(&self) -> &'static str {
-        let of = |mode| MaskUse::of(&self.mask, mode);
-        text_of(self.mode.map_or(MaskUse::Learning, of))
-    }
-}
-
-/// How a mask is used, for the log. Only an `active` one filters.
-const fn text_of(mask: MaskUse) -> &'static str {
-    match mask {
-        MaskUse::Active => "active",
-        MaskUse::TooLarge => "too_large",
-        _ => "learning",
+        // Before the first frame it does not matter which mask it is.
+        self.kept.text(self.mode.unwrap_or(Mode::Day))
     }
 }

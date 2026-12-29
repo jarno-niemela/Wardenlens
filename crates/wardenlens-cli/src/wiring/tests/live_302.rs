@@ -297,6 +297,7 @@ async fn recorded(sub: bool, viewer: Viewer) -> Vec<Vec<u8>> {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: if sub {
                     camera_with_sub("cam-ok")
                 } else {
@@ -405,11 +406,13 @@ async fn a_camera_without_a_sub_path_runs_main_only_and_logs_once() {
         .start(
             vec![
                 CameraInput {
+                    registration: None,
                     camera: camera("cam-a", "192.0.2.10"),
                     source: Src::live(rx),
                     sub: None,
                 },
                 CameraInput {
+                    registration: None,
                     camera: camera_with_sub("cam-b"),
                     source: Src::new(Script::Fails).0,
                     sub: Some(sub_src),
@@ -458,6 +461,7 @@ async fn a_failing_sub_session_never_affects_the_main_stream() {
         let svc = site
             .start(
                 vec![CameraInput {
+                    registration: None,
                     camera: camera_with_sub("cam-ok"),
                     source: Src::live(rx),
                     sub: Some(sub),
@@ -524,6 +528,7 @@ async fn shutdown_stops_sub_sessions_within_the_deadline() {
         let svc = site
             .start(
                 vec![CameraInput {
+                    registration: None,
                     camera: camera_with_sub("cam-ok"),
                     source: Src::live(rx),
                     sub: Some(sub),
@@ -566,6 +571,7 @@ async fn a_blocked_sub_session_fails_the_shutdown_but_not_the_mains_flush() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera_with_sub("cam-ok"),
                 source: Src::live(rx),
                 sub: Some(sub),
@@ -625,6 +631,7 @@ async fn every_main_stream_is_stopped_before_any_sub_session_is_joined() {
         let (tx, rx) = mpsc::unbounded_channel();
         keep.push(tx);
         inputs.push(CameraInput {
+            registration: None,
             camera: camera_with_sub(id),
             source: Src::live(rx),
             sub: Some(Src::new(Script::Idle).0),

@@ -157,6 +157,7 @@ async fn record_with(sub: Option<Adv>) -> Vec<Vec<u8>> {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: if has_sub {
                     camera_with_sub("cam-ok")
                 } else {
@@ -214,6 +215,7 @@ async fn the_sub_session_is_not_opened_while_nobody_watches() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera_with_sub("cam-ok"),
                 source: live(rx),
                 sub: Some(sub),
@@ -249,6 +251,7 @@ async fn a_flapping_sub_stream_reconnects_with_backoff_and_a_bounded_log() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera_with_sub("cam-ok"),
                 source: live(rx),
                 sub: Some(sub),
@@ -298,6 +301,7 @@ async fn many_cameras_each_with_a_failing_sub_all_record_and_stop_on_time() {
         txs.push(tx);
         counters.push(opens);
         inputs.push(CameraInput {
+            registration: None,
             camera: camera_with_sub(&format!("cam-{i}")),
             source: live(rx),
             sub: Some(sub),
@@ -442,6 +446,7 @@ async fn forwarding_headers_are_honoured_only_from_a_trusted_proxy() {
         let svc = site
             .start(
                 vec![CameraInput {
+                    registration: None,
                     camera: camera("cam-ok", "192.0.2.10"),
                     source: live(rx),
                     sub: None,

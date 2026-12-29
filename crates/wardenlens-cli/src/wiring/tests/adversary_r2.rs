@@ -56,6 +56,7 @@ fn a_clean_stop_does_not_wait_for_a_hung_dns_lookup() {
         let svc = site
             .start(
                 vec![CameraInput {
+                    registration: None,
                     camera: camera("cam-dns", "camera.invalid"),
                     source,
                     sub: None,

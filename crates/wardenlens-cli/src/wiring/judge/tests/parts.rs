@@ -131,6 +131,7 @@ async fn a_judge_waits_for_a_full_queue_and_drops_nothing() {
         camera: cam("cam-a"),
         view: View { state, reports },
         mask: learned(),
+        home: None,
     };
     let _judges = start([input], &engine, &CancelToken::new());
     let Some(FromJudge::Join { notices, .. }) = inbox.recv().await else {
@@ -177,6 +178,7 @@ async fn a_judge_that_is_behind_reads_its_notices_before_the_frames() {
         camera: cam("cam-a"),
         view: View { state, reports },
         mask: learned(),
+        home: None,
     };
     let _judges = start([input], &engine, &CancelToken::new());
     let Some(FromJudge::Join { notices, .. }) = inbox.recv().await else {
@@ -240,7 +242,10 @@ async fn a_judge_that_ends_too_early_is_reported_once() {
         if stopping {
             stop.cancel();
         }
-        let work = async move { assert!(!panics, "synthetic") };
+        let work = async move {
+            assert!(!panics, "synthetic");
+            Kept::new(cam("cam-a"), MotionMask::new(), None)
+        };
         watched(cam("cam-a"), work, stop).await;
         let told = log.matching(&[
             "WARN",
@@ -263,6 +268,7 @@ async fn a_judge_whose_analysis_ended_is_reported() {
             camera: cam("cam-a"),
             view: View { state, reports },
             mask: MotionMask::new(),
+            home: None,
         };
         let (engine, _inbox) = mpsc::channel(8);
         let stop = CancelToken::new();
@@ -293,7 +299,7 @@ async fn an_aborted_judge_does_no_more_work() {
     let (held, mut gone) = mpsc::channel::<()>(1);
     let work = async move {
         let _held = held;
-        std::future::pending::<()>().await;
+        std::future::pending().await
     };
     let task = tokio::spawn(watched(cam("cam-a"), work, CancelToken::new()));
     tokio::time::sleep(FRAME).await;

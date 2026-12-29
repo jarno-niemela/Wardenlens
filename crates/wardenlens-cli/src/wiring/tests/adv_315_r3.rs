@@ -39,6 +39,7 @@ async fn a_stop_with_a_camera_set_up_abandoned_is_not_clean_and_the_index_closes
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,

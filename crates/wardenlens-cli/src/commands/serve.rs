@@ -403,6 +403,7 @@ pub(super) fn camera_set(
                     camera,
                     source,
                     sub,
+                    registration: Some(s.registration()),
                 });
             }
             Err(reason) => {

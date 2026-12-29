@@ -78,6 +78,7 @@ async fn sub_service(site: &Site) -> SubService {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera_with_sub("cam-ok"),
                 source: Src::live(rx),
                 sub: Some(Src::live(sub_rx)),
@@ -229,6 +230,7 @@ async fn failing_sub_sessions_answer_503_in_parallel_and_hold_no_slot_after() {
         }
         txs.push(tx);
         cameras.push(CameraInput {
+            registration: None,
             camera: camera_with_sub(id),
             source: Src::live(rx),
             sub: Some(Src::new(Script::Fails).0),

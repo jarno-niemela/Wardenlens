@@ -264,10 +264,28 @@ area or `seen` never makes an open page outdated. A stored value out of its boun
 **A mask belongs to one view (#826).** In doubt an event is shown, so the learned value and the areas are deleted when a camera is removed, and also when the **host, the port, or the
 main or sub path** of a camera changes, as an import can do: the id may then stand for another camera or another channel. The camera, its recordings and its events stay. Another
 name, login, model or Basic setting keeps the mask. **The cost:** a camera that only got a new address learns again, often for one to four days, and areas drawn by hand must be drawn
-again; the import says for which cameras. `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
+again; the import says for which cameras (only `updated` if an earlier run was interrupted after it had dropped the mask). `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
 `registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. The host is only in the
-vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. Not covered: a host changed
-by hand in the vault (`vault set`, `vault mv`), a service that starts in the moment between that drop and the vault write, and a camera that is turned (residual risk 7).
+vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. It drops it **once more after**
+that, for a service that started in between with the old host (#827). A host in the vault that cannot be decrypted counts as another one. Not covered: a host changed
+by hand in the vault (`vault set`, `vault mv`), an import that dies between the vault and the second drop while a service started after the first, and a camera that is turned (residual risk 7).
+
+**Over a restart (#827).** The judge task of a camera owns its mask. The store works beside it: the judge never waits for a read or a save.
+
+| moment | what happens |
+|---|---|
+| start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy: again after 1 s, doubling to 5 minutes |
+| the learned value is damaged or of an unknown version | one line in the log, the camera learns again, the next save replaces the value |
+| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start; learning and saving go on. Until #830 this holds for every stored areas value |
+| end of a slot with `should_save` | one save. It waits until no event waits to be written, and only one camera saves at a time, so an event waits for one mask at most. After a minute it gives up |
+| a save failed | the mask stays in memory, one attempt at the end of each next slot; one warning per hour and camera |
+| `CameraNotRegistered` | the camera is gone or shows another view: one line, no more saves. What was learned since the start goes on filtering, because this service still shows the old view; if it happens at the read, nothing is filtered |
+| clean stop | after the last event is stored: one save, if a slot ended since the last one. A save that is on its way ends first, so an older mask never replaces a newer one. No save starts in the last 3 s before the deadline of the stop |
+
+**The time while the service is off does not count**, whether that is a minute or a year, and the wall clock is not read at all, so a step of it changes nothing. A slot goes on with
+analysed time: the running slot is lost and starts again, the hour, the block and the 30 days after which a cell leaves go on where they were at the last save. A stored mask is
+therefore as good as on the day it was saved. What moved while nobody looked is not known; if the view of the camera was changed meanwhile, the areas have to be removed by hand
+(residual risk 7). A stored mask is used from the first valid frame, but an event needs a complete look-back of 3 s, so nothing is filtered in the first 8 s of video.
 
 ## 5. The rules
 
@@ -470,7 +488,7 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 |---|---|
 | decoder missing, sandbox refused, crash, hang, flood, bad bytes | the lease ends, open events become `none`; restart with delay; recording, live view and events go on |
 | sub session down, gap, warm-up | the same for that camera |
-| store busy | the mask stays in memory and is saved later; the verdict uses the event write queue |
+| store busy | the mask stays in memory and is saved later (section 4, over a restart); the verdict uses the event write queue |
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names

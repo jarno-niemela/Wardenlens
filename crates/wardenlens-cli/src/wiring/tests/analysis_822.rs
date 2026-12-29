@@ -763,6 +763,7 @@ async fn record(decoder: &FakeDecoder, enabled: bool) {
     tuning.analysis = decoder.tuning(Path::new("/bin/true"));
     let probe = views(&mut tuning);
     let input = CameraInput {
+        registration: None,
         camera: camera_with_sub("cam-ok"),
         source: Src::live(rx),
         sub: Some(sub),
@@ -862,6 +863,7 @@ async fn an_event_of_an_analysed_camera_waits_for_its_verdict() {
     tuning.analysis_clock = Some(super::super::TestClock(Arc::new(LivePace::default())));
     let probe = views(&mut tuning);
     let input = CameraInput {
+        registration: None,
         camera: camera_with_sub("cam-ok"),
         source: Src::live(rx),
         sub: Some(Src::new(Script::Frames(Some(sub))).0),
@@ -1067,3 +1069,4 @@ mod adversary;
 mod adversary_r2;
 mod adversary_r3;
 mod refusals;
+mod restart_827;

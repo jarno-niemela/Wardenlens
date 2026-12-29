@@ -46,6 +46,7 @@ async fn live_service(site: &Site) -> (Running_, mpsc::UnboundedSender<Frame>) {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Src::live(rx),
                 sub: None,
@@ -244,6 +245,7 @@ async fn a_camera_with_a_sub_path_is_served_on_both_streams() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera_with_sub("cam-ok"),
                 source: Src::live(rx),
                 sub: Some(Src::live(sub_rx)),

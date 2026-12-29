@@ -36,6 +36,7 @@ fn a_stop_during_the_first_cameras_set_up_builds_no_later_camera() {
         for i in 0..3 {
             let (_tx, rx) = mpsc::unbounded_channel();
             cams.push(CameraInput {
+                registration: None,
                 camera: camera(&format!("cam-{i}"), "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,

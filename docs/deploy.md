@@ -69,13 +69,35 @@ The value `mask` in these lines says how what was learned is used:
 
 | `mask` | meaning |
 |---|---|
-| `learning` | nothing is learned yet, so nothing is hidden. That takes days, and starts again with every start of the service, because it is kept in memory only |
+| `learning` | nothing is learned yet, so nothing is hidden. That takes days of running analysis; a restart or an update does not start it again |
 | `active` | usual motion in the learned places is hidden |
 | `too_large` | the learned places cover more than a quarter of the picture, so nothing is hidden |
+| `loading` | what was learned before the start is not read yet, so nothing is hidden |
+| `not_used` | nothing is hidden for this camera until the next start; an earlier warning names the reason |
 
 A line `a place with usual motion was learned` comes when a place is added; its `mask` says whether motion there is hidden from now on. The warning `the judge of
 the motion events has ended` means that nothing of that camera is filtered until the next start; its events are all shown. A clean stop logs the number of
 events by verdict for each camera.
+
+**What was learned survives a restart and an update** (#827). It is in the index (`index.db`), so a backup of that file has it too. Right after a start
+there is one line per analysed camera, `usual motion known at the start`:
+
+| field | meaning |
+|---|---|
+| `is_stored` | `true`: the camera goes on with what it learned before. `false`: nothing was stored, or it could not be used |
+| `day_cells`, `infrared_cells` | how much of the picture is known as a place with usual motion, by day and in infrared, of 768 cells (32 across, 24 down). 0 is normal in the first days |
+| `mask_by_day`, `mask_in_infrared` | how it is used, as in the table above |
+
+Filtering begins about 8 s after the first video of the sub stream. The time while the service is off does not count for the learning, and the clock of the
+host does not matter. What was learned is saved at most every 5 minutes and at a clean stop, so a crash loses 5 minutes of learning.
+
+| warning | what to do |
+|---|---|
+| `the stored motion mask cannot be used; the camera learns again` | nothing; it comes once. The next save replaces the damaged value |
+| `the stored motion mask could not be read` | nothing if `the stored motion mask was read at last` follows. All events are shown until then |
+| `what is learned was not saved` | look for a full disk or another program that uses the index. It is tried every 5 minutes, and the line comes at most once an hour |
+| `what is learned of this camera is no longer saved`, `the camera was removed or shows another view` | an import or `camera remove` changed the camera while the service ran: restart the service |
+| `what was learned since the last save is lost` | nothing; the stop had no time left for it. The learning goes on from the last save |
 
 To see the reason by hand:
 
