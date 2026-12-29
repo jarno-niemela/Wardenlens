@@ -3393,3 +3393,37 @@ fn adv325r3_request_null_is_refused_where_an_outer_constraint_refuses_it() {
         "a Vec<Option<_>> request passed over items that refuse null: {passed:?}"
     );
 }
+
+/// #823: the verdicts and the reasons this page reads are those of the specification, each one other than "not judged".
+#[test]
+fn the_verdicts_and_reasons_the_ui_reads_are_the_specifications() {
+    use wardenlens_ui::api::types::EventDto;
+    use wardenlens_ui::verdict::{FilterReason, Verdict};
+    let spec = load_spec();
+    let listed = |field: &str| -> Vec<String> {
+        spec.pointer(&format!(
+            "/components/schemas/EventDto/properties/{field}/enum"
+        ))
+        .and_then(Value::as_array)
+        .expect("an enum")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+    };
+    let reasons = listed("filter_reason");
+    let known: Vec<&str> = FilterReason::ALL.iter().map(|(wire, _)| *wire).collect();
+    assert_eq!(known, reasons);
+    for verdict in listed("verdict") {
+        let event: EventDto = serde_json::from_value(json!({
+            "id": 1, "camera": "cam-1", "kind": "motion", "sources": ["onvif"], "started_at": 1,
+            "ended_at": null, "end_reason": null, "truncated": false,
+            "verdict": verdict, "filter_reason": reasons.first(),
+        }))
+        .expect("an event");
+        assert_eq!(
+            Verdict::of(&event) == Verdict::None,
+            verdict == "none",
+            "{verdict}"
+        );
+    }
+}

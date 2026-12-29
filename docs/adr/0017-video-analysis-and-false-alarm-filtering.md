@@ -6,7 +6,7 @@
 - Amends: ADR 0002 "Consequences" (connection budget: section 1 here), ADR 0003 "Decision" (decoding starts on the CPU, H.265 is not analysed: sections 1 and 2),
   ADR 0004 section 8 (new crate `decode`: section 2 here), ADR 0013 section 8 (the image gains the decoder: section 2 here),
   ADR 0007 sections 1, 4, 5, 8, 9 and 12 (the verdict: sections 6 to 8 here), ADR 0014 section 4.7 (one more pinned child process: section 2 here),
-  ADR 0008 sections 1 and 10 (the sub session is permanent for an analysed camera; no recap of a filtered event: sections 1 and 7 here)
+  ADR 0008 sections 1 and 10 (the sub session of an analysed camera is held whenever the camera serves it; no recap of a filtered event: sections 1 and 7 here)
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
 - Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
 
@@ -53,6 +53,25 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
   subscriber takes no permit of ADR 0008 section 7.
 - **Connections per analysed camera: two RTSP sessions (main and sub), always, plus the event channel if the camera has one.** Before: one, and the second on demand. ADR 0002
   measured two clients per camera; a second session held for days is not measured (risk 1).
+- **The other users of the camera come first** (#822). So the lease is not held at every moment:
+  - The analysis asks for the sub stream only when the main stream has run for 10 s, and gives its lease back when the main stream is lost: a camera with room for one session
+    gives it to the recording. It then rests 1 minute, doubling to 15 with each loss of the main stream. Only an hour with both streams makes that rest 1 minute again: if the
+    second session is what makes the camera drop the main one, the gaps in the recording become rare.
+  - No video in 30 s, a refused session, or the third break without 5 minutes of video in between ends the lease too. The rest is 1 minute, doubling to 15, and 1 again after 5
+    minutes of video without a break.
+  - A refused login or session ends the lease **whenever it comes**, also long after the start and while the decoder waits: one attempt, not a row of them. A refused login, a wrong
+    codec, B-frames and a refused sandbox rest 15 minutes at once. A decoder that does not exist gives the lease back as well.
+  - Two failed connections in a row end the lease as well, also if the camera closes them without an answer or does not answer: some cameras do that after a wrong password. The
+    event sources have the same limit (ADR 0012 section 5.4). The growing rest follows. A connection that opens sets the count back. That is at most 14 attempts in the first hour
+    and 8 in each later one.
+  - When only the decoder restarts, the lease is kept.
+  - **The login guard of the event sources (ADR 0012 section 5.4) is not used**; it is part of the vendor drivers. The event source and the sub stream of a camera therefore count
+    refused logins apart. The sub stream adds one at once and then at most 4 an hour, and none if the password is wrong from the start, because then the main stream does not run.
+- **A viewer gets what he would get without the analysis** (#822). He never waits for a rest. If he is the first one since the linger time and the session of the analysis has no
+  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. This is one new
+  session per linger time at most, as many as viewers alone can start. After a refused login his session also tries again every few seconds until the linger time after him is
+  over, as before this ADR. **One limit:** a connection that has gone silent without an error counts as one with video until the idle timeout of 10 s, and who comes in that time
+  joins it: he sees the last pictures, and the new connection comes up to about 12 s later.
 - **No verdict, so every event is shown:** no sub stream configured, a codec other than H.264 (H.265 included), B-frames, or a camera whose sub session is down. The analysis
   state names the cause (section 9).
 - A camera without an event channel gets no events from this ADR. The analysis judges events, it does not raise them.
@@ -69,7 +88,7 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
 
 **The build.** One Docker stage builds `ffmpeg-8.1.4.tar.xz` (sha256 `8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac`, signature by the FFmpeg release key `FCF9
 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8` checked on 2026-12-25) with the flags in Appendix A: the H.264 decoder, the MP4 reader, scaling and the `pipe` protocol, nothing
-else. The result is one static file of 6.1 MiB, LGPL-2.1-or-later, at `/usr/local/libexec/wardenlens/ffmpeg`. The Ubuntu 24.04 package was the alternative: `ffmpeg`
+else. The result is one static file of 4.6 MiB (built in the image; 6.1 MiB with the compiler of the measuring host), LGPL-2.1-or-later, at `/usr/local/libexec/wardenlens/ffmpeg`. The Ubuntu 24.04 package was the alternative: `ffmpeg`
 7:6.1.1-3ubuntu5 needs 182 packages, 382 MiB installed, is built with GPL parts, and had no entry in `noble-updates` or `noble-security` on 2026-12-25 while upstream had released
 6.1.7.
 
@@ -101,8 +120,8 @@ The call numbers are x86_64 only; any other target reports `sandbox_unavailable`
 that one core: a process of normal priority that stays on it keeps 31 % beside 65 spinning threads and 11 % beside 256, with pauses of up to 92 ms. The other cores are not
 touched, and the threads of the service may move there; on a host with one core they cannot.
 ffmpeg decoded five good clips and a damaged one to the same bytes inside and outside. Landlock ABI 6 needs Linux 6.12; Docker's default seccomp profile allows the Landlock calls
-(moby `profiles`, `seccomp/default.json`, read 2026-12-25). The sandbox was not yet run in a container: there `/proc` shows only the container, so processes of the same uid
-outside it can use up the 256. `compose.yaml` also gets a `pids_limit` (docker task). **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every
+(moby `profiles`, `seccomp/default.json`, read 2026-12-25). `scripts/docker-selftest` passed in the image on
+2026-12-28 (Linux 7.0). In a container `/proc` shows only the container, so processes of the same uid outside it can use up the 256. `compose.yaml` also gets a `pids_limit` (docker task). **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every
 event is shown.
 
 **On an ffmpeg update** the list is traced again (`strace -f`), and `scripts/docker-selftest` decodes a good and a damaged clip and runs the probe inside the sandbox of the new
@@ -119,8 +138,8 @@ image, so a missing call or a hole fails the build check. The strace test of ADR
 | restart | after every end: kill, reap, wait 1 s doubling to 60 s; back to 1 s after 60 s of frames. Dropping the handle kills and reaps |
 | gap | a marked frame starts a new warm-up, since ffmpeg repeats pictures where it has none, and repeats must not count as "nothing moved". Marked are: every frame up to the first one after a step of over 1 s, or backwards, in media or arrival time; frames of video that gained over 1 s on its arrival time (join burst, backlog after a stall), until it gains at most 0.2 s in a second; frames that come out over 1 s later than the least delay of the last 25 frames, until the delay is within 0.4 s of it (video that cannot be decoded); every frame with a delay of over 3 s; **damaged** frames, next row |
 | damaged | ffmpeg conceals a damaged slice with the last picture, on time, so no clock shows it. Its error text does (`-loglevel repeat+error`: equal messages are written too). A frame is damaged from an error on, until 1 s after the newest video fed by then. ffmpeg writes the error before the frame. When a frame was read, the service asks the kernel what waits in the pipe of stderr, so the order of the two pipes does not matter; text that came just after the frame marks it too, which is safe. A camera whose video always makes ffmpeg complain has only damaged frames: no warm-up ends, every event is shown, and the frames say `damaged`, so the state can name it. After 1 MiB of text the session starts again |
-| delay | the start of the newest fragment fed, less the media time of the frame. ffmpeg 8.0.1 has 0.3 to 1.0 s at 5 to 25 pictures per second, a value that differs from start to start, and up to 1.8 s at one. A busy host or a slow consumer adds to it; a new steady delay is normal after 25 frames, but above 3 s in all no warm-up ends and every event is shown |
-| not marked | video lost without an error: up to about a second, and up to 7 repeats (1.4 s) at the end of a longer stretch; video at up to 1.25 times its pace. Damage without an error, measured with ffmpeg 8.0.1 on a synthetic clip: one flipped bit in one picture gave no error in 28 of 60 cases, 10 bits in 49 of 60, and then the picture was wrong, not still. In 10 s of damage in every picture (26 kinds, 5 and 15 fps) at most 4 frames in a row (0.8 s) showed nothing new without a mark. A stream made on purpose of valid still pictures cannot be told from a still scene |
+| delay | the start of the newest fragment fed, less the media time of the frame. The pinned 8.1.4 has 0.20, 0.13 and 0.12 s at 5, 15 and 25 pictures per second (synthetic clip, in the image). ffmpeg 8.0.1 of a distribution has 0.3 to 1.0 s, a value that differs from start to start, and up to 1.8 s at one. A busy host or a slow consumer adds to it; a new steady delay is normal after 25 frames, but above 3 s in all no warm-up ends and every event is shown |
+| not marked | video lost without an error: up to about a second, and up to 7 repeats (1.4 s) at the end of a longer stretch; video at up to 1.25 times its pace. Damage without an error, measured with ffmpeg 8.0.1 on a synthetic clip: one flipped bit in one picture gave no error in 28 of 60 cases, 10 bits in 49 of 60, and then the picture was wrong, not still. If a camera leaves out whole slices without a gap in RTP, there is no error either, and that part of the picture can stand still (at most 8 frames, 1.6 s, seen by the adversary in round 3 of #816 with ffmpeg 8.0.1 and a synthetic clip with 4 slices per picture). In 10 s of damage in every picture (26 kinds, 5 and 15 fps) at most 4 frames in a row (0.8 s) showed nothing new without a mark. A stream made on purpose of valid still pictures cannot be told from a still scene |
 
 Tests use small fake programs. The test with a real decoder is skipped with a message when ffmpeg is absent, and fails instead when `WARDENLENS_REQUIRE_DECODER=1`.
 `scripts/docker-selftest` always runs the real file in the sandbox, in the image, without a GPU.
@@ -235,7 +254,20 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 38,400 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switch of
 section 8, a revision, and a bitmap per mode of the learned cells that are *new since an admin last looked*) have a limit of 4 KiB and their own column. Saved at most once per
 slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged,
-oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere.
+oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere; so does a change of its address or stream (below).
+
+**In the index (#826).** Table `motion_masks`, one row per camera: the learned value and the areas, each with its limit, and a write counter for the areas. The format version is
+inside each value, for the learned one in byte 3; the index reads neither. The counter serves compare-and-swap: whoever writes the areas value, the service or a user, names the
+count it read and is refused if another write came first. **It is not the revision of section 8.** That one is inside the value and changes only with a `PUT`, so a newly learned
+area or `seen` never makes an open page outdated. A stored value out of its bounds does not keep the index from opening; damage to the file itself does, as for every table.
+
+**A mask belongs to one view (#826).** In doubt an event is shown, so the learned value and the areas are deleted when a camera is removed, and also when the **host, the port, or the
+main or sub path** of a camera changes, as an import can do: the id may then stand for another camera or another channel. The camera, its recordings and its events stay. Another
+name, login, model or Basic setting keeps the mask. **The cost:** a camera that only got a new address learns again, often for one to four days, and areas drawn by hand must be drawn
+again; the import says for which cameras. `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
+`registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. The host is only in the
+vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. Not covered: a host changed
+by hand in the vault (`vault set`, `vault mv`), a service that starts in the moment between that drop and the vault write, and a camera that is turned (residual risk 7).
 
 ## 5. The rules
 
@@ -296,7 +328,7 @@ R4 and R5 wait.
 
 ## 6. The verdict on an event
 
-> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 125 s longer (ADR 0019 section 4).
+> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 127 s longer (ADR 0019 section 4).
 
 | code | `verdict` | meaning | shown |
 |---|---|---|---|
@@ -315,8 +347,24 @@ Everything else is ignored and counted.
   kept after its close (below), becomes `none`.
 - `Judged { id, camera, verdict, at }` changes the event and emits one `Updated` with the whole event. An unchanged verdict emits nothing.
 
+**The two clocks of an input belong to the same instant.** The engine counts from one to the other, so `wall` is the time at which `mono` was read, for a frame that arrived
+some time ago too.
+
 **Deadlines** (engine timers on the monotonic clock): `pending` becomes `none` 10 s after the open, or at 30 s if a second look is running (the judge says so by `Judged` with
 `pending`). So no event stays pending because something hangs.
+
+**The way of an event to its verdict (#824).** Each analysed camera has one task with its own mask and judge.
+
+| from | queue | to | when it is full |
+|---|---|---|---|
+| analysis | ring of 10 s | judge | the oldest report goes; the hole in the frame numbers is doubt |
+| engine | 64 per camera: opened (with the first activity and the open on the monotonic clock), closed | judge | the notice is dropped and logged. That takes over 3 minutes in which the judge reads nothing and renews no lease, so the events are `none` already |
+| judges | 256 for all: leases, verdicts | engine | the judge waits, and drops nothing: a lost `real` would leave an event hidden. It renews no lease meanwhile |
+
+The engine reads the messages of the judges after those of the event sources and never waits for them. A verdict counts with the time at which the engine reads it, so one that
+waited does not get past its deadline. The judge reads what the engine tells it before it looks at the next frame. Each judgement is one line in the log with the camera id, the
+event, the verdict and the reason; at most 30 lines per camera in half an hour are at `info`, the others at `debug`, and the next one says how many they were. The counts of section 8
+are kept beside the open events. They count every closed `motion` event once, by its present verdict, and are logged at a clean stop.
 
 **After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps **every** closed `motion` event for 30 s after its
 close, with its `pending` deadline; at most 14 per camera (the open limit gives 10 + 3 in 30 s, and one was open before). A verdict for a kept event emits `Updated` with the end
@@ -327,8 +375,9 @@ look still changes it.
 **At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources
 that are still active open a **new** event at once: it costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old event becomes later does
 not matter to it. **It starts at the instant of the close on the clock of the input that triggers it** (that input's wall time minus the monotonic time since the close), never
-after that input: where the old one ends, unless the wall clock was stepped meanwhile. Then the step heals with this event, and after a step back it may start before the stored
-end of the old one. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
+after that input: where the old one ends, unless the wall clock was stepped meanwhile or the old event was opened by a late signal. Then the step heals with this event, and after a step back it may start before the stored
+end of the old one. If the wall time of that input is exactly the smallest or the largest one there is (the clamp values of a clock outside 2000 to 2099), it says nothing, and the
+new event starts at the stored end of the old one; it would start in 2000 otherwise and be pruned (#824). `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
 count as active from that verdict on, but not from before the stored end of the old event.
 
 **A doubtful event in wind that never stops still latches.** If somebody walks through such a cloth and the next event opens within about 18 s (15 s and the look-back), it is `none`, or `real` if he is seen
@@ -341,16 +390,26 @@ recording goes on, and the health report counts the latch.
 upsert also writes the verdict while the row is open and never replaces a 2. For a closed row a second statement changes only the two new columns: **from 1 to any code, from 0 to
 2, and from 3 to 2 or 0**. The end time and end reason never change.
 
-**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. `Shutdown` treats the events the engine
-holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered` rows whose `ended_at` (when the motion
-stopped; the close comes `hold` later) lies less than 30 s plus `hold` before the **newest stored time** (the latest
-end of any segment or filtered event, read once before the first statement) become `none` too. Unless the clock was set back, that time is never later than the crash, so none is
-missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
+**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. The orphan sweep does the same
+with a row it closes (#819). `Shutdown` treats the events the engine holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered`
+rows whose `ended_at` (when the motion stopped; the close comes `hold` later) lies less than 30 s plus the longest `hold` allowed, so 90 s, before the **newest stored time**
+(the latest end of any segment or filtered event) become `none` too. Start-up knows only the present `hold`, not that of the run that crashed, and an event that waited for the
+open limit closes up to 40 s after its end with any `hold` (corrected by #819). What ended after the start of this run is left out, because the recorders do not wait for the
+event store; if nothing is left, every `filtered` row becomes `none`. Unless the clock was set back or forward before the crash, however long before, the newest stored time is never later
+than the crash, so none is missed; some that closed up to a segment length earlier are shown again as well. After such a step a finished recovery time (below), or recordings from a clock that was ahead, can keep
+one hidden until the clock has passed that time. All these events may have turned real in the part nobody saw.
+
+**Dying between two of these steps is safe (#819).** The newest stored time is itself stored (table `event_recovery`, one row) before the first reset, as unfinished, and the
+last reset marks it finished in its own transaction. A start that finds an unfinished one uses it, so a run that records but dies before its recovery is done does not move the
+window past the first crash. A finished one opens no window. It only counts as one more stored time, so that repeated starts without newer recordings do not go back through
+older and older events. A damaged row, or an unfinished time later than the start, shows every filtered event. Not covered: a run that records but cannot write even this row.
 
 **Retention, rule 0 of ADR 0007 section 8.** Per camera, closed filtered events beyond the 20 newest by `(started_at_ms, id)` are deleted: same writer, same 300 s timer, at most
 250 rows per statement, before rules 1 to 3. **Overshoot between two runs:** 20 kept, plus what was filtered since: events opened in the last 330 s (a pending one can be 30 s old
 at the earlier run), at most 10 + 33 by the open limit, plus one that was open before. So at most **64** closed filtered rows per camera. Open events and segments are never
 touched. `event_counts` counts filtered rows like others.
+**After the clock was set back** (#819), new events start before the ones already kept. The order stays `(started_at_ms, id)`, as the UI sorts, so with 20 kept a newly filtered
+event is deleted at the next run until the clock has caught up. Only filtered events are affected.
 
 **R7.** The event is stored and broadcast in the step that opens it, as today. The engine never waits for the analysis.
 
@@ -377,6 +436,12 @@ So only a filtered light change shows up and goes away. The alternative, hiding 
 wait acts at once, for an open or a closed event: `filtered` removes the card; `real` and `none` put it back at the place of its start time. A page that loads later shows a
 pending event without waiting. A client that ignores the new fields shows every event the socket sends and gets the default list without filtered ones.
 
+**The live grid after a gap (#829).** What changed while the socket was away is learnt from the events listing. Every snapshot counts as the end of a gap, also the first after the
+page has loaded, so the listing is read again after it, and once more 5 s later, because the server tells the socket before it writes the store. The listing leaves false alarms out,
+but an event can also be missing because it was deleted or is not stored yet. So a closed event that was being judged before the listing was asked for, and that a complete listing
+does not have, stays; one more read with `show=filtered` looks for it, and it leaves the tile only if its verdict there is `filtered`. Because the store can be behind, a tile also asks for a
+recap 1 s after the live message that made the event eligible (its close, or a later verdict).
+
 **A new learned area is announced.** When learned cells come into `E`, Recent and the Cameras page show "New ignored area on <camera>: check" until an admin has opened the mask page,
 where the area can be locked or removed. A viewer sees the text without the link. The notice never delays or blocks the filtering; with `filter` off there is none.
 
@@ -388,7 +453,7 @@ for a deleted event.
 
 | route | role | rule |
 |---|---|---|
-| `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (new cursor version); a cursor of another choice is 400 |
+| `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (a new cursor version for `shown` and `filtered`; `all` keeps the old one, #819); a cursor of another choice is 400 |
 | `GET /api/v1/events/ws` | viewer, admin | `verdict` and `filter_reason` (or null) in every event. A change is `updated`, also for a closed event: `ended_at` tells. The snapshot holds the open events with their current verdict, filtered ones too, so a `resync` needs nothing new |
 | `POST /api/v1/events/{id}/verdict` | admin | body `{"verdict":"real"}` only; through the engine for an event it holds, else by the store statement (from any code to 2); 404 if unknown, 409 for a kind other than `motion` |
 | `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `too_large` when the mask covers over a quarter of the picture and so filters nothing (section 5), `off`, or not analysed with cause); counts since start of real, none and filtered by reason; revision |
@@ -415,7 +480,8 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names
-camera id and cause once per change, never an address.
+camera id and cause once per change, never an address; a new reason for the same cause is a line too. The same line comes at most every 15 minutes for one camera, and
+`warming_up` only when it lasts over a minute (#822).
 
 ## 10. Evaluation
 
@@ -477,14 +543,14 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 ## Consequences
 
 - Easier: Recent shows what matters without a click; the sub stream is decoded once for everything that comes later.
-- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in one place; `docker.test.sh`
-  checks the pin.
+- Harder: we build and update ffmpeg ourselves. Whoever maintains the image follows ffmpeg's security page and changes the version and sha256 in `docker/Dockerfile` and in the
+  fixture that `docker.test.sh` compares it with, and rebuilds after a glibc advisory, since the program contains the C library (steps: `docs/deploy.md`).
 - Cost for five cameras: about 17 % of one core, about 150 MiB in the children, one more permanent camera connection each. The sub hubs of ADR 0008 now always exist.
 
 ## Residual risks
 
-1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, `analysis.enabled = false` ends
-   it; the wiring task checks this on the live system.
+1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, the rests of section 1 make that rare, and
+   `analysis.enabled = false` ends it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
    whole event, is not larger than R2 allows and moves less than 4 cells. Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
    seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.
@@ -505,7 +571,9 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 7. After a camera is turned, the old mask stays for 30 days. The user can remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
    over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore filters nothing above a quarter (section 5).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
-   decoders), and 512 MiB per decoder and 256 threads for all that start together.
+   decoders), and 512 MiB per decoder and 256 threads for all that start together. Decoders
+   that are taken over one after another hold up to 256 more each, because each start counts the tasks that exist: about six of them can use up the `pids_limit` of 2048, and
+   then the service cannot start threads and recording can suffer.
 9. If the service is killed (`SIGKILL`), its decoders are not. Linux can tie a child only to the **thread** that started it, and such a thread of the service may end while the
    service runs. ffmpeg ends at the end of its input. A decoder that was taken over can stay, inside its sandbox, until the container stops.
 
@@ -515,7 +583,7 @@ Approvals needed before the decoder tasks start. Sizes and versions as of 2026-1
 
 | # | what | licence | size | without it |
 |---|---|---|---|---|
-| 1 | program **ffmpeg 8.1.4**, own minimal build in the image; build stage only: `make`, `nasm`, `xz-utils` from Debian | LGPL-2.1-or-later; the image carries the licence text and the source address | 6.1 MiB in the image, 11.2 MiB source download | no filtering at all |
+| 1 | program **ffmpeg 8.1.4**, own minimal build in the image; build stage only: `make`, `nasm`, `xz-utils` from Debian | LGPL-2.1-or-later; the image carries the licence text and the source address | 4.6 MiB in the image, 11.2 MiB source download | no filtering at all |
 | 2 | crate **landlock 0.4.8**, with `enumflags2` and `enumflags2_derive` 0.7.12, used by `decode` | MIT or Apache-2.0 | 72 KiB, 17 KiB (source) | the decoder could read the vault key, or a second container is needed |
 | 3 | crate **seccompiler 0.5.0**, used by `decode` | Apache-2.0 or BSD-3-Clause | 127 KiB (source) | a taken-over decoder could send UDP into the network and, through the limits of the service process, stop the recording |
 | 4 | new direct uses of crates already in the tree: `decode` uses `tokio` (`process`, `io-util`, `time`, `sync`), `rustix` (`process`, `thread`), `thiserror` and `core`; `cli` uses `decode` | as today | none | 1 cannot be connected |

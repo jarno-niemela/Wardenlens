@@ -409,6 +409,29 @@ fn the_replay_of_a_synced_leader_is_hello_then_the_open_set() {
     assert_eq!(session.seq(), 7);
 }
 
+/// #823: a tab that joins later learns the verdicts of the open events too.
+#[test]
+fn the_replay_keeps_the_verdict_of_an_open_event() {
+    let mut relay = relay();
+    relay.on_frame(HELLO);
+    relay.on_frame(&snapshot(1, &[], false));
+    relay.on_frame(
+        r#"{"v":1,"type":"event","seq":2,"change":"updated","event":{"id":7,"camera":"cam-1","kind":"motion","sources":["onvif"],"started_at":10,"ended_at":null,"end_reason":null,"truncated":false,"verdict":"filtered","filter_reason":"streak"}}"#,
+    );
+    let mut follower = Session::new();
+    follower.on_connect();
+    let steps: Vec<Step> = texts_to(&relay.on_join(ME), ME)
+        .iter()
+        .map(|text| follower.on_text(text))
+        .collect();
+    let Some(Step::Snapshot { open, .. }) = steps.last() else {
+        panic!("no snapshot: {steps:?}");
+    };
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].verdict.as_deref(), Some("filtered"));
+    assert_eq!(open[0].filter_reason.as_deref(), Some("streak"));
+}
+
 #[test]
 fn the_replay_of_an_empty_open_set_is_one_empty_snapshot() {
     let mut r = relay();

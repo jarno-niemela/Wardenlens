@@ -2,10 +2,11 @@
 //! `EventStore` and `EventLister` ports. The index crate has no async runtime; the cli wraps these
 //! methods in `spawn_blocking` around the shared [`Index`] and implements the async ports.
 //!
-//! **Where every rule lives.** The monotonic upsert, the heartbeat and the two closes are single
-//! statements in `sql` (`UPSERT_EVENT`, `TOUCH_EVENT`, `CLOSE_OPEN_EVENTS`, `CLOSE_STALE_EVENT`).
-//! The `CHECK`s of migration 5 refuse an unknown code or an end before the start whatever the
-//! caller does. Retention is in `prune`. Every value is a bound parameter.
+//! **Where every rule lives.** The monotonic upsert, the late verdict, the heartbeat and the two
+//! closes are single statements in `sql` (`UPSERT_EVENT`, `LATE_VERDICT`, `TOUCH_EVENT`,
+//! `CLOSE_OPEN_EVENTS`, `CLOSE_STALE_EVENT`). The `CHECK`s of migrations 5 and 7 refuse an unknown
+//! code or an end before the start whatever the caller does. Retention is in `prune`. Every value is
+//! a bound parameter.
 //!
 //! **No panics on a damaged file.** A stored row is decoded through [`Event::new`], so a row edited
 //! outside SQLite that breaks an invariant is [`IndexError::CorruptRow`] naming the column.
@@ -17,8 +18,8 @@ use rusqlite::types::ValueRef;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     EndReason, Event, EventCursor, EventEnd, EventFilter, EventId, EventKind, EventLimit,
-    EventPage, EventParts, EventSources, MAX_ENGINE_KEYS, MAX_EVENT_DURATION_MS, Transition,
-    Verdict,
+    EventPage, EventParts, EventShow, EventSources, FilterReason, MAX_ENGINE_KEYS,
+    MAX_EVENT_DURATION_MS, Transition, Verdict,
 };
 use wardenlens_core::time::UnixMs;
 
@@ -113,7 +114,7 @@ fn nullable(
     }
 }
 
-/// Decodes the column list of `GET_EVENT` and the two `LIST_EVENTS`: every column is range-checked
+/// Decodes the column list of `GET_EVENT` and the four listings: every column is range-checked
 /// again and the whole is built through [`Event::new`].
 fn decode_event(row: &rusqlite::Row<'_>) -> Result<Event, IndexError> {
     let raw = integer(row, 0, 0, "id")?;
@@ -151,6 +152,14 @@ fn decode_event(row: &rusqlite::Row<'_>) -> Result<Event, IndexError> {
     };
     let updated_at = UnixMs::new(integer(row, 7, raw, "updated_at_ms")?)
         .map_err(|_| corrupt(raw, "updated_at_ms"))?;
+    let verdict = integer(row, 8, raw, "verdict")?;
+    let filter_reason = nullable(row, 9, raw, "filter_reason")?
+        .map(|r| u8::try_from(r).map_err(|_| corrupt(raw, "filter_reason")))
+        .transpose()?;
+    let verdict = u8::try_from(verdict)
+        .ok()
+        .and_then(|code| Verdict::from_codes(code, filter_reason))
+        .ok_or(corrupt(raw, "verdict"))?;
     Event::new(EventParts {
         id,
         camera,
@@ -159,7 +168,7 @@ fn decode_event(row: &rusqlite::Row<'_>) -> Result<Event, IndexError> {
         started_at,
         end,
         updated_at,
-        verdict: Verdict::None,
+        verdict,
     })
     .map_err(|_| corrupt(raw, "event"))
 }
@@ -174,6 +183,10 @@ impl Index {
     /// inserts a row; a row that is still open gets its sources OR-ed, its end and reason set and
     /// `updated_at` raised; a row that already has an end is not touched. `camera`, `kind` and
     /// `started_at` of an existing row never change, so a stale or repeated write is a no-op.
+    ///
+    /// The verdict (ADR 0017 section 6) is written with an open row, except over a stored `Real`. A
+    /// closed event whose row is closed already is a late verdict: only the verdict changes, and only
+    /// as [`Verdict::may_become`] allows. One whose row retention has deleted is stored again.
     ///
     /// # Errors
     /// - [`IndexError::InvalidRecord`]: the id or kind has no stored code (cannot happen for an
@@ -209,25 +222,34 @@ impl Index {
                     EventEnd::Open => (None, None),
                     EventEnd::Closed { at, reason } => (Some(at.as_i64()), Some(reason.code())),
                 };
-                Ok((id, e, kind, ended, reason))
+                let filter = e.verdict().filter_reason().map(FilterReason::code);
+                Ok((id, e, kind, ended, reason, filter))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         sql::write_tx(&mut self.conn, "apply event", |w| {
-            for (id, e, kind, ended, reason) in &rows {
-                w.write(
-                    sql::UPSERT_EVENT,
-                    params![
-                        id,
-                        e.camera().as_str(),
-                        kind,
-                        e.sources().bits(),
-                        e.started_at().as_i64(),
-                        ended,
-                        reason,
-                        e.updated_at().as_i64()
-                    ],
-                )
-                .map_err(map_write("apply event"))?;
+            for (id, e, kind, ended, reason, filter) in &rows {
+                let verdict = e.verdict().code();
+                let upserted = w
+                    .write(
+                        sql::UPSERT_EVENT,
+                        params![
+                            id,
+                            e.camera().as_str(),
+                            kind,
+                            e.sources().bits(),
+                            e.started_at().as_i64(),
+                            ended,
+                            reason,
+                            e.updated_at().as_i64(),
+                            verdict,
+                            filter
+                        ],
+                    )
+                    .map_err(map_write("apply event"))?;
+                if upserted == 0 && !e.is_open() {
+                    w.write(sql::LATE_VERDICT, params![id, verdict, filter])
+                        .map_err(map_write("apply event"))?;
+                }
             }
             Ok(())
         })
@@ -262,25 +284,31 @@ impl Index {
 
     /// Start-up recovery: closes every open row as `restart` at `min(updated_at, started_at +
     /// 3,600,000)` and returns how many: [`Index::recover_open_step`] until a step closes fewer than
-    /// [`EVENT_BATCH_ROWS`]. `now` is not used: a crash costs at most the heartbeat interval of
-    /// end-time accuracy, and a close never depends on the wall clock. A caller that must not hold
-    /// the index for the whole run calls the step instead.
+    /// [`EVENT_BATCH_ROWS`]; then resets the verdicts nobody watched to their end, with
+    /// [`Index::crash_window`] and [`Index::reset_unwatched_step`]. A crash costs at most the
+    /// heartbeat interval of end-time accuracy, and a close never depends on the wall clock: `now`,
+    /// the start of this run, is used for the crash window only. A caller that must not hold the
+    /// index for the whole run calls the steps instead.
     ///
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`]. Rows closed before the failure stay closed.
-    pub fn recover_open_events(&mut self, _now: UnixMs) -> Result<u64, IndexError> {
+    pub fn recover_open_events(&mut self, now: UnixMs) -> Result<u64, IndexError> {
+        let window = self.crash_window(now)?;
         let mut total = 0u64;
         loop {
             let n = self.recover_open_step()?;
             total = total.saturating_add(n);
             if n < to_u64(EVENT_BATCH_ROWS) {
-                return Ok(total);
+                break;
             }
         }
+        while self.reset_unwatched_step(&window)? == to_u64(EVENT_BATCH_ROWS) {}
+        Ok(total)
     }
 
     /// One step of recovery: **one** write transaction (one lock acquisition) that closes at most
-    /// [`EVENT_BATCH_ROWS`] open rows as `restart`, and how many it closed. Fewer than
+    /// [`EVENT_BATCH_ROWS`] open rows as `restart`, with the verdict `None` unless it was `Real`
+    /// (nobody saw how they went on), and how many it closed. Fewer than
     /// [`EVENT_BATCH_ROWS`] (0 included) means no open row is left; 0 writes nothing.
     ///
     /// # Errors
@@ -305,7 +333,8 @@ impl Index {
 
     /// Orphan sweep: closes every open row that is not in `keep` and has not been updated for
     /// [`SWEEP_STALE_MS`] before `now`, as `abandoned`, at `min(updated_at, started_at +
-    /// 3,600,000)`, and returns how many: [`Index::sweep_plan`] and [`Index::sweep_step`] to the
+    /// 3,600,000)`, with the verdict `None` unless it was `Real`, and returns how many:
+    /// [`Index::sweep_plan`] and [`Index::sweep_step`] to the
     /// end. A row in `keep`, a row updated within the stale window and a closed row are never
     /// touched. `keep` may have any length (it only builds a set): the ADR's keep is the engine's
     /// open ids plus every queued id plus the in-flight ids, up to 65,536 and more, and the caller
@@ -475,42 +504,47 @@ impl Index {
         let mask = i64::from(cursor::kind_mask(filter));
         // One row more than asked tells whether another page follows.
         let fetch = to_i64(limit.get()).saturating_add(1);
-        let op = || IndexError::sqlite("list events");
-        let mut items = Vec::new();
-        if let Some(camera) = filter.camera() {
-            let mut stmt = sql::prepare(&self.conn, sql::LIST_EVENTS_CAMERA).map_err(op())?;
-            let mut rows = stmt
-                .query(params![
-                    camera.as_str(),
+        let (started, id) = (after.started_at_ms, after.id);
+        let no_filtered = filter.show() == EventShow::Shown;
+        let camera = filter.camera().map(CameraId::as_str);
+        // The filtered events are so few that they need no start bound.
+        let mut items = match (filter.show(), camera) {
+            (EventShow::Filtered, Some(camera)) => self.query_events(
+                sql::LIST_FILTERED_CAMERA,
+                params![camera, to, from, started, id, mask, fetch],
+            ),
+            (EventShow::Filtered, None) => self.query_events(
+                sql::LIST_FILTERED_ALL,
+                params![to, from, started, id, mask, fetch],
+            ),
+            (EventShow::All | EventShow::Shown, Some(camera)) => self.query_events(
+                sql::LIST_EVENTS_CAMERA,
+                params![
+                    camera,
                     closed_start_bound,
                     to,
                     from,
-                    after.started_at_ms,
-                    after.id,
+                    started,
+                    id,
                     mask,
-                    fetch
-                ])
-                .map_err(op())?;
-            while let Some(row) = rows.next().map_err(op())? {
-                items.push(decode_event(row)?);
-            }
-        } else {
-            let mut stmt = sql::prepare(&self.conn, sql::LIST_EVENTS_ALL).map_err(op())?;
-            let mut rows = stmt
-                .query(params![
+                    fetch,
+                    no_filtered
+                ],
+            ),
+            (EventShow::All | EventShow::Shown, None) => self.query_events(
+                sql::LIST_EVENTS_ALL,
+                params![
                     closed_start_bound,
                     to,
                     from,
-                    after.started_at_ms,
-                    after.id,
+                    started,
+                    id,
                     mask,
-                    fetch
-                ])
-                .map_err(op())?;
-            while let Some(row) = rows.next().map_err(op())? {
-                items.push(decode_event(row)?);
-            }
-        }
+                    fetch,
+                    no_filtered
+                ],
+            ),
+        }?;
         let more = items.len() > limit.get();
         items.truncate(limit.get());
         let next = match (more, items.last()) {
@@ -524,6 +558,22 @@ impl Index {
             _ => None,
         };
         Ok(EventPage::new(items, next))
+    }
+
+    /// The events a listing statement selects; its `LIMIT` bounds them.
+    fn query_events(
+        &self,
+        stmt: sql::ReadSql,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Event>, IndexError> {
+        let op = || IndexError::sqlite("list events");
+        let mut stmt = sql::prepare(&self.conn, stmt).map_err(op())?;
+        let mut rows = stmt.query(params).map_err(op())?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(op())? {
+            items.push(decode_event(row)?);
+        }
+        Ok(items)
     }
 
     /// Repairs `event_counts` against the real counts, in **one** `BEGIN IMMEDIATE` transaction

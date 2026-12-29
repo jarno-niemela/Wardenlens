@@ -41,6 +41,8 @@ fn ev(id: u64, cam: &str, start: i64, end: Option<i64>) -> EventDto {
         ended_at: end,
         end_reason: end.map(|_| "stopped".to_owned()),
         truncated: false,
+        verdict: None,
+        filter_reason: None,
     }
 }
 
@@ -470,8 +472,10 @@ fn a_busy_list_with_a_late_first_snapshot_is_not_cut_on_load() {
     page.drain();
     assert!(!page.feed.is_cut(), "cut on load");
     assert!(page.feed.can_load_more(), "infinite scroll stopped");
+    // The bound follows from the look-back (#823): 130 s and the 5 s of the gap at one event a second are 135 events, 3 pages
+    // of 50. The longer look-back is wanted: with less, a real event whose verdict comes late would be missed.
     assert!(
-        page.server.requests <= 2,
+        page.server.requests <= 3,
         "the late first snapshot cost {} requests",
         page.server.requests
     );

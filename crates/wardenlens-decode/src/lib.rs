@@ -11,6 +11,8 @@
 //! The supervisor is tested with shell scripts as decoders, and with the system's ffmpeg if there is one (`WARDENLENS_REQUIRE_DECODER=1`: a missing
 //! ffmpeg is a failure). The sandbox is tested through the real binary in `crates/wardenlens-cli/tests/decode_child_816.rs`. It needs Linux 6.12
 //! with Landlock; on an older kernel those tests check that nothing is started and print `SKIPPED` (`WARDENLENS_REQUIRE_SANDBOX=1`: a failure).
+//! `scripts/docker-selftest` runs these tests again in the image, with the image's own binary, ffmpeg and sandbox together
+//! (`WARDENLENS_TEST_LAUNCHER`, `WARDENLENS_TEST_DECODER`), and measures the delay of ffmpeg (`tests/decoder_delay.rs`).
 //!
 //! # Limits
 //! What this crate must not do: open a network connection, read the configuration, or pass anything about a camera to the child.

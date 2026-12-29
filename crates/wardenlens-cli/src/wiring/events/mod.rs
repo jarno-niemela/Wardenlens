@@ -3,8 +3,9 @@
 //!
 //! ```text
 //! sources --mpsc 1024--> engine task --(one lock per step, no await)--> hub: open set + seq
-//!   (one task per                                                        |    + broadcast 4,096 --> WebSocket tasks
-//!    camera, channel)                                                    +--> write queue --> writer task --> store
+//!   (one task per                      |        ^                        |    + broadcast 4,096 --> WebSocket tasks
+//!    camera, channel)                  |        |                        +--> write queue --> writer task --> store
+//!                 judge of the camera <-+ 64     +- 256, leases and verdicts from the judges (`wiring::judge`)
 //!                                                                  maintenance task: heartbeat, sweep, retention
 //! ```
 //!
@@ -21,9 +22,13 @@
 //! sub session, and no lock is held across an `.await`. Isolation covers **errors**. A panic is
 //! contained in its task's `JoinHandle` only in an unwinding build (the tests, a debug build): the
 //! release profile is `panic = "abort"`, where a panic anywhere ends the whole process. Where it is
-//! contained it is never silent: each `JoinError` is logged at `error` with the task (and camera),
+//! contained it is never silent: each `JoinError` of a task of this service is logged at `error` with the task (and camera),
 //! the engine and the other service tasks are watched while they run, and a source whose task
 //! panicked is treated like one that failed for good (its events close as `source_lost`).
+//!
+//! **The judges** ([`judges`]) are guests: the engine never waits for one, and reads their messages after
+//! those of the sources. Without them, or when one hangs, every event ends as shown. Their tasks are not of this service:
+//! `wiring::judge` logs one that ends or panics while the service runs, with its camera.
 //!
 //! **Shutdown order** ([`Service::stop`]), stated here because the tests pin it:
 //! 1. the sources stop (their tasks are cancelled, close their sessions, at most 2 s for Baichuan and
@@ -43,9 +48,11 @@
 mod driver;
 mod engine_task;
 mod hub;
+mod judges;
 mod maintenance;
 mod pump;
 mod queue;
+mod tally;
 mod vendor;
 mod writer;
 
@@ -58,8 +65,8 @@ use wardenlens_core::camera::CameraId;
 #[cfg(test)]
 use wardenlens_core::events::SignalSource;
 use wardenlens_core::events::{
-    Engine, EnginePolicy, EventCursor, EventFilter, EventLimit, EventListError, EventLister,
-    EventPage, EventSource, EventStore, EventSubscribe, Subscription,
+    Engine, EngineCounters, EnginePolicy, EventCursor, EventFilter, EventLimit, EventListError,
+    EventLister, EventPage, EventSource, EventStore, EventSubscribe, Subscription,
 };
 use wardenlens_core::storage::StorageSnapshot;
 use wardenlens_core::time::{Clock, UnixMs};
@@ -67,6 +74,7 @@ use wardenlens_ingest::{CancelToken, InstantClock};
 
 pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};
+pub(crate) use self::judges::{FromJudge, NOTICE_CAPACITY, Notice};
 pub(crate) use self::maintenance::Cadence;
 pub(crate) use self::vendor::{
     BaichuanEvents, BlockingLookup, DahuaEvents, FingerprintKey, FingerprintKeyUnavailable, Hosts,
@@ -263,6 +271,7 @@ pub(crate) fn after(by: Duration) -> tokio::time::Instant {
 pub(crate) struct Service {
     cancel: CancelToken,
     task: JoinHandle<()>,
+    judges: mpsc::Sender<FromJudge>,
 }
 
 impl Service {
@@ -281,15 +290,25 @@ impl Service {
         E: EventDriver + Send + 'static,
     {
         let cancel = CancelToken::new();
+        let (judges, messages) = mpsc::channel(judges::JUDGED_CAPACITY);
         let task = tokio::spawn(orchestrate(
             store,
             hub,
-            inputs,
+            (inputs, messages),
             storage,
             tuning,
             cancel.clone(),
         ));
-        Self { cancel, task }
+        Self {
+            cancel,
+            task,
+            judges,
+        }
+    }
+
+    /// Where the judges of the cameras send. The engine reads it once the start-up recovery is done.
+    pub(crate) const fn judges(&self) -> &mpsc::Sender<FromJudge> {
+        &self.judges
     }
 
     /// Asks the service to stop, in the order of the module documentation, and waits for it up to
@@ -430,7 +449,7 @@ async fn supervise<E: EventDriver + Send + 'static>(
 async fn orchestrate<S, E>(
     store: Arc<S>,
     hub: Arc<Hub>,
-    inputs: EventInputs<E>,
+    (inputs, from_judges): (EventInputs<E>, mpsc::Receiver<FromJudge>),
     storage: watch::Receiver<StorageSnapshot>,
     tuning: Tuning,
     cancel: CancelToken,
@@ -462,7 +481,7 @@ async fn orchestrate<S, E>(
         engine_task::run(
             Engine::new(tuning.policy, first_id),
             Arc::clone(&hub),
-            rx,
+            (rx, from_judges),
             (wall.clone(), mono),
             tuning.tick,
         ),
@@ -505,8 +524,9 @@ async fn orchestrate<S, E>(
         p.join().await;
     }
     drop(tx);
-    engine.join().await;
+    let counters = engine.join().await.map(|e| e.counters());
     hub.close();
+    log_verdicts(&hub, counters);
     writer_stop.cancel();
     if let Some(c) = writer.join().await {
         tracing::info!(
@@ -521,6 +541,30 @@ async fn orchestrate<S, E>(
     maintenance.join().await;
 }
 
+/// What became of the `motion` events of each camera, and what the engine did not take from the judges (`None`: it failed,
+/// and nobody knows).
+fn log_verdicts(hub: &Hub, engine: Option<EngineCounters>) {
+    for (camera, counts) in hub.verdict_counts() {
+        let [usual_motion, streak, light_change] = counts.filtered;
+        tracing::info!(
+            camera = %camera,
+            real = counts.real,
+            unjudged = counts.none,
+            usual_motion,
+            streak,
+            light_change,
+            "motion events since the start, by verdict"
+        );
+    }
+    let Some(engine) = engine else { return };
+    tracing::info!(
+        refused = engine.verdicts_refused,
+        unknown_event = engine.verdicts_unknown_event,
+        wrong_kind = engine.verdicts_wrong_kind,
+        "verdicts that changed nothing"
+    );
+}
+
 /// Failures after which the wait for the store is loud (`events_startup_blocked`).
 const BLOCKED_AFTER: u32 = 10;
 /// Time after which the wait for the store is loud.
@@ -532,8 +576,8 @@ pub(crate) fn startup_blocked(failures: u32, waited: Duration) -> bool {
     failures >= BLOCKED_AFTER || waited >= BLOCKED_FOR
 }
 
-/// Closes the rows a crash left open and reads the id seed, retrying with backoff; `None` when the
-/// stop came first. Raises `events_startup_blocked` after 10 failures or 30 s.
+/// Closes the rows a crash left open, resets the verdicts it cut off and reads the id seed, retrying
+/// with backoff; `None` when the stop came first. Raises `events_startup_blocked` after 10 failures or 30 s.
 async fn startup<S, W>(
     store: &S,
     wall: &W,
@@ -545,11 +589,13 @@ where
     W: Clock,
 {
     let started = tokio::time::Instant::now();
+    // Read once: by a retry the recorders may have stored video of this run (`EventStore::recover_open`).
+    let started_wall = wall_ms(wall);
     let mut failures = 0_u32;
     let mut delay = tuning.startup_first;
     loop {
         let attempt = async {
-            let closed = store.recover_open(wall_ms(wall)).await?;
+            let closed = store.recover_open(started_wall).await?;
             let id = store.next_id().await?;
             Ok::<_, S::Error>((closed, id))
         };

@@ -170,7 +170,7 @@ fn migration_5_adds_the_events_tables_to_a_version_4_index() {
         idx.conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        6
+        8
     );
     assert_eq!(n_rows(&idx), 0);
     assert_eq!(idx.bytes_by_tier().unwrap().hot.segments, 1);
@@ -552,7 +552,9 @@ fn w5_a_backward_clock_step_is_clamped_by_the_upsert() {
                 T + 50_000,
                 None::<i64>,
                 None::<i64>,
-                T + 10_000
+                T + 10_000,
+                0,
+                None::<i64>
             ],
         )
         .unwrap();
@@ -567,7 +569,18 @@ fn w5_a_backward_clock_step_is_clamped_by_the_upsert() {
     idx.conn
         .execute(
             sql::UPSERT_EVENT,
-            rusqlite::params![1, "cam1", 1, 1, T + 50_000, T + 51_000, 1, T + 51_000],
+            rusqlite::params![
+                1,
+                "cam1",
+                1,
+                1,
+                T + 50_000,
+                T + 51_000,
+                1,
+                T + 51_000,
+                0,
+                None::<i64>
+            ],
         )
         .unwrap();
     assert!(

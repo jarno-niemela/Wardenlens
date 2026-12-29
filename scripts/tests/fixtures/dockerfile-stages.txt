@@ -1,0 +1,44 @@
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS ui-build
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS ffmpeg-build
+FROM builder AS fsutil-tests-build
+FROM builder AS decoder-tests-build
+FROM nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:29e5e3425e2e0f5a4e97c9fb4695ba4887cd78210a43cf94c3bcafc6ab01c5e6 AS base
+FROM base AS selftest
+FROM base AS runtime
+--
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
+WORKDIR /src
+ENV AWS_LC_SYS_USE_SYSTEM=0     AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu=0
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY third_party ./third_party
+COPY cameras ./cameras
+RUN cargo build --release --locked -p wardenlens-cli -p wardenlens-tls
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS ffmpeg-build
+ENV FFMPEG_VERSION=8.1.4     FFMPEG_SHA256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+WORKDIR /ffmpeg
+RUN apt-get update  && apt-get install -y --no-install-recommends make nasm xz-utils  && rm -rf /var/lib/apt/lists/*
+ADD https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz ffmpeg.tar.xz
+RUN echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum --check --strict -  && mkdir src  && tar -xJf ffmpeg.tar.xz -C src --strip-components=1
+RUN cd src  && ./configure --disable-everything --disable-autodetect --disable-network --disable-doc --disable-ffplay --disable-ffprobe --disable-avdevice       --disable-swresample --disable-debug --enable-decoder=h264 --enable-parser=h264 --enable-demuxer=mov --enable-protocol=pipe       --enable-filter=scale,fps,format --enable-encoder=rawvideo --enable-muxer=rawvideo --extra-cflags=-fstack-protector-strong --extra-ldexeflags=-static  && make -j"$(nproc)" ffmpeg
+RUN install -D -m 0755 src/ffmpeg /out/libexec/ffmpeg  && install -D -m 0644 src/COPYING.LGPLv2.1 /out/licence/COPYING.LGPLv2.1  && { echo "ffmpeg ${FFMPEG_VERSION}, LGPL-2.1-or-later, not modified. Source:";       echo "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz";       echo "sha256 ${FFMPEG_SHA256}";       /out/libexec/ffmpeg -version | grep '^configuration: ';       dpkg-query -W -f='It contains the static C library of Debian, glibc ${Version}, LGPL-2.1-or-later. Source: https://sources.debian.org/src/glibc/\n' libc6-dev;     } > /out/licence/SOURCE  && grep -q '^configuration: ' /out/licence/SOURCE  && grep -q 'glibc [0-9]' /out/licence/SOURCE  && chmod 0644 /out/licence/SOURCE
+FROM nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:29e5e3425e2e0f5a4e97c9fb4695ba4887cd78210a43cf94c3bcafc6ab01c5e6 AS base
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+RUN apt-get update  && apt-get install -y --no-install-recommends ca-certificates  && rm -rf /var/lib/apt/lists/*  && groupadd --system --gid 10001 wardenlens  && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin wardenlens
+COPY --from=ffmpeg-build --chown=0:0 /out/libexec/ /usr/local/libexec/wardenlens/
+COPY --from=ffmpeg-build --chown=0:0 /out/licence/ /usr/local/share/licenses/ffmpeg/
+FROM base AS selftest
+COPY --from=builder /src/target/release/wardenlens /usr/local/bin/wardenlens
+COPY --from=fsutil-tests-build /out/ /selftest/fsutil/
+COPY --from=decoder-tests-build /out/tests/ /selftest/decoder/
+COPY --from=decoder-tests-build /out/programs/ /selftest/programs/
+USER 10001:10001
+FROM base AS runtime
+COPY --from=builder /src/target/release/wardenlens /usr/local/bin/wardenlens
+COPY --from=ui-build /wardenlens-ui-build/target/ui/dist/ /usr/local/share/wardenlens/ui/
+COPY docker/entrypoint.sh /usr/local/bin/wardenlens-entrypoint
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/wardenlens-entrypoint"]
+CMD ["serve"]

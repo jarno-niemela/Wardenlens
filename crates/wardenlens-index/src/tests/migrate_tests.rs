@@ -14,15 +14,15 @@ fn with_real(extra: Migration) -> Vec<Migration> {
     v
 }
 
-/// Synthetic steps on top of the real migrations 1 to 6.
-const S7: Migration = Migration {
-    version: 7,
+/// Synthetic steps on top of the real migrations 1 to 8.
+const S9: Migration = Migration {
+    version: 9,
     sql: "ALTER TABLE segments ADD COLUMN note TEXT; CREATE TABLE extra (x INTEGER); \
-          INSERT INTO extra VALUES (1); PRAGMA user_version = 7;",
+          INSERT INTO extra VALUES (1); PRAGMA user_version = 9;",
 };
-const S8: Migration = Migration {
-    version: 8,
-    sql: "CREATE TABLE fifth (y INTEGER); PRAGMA user_version = 8;",
+const S10: Migration = Migration {
+    version: 10,
+    sql: "CREATE TABLE fifth (y INTEGER); PRAGMA user_version = 10;",
 };
 
 fn version(c: &Connection) -> i64 {
@@ -54,7 +54,7 @@ fn migrations_are_numbered_1_to_n_and_each_script_sets_its_own_version() {
 #[test]
 fn empty_database_migrates_from_zero() {
     let (f, idx) = open_new();
-    assert_eq!(version(&idx.conn), 6);
+    assert_eq!(version(&idx.conn), 8);
     let names: Vec<_> = schema(&idx.conn).into_iter().map(|(_, n)| n).collect();
     for want in [
         "segments",
@@ -67,12 +67,13 @@ fn empty_database_migrates_from_zero() {
         "sessions_user",
         "auth_keys",
         "auth_generation",
+        "motion_masks",
     ] {
         assert!(names.iter().any(|n| n == want), "{want}");
     }
     assert!(!names.iter().any(|n| n == "schema_version"));
     drop(idx);
-    assert_eq!(version(&raw(&f.path)), 6);
+    assert_eq!(version(&raw(&f.path)), 8);
 }
 
 #[test]
@@ -82,10 +83,10 @@ fn older_database_migrates_step_by_step_keeping_its_rows() {
     idx.insert(&rec("cam1", BASE, 1000, 5, 1), Tier::Hot)
         .unwrap();
     drop(idx);
-    let mut v8 = MIGRATIONS.to_vec();
-    v8.extend([S7, S8]);
-    let idx = Index::open_with(&f.path, &v8, || {}).unwrap();
-    assert_eq!(version(&idx.conn), 8);
+    let mut v10 = MIGRATIONS.to_vec();
+    v10.extend([S9, S10]);
+    let idx = Index::open_with(&f.path, &v10, || {}).unwrap();
+    assert_eq!(version(&idx.conn), 10);
     let rows: i64 = idx
         .conn
         .query_row("SELECT count(*) FROM segments", [], |r| r.get(0))
@@ -103,16 +104,16 @@ fn a_failing_step_rolls_back_alone_and_the_older_version_stays_usable() {
     let f = fixture();
     drop(Index::open(&f.path).unwrap());
     let bad = Migration {
-        version: 7,
-        sql: "CREATE TABLE half (x); SELECT * FROM nope; PRAGMA user_version = 7;",
+        version: 9,
+        sql: "CREATE TABLE half (x); SELECT * FROM nope; PRAGMA user_version = 9;",
     };
     let err = Index::open_with(&f.path, &with_real(bad), || {}).unwrap_err();
     assert!(
-        matches!(err, IndexError::Migration { version: 7, .. }),
+        matches!(err, IndexError::Migration { version: 9, .. }),
         "{err:?}"
     );
     let mut idx = Index::open(&f.path).unwrap();
-    assert_eq!(version(&idx.conn), 6);
+    assert_eq!(version(&idx.conn), 8);
     assert!(!schema(&idx.conn).iter().any(|(_, n)| n == "half"));
     idx.insert(&rec("cam1", BASE, 1000, 5, 1), Tier::Hot)
         .unwrap();
@@ -135,22 +136,22 @@ fn a_script_that_forgets_its_version_is_rolled_back() {
     let f = fixture();
     drop(Index::open(&f.path).unwrap());
     let lazy = Migration {
-        version: 7,
+        version: 9,
         sql: "CREATE TABLE lazy (x);",
     };
     let err = Index::open_with(&f.path, &with_real(lazy), || {}).unwrap_err();
     assert!(
-        matches!(err, IndexError::MigrationDidNotAdvance { version: 7 }),
+        matches!(err, IndexError::MigrationDidNotAdvance { version: 9 }),
         "{err:?}"
     );
     let c = raw(&f.path);
-    assert_eq!(version(&c), 6);
+    assert_eq!(version(&c), 8);
     assert!(!schema(&c).iter().any(|(_, n)| n == "lazy"));
 }
 
 #[test]
 fn newer_version_is_a_typed_error_and_the_file_is_untouched() {
-    for newer in [7_i64, 8, 1_000_000, i64::from(i32::MAX)] {
+    for newer in [9_i64, 10, 1_000_000, i64::from(i32::MAX)] {
         let f = fixture();
         drop(Index::open(&f.path).unwrap());
         raw(&f.path)
@@ -159,7 +160,7 @@ fn newer_version_is_a_typed_error_and_the_file_is_untouched() {
         let before = snapshot(f.dir.path());
         let err = Index::open(&f.path).unwrap_err();
         assert!(
-            matches!(err, IndexError::SchemaTooNew { found, supported: 6 } if found == newer),
+            matches!(err, IndexError::SchemaTooNew { found, supported: 8 } if found == newer),
             "{err:?}"
         );
         assert_eq!(before, snapshot(f.dir.path()), "version {newer}");
@@ -212,9 +213,9 @@ fn statements(sql: &str) -> Vec<String> {
 /// The copy is what a power cut would leave; it must open at the old version, usable.
 #[test]
 fn a_crash_after_any_statement_of_a_migration_leaves_the_old_version_usable() {
-    // Migrations 1 to 6 from empty (real); migration 7 (synthetic) on top, with a real row.
+    // Migrations 1 to 8 from empty (real); migration 9 (synthetic) on top, with a real row.
     let mut m = MIGRATIONS.to_vec();
-    m.push(S7);
+    m.push(S9);
     for step in m.iter().copied() {
         let base = &m[..usize::try_from(step.version - 1).unwrap()];
         let label = step.version;
@@ -266,7 +267,7 @@ fn a_crash_after_any_statement_of_a_migration_leaves_the_old_version_usable() {
 #[test]
 fn a_failure_after_any_statement_rolls_back_to_the_exact_old_schema() {
     let mut all = MIGRATIONS.to_vec();
-    all.push(S7);
+    all.push(S9);
     for step in all.iter().copied() {
         let stmts = statements(step.sql);
         let base: Vec<Migration> = all[..usize::try_from(step.version - 1).unwrap()].to_vec();
@@ -299,16 +300,16 @@ fn a_migration_that_ends_its_transaction_keeps_the_cause() {
     drop(Index::open(&f.path).unwrap());
     for (sql, rollback) in [
         (
-            "CREATE TABLE half (x); COMMIT; PRAGMA user_version = 7;",
+            "CREATE TABLE half (x); COMMIT; PRAGMA user_version = 9;",
             false,
         ),
         (
-            "CREATE TABLE half (x); ROLLBACK; PRAGMA user_version = 7;",
+            "CREATE TABLE half (x); ROLLBACK; PRAGMA user_version = 9;",
             false,
         ),
     ] {
         let _ = rollback;
-        let bad = Migration { version: 7, sql };
+        let bad = Migration { version: 9, sql };
         let err = Index::open_with(&f.path, &with_real(bad), || {}).unwrap_err();
         assert!(
             matches!(err, IndexError::NotADataWrite { op: "migrate" }),
@@ -324,11 +325,11 @@ fn a_migration_trigger_that_rolls_back_is_a_transaction_ended_error() {
     let f = fixture();
     drop(Index::open(&f.path).unwrap());
     let bad = Migration {
-        version: 7,
+        version: 9,
         sql: "CREATE TRIGGER adv_t BEFORE INSERT ON segments BEGIN SELECT RAISE(ROLLBACK, 'x'); END; \
               INSERT INTO segments (camera_id, started_at_ms, duration_ms, ended_at_ms, bytes, \
               frame_count, tier) VALUES ('c', 1700000000000, 1000, 1700000001000, 1, 1, 0); \
-              PRAGMA user_version = 7;",
+              PRAGMA user_version = 9;",
     };
     let err = Index::open_with(&f.path, &with_real(bad), || {}).unwrap_err();
     assert!(
@@ -336,5 +337,5 @@ fn a_migration_trigger_that_rolls_back_is_a_transaction_ended_error() {
         "{err:?}"
     );
     let idx = Index::open(&f.path).unwrap();
-    assert_eq!(version(&idx.conn), 6);
+    assert_eq!(version(&idx.conn), 8);
 }

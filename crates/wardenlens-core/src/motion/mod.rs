@@ -58,7 +58,7 @@ mod scene;
 #[cfg(test)]
 mod track_tests;
 
-pub use activity::{Activity, LightStep, Report, StepCause, ValidFrame};
+pub use activity::{Activity, KeptReport, LightStep, Report, StepCause, ValidFrame};
 pub use analyser::MotionAnalyser;
 pub use constants::{CELLS, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 pub use frame::{Frame, FrameSizeError, FrameTime};

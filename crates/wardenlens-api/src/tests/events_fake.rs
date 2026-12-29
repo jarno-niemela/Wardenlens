@@ -13,7 +13,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Change, EndReason, Event, EventCursor, EventEnd, EventFeed, EventFilter, EventId, EventKind,
     EventLimit, EventListError, EventLister, EventPage, EventParts, EventSource, EventSources,
-    EventSubscribe, FeedError, Subscription, Transition,
+    EventSubscribe, FeedError, FilterReason, Subscription, Transition, Verdict,
 };
 use wardenlens_core::time::UnixMs;
 
@@ -42,10 +42,39 @@ pub(crate) fn event(id: u64, camera: &str, kind: EventKind, start: i64, end: Opt
             },
         },
         updated_at: UnixMs::new(start).unwrap(),
-        verdict: wardenlens_core::events::Verdict::None,
+        verdict: Verdict::None,
     })
     .unwrap()
 }
+
+/// `e` with `verdict` (which must fit its kind).
+pub(crate) fn judged(e: Event, verdict: Verdict) -> Event {
+    let mut parts = e.into_parts();
+    parts.verdict = verdict;
+    Event::new(parts).unwrap()
+}
+
+/// Every verdict, with the two fields of its JSON.
+pub(crate) const VERDICTS: [(Verdict, &str, Option<&str>); 6] = [
+    (Verdict::None, "none", None),
+    (Verdict::Pending, "pending", None),
+    (Verdict::Real, "real", None),
+    (
+        Verdict::Filtered(FilterReason::UsualMotion),
+        "filtered",
+        Some("usual_motion"),
+    ),
+    (
+        Verdict::Filtered(FilterReason::Streak),
+        "filtered",
+        Some("streak"),
+    ),
+    (
+        Verdict::Filtered(FilterReason::LightChange),
+        "filtered",
+        Some("light_change"),
+    ),
+];
 
 struct State {
     /// Every event by id: the store.

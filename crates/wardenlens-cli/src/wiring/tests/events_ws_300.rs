@@ -184,7 +184,7 @@ impl Accept for Pipes {
     }
 }
 
-struct Rig {
+pub(in crate::wiring) struct Rig {
     feed: mpsc::UnboundedSender<DuplexStream>,
     /// The HTTP server's stop token (what `run` cancels first at shutdown).
     stop: CancelToken,
@@ -193,7 +193,7 @@ struct Rig {
     link: Link,
     stor: Stor,
     /// `Bearer ...` values, one principal each.
-    bearers: Vec<String>,
+    pub(in crate::wiring) bearers: Vec<String>,
     /// The token store the router authenticates with (and re-validates against).
     registry: Arc<Tokens>,
     /// The ids of the tokens, in the order of `bearers`.
@@ -228,6 +228,34 @@ enum Wiring {
 /// from `api_keys` (extra lines of the `[api]` table), `cameras` cameras and a healthy storage
 /// snapshot.
 fn rig(api_keys: &str, limits: HttpLimits, tokens: usize, cameras: &[&str], wired: Wiring) -> Rig {
+    rig_with(api_keys, limits, tokens, cameras, |router, config, stop| {
+        let settings = event_socket_settings(config, stop);
+        match wired {
+            Wiring::Unwired => router,
+            Wiring::Run => wardenlens_api::with_event_socket(router, settings),
+            Wiring::Feed(capacity) => {
+                wardenlens_api::with_event_socket(router, settings.with_feed_capacity(capacity))
+            }
+        }
+    })
+}
+
+/// One bearer, no camera, and the events of `ports`, as `run` wires them.
+pub(in crate::wiring) fn rig_of_events(ports: events::Ports) -> Rig {
+    let limits = limits(8, Duration::from_secs(1));
+    rig_with("", limits, 1, &[], |router, config, stop| {
+        let router = wardenlens_api::with_event_socket(router, event_socket_settings(config, stop));
+        with_events(router, EventSettings::new(ports))
+    })
+}
+
+fn rig_with(
+    api_keys: &str,
+    limits: HttpLimits,
+    tokens: usize,
+    cameras: &[&str],
+    wire: impl FnOnce(Router, &Config, &CancelToken) -> Router,
+) -> Rig {
     let config = Config::from_toml_str(&MINIMAL.replacen(
         "listen = \"127.0.0.1:8080\"\n",
         &format!("listen = \"127.0.0.1:8080\"\n{api_keys}\n"),
@@ -266,16 +294,7 @@ fn rig(api_keys: &str, limits: HttpLimits, tokens: usize, cameras: &[&str], wire
         NoSegments,
     );
     let stop = CancelToken::new();
-    let router = match wired {
-        Wiring::Unwired => router,
-        Wiring::Run => {
-            wardenlens_api::with_event_socket(router, event_socket_settings(&config, &stop))
-        }
-        Wiring::Feed(capacity) => wardenlens_api::with_event_socket(
-            router,
-            event_socket_settings(&config, &stop).with_feed_capacity(capacity),
-        ),
-    };
+    let router = wire(router, &config, &stop);
     let (feed, rx) = mpsc::unbounded_channel();
     let stats = ConnectionStats::default();
     let task = tokio::spawn(http::serve(
@@ -322,7 +341,7 @@ impl Reply {
     }
 }
 
-struct Client {
+pub(in crate::wiring) struct Client {
     io: DuplexStream,
     buf: Vec<u8>,
 }
@@ -413,7 +432,7 @@ impl Client {
     }
 
     /// An upgraded socket: the request succeeded with `101`.
-    async fn open(rig: &Rig, bearer: &str) -> Self {
+    pub(in crate::wiring) async fn open(rig: &Rig, bearer: &str) -> Self {
         let (client, reply) = Self::request(rig, 64 * 1024, Some(bearer), &[]).await;
         assert_eq!(reply.status, 101);
         client
@@ -437,6 +456,17 @@ impl Client {
         match self.frame().await {
             Some((OP_TEXT, p)) => serde_json::from_slice(&p).unwrap(),
             other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    /// The next text frame of a client that answers pings.
+    pub(in crate::wiring) async fn message(&mut self) -> Value {
+        loop {
+            match self.frame().await {
+                Some((OP_TEXT, p)) => return serde_json::from_slice(&p).unwrap(),
+                Some((OP_PING, p)) => self.send(&frame(true, OP_PONG, &p)).await,
+                other => panic!("expected a text frame, got {other:?}"),
+            }
         }
     }
 

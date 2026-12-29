@@ -119,7 +119,7 @@ fn make_v1(f: &Fx) {
     drop(idx);
     let c = raw(&f.path);
     c.execute_batch(
-        "DROP TABLE api_tokens; DROP TABLE cameras; DROP TABLE event_counts; \
+        "DROP TABLE motion_masks; DROP TABLE api_tokens; DROP TABLE cameras; DROP TABLE event_recovery; DROP TABLE event_counts; \
          DROP TABLE events; DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; \
          DROP TABLE auth_generation; PRAGMA user_version = 1;",
     )
@@ -148,7 +148,7 @@ fn a_version_1_index_migrates_to_2_keeping_segments_which_are_then_orphans() {
     let v: i64 = raw(&f.path)
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 6);
+    assert_eq!(v, 8);
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn a_refused_stored_path_never_appears_in_the_error_debug_or_display() {
             .unwrap();
         for (n, p) in leaks.iter().enumerate() {
             c.execute(
-                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/plain', ?2, 1, 1, 0)",
+                "INSERT INTO cameras VALUES (?1, 'acme/c1', 554, '/plain', ?2, 1, 1, 0, 0)",
                 rusqlite::params![format!("cam{n}"), p],
             )
             .unwrap();

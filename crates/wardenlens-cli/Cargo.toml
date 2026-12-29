@@ -53,8 +53,6 @@ wardenlens-vault = { path = "../wardenlens-vault" }
 zeroize = "1"
 
 [dev-dependencies]
-# Reports without pictures, for the measurements of `analysis measure` (#866).
-wardenlens-core = { workspace = true, features = ["test-support"] }
 # Test certificates and clients of the TLS listener (#295): synthetic, generated at test time (ADR 0016 Decision 1).
 rcgen = { workspace = true }
 wardenlens-tls = { path = "../wardenlens-tls", features = ["testing"] }
@@ -66,6 +64,8 @@ tempfile = { workspace = true }
 # Tests drive the real accept loop with raw sockets, and build the storage loop on one filesystem.
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "test-util"] }
 wardenlens-storage = { path = "../wardenlens-storage", features = ["test-support"] }
+# Reports of moving cells without pictures, for the judge of the events (#824) and `analysis measure` (#866).
+wardenlens-core = { workspace = true, features = ["test-support"] }
 # `Index::busy_timeout`: the tests read the scoped busy timeout back.
 wardenlens-index = { path = "../wardenlens-index", features = ["test-support"] }
 

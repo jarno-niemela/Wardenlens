@@ -10,7 +10,9 @@
 //!
 //! Deadlines run on the monotonic clock (`Arrival::mono`); stored times are wall-clock. Every input
 //! first expires the deadlines at or before the engine's own clock `m = max(input.mono, last m)`,
-//! then is applied, then expires again, so a rule's result does not depend on when a `Tick` ran. The
+//! then is applied, then expires again, so a rule's result does not depend on when a `Tick` ran. One
+//! exception: the event that follows a filtered one at `max_open` starts on the wall clock of the input
+//! that triggers the close, so across a step of that clock its start does depend on it. The
 //! two verdict inputs skip the second time: `Judged` can open an event too (a late `Filtered`
 //! releases the sources that a `max_open` close latched), but every timer they set, that event's
 //! included, lies after `m`.
@@ -28,7 +30,7 @@ use super::engine_key::OpenEv;
 use super::engine_key::{BURST, KeyState};
 #[cfg(test)]
 use super::engine_rules::clamp_end;
-use super::engine_rules::{Shared, Who, wall_before};
+use super::engine_rules::{Shared, Who, is_clamp, wall_before};
 use super::{
     Arrival, EndReason, EventId, EventKind, EventSource, EventSources, RawSignal, SignalState,
     Transition, Verdict,
@@ -472,7 +474,8 @@ impl Engine {
                     camera: &camera,
                     kind,
                 };
-                let due_wall = wall_before(wall, m.saturating_sub(due_at));
+                let due_wall =
+                    (!is_clamp(wall)).then(|| wall_before(wall, m.saturating_sub(due_at)));
                 self.shared.on_due(out, who, k, (due_wall, due_at), due);
             }
             sync(&mut self.deadlines, &self.shared, &camera, kind, k);

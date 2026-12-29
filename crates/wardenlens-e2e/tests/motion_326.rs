@@ -351,15 +351,21 @@ async fn events_from_before_the_page_loaded_color_the_tiles() {
             f.wait_for(&format!("{} === 'playing'", tile_attr("cam-yard", "recap")))
                 .await
                 .unwrap();
-            // The listing the page read is one bounded page, from two hours back, with no kind.
+            // The listing is read at the load, after the first snapshot, and once more some seconds later (#829). Each is one bounded
+            // page, from two hours back, with no kind.
+            f.wait_for("performance.getEntriesByType('resource').filter((e) => e.name.includes('/api/v1/events?')).length === 3")
+                .await
+                .unwrap();
             let queries = f.world().event_queries();
-            assert_eq!(queries.len(), 1, "{queries:?}");
-            assert_eq!(queries[0].from.as_deref(), Some("2026-01-15T10:00:00.000Z"));
-            assert_eq!(queries[0].limit.as_deref(), Some("100"));
-            assert_eq!(
-                (&queries[0].kind, &queries[0].to, &queries[0].cursor),
-                (&None, &None, &None)
-            );
+            assert_eq!(queries.len(), 3, "{queries:?}");
+            for query in &queries {
+                assert_eq!(query.from.as_deref(), Some("2026-01-15T10:00:00.000Z"));
+                assert_eq!(query.limit.as_deref(), Some("100"));
+                assert_eq!(
+                    (&query.kind, &query.to, &query.cursor, &query.show),
+                    (&None, &None, &None, &None)
+                );
+            }
         })
         .await
         .unwrap();

@@ -298,6 +298,19 @@ async fn every_bad_parameter_is_400_with_the_json_error_and_never_reaches_the_st
         ("empty cursor", "?cursor=".into()),
         ("long cursor", format!("?cursor={long_cursor}")),
         ("repeated cursor", "?cursor=c1&cursor=c2".into()),
+        // show: the three names exactly
+        ("empty show", "?show=".into()),
+        ("uppercase show", "?show=Shown".into()),
+        ("padded show", "?show=shown%20".into()),
+        ("two in one show", "?show=shown,filtered".into()),
+        ("a verdict as show", "?show=real".into()),
+        ("another verdict as show", "?show=pending".into()),
+        ("a reason as show", "?show=streak".into()),
+        ("a boolean show", "?show=true".into()),
+        ("a cursor version as show", "?show=e1".into()),
+        ("a show that is not UTF-8", "?show=%FF".into()),
+        ("a show with a NUL", "?show=all%00".into()),
+        ("repeated show", "?show=all&show=all".into()),
     ];
     for (name, query) in &rows {
         let (status, body) = get(&app, &auth, query).await;
@@ -426,10 +439,11 @@ async fn an_event_has_exactly_the_documented_fields_and_nothing_else() {
         json!({
             "events": [
                 {"id": 7, "camera": "cam-a", "kind": "line_cross", "sources": ["onvif"],
-                 "started_at": T0, "ended_at": null, "end_reason": null, "truncated": false},
+                 "started_at": T0, "ended_at": null, "end_reason": null, "truncated": false,
+                 "verdict": "none", "filter_reason": null},
                 {"id": 6, "camera": "cam-a", "kind": "motion", "sources": ["onvif"],
                  "started_at": T0 - 2 * MIN, "ended_at": T0 - MIN, "end_reason": "stopped",
-                 "truncated": false}
+                 "truncated": false, "verdict": "none", "filter_reason": null}
             ],
             "next_cursor": null
         })
@@ -482,7 +496,7 @@ async fn the_list_needs_a_credential_and_only_get_is_allowed() {
 /// declares the same ones.
 #[tokio::test]
 async fn the_schema_enums_are_the_cores_and_the_socket_schemas() {
-    use wardenlens_core::events::{EndReason, EventSource};
+    use wardenlens_core::events::{EndReason, EventSource, FilterReason, Verdict};
     let kinds: Vec<&str> = EventKind::ALL
         .iter()
         .filter(|k| **k != EventKind::ClientDisconnect)
@@ -490,6 +504,12 @@ async fn the_schema_enums_are_the_cores_and_the_socket_schemas() {
         .collect();
     let sources: Vec<&str> = EventSource::ALL.iter().map(|s| s.as_str()).collect();
     let reasons: Vec<&str> = EndReason::ALL.iter().map(|r| r.as_str()).collect();
+    // Every code a stored verdict can have; a filtered one needs a reason.
+    let verdicts: Vec<&str> = (0..=u8::MAX)
+        .filter_map(|c| Verdict::from_codes(c, None).or(Verdict::from_codes(c, Some(1))))
+        .map(Verdict::as_str)
+        .collect();
+    let filter_reasons: Vec<&str> = FilterReason::ALL.iter().map(|r| r.as_str()).collect();
     let (app, auth) = app(None);
     let req = Request::builder()
         .uri("/api/v1/openapi.json")
@@ -512,8 +532,12 @@ async fn the_schema_enums_are_the_cores_and_the_socket_schemas() {
         sources
     );
     assert_eq!(names(&dto["properties"]["end_reason"]["enum"]), reasons);
+    assert_eq!(names(&dto["properties"]["verdict"]["enum"]), verdicts);
+    let reason = &dto["properties"]["filter_reason"];
+    assert_eq!(names(&reason["enum"]), filter_reasons);
+    assert_eq!(reason["enum"][0], Value::Null, "null is allowed");
     let required = names(&dto["required"]);
-    for field in ["ended_at", "end_reason"] {
+    for field in ["ended_at", "end_reason", "verdict", "filter_reason"] {
         assert!(required.iter().any(|r| r == field), "{field} not required");
     }
     assert!(
@@ -532,5 +556,15 @@ async fn the_schema_enums_are_the_cores_and_the_socket_schemas() {
     assert_eq!(
         record["end_reason"]["enum"],
         dto["properties"]["end_reason"]["enum"]
+    );
+    assert_eq!(
+        record["verdict"]["enum"],
+        dto["properties"]["verdict"]["enum"]
+    );
+    assert_eq!(record["filter_reason"]["enum"], reason["enum"]);
+    assert_eq!(
+        names(&file["$defs"]["event_record"]["required"]),
+        required,
+        "both schemas require the same fields"
     );
 }

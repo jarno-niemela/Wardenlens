@@ -124,6 +124,7 @@ pub(crate) async fn run<S, W>(
                     };
                     match done {
                         Ok(r) => tracing::debug!(
+                            filtered = r.filtered,
                             recording_rule = r.recording_rule,
                             camera_cap = r.camera_cap,
                             backstop = r.backstop,

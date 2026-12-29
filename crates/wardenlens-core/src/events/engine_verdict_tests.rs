@@ -926,6 +926,32 @@ fn the_start_of_the_next_event_saturates_at_the_smallest_time() {
     }
 }
 
+/// A clock that shows a time outside 2000 to 2099 is clamped. The next event then starts at the stored
+/// end of the old one, whichever input closes that and however late; one ms beside the clamp it is a
+/// time like any other.
+#[test]
+fn with_a_broken_clock_the_next_event_starts_at_the_stored_end_of_the_old_one() {
+    let (min, max) = (UnixMs::MIN.as_i64(), UnixMs::MAX.as_i64());
+    let end = T0 + 60_000;
+    for late in [0u32, 1, 250, 3_000] {
+        let before = |wall: i64| (wall - i64::from(late)).max(min);
+        for (wall, want) in [
+            (min, end),
+            (max, end),
+            (min + 1, before(min + 1)),
+            (max - 1, before(max - 1)),
+        ] {
+            for input in every_input(arrival(wall, 60_000 + u64::from(late))) {
+                let mut r = endless(USUAL);
+                let out = r.step(input.clone());
+                assert_eq!(out[1].change, Change::Opened);
+                let start = out[1].event.started_at().as_i64();
+                assert_eq!(start, want, "{late} {input:?}");
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------- the stop
 
 #[test]

@@ -200,6 +200,28 @@ fn subscribing_beyond_max_streams_is_refused_and_a_dropped_subscriber_frees_its_
     assert!(h.subscribe().is_ok());
 }
 
+/// The analysis is a subscriber, but no viewer (ADR 0017 section 1): it takes no place, and gives none either.
+#[test]
+fn a_subscriber_of_the_process_costs_no_viewer_its_place() {
+    let clock = Arc::new(FakeClock::default());
+    let h = LiveHub::new(
+        CameraId::new("cam-a").unwrap(),
+        StreamRole::Sub,
+        limits(|i| i.max_streams = 1),
+        SharedClock(Arc::clone(&clock)),
+    );
+    at(&h, &clock, 0, key(0));
+    let full = Some(HubError::TooManySubscribers { max: 1 });
+    let analysis = h.handle().in_process().clone().subscribe().unwrap();
+    let viewer = h.subscribe().unwrap();
+    assert_eq!(h.subscribe().err(), full);
+    drop(analysis);
+    assert_eq!(h.subscribe().err(), full);
+    let _analysis = h.handle().in_process().subscribe().unwrap();
+    drop(viewer);
+    assert!(h.subscribe().is_ok());
+}
+
 #[test]
 fn subscribing_to_a_closed_hub_is_refused_with_closed() {
     let (h, _) = hub();

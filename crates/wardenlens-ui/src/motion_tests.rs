@@ -17,6 +17,8 @@ fn ev(id: u64, camera: &str, started: i64, ended: Option<i64>) -> EventDto {
         ended_at: ended,
         end_reason: ended.map(|_| "stopped".to_owned()),
         truncated: false,
+        verdict: None,
+        filter_reason: None,
     }
 }
 
@@ -1588,4 +1590,649 @@ fn a_shorter_server_window_changes_which_tiles_hold_a_recap_slot() {
     // A longer server window never goes past the user's: the shorter of the two wins.
     s.set_recap_window_secs(Some(3600));
     assert_eq!(s.recap_event("a", NOW, 10_000), None);
+}
+
+/// What a verdict does to the live grid (task #829, ADR 0017 section 7). The wait for a verdict has no clock here: the page ends
+/// it with [`MotionStore::reveal`], so a test does too.
+mod verdicts {
+    use super::*;
+
+    const REASONS: [&str; 3] = ["usual_motion", "streak", "light_change"];
+
+    /// An event of camera `a`, open or closed as `stopped`.
+    fn ev(id: u64, started: i64, ended: Option<i64>, verdict: Option<&str>) -> EventDto {
+        EventDto {
+            id,
+            camera: "a".to_owned(),
+            kind: "motion".to_owned(),
+            sources: vec!["onvif".to_owned()],
+            started_at: started,
+            ended_at: ended,
+            end_reason: ended.map(|_| "stopped".to_owned()),
+            truncated: false,
+            verdict: verdict.map(str::to_owned),
+            filter_reason: (verdict == Some("filtered")).then(|| "streak".to_owned()),
+        }
+    }
+
+    fn on(camera: &str, event: EventDto) -> EventDto {
+        EventDto {
+            camera: camera.to_owned(),
+            ..event
+        }
+    }
+
+    fn store(events: &[EventDto]) -> MotionStore {
+        let mut s = MotionStore::new();
+        for e in events {
+            s.apply(e);
+        }
+        s
+    }
+
+    /// Everything a tile and the timeline take from the store for camera `a`: the state, the lists, the event the full-screen view
+    /// starts at, the recap's event and the marks.
+    type View = (Motion, Lists, Option<i64>, Option<u64>, Vec<u64>);
+
+    fn view(s: &MotionStore) -> View {
+        let lists = s.lists(NOW, WINDOW);
+        (
+            s.state("a", NOW, WINDOW),
+            lists.clone(),
+            s.fullscreen_start("a", NOW, WINDOW),
+            s.recap_key("a", &lists, &BTreeSet::new(), NOW, WINDOW),
+            marks(s),
+        )
+    }
+
+    fn marks(s: &MotionStore) -> Vec<u64> {
+        s.markers("a", i64::MIN, i64::MAX, NOW)
+            .iter()
+            .map(|m| m.id)
+            .collect()
+    }
+
+    fn state(s: &MotionStore) -> Motion {
+        s.state("a", NOW, WINDOW)
+    }
+
+    fn recap(s: &MotionStore) -> Option<u64> {
+        view(s).3
+    }
+
+    /// Every wire form of the verdict, from the listing: whether the event counts, and whether it has a recap once it is over.
+    #[test]
+    fn only_a_known_false_alarm_counts_for_nothing_and_what_is_judged_has_no_recap() {
+        let table = [
+            (None, None, true, true),
+            (Some("none"), None, true, true),
+            (Some("real"), None, true, true),
+            (Some("pending"), None, true, false),
+            (Some("new"), Some("streak"), true, true),
+            (Some("filtered"), None, true, true),
+            (Some("filtered"), Some("new"), true, true),
+            (Some("filtered"), Some(REASONS[0]), false, false),
+            (Some("filtered"), Some(REASONS[1]), false, false),
+            (Some("filtered"), Some(REASONS[2]), false, false),
+        ];
+        for (verdict, reason, counts, has_recap) in table {
+            for ended in [None, Some(NOW - MIN)] {
+                let e = EventDto {
+                    filter_reason: reason.map(str::to_owned),
+                    ..ev(1, NOW - 2 * MIN, ended, verdict)
+                };
+                let s = store(&[e]);
+                let name = format!("{verdict:?} {reason:?} {ended:?}");
+                if !counts {
+                    assert_eq!(view(&s), view(&MotionStore::new()), "{name}");
+                    continue;
+                }
+                let (motion, lists, start, recap, marks) = view(&s);
+                let a = vec!["a".to_owned()];
+                if ended.is_none() {
+                    assert_eq!((motion, lists.active), (Motion::Active, a), "{name}");
+                    assert_eq!((start, recap), (None, None), "{name}");
+                } else {
+                    assert_eq!((motion, lists.recent), (Motion::Recent, a), "{name}");
+                    assert_eq!(start, Some(NOW - 2 * MIN), "{name}");
+                    assert_eq!(recap, has_recap.then_some(1), "{name}");
+                }
+                assert_eq!(marks, [1], "{name}");
+            }
+        }
+    }
+
+    /// The tile goes back to what it was, whatever it was, when the open or closed event that changed it becomes a false alarm, and
+    /// reacts as for a new event when that is taken back.
+    #[test]
+    fn a_false_alarm_puts_the_tile_back_and_a_real_one_brings_it_forward_again() {
+        let earlier: [(&str, Vec<EventDto>); 4] = [
+            ("idle", vec![]),
+            (
+                "recent",
+                vec![ev(1, NOW - 5 * MIN, Some(NOW - 4 * MIN), None)],
+            ),
+            ("active", vec![ev(1, NOW - 5 * MIN, None, Some("real"))]),
+            (
+                "over",
+                vec![ev(1, NOW - 50 * MIN, Some(NOW - 40 * MIN), None)],
+            ),
+        ];
+        for (name, before) in earlier {
+            for ended in [None, Some(NOW - 1_000)] {
+                let told = |verdict| ev(2, NOW - 2_000, ended, Some(verdict));
+                let was = store(&before);
+                let as_new = {
+                    let mut s = was.clone();
+                    s.take_live(&told("real"));
+                    view(&s)
+                };
+                let mut s = was.clone();
+                s.take_live(&told("pending"));
+                s.reveal("a", 2);
+                assert_ne!(view(&s), view(&was), "{name} {ended:?}: drawn");
+                s.take_live(&told("filtered"));
+                assert_eq!(view(&s), view(&was), "{name} {ended:?}: back");
+                s.take_live(&told("real"));
+                assert_eq!(view(&s), as_new, "{name} {ended:?}: forward");
+            }
+        }
+    }
+
+    /// Two events at once: the tile follows the real one.
+    #[test]
+    fn a_false_alarm_next_to_a_real_event_changes_nothing() {
+        let real = ev(1, NOW - 9_000, None, Some("real"));
+        let mut s = store(&[real.clone(), ev(2, NOW - 1_000, None, Some("filtered"))]);
+        s.apply(&on("b", ev(3, NOW - 5_000, None, None)));
+        assert_eq!(state(&s), Motion::Active);
+        // The place goes by the real event's start, not by the false alarm's later one.
+        assert_eq!(s.lists(NOW, WINDOW).active, ["b", "a"]);
+        s.take_live(&ev(1, NOW - 9_000, Some(NOW - 6_000), Some("real")));
+        assert_eq!((state(&s), recap(&s)), (Motion::Recent, Some(1)));
+        // Nor does the end of the false alarm move the tile or its recap.
+        s.take_live(&ev(2, NOW - 1_000, Some(NOW), Some("filtered")));
+        s.apply(&on("b", ev(3, NOW - 5_000, Some(NOW - 4_000), None)));
+        assert_eq!(s.lists(NOW, WINDOW).recent, ["b", "a"]);
+        assert_eq!((recap(&s), marks(&s)), (Some(1), vec![1]));
+    }
+
+    /// A live event that is being judged does not touch the tile until its verdict or the end of the wait, whichever is first. The
+    /// timeline has it at once.
+    #[test]
+    fn a_live_event_waits_for_its_verdict_or_the_end_of_the_wait() {
+        let pending = ev(1, NOW - 1_000, None, Some("pending"));
+        let told = |s: &mut MotionStore, e: &EventDto| s.take_live(e).waits;
+        let mut s = MotionStore::new();
+        assert!(told(&mut s, &pending));
+        assert_eq!((state(&s), marks(&s)), (Motion::Idle, vec![1]));
+        assert_eq!(s.lists(NOW, WINDOW), Lists::default());
+        // More news of it while it waits starts no second wait and does not end this one, its end included.
+        let closed = ev(1, NOW - 1_000, Some(NOW), Some("pending"));
+        for again in [&pending, &closed] {
+            assert!(!told(&mut s, again));
+            assert_eq!(view(&s).0, Motion::Idle);
+            assert_eq!(s.fullscreen_start("a", NOW, WINDOW), None);
+        }
+        s.reveal("a", 1);
+        assert_eq!((state(&s), recap(&s)), (Motion::Recent, None));
+        // Told after the wait: at once.
+        assert!(!told(&mut s, &ev(1, NOW - 1_000, Some(NOW), Some("real"))));
+        assert_eq!(recap(&s), Some(1));
+
+        for (verdict, want) in [
+            ("none", Motion::Active),
+            ("real", Motion::Active),
+            ("new", Motion::Active),
+            ("filtered", Motion::Idle),
+        ] {
+            let mut s = MotionStore::new();
+            assert!(told(&mut s, &pending));
+            assert!(!told(&mut s, &ev(1, NOW - 1_000, None, Some(verdict))));
+            assert_eq!(state(&s), want, "{verdict} within the wait");
+            // The page's timer still ends the wait that is over.
+            s.reveal("a", 1);
+            assert_eq!(state(&s), want, "{verdict} after the timer");
+        }
+    }
+
+    #[test]
+    fn only_a_new_event_that_is_being_judged_waits() {
+        for verdict in [
+            None,
+            Some("none"),
+            Some("real"),
+            Some("filtered"),
+            Some("new"),
+        ] {
+            let mut s = MotionStore::new();
+            assert!(
+                !s.take_live(&ev(1, NOW - 1_000, None, verdict)).waits,
+                "{verdict:?}"
+            );
+        }
+        // The listing or the snapshot had it before: it is drawn already.
+        let pending = ev(1, NOW - 1_000, None, Some("pending"));
+        let mut s = store(std::slice::from_ref(&pending));
+        assert!(!s.take_live(&pending).waits);
+        assert_eq!(state(&s), Motion::Active);
+        // An event that cannot be held asks for nothing.
+        let nameless = on("", pending);
+        assert_eq!(s.take_live(&nameless), Told::default());
+        // Nor does the end of a wait for an event, or a camera, that is not held.
+        let before = s.clone();
+        s.reveal("a", 9);
+        s.reveal("b", 1);
+        assert_eq!(s, before);
+    }
+
+    /// A page that loads, or connects again, shows an event that is being judged without a wait; one that waits already waits on.
+    #[test]
+    fn a_snapshot_shows_what_is_being_judged_at_once_but_ends_no_wait() {
+        let pending = ev(1, NOW - 1_000, None, Some("pending"));
+        let snapshot = Step::Snapshot {
+            open: vec![pending.clone()],
+            requery: true,
+        };
+        let mut s = MotionStore::new();
+        s.apply_step(&snapshot);
+        assert_eq!(state(&s), Motion::Active);
+        let mut s = MotionStore::new();
+        s.take_live(&pending);
+        s.apply_step(&snapshot);
+        assert_eq!(state(&s), Motion::Idle);
+        s.reveal("a", 1);
+        assert_eq!(state(&s), Motion::Active);
+        // The snapshot after a gap brings the verdict.
+        s.apply_step(&Step::Snapshot {
+            open: vec![ev(1, NOW - 1_000, None, Some("filtered"))],
+            requery: true,
+        });
+        assert_eq!(state(&s), Motion::Idle);
+    }
+
+    /// The copies of one event come from the listing and the socket in any order: the end result is the same.
+    #[test]
+    fn the_copies_of_an_event_give_the_same_tile_in_every_order() {
+        let start = NOW - 9_000;
+        let end = Some(NOW - 3_000);
+        let lives: [(&str, [EventDto; 4]); 2] = [
+            (
+                "ends as a false alarm",
+                [
+                    ev(1, start, None, Some("pending")),
+                    ev(1, start, None, Some("filtered")),
+                    ev(1, start, end, Some("filtered")),
+                    ev(1, start, end, Some("pending")),
+                ],
+            ),
+            (
+                "turns out real after the close",
+                [
+                    ev(1, start, None, Some("pending")),
+                    ev(1, start, None, Some("filtered")),
+                    ev(1, start, end, Some("filtered")),
+                    ev(1, start, end, Some("real")),
+                ],
+            ),
+        ];
+        for (name, copies) in lives {
+            let want = if name.starts_with("ends") {
+                view(&MotionStore::new())
+            } else {
+                view(&store(&copies[3..]))
+            };
+            let mut orders = 0;
+            for a in 0..4 {
+                for b in (0..4).filter(|b| *b != a) {
+                    for c in (0..4).filter(|c| ![a, b].contains(c)) {
+                        let order = [a, b, c, 6 - a - b - c];
+                        let s = store(&order.map(|i| copies[i].clone()));
+                        assert_eq!(view(&s), want, "{name} {order:?}");
+                        orders += 1;
+                    }
+                }
+            }
+            assert_eq!(orders, 24);
+        }
+    }
+
+    /// A server set back to an older store gives ids out again: the old event's verdict and end are not the new one's.
+    #[test]
+    fn an_id_given_out_again_is_a_new_event() {
+        let mut s = store(&[ev(1, NOW - 5 * MIN, Some(NOW - 4 * MIN), Some("filtered"))]);
+        let again = ev(1, NOW - 1_000, None, Some("pending"));
+        assert!(s.take_live(&again).waits);
+        s.reveal("a", 1);
+        assert_eq!(state(&s), Motion::Active);
+        assert_eq!(s.event_count("a"), 1);
+    }
+
+    /// Wind: more false alarms than a camera's events are held for do not push out the event that makes the camera recent.
+    #[test]
+    fn false_alarms_are_the_first_to_go_at_the_cap() {
+        let real = ev(1, NOW - 9 * MIN, Some(NOW - 8 * MIN), None);
+        let mut s = store(std::slice::from_ref(&real));
+        for id in 2..100 {
+            s.apply(&ev(id, NOW - MIN, Some(NOW), Some("filtered")));
+        }
+        assert_eq!(s.event_count("a"), MAX_EVENTS_PER_CAMERA);
+        assert_eq!(view(&s), view(&store(&[real])));
+        // An open false alarm goes before a closed event that counts, and after a closed false alarm.
+        let mut s = store(&[ev(1, NOW - 9 * MIN, None, Some("filtered"))]);
+        s.apply(&ev(2, NOW - MIN, Some(NOW), Some("filtered")));
+        for id in 3..33 {
+            s.apply(&ev(id, NOW - 9 * MIN, Some(NOW - 8 * MIN), None));
+        }
+        assert_eq!(s.event_count("a"), 32);
+        s.apply(&ev(33, NOW - 9 * MIN, Some(NOW - 8 * MIN), None));
+        assert!(s.recap_candidate("a", 3, NOW) && !s.recap_candidate("a", 2, NOW));
+        let mut s = store(&[ev(1, NOW - 9 * MIN, None, Some("filtered"))]);
+        for id in 2..34 {
+            s.apply(&ev(id, NOW - 9 * MIN, Some(NOW - 8 * MIN), None));
+        }
+        assert_eq!(marks(&s).len(), 32, "every event that counts is held");
+    }
+
+    /// Four tiles hold a recap: one with only a false alarm, or one that is being judged, takes no slot.
+    #[test]
+    fn an_event_without_a_recap_takes_no_slot() {
+        let mut s = MotionStore::new();
+        let mut cameras: Vec<String> = Vec::new();
+        for (n, verdict) in [
+            None,
+            Some("filtered"),
+            Some("pending"),
+            None,
+            Some("real"),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let camera = format!("cam-{n}");
+            let end = NOW - 1_000 * i64::try_from(n).unwrap();
+            s.apply(&on(&camera, ev(1, end - 5_000, Some(end), verdict)));
+            cameras.push(camera);
+        }
+        let lists = s.lists(NOW, WINDOW);
+        assert_eq!(lists.recent, ["cam-0", "cam-2", "cam-3", "cam-4", "cam-5"]);
+        let holders = s.recap_holders(&lists, &BTreeSet::new(), NOW, WINDOW);
+        let held: Vec<&str> = holders.keys().map(String::as_str).collect();
+        assert_eq!(held, ["cam-0", "cam-3", "cam-4", "cam-5"]);
+        // A newer event that is being judged leaves the recap of the older one.
+        s.take_live(&on("cam-0", ev(2, NOW - 500, Some(NOW), Some("pending"))));
+        s.reveal("cam-0", 2);
+        let key = |s: &MotionStore| s.recap_key("cam-0", &lists, &BTreeSet::new(), NOW, WINDOW);
+        assert_eq!(key(&s), Some(1));
+        s.take_live(&on("cam-0", ev(2, NOW - 500, Some(NOW), Some("none"))));
+        assert_eq!(key(&s), Some(2));
+    }
+
+    /// The order the user sees: the false alarm's camera goes back to its place among the pinned and the registered ones.
+    #[test]
+    fn a_false_alarm_leaves_the_pinned_and_the_registry_order_alone() {
+        let cameras: Vec<CameraDto> = ["x", "a", "y"].into_iter().map(cam).collect();
+        let pinned = ["y".to_owned()];
+        let order = |s: &MotionStore| motion_order(&cameras, s, NOW, WINDOW, &pinned);
+        let mut s = MotionStore::new();
+        assert_eq!(order(&s), [2, 0, 1]);
+        s.take_live(&ev(1, NOW - 1_000, None, Some("pending")));
+        assert_eq!(order(&s), [2, 0, 1], "it waits");
+        s.reveal("a", 1);
+        assert_eq!(order(&s), [1, 2, 0]);
+        s.take_live(&ev(1, NOW - 1_000, None, Some("filtered")));
+        assert_eq!(order(&s), [2, 0, 1]);
+    }
+
+    // ---- after a gap -----------------------------------------------------------------------------------------------------
+
+    /// A verdict that was given while the socket was away: the listing has the event with it, or leaves the false alarm out.
+    #[test]
+    fn a_listing_after_a_gap_tells_what_the_events_became() {
+        let closed = |id, verdict| ev(id, NOW - 9_000, Some(NOW - 5_000), Some(verdict));
+        let mut s = store(&[
+            closed(1, "pending"),
+            closed(2, "pending"),
+            closed(3, "filtered"),
+            closed(4, "filtered"),
+            closed(5, "none"),
+            ev(6, NOW - 2_000, None, Some("pending")),
+        ]);
+        let asked = s.unjudged_closes();
+        assert_eq!(
+            asked,
+            BTreeSet::from([1, 2]),
+            "only what is over and not judged"
+        );
+        // Told after the listing was asked for, so the listing may not have it yet.
+        s.apply(&closed(7, "pending"));
+        let read = read_all(vec![closed(1, "real"), closed(3, "real")]);
+        let omitted = s.take_listing(&read, &asked, true);
+        assert_eq!(omitted, BTreeSet::from([2]));
+        assert_eq!(marks(&s), [1, 2, 3, 5, 7, 6], "2 stays until it is known");
+        s.take_false_alarms(&omitted, &read_all(vec![closed(2, "filtered")]));
+        assert_eq!(marks(&s), [1, 3, 5, 7, 6]);
+        assert_eq!(s.event_count("a"), 7, "the false alarms are still held");
+
+        // Listed and still being judged, or judged by the socket while the listing was on its way: nothing to look up.
+        let mut s = store(&[closed(1, "pending")]);
+        let asked = s.unjudged_closes();
+        let listed = read_all(vec![closed(1, "pending")]);
+        assert_eq!(s.take_listing(&listed, &asked, true), BTreeSet::new());
+        s.take_live(&closed(1, "real"));
+        let none = read_all(vec![]);
+        assert_eq!(s.take_listing(&none, &asked, true), BTreeSet::new());
+        assert_eq!(marks(&s), [1]);
+
+        // An event the listing calls open: the socket knows better once it has its snapshot, and only then.
+        let open = read_all(vec![ev(1, NOW - 9_000, None, None)]);
+        for (synced, count) in [(true, 0), (false, 1)] {
+            let mut s = MotionStore::new();
+            s.take_listing(&open, &BTreeSet::new(), synced);
+            assert_eq!(s.event_count("a"), count, "synced: {synced}");
+        }
+    }
+
+    fn list(events: Vec<EventDto>, next: Option<&str>) -> EventList {
+        EventList {
+            events,
+            next_cursor: next.map(str::to_owned),
+        }
+    }
+
+    fn read_all(events: Vec<EventDto>) -> ListingRead {
+        let mut read = ListingRead::new();
+        read.query(NOW).unwrap();
+        read.take(list(events, None));
+        read
+    }
+
+    /// Only a complete listing says that it leaves an event out. The pages of any other are taken, and nothing is looked up.
+    #[test]
+    fn a_capped_or_half_failed_listing_leaves_nothing_out() {
+        let pending = ev(1, NOW - 9_000, Some(NOW - 5_000), Some("pending"));
+        let other = ev(2, NOW - 9_000, Some(NOW - 5_000), None);
+        let complete = read_all(vec![other.clone()]);
+        let mut half = ListingRead::new();
+        half.take(list(vec![other.clone()], Some("c")));
+        half.accept(Err::<EventList, _>(()));
+        let mut capped = ListingRead::new();
+        for _ in 0..LIST_MAX_PAGES {
+            capped.take(list(vec![other.clone()], Some("c")));
+        }
+        assert!(capped.capped());
+        let mut failed = ListingRead::new();
+        failed.accept(Err::<EventList, _>(()));
+        for (name, read, marked, looked_up) in [
+            ("complete", complete, vec![1, 2], vec![1]),
+            ("half failed", half, vec![1, 2], vec![]),
+            ("capped", capped, vec![1, 2], vec![]),
+            ("failed", failed, vec![1], vec![]),
+        ] {
+            let mut s = store(std::slice::from_ref(&pending));
+            let omitted = s.take_listing(&read, &s.unjudged_closes(), true);
+            assert_eq!(omitted, BTreeSet::from_iter(looked_up), "{name}");
+            assert_eq!(marks(&s), marked, "{name}");
+        }
+    }
+
+    /// Doubt means shown: of the events looked up, only what the answer calls a false alarm leaves the tile.
+    #[test]
+    fn only_an_event_that_the_server_calls_a_false_alarm_leaves_the_tile() {
+        let closed = |id, verdict| ev(id, NOW - 9_000, Some(NOW - 5_000), verdict);
+        let filtered = closed(1, Some("filtered"));
+        let another = EventDto {
+            started_at: NOW - 90_000,
+            ..filtered.clone()
+        };
+        let rows = [
+            ("a false alarm", vec![filtered.clone()], false),
+            ("not in the answer", vec![], true),
+            ("a server without verdicts", vec![closed(1, None)], true),
+            ("still judged", vec![closed(1, Some("pending"))], true),
+            ("real by now", vec![closed(1, Some("real"))], true),
+            ("another event with its id", vec![another], true),
+            ("another camera's", vec![on("b", filtered)], true),
+        ];
+        for (name, answer, stays) in rows {
+            let mut s = store(&[closed(1, Some("pending"))]);
+            // Nothing else of the answer is taken.
+            let answer = [answer, vec![closed(9, Some("filtered")), closed(8, None)]].concat();
+            s.take_false_alarms(&BTreeSet::from([1]), &read_all(answer));
+            assert_eq!(state(&s) == Motion::Recent, stays, "{name}");
+            assert_eq!(marks(&s).is_empty(), !stays, "{name}");
+            assert_eq!((s.event_count("a"), s.camera_count()), (1, 1), "{name}");
+            let before = store(&[closed(1, Some("pending"))]);
+            assert_eq!(
+                s == before,
+                stays,
+                "{name}: an event that stays is as it was"
+            );
+        }
+        // An event that was not looked up is left to the next listing.
+        let mut s = store(&[closed(1, Some("pending")), closed(2, Some("pending"))]);
+        let both = read_all(vec![
+            closed(1, Some("filtered")),
+            closed(2, Some("filtered")),
+        ]);
+        s.take_false_alarms(&BTreeSet::from([1]), &both);
+        assert_eq!(marks(&s), [2]);
+        // Judged real by the socket while the answer was on its way.
+        let mut s = store(&[closed(1, Some("real"))]);
+        let answer = read_all(vec![closed(1, Some("filtered"))]);
+        s.take_false_alarms(&BTreeSet::from([1]), &answer);
+        assert_eq!(marks(&s), [1]);
+    }
+
+    /// One more read, for the same time as the listing, and only when there is something to look up.
+    #[test]
+    fn the_false_alarms_are_asked_for_with_the_listings_own_query() {
+        let mut read = ListingRead::new();
+        let first = read.query(NOW).unwrap();
+        read.take(list(vec![], None));
+        assert_eq!(read.false_alarms(&BTreeSet::new()), None);
+        let mut more = read.false_alarms(&BTreeSet::from([1])).unwrap();
+        let mut want = first;
+        want.push(("show", "filtered".to_owned()));
+        assert_eq!(more.query(NOW + MIN).unwrap(), want);
+        more.take(list(vec![], Some("c")));
+        want.push(("cursor", "c".to_owned()));
+        assert_eq!(more.query(NOW + MIN).unwrap(), want);
+    }
+
+    /// Only a listing that was read to its end says that an event is not in it.
+    #[test]
+    fn a_listing_is_complete_only_when_every_page_was_read() {
+        let page = |next| list(vec![], next);
+        let mut read = ListingRead::new();
+        assert!(!read.complete(), "nothing read");
+        read.take(page(Some("c")));
+        assert!(!read.complete(), "more to read");
+        let mut failed = read.clone();
+        failed.accept(Err::<EventList, _>(()));
+        assert!(!failed.complete(), "a page failed");
+        read.take(page(None));
+        assert!(read.complete());
+        let mut failed = ListingRead::new();
+        failed.accept(Err::<EventList, _>(()));
+        assert!(!failed.complete(), "the first page failed");
+        let mut capped = ListingRead::new();
+        for _ in 0..LIST_MAX_PAGES {
+            capped.take(page(Some("c")));
+        }
+        assert!(capped.capped() && !capped.complete(), "the bound");
+    }
+
+    // ---- when the recap is asked for ---------------------------------------------------------------------------------------
+
+    /// The page is told once, by the message that gives the event a recap: its close, or a verdict after it.
+    #[test]
+    fn the_message_that_gives_an_event_a_recap_says_so_once() {
+        let at = NOW - 9_000;
+        let over = Some(NOW - 1_000);
+        let mut s = MotionStore::new();
+        let mut told = |ended, verdict| s.take_live(&ev(1, at, ended, verdict)).recap;
+        assert!(!told(None, Some("pending")), "open");
+        assert!(!told(over, Some("pending")), "being judged");
+        assert!(!told(over, Some("filtered")), "a false alarm");
+        assert!(told(over, Some("none")), "judged otherwise");
+        assert!(!told(over, Some("none")), "no news");
+        assert!(!told(over, Some("real")), "it had one");
+        let mut s = store(&[ev(1, at, None, None)]);
+        assert!(s.take_live(&ev(1, at, over, None)).recap, "the close");
+        let restart = EventDto {
+            end_reason: Some("restart".to_owned()),
+            ..ev(2, at, over, None)
+        };
+        assert!(!s.take_live(&restart).recap, "no recap for this end");
+    }
+
+    #[test]
+    fn the_first_ask_is_put_off_and_counts_as_no_failure() {
+        let mut g = RecapLedger::new();
+        g.defer("a", 1, 5_000);
+        assert_eq!(g.ask("a", 1, 5_000), Ask::Wait(RECAP_SETTLE_MS));
+        assert_eq!(g.ask("a", 1, 5_999), Ask::Wait(1));
+        assert_eq!(g.ask("a", 1, 6_000), Ask::Now);
+        assert_eq!(g.ask("a", 2, 5_000), Ask::Now, "another event");
+        assert_eq!(g.failures("a", 1), 0);
+        assert_eq!(g.fail("a", 1, true, 6_000), Failure::Retry(RECAP_RETRY_MS));
+        assert_eq!(g.failures("a", 1), 1);
+        // The wait after a failure is not cut short, only made longer near its end; the failure count is kept, and what was given
+        // up on stays so.
+        let retry = 6_000 + u64::from(RECAP_RETRY_MS);
+        for (at, until) in [
+            (7_000, retry),
+            (retry - RECAP_SETTLE_MS, retry),
+            (retry - 1, retry - 1 + RECAP_SETTLE_MS),
+        ] {
+            g.defer("a", 1, at);
+            assert_eq!(g.ask("a", 1, at), Ask::Wait(until - at), "{at}");
+        }
+        assert_eq!(g.failures("a", 1), 1);
+        g.give_up("a", 1);
+        g.defer("a", 1, 8_000);
+        assert_eq!(g.ask("a", 1, 8_000), Ask::Never);
+        assert_eq!(g.len(), 1);
+        // The bound holds, and those put off last are kept.
+        for id in (0..2_000).rev() {
+            g.defer("b", id, 0);
+        }
+        assert_eq!(g.len(), MAX_LEDGER_ENTRIES);
+        for (id, kept) in [(0, true), (1_000, true), (1_999, false)] {
+            assert_eq!(g.ask("b", id, 0) != Ask::Now, kept, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_first_ask_that_was_put_off_shows_loading_and_a_failed_one_failed() {
+        for (failures, want) in [
+            (0, RecapStatus::Loading),
+            (1, RecapStatus::Failed),
+            (RECAP_RETRIES, RecapStatus::Failed),
+        ] {
+            assert_eq!(waiting_status(failures), want, "{failures}");
+        }
+    }
 }
