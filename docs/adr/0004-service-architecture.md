@@ -15,6 +15,7 @@
 - Amended by ADR 0015 (#372): section 9 (the bind rules gain the mode ceiling, two bind classes `TailnetV6` and `Public`, `api.allow_public_bind` and the decision on `api.allow_unspecified_bind`; `api.allow_cgnat_bind` is kept; remote access is `tailscale serve` to a loopback proxy listener, ADR 0015 sections 1 to 3; the health body gains the field `remote`, section 10).
 - Amended by ADR 0017 (#813): section 8 (crate map: new adapter crate `decode`, depends on core, used by `cli`; ADR 0017 section 2).
 - Amended by ADR 0019 (#845): section 8 (crate map: new adapter crate `motion-gpu`, depends on core, used by `cli`; ADR 0019 section 5).
+- Amended by ADR 0021 (#888): section 8 (core gains the list of changeable settings and a settings port; no new crate) and section 9 (the settings and restart routes, sessions only; ADR 0021 section 7).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002).
 Examples use only `192.0.2.x` (TEST-NET-1) or `*.invalid`. Crate facts below were observed on 2026-11-23 with
