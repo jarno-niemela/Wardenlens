@@ -430,6 +430,7 @@ camera id and cause once per change, never an address.
 4. Report by label and reason, as counts. A constant changed after looking at the result needs new video for the next claim.
 
 The replay command is `wardenlens analysis replay` in `cli`: it uses the product's own crates and opens its input read-only.
+What is learned from continuous video, and what keeps places from being learned, is measured without labels by `wardenlens analysis measure` (#866).
 
 **Result of the prototype.** 63 events of one evening: 3 real, 60 not real. The 60 are 52 wind or streak (among them 1 with nothing visible and 2 without usable frames) and 8
 light.

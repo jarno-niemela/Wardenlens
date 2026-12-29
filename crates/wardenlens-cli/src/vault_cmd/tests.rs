@@ -173,7 +173,8 @@ fn parse(args: &[&str]) -> VaultCommand {
             | Command::User(_)
             | Command::Serve
             | Command::Health
-            | Command::Camera(_),
+            | Command::Camera(_)
+            | Command::Analysis(_),
         ) => {
             panic!("no vault command")
         }

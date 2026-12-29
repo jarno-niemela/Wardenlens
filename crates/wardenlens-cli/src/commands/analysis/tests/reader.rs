@@ -1,0 +1,328 @@
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use super::super::input::Segment;
+use super::super::reader::{Hole, Piece, play};
+use super::{START, clip, clips, recording, write};
+
+/// What became of the files, in short: `(is new, first arrival, last arrival, pictures)` or the hole, times after START.
+#[derive(Debug, PartialEq, Eq)]
+enum Told {
+    Gop(bool, i64, i64, usize),
+    Hole(i64, i64, &'static str),
+}
+use Told::{Gop, Hole as Lost};
+
+fn pieces(segments: &[Segment]) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    play(segments, &AtomicBool::new(false), |piece| {
+        pieces.push(piece);
+        true
+    });
+    pieces
+}
+
+fn told(files: &[(PathBuf, i64)]) -> Vec<Told> {
+    let segments: Vec<_> = files
+        .iter()
+        .map(|(path, at)| Segment {
+            path: path.clone(),
+            start: START + at,
+        })
+        .collect();
+    let tell = |piece| match piece {
+        Piece::Gop(gop) => Gop(
+            gop.is_new,
+            gop.pictures[0].0 - START,
+            gop.pictures.last().unwrap().0 - START,
+            gop.pictures.len(),
+        ),
+        Piece::Hole(Hole { from, to, why }) => Lost(from - START, to - START, why),
+    };
+    pieces(&segments).into_iter().map(tell).collect()
+}
+
+/// `bytes` as the first of two files, 3 s apart, the second one good.
+fn first_of_two(bytes: &[u8]) -> Vec<Told> {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write(dir.path(), "1", bytes);
+    let second = write(dir.path(), "2", &recording(&clips(1)));
+    told(&[(first, 0), (second, 3000)])
+}
+
+#[test]
+fn a_gop_becomes_one_fragment_per_picture_with_the_same_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    // The recorder starts a file at media time 0; another start must not move the clock.
+    let mut gops = clips(2);
+    for gop in &mut gops {
+        gop.0 += 7000;
+    }
+    let path = write(dir.path(), "1", &recording(&gops));
+    let segments = [Segment { path, start: START }];
+    let mut number = 0;
+    for piece in pieces(&segments) {
+        let Piece::Gop(gop) = piece else {
+            panic!("{piece:?}");
+        };
+        assert_eq!(gop.init, clip().0);
+        for ((at, picture), own) in gop.pictures.iter().zip(clip().1) {
+            assert_eq!(*at, START + i64::try_from(number).unwrap() * 100);
+            assert_eq!((picture.tfdt, picture.duration), (number * 9000, 9000));
+            assert_eq!(picture.is_sync, number % 30 == 0);
+            assert!(picture.bytes.ends_with(own), "picture {number}");
+            number += 1;
+        }
+    }
+    assert_eq!(number, 60);
+}
+
+#[test]
+fn files_that_follow_each_other_are_one_video() {
+    // A second file that starts up to a second early or late is no gap.
+    for start in [2000, 2900, 3000, 3100, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = recording(&clips(1));
+        let files = [
+            (write(dir.path(), "1", &file), 0),
+            (write(dir.path(), "2", &file), start),
+        ];
+        let expected = vec![
+            Gop(true, 0, 2900, 30),
+            Gop(false, start.max(2900), start + 2900, 30),
+        ];
+        assert_eq!(told(&files), expected, "{start}");
+    }
+}
+
+#[test]
+fn a_gap_between_files_and_inside_one_is_told() {
+    let good = recording(&clips(1));
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        (write(dir.path(), "1", &good), 0),
+        (write(dir.path(), "2", &good), 4001),
+    ];
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Lost(3000, 4001, "gap"),
+        Gop(true, 4001, 6901, 30),
+    ];
+    assert_eq!(told(&files), expected);
+
+    let mut gops = clips(2);
+    gops[1].0 += 60_000;
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Lost(3000, 63_000, "gap"),
+        Gop(true, 63_000, 65_900, 30),
+    ];
+    let one = [(write(dir.path(), "3", &recording(&gops)), 0)];
+    assert_eq!(told(&one), expected);
+}
+
+#[test]
+fn video_that_two_files_show_is_played_once_and_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        (write(dir.path(), "1", &recording(&clips(2))), 0),
+        (write(dir.path(), "2", &recording(&clips(3))), 1000),
+    ];
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Gop(false, 3000, 5900, 30),
+        Lost(1000, 4000, "shown_twice"),
+        Lost(4000, 6000, "shown_twice"),
+        Lost(6000, 7000, "gap"),
+        Gop(true, 7000, 9900, 30),
+    ];
+    // The last GOP starts 1 s after the end of the first file: no gap, but not its continuation.
+    let expected: Vec<_> = expected
+        .into_iter()
+        .filter(|told| *told != Lost(6000, 7000, "gap"))
+        .collect();
+    assert_eq!(told(&files), expected);
+}
+
+#[test]
+fn a_file_that_was_cut_off_is_played_up_to_there() {
+    let whole = recording(&clips(2));
+    let one = recording(&clips(1)).len();
+    // Into the moof, its header, the mdat, its header, and the last byte of it.
+    for end in [one + 4, one + 8, one + 100, one + 700, whole.len() - 1] {
+        let expected = vec![
+            Gop(true, 0, 2900, 30),
+            Lost(3000, 6000, "cut_off_file"),
+            Gop(true, 6000, 8900, 30),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let first = write(dir.path(), "1", &whole[..end]);
+        let second = write(dir.path(), "2", &recording(&clips(1)));
+        assert_eq!(told(&[(first, 0), (second, 6000)]), expected, "{end}");
+    }
+}
+
+/// `file` with `new` in place of the first `old` after `from`.
+fn patched(file: &[u8], from: usize, old: &[u8], skip: usize, new: &[u8]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let at = file[from..].windows(old.len()).position(|w| w == old);
+    let at = from + at.unwrap() + skip;
+    file[at..at + new.len()].copy_from_slice(new);
+    file
+}
+
+#[test]
+fn a_file_that_cannot_be_played_is_a_hole_with_its_cause() {
+    let good = recording(&clips(1));
+    let (init, _) = clip();
+    let cases: [(&str, Vec<u8>, &str); 11] = [
+        ("empty", vec![], "damaged_file"),
+        (
+            "no mp4",
+            b"this is no video at all, only text".to_vec(),
+            "damaged_file",
+        ),
+        (
+            "cut off in the init segment",
+            init[..init.len() - 5].to_vec(),
+            "cut_off_file",
+        ),
+        (
+            "cut off after the init segment",
+            init.to_vec(),
+            "damaged_file",
+        ),
+        (
+            "cut off in the first gop",
+            good[..good.len() - 5].to_vec(),
+            "cut_off_file",
+        ),
+        (
+            "another codec",
+            patched(&good, 0, b"avcC", 0, b"hvcC"),
+            "unsupported_codec",
+        ),
+        (
+            "another clock",
+            patched(&good, 0, b"mdhd", 16, &1000_u32.to_be_bytes()),
+            "unsupported_timescale",
+        ),
+        (
+            "no durations",
+            patched(&good, init.len(), b"trun", 6, &[6]),
+            "damaged_file",
+        ),
+        (
+            "pictures after the end",
+            patched(&good, init.len(), b"trun", 20, &[0x7f]),
+            "damaged_file",
+        ),
+        (
+            "data elsewhere",
+            patched(&good, init.len(), b"trun", 15, &[0]),
+            "damaged_file",
+        ),
+        (
+            "no keyframe",
+            patched(
+                &good,
+                init.len(),
+                b"trun",
+                24,
+                &0x0101_0000_u32.to_be_bytes(),
+            ),
+            "no_keyframe",
+        ),
+    ];
+    for (name, bytes, why) in cases {
+        let expected = vec![Lost(0, 3000, why), Gop(true, 3000, 5900, 30)];
+        assert_eq!(first_of_two(&bytes), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_is_a_hole_with_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = write(dir.path(), "good", &recording(&clips(1)));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    for (path, why) in [
+        (dir.path().join("none"), "missing_file"),
+        (link, "unreadable_file"),
+        (dir.path().to_owned(), "unreadable_file"),
+    ] {
+        // It is as long as the time to the next file, but no longer than a file can be.
+        let near = told(&[(path.clone(), 0), (good.clone(), 5000)]);
+        assert_eq!(near[0], Lost(0, 5000, why));
+        let far = told(&[(path.clone(), 0), (good.clone(), 5_000_000)]);
+        assert_eq!(far[0], Lost(0, 600_000, why));
+        assert_eq!(far[1], Lost(600_000, 5_000_000, "gap"));
+        // Nobody knows how long the last file was.
+        assert_eq!(told(&[(path, 0)]), vec![Lost(0, 0, why)]);
+    }
+}
+
+#[test]
+fn another_parameter_set_starts_a_new_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = recording(&clips(1));
+    // The level in the avcC.
+    let other = patched(&good, 0, b"avcC", 7, &[0x1f]);
+    let files = [
+        (write(dir.path(), "1", &good), 0),
+        (write(dir.path(), "2", &other), 3000),
+        (write(dir.path(), "3", &other), 6000),
+    ];
+    let expected = vec![
+        Gop(true, 0, 2900, 30),
+        Gop(true, 3000, 5900, 30),
+        Gop(false, 6000, 8900, 30),
+    ];
+    assert_eq!(told(&files), expected);
+}
+
+#[test]
+fn it_ends_when_it_is_told_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "1", &recording(&clips(3)));
+    let segments = [START, START + 9000].map(|start| Segment {
+        path: path.clone(),
+        start,
+    });
+    let count = |stop: bool, most: usize| {
+        let mut count = 0;
+        play(&segments, &AtomicBool::new(stop), |_| {
+            count += 1;
+            count < most
+        });
+        count
+    };
+    assert_eq!(count(false, 100), 6);
+    assert_eq!(count(false, 2), 2);
+    assert_eq!(count(true, 100), 0);
+}
+
+/// The input is only read: the same bytes, times and names afterwards.
+#[test]
+fn a_read_only_directory_is_enough_and_stays_as_it_is() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "1", &recording(&clips(1)));
+    let mode = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&path, 0o400);
+    mode(dir.path(), 0o500);
+    let state = || {
+        let meta = std::fs::metadata(&path).unwrap();
+        let names = std::fs::read_dir(dir.path()).unwrap().count();
+        let bytes = std::fs::read(&path).unwrap();
+        (bytes, meta.mtime_nsec(), meta.ctime_nsec(), names)
+    };
+    let before = state();
+    let told = told(&[(path.clone(), 0)]);
+    let after = state();
+    mode(dir.path(), 0o700);
+    assert_eq!(told, vec![Gop(true, 0, 2900, 30)]);
+    assert_eq!(before, after);
+}
