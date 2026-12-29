@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
-    Arrival, Engine, EngineCounters, EngineInput, EventSource, SourceItem,
+    Arrival, Engine, EngineCounters, EngineInput, EventId, EventSource, SourceItem,
 };
 use wardenlens_core::time::{Clock, MonoMs, MonotonicClock};
 
@@ -96,8 +96,10 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
             },
             _ = ticker.tick() => Some(EngineInput::Tick(now())),
         };
-        if let Some(input) = input {
-            steps.step(input, now().mono);
+        match input {
+            Some(input @ EngineInput::Judged { id, .. }) => steps.judged(id, input, now().mono),
+            Some(input) => steps.step(input, now().mono),
+            None => {}
         }
     }
     steps.step(EngineInput::Shutdown(now()), now().mono);
@@ -129,6 +131,25 @@ impl Steps {
         self.judges.tell(&self.engine, &out, now);
         self.hub.publish(out);
         report(self.engine.counters(), &mut self.seen);
+    }
+
+    /// The step of a verdict on event `id`. The judge has logged it before the engine decides, so a verdict that comes
+    /// too late is logged here once more.
+    fn judged(&mut self, id: EventId, input: EngineInput, now: MonoMs) {
+        let ignored = |c: EngineCounters| {
+            let unknown = c
+                .verdicts_unknown_event
+                .saturating_add(c.verdicts_wrong_kind);
+            c.verdicts_refused.saturating_add(unknown)
+        };
+        let before = ignored(self.engine.counters());
+        self.step(input, now);
+        if ignored(self.engine.counters()) > before {
+            tracing::debug!(
+                event = id.get(),
+                "the engine refused a verdict; the event stays as it is"
+            );
+        }
     }
 }
 

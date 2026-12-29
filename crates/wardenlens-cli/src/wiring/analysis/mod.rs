@@ -163,6 +163,12 @@ impl Service {
         }
     }
 
+    /// The cameras that are analysed. The others have a view too, which only says why not.
+    pub(super) fn analysed(&self) -> impl Iterator<Item = &(CameraId, View)> {
+        let has_task = |id| self.tasks.iter().any(|(of, _)| of == id);
+        self.views.iter().filter(move |(id, _)| has_task(id))
+    }
+
     /// Waits for every task until `deadline`, and aborts those that overran it. Their stop has begun with the
     /// token. `false` if one overran.
     pub(super) async fn stop(self, deadline: Instant) -> bool {

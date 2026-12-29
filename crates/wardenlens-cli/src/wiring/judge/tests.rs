@@ -29,6 +29,7 @@ use super::super::tests::events_ws_300::{Client, Rig, rig_of_events};
 use super::*;
 use crate::test_support::ThreadLog;
 
+mod adversary_824;
 mod faults;
 mod parts;
 mod verdicts;
@@ -143,17 +144,18 @@ fn lone_judge(mask: MotionMask) -> Judge {
     })
 }
 
-/// The mask of a judge that has watched the plant for 25 hours: 8 gusts of 4 s in each of 3 slots of 5 minutes, in 6
-/// different hours.
+/// The mask of a judge that has watched the plant for 25 hours.
 fn learned() -> MotionMask {
     static MASK: OnceLock<MotionMask> = OnceLock::new();
-    MASK.get_or_init(learn).clone()
+    MASK.get_or_init(|| learn(&plant(20))).clone()
 }
 
-fn learn() -> MotionMask {
+/// The mask of a judge after 25 hours with `gust`, of at most 150 frames, 8 times in each of 3 slots of 5 minutes, in 6
+/// different hours.
+fn learn(gust: &[Shot]) -> MotionMask {
     let mut judge = lone_judge(MotionMask::new());
     let (mut film, mut out) = (Film::default(), Vec::new());
-    let (gust, still) = (plant(20), Shot::new());
+    let still = Shot::new();
     for slot in 0..24 * 12 + 3 {
         let is_windy = slot % 12 < 3 && matches!(slot / 12, 0..=4 | 24);
         for frame in 0..1500 {
@@ -266,7 +268,7 @@ impl World {
                 mask: mask.clone(),
             });
         }
-        let judges = start(inputs, service.judges());
+        let judges = start(inputs, service.judges(), &CancelToken::new());
         let server = rig_of_events(ports.clone());
         let mut client = Client::open(&server, &server.bearers[0]).await;
         while client.message().await["type"] != "snapshot" {}

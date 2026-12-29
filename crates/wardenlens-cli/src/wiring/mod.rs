@@ -143,6 +143,20 @@ pub(crate) type LiveProbe = Arc<std::sync::Mutex<Vec<wardenlens_live::HubHandle<
 #[cfg(test)]
 pub(crate) type AnalysisProbe = Arc<std::sync::Mutex<Vec<(CameraId, analysis::View)>>>;
 
+/// Any monotonic clock (a test hook).
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestClock(
+    pub(crate) Arc<dyn wardenlens_core::time::MonotonicClock + Send + Sync>,
+);
+
+#[cfg(test)]
+impl wardenlens_core::time::MonotonicClock for TestClock {
+    fn now(&self) -> wardenlens_core::time::MonoMs {
+        self.0.now()
+    }
+}
+
 /// Knobs with production defaults; tests shrink them.
 #[derive(Clone)]
 pub(crate) struct Tuning {
@@ -163,6 +177,9 @@ pub(crate) struct Tuning {
     /// Test hook: what the analysis shows of each camera is pushed here when it starts.
     #[cfg(test)]
     pub(crate) analysis_probe: Option<AnalysisProbe>,
+    /// Test hook: what gives the video of the analysis its arrival times, in place of the clock of the events.
+    #[cfg(test)]
+    pub(crate) analysis_clock: Option<TestClock>,
     /// Test hook run before each recorder is built (to hold a camera in start-up).
     #[cfg(test)]
     pub(crate) before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -214,6 +231,8 @@ impl Default for Tuning {
             analysis: analysis::Tuning::default(),
             #[cfg(test)]
             analysis_probe: None,
+            #[cfg(test)]
+            analysis_clock: None,
             #[cfg(test)]
             before_recorder: None,
             #[cfg(test)]
@@ -617,6 +636,11 @@ fn start_analysis(
         main: r.link.clone(),
     });
     let enabled = config.analysis_enabled();
+    #[cfg(test)]
+    let clock = tuning
+        .analysis_clock
+        .clone()
+        .unwrap_or(TestClock(Arc::new(clock)));
     let service = analysis::start(cameras, enabled, &tuning.analysis, &clock, cancel);
     #[cfg(test)]
     if let Some(probe) = &tuning.analysis_probe {
@@ -626,12 +650,12 @@ fn start_analysis(
         probe.extend(service.views.iter().cloned());
     }
     // What usually moves is not stored yet: every start learns it afresh.
-    let inputs = service.views.iter().map(|(camera, view)| judge::Input {
+    let inputs = service.analysed().map(|(camera, view)| judge::Input {
         camera: camera.clone(),
         view: view.clone(),
         mask: MotionMask::new(),
     });
-    let judges = judge::start(inputs, events.judges());
+    let judges = judge::start(inputs, events.judges(), cancel);
     (service, judges)
 }
 
