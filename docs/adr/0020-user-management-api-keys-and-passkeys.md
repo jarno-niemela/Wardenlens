@@ -59,8 +59,9 @@ bootstrap: a page that stays open for 400 days without one reload loses its cook
 A renewed cookie that arrives after a logout brings back a dead id and gets `401`. In the worst case it overwrites the cookie of a login made in the same moment, and that person logs in again.
 With no absolute limit the bootstrap field `absolute_expires_at_ms` repeats `idle_expires_at_ms`, so old pages can still read the body.
 
-**Sessions at the update** keep working: a row holds login + 7 days, and its next use gives it the new end. A session that had passed its 12 h stays ended: while neither key is set, a start deletes
-rows with `expires_at = created_at + 7 days` and `last_seen + 12 h <= now`. The new version never writes such a row under its defaults. If `idle` is set, that value applies to old and new rows alike. **Residual:** if
+**Sessions at the update** keep working: a row holds login + 7 days, and its next use gives it the new end. A session that had passed its 12 h stays ended: while neither key is set, **every** start deletes
+rows with `expires_at = created_at + 7 days` and `last_seen + 12 h <= now`. The new version never writes such a row under its defaults.
+A device that was not used since the update still has the old row, so a later restart can log it out too, once. If `idle` is set, that value applies to old and new rows alike. **Residual:** if
 only `absolute` is set, old and new rows look the same, so such a session can be used again until its absolute end.
 A cookie from before the update keeps its 7 days from the login until the page is loaded once.
 
@@ -93,6 +94,8 @@ refusing the old one logs people out on bad networks. A thief who can read an `H
 | 400 days unused, absolute limit, ninth login | that one; that one; the least recently used |
 | `auth rotate-csrf-key` (when it exists) | none; pages fetch the new token (ADR 0009 section 3.2) |
 | user enabled, passkey added or renamed, key created or revoked | none |
+
+A new session for "this page" keeps the `passkey_id` of the old one, so removing a lost passkey still ends it; if that passkey is removed in the same step, it is `NULL`.
 
 The rows are deleted in the transaction that makes the change. This includes the role change, which today ends nothing (#877).
 
@@ -145,11 +148,12 @@ New errors: `409 last_admin`, `409 own_account`, `409 name_taken`, `409 user_lim
 - **Every change made with a session is checked again in its own write transaction:** the session row is alive and the user active; for admin routes, still admin. This covers `/users`, `/keys` and every
   write below `/me`. The own password change also needs `password_changed_at_ms` to be the value it read before it checked the password. If any of this fails: `401`, and nothing is written. So
   a request that was still hashing cannot undo an admin's reset, and a key or passkey cannot slip in after it. Of two admins who disable each other, the second gets `401`.
+  Counts are decided there too: `key_limit`, `user_limit`, `passkey_limit`, `last_passkey`, `passkeys_needed`, and the comparison of a passkey's counter. So two requests at once cannot both take the last place.
 - **`password_changed_at_ms` moves** at every new password and when the password is switched off or on, by the rule of ADR 0009 section 5.2. So a login with the old password that is still running gets no session.
 - **Own account:** an admin cannot disable, delete or demote themselves or use `POST /users/{id}/password` on themselves (`own_account`). They use `/me/password`.
 - **A new password does not remove passkeys or keys by itself, and it is never silent about them.** Somebody who knew the old password may have added one. The own page, the admin's page and `user passwd` list both with
   name, creation and last use, and offer to remove them. The answer is "keep" unless the person chooses otherwise. In the API both fields are required; there is no default.
-  Keys of a user exist from #882 on and passkeys from #884 on; until then the lists are empty and the fields have nothing to remove.
+  #879 brings `GET /me/keys`, `GET /me/passkeys` and `/users/{id}/access` with empty lists, and the two fields have nothing to remove yet. #882 fills the keys and #884 the passkeys, in all of them and on both pages.
 - **Command line.** It stays the way back in. New: `user enable`, and `--force` for a change that takes away the last active admin (without it: refused). `user passwd` also switches the password on
   again and clears "must change"; `--remove-passkeys` and `--revoke-keys` are optional.
 - **At the same time as `serve` (#569).** `user`, `token` and `auth` commands must work while the service runs, or the rescue path needs an outage. Each is one short transaction, which SQLite
@@ -171,6 +175,7 @@ New errors: `409 last_admin`, `409 own_account`, `409 name_taken`, `409 user_lim
 | ask for each action | rejected: tiring, and it teaches people to type the password anywhere |
 
 - `POST /api/v1/session/verify` with `{"password"}` or a passkey answer (challenge from `/session/verify/options`) returns `{"fresh_token","valid_secs":600}`. A login and an own password change return one too; the bootstrap never does.
+  Both routes: any session, CSRF `Always`, `no-store`, body at most 8 KiB, no unknown keys. Errors of the check: `403 verification_failed`, `429 too_many_attempts`, `503`; of the options: section 7.
 - The token is 32 random bytes. The server keeps its SHA-256 **in memory** with the session digest, the method and a monotonic start time. One per session (a newer one replaces it), so at most
   512. It ends at 600 s exactly, with its session, and at a restart. A clock change does nothing to it.
 - **By passkey, only the session's own user counts** ([WebAuthn] 7.2, user known from the cookie). `/session/verify/options` sends that user's credential ids in `allowCredentials`. The credential's user must be the
@@ -349,12 +354,14 @@ fresh check**; the algorithm comes from the stored key, never from the request; 
 - **Order:** the entry is written in the transaction of the change, after it. If that fails, the change is rolled back and the answer is `503`. The command line uses the same index functions.
 - **Bound:** 10,000 rows; the oldest go in the same transaction. **Limits per acting user, admins too, all sessions together, in any 24 hours:**
   - After **100** actions that give access, the next is `429 too_many_changes`.
-  - The others are **never refused**. They have **100** rows of their own; after that, each further one only raises the count of one row per action, without naming the object. "Password changed", "password set" and "logins ended" for the
-    same person are merged into one row from the first repeat on.
-  - Counted: 100 rows, 100 rows, and one more for each of the 10 other actions: 210 a day. One session, or all sessions of one user, needs 47 days to push out a full log.
-  - The limits do not apply to `host`. **Residual:** an admin who passes fresh checks can create many users and act as each of them; 64 users times 210 rows can wash out the log in a day. That needs the
-    password or passkey of an admin, not only a cookie.
-- **Reading:** `GET /api/v1/auth-log`, admins, newest first, `limit` and `cursor`. No route changes or deletes entries. A person with access to the file can.
+  - The others are **never refused**. They have **100** rows of their own. After that, a further one only raises the count of a merged row: one per action **and target** for password set, disabled, demoted and
+    deleted, so the target is always named; one per action for the other six. "Password changed" and "logins ended" for the same person are merged from the first repeat on.
+  - A merged row takes events for 24 h from its first one; then a new row starts. Rows are shown, and removed, in the order of their last event.
+  - Counted per user and day: 100 + 100 + 6 + 4 for each target. Targets are at most the 63 other users and the 100 that this user can add, so 4 x 163 = 652, together **858** (each user that others add meanwhile: 4 more). A full log lasts 11 days against
+    that. A copied cookie alone can only end logins and revoke keys: 102 rows a day, 98 days.
+  - The limits do not apply to `host`. **Residual:** an admin who passes fresh checks can create users and act as each of them. 64 users could write over 50,000 rows a day and so wash out the log within hours. That needs
+    the password or passkey of an admin, not only a cookie. A merged row does not name the key or passkey; the service log has every single change with its target and object.
+- **Reading:** `GET /api/v1/auth-log`, admins, last event first, `limit` and `cursor`. No route changes or deletes entries. A person with access to the file can.
 - Until #886, changes are logged as today (ADR 0009 section 9). #879 already gives every index function an "actor" argument, so #886 only adds the write.
 
 ## 10. Threats
@@ -388,7 +395,7 @@ makes them again, the update one for `revoked, digest, owner_kind, user_id, perm
 | #879 | `users` + `must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (.. IN (0,1))` |
 | #882 | `api_tokens` rebuilt: `role` goes; + `owner_kind INTEGER NOT NULL CHECK (owner_kind IN (1,2))` (1 host, 2 user), `user_id INTEGER REFERENCES users(id) ON DELETE CASCADE`, `CHECK ((owner_kind = 1) = (user_id IS NULL))`, `permissions INTEGER NOT NULL CHECK (permissions BETWEEN 1 AND 31)`, `all_cameras INTEGER NOT NULL CHECK (.. IN (0,1))`, `expires_at_ms INTEGER`. New `api_token_cameras(token_id, camera_id)`, both `ON DELETE CASCADE`, primary key on both. Copied: host, role 1 to 15, role 2 to 31, all cameras |
 | #884 | `users` + `password_login INTEGER NOT NULL DEFAULT 1 CHECK (.. IN (0,1))`, `webauthn_handle BLOB CHECK (length(..) = 64)`; `passkeys(id, user_id, credential_id UNIQUE 1..1023 bytes, public_key 1..1024 bytes, alg IN (-8,-7,-257), sign_count, backup_eligible, rp_id, name, created_at_ms, last_used_at_ms)`; `sessions` + `passkey_id REFERENCES passkeys(id) ON DELETE CASCADE` (`NULL` = password) |
-| #886 | `auth_log(id AUTOINCREMENT, at_ms, actor_kind, actor_id, actor_name, action, target_id, target_name, object, n, last_at_ms)`, index on `(actor_id, at_ms)` |
+| #886 | `auth_log(id AUTOINCREMENT, at_ms, actor_kind, actor_id, actor_name, action, target_id, target_name, object, n, last_at_ms)`, indexes on `(actor_id, at_ms)` and `(last_at_ms)` |
 
 Permission bits: 1 `live`, 2 `recordings`, 4 `events`, 8 `storage`, 16 `manage_cameras`. The rebuild has no default for `owner_kind`, `permissions` or `all_cameras`, so an insert that forgets them fails. #882 checks that no
 camera writer uses `REPLACE`, which would delete the lists. No column holds a secret; the schema test covers the new tables.
@@ -401,8 +408,8 @@ from before the update (ADR 0013). A snapshot brings back more than people expec
 | ended logins, now with up to 400 days | `state restore` deletes **all** sessions of the restored index; one more login per device |
 | revoked or deleted keys, removed passkeys (the lost phone), disabled or deleted users, old roles, old passwords | `state diff` lists each by name; `state restore` prints the same list and needs the operator's confirmation of it (its digest, ADR 0013) |
 
-These commands do not exist yet, and no ticket has them (see "Downstream tasks"). Until then `docs/deploy.md` gives the steps by hand, before the restored service starts: `user passwd` for every user (it ends their sessions;
-from #878 on `user logout --all`), then go through `user list` and `token list`, and through each user's passkeys once #884 is in.
+These commands do not exist yet, and no ticket has them (see "Downstream tasks"). Until then `docs/deploy.md` gives the steps by hand, before the restored service starts: `user passwd` for every user
+(it ends their sessions too). From #878 on: `user logout --all`, and `user passwd` for every user whose password changed since the snapshot, or for all if that is not known; else a leaked old password works again. Then go through `user list` and `token list`, and through each user's passkeys once #884 is in.
 
 ## Consequences
 
@@ -419,7 +426,8 @@ from #878 on `user logout --all`), then go through `user list` and `token list`,
 
 1. **Approve the passkey code** (section 8): own checks on `aws-lc-rs`, no new crate, `aws-lc-rs` 1.19 (features as in `wardenlens-dahua`) as a direct dependency of `wardenlens-api`. Or choose `webauthn-rs`
    0.6.3 with an MPL-2.0 exception for it and its sibling crates. **Not given yet. It blocks #884 and #885, not #877 to #883.** #886 is blocked by #884 only through its ticket; its other parts are free.
-2. After #877: if the live config sets `auth.session_idle_secs` or `auth.session_absolute_secs`, remove them to get the 400 days.
+2. After #877: if the live config sets `auth.session_idle_secs` or `auth.session_absolute_secs`, start the new version **once with the old lines**, then remove them to get the 400 days. That
+   first start deletes the sessions that had already ended under them.
 3. Before #885: choose the one name for passkeys and set `auth.passkey_origin`.
 
 ## Downstream tasks
@@ -428,11 +436,11 @@ from #878 on `user logout --all`), then go through `user list` and `token list`,
 |---|---|---|
 | #877 | 1, 2 (role change), 11 | needs nothing else and no migration. The role change ends logins from here on. `docs/deploy.md`: lifetimes, explicit values, going back and restoring by hand |
 | #878 | 2, 3, 11 | + the 1 s poll, the unlock of a changed name, `user logout`, the admin route (it needs no other `/users` route) |
-| #879 | 2, 4, 5, 11 | + fresh check, `user enable`, `--force`, actor argument, second check in the transaction, `while_must_change`, `must_change_password`, `POST /me/password`, the `401` that keeps the cookie; rescue commands in `docs/deploy.md` |
+| #879 | 2, 4, 5, 11 | + fresh check, `user enable`, `--force`, actor argument, second check in the transaction, `while_must_change`, `must_change_password`, `POST /me/password`, `/users/{id}/access`, `GET /me/keys` and `/me/passkeys` (empty lists), the `401` that keeps the cookie; rescue commands in `docs/deploy.md` |
 | #881, then #880 | 4, 5 | #881 is the page only. #880 is blocked by it, or new users would have no page to change their password |
-| #882 | 6, 11 | + the command line, `owner_kind`, shared principal, `CameraScope`; `--revoke-keys` and `revoke_keys` start to act |
+| #882 | 6, 11 | + the command line, `owner_kind`, shared principal, `CameraScope`; `--revoke-keys` and `revoke_keys` start to act; fills the key lists |
 | #883 | 6 | keys of a disabled user come back when the user is enabled |
-| #884 | 5, 7, 8, 11 | blocked by Owner action 1; + the two-user test, the throttle table, the share of 16; `remove_passkeys` starts to act |
+| #884 | 5, 7, 8, 11 | blocked by Owner action 1; + the two-user test, the throttle table, the share of 16; `remove_passkeys` starts to act; fills the passkey lists; `passkey_id` of a new session; two requests at once |
 | #885 | 7 | + name and certificate in `docs/deploy.md`; checks the unverified points of Open risk 1 |
 | #886 | 9, 11 | + the limits per acting user, merged rows |
 | #569 | 4 | without `user`, `token` and `auth` |
