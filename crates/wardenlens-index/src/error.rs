@@ -1,5 +1,6 @@
 //! The crate error type (SEC-6). No variant carries a path, a camera id, a timestamp or any
-//! other row data; segment ids and schema versions are the only values that appear.
+//! other row data; segment ids, schema versions and the revision of mask areas are the only values
+//! that appear.
 
 use rusqlite::ErrorCode;
 use wardenlens_core::camera::CameraError;
@@ -281,6 +282,25 @@ pub enum IndexError {
     /// A camera with this id is registered already; nothing was written (`insert_camera`).
     #[error("a camera with this id is already registered")]
     CameraExists,
+    /// The registration the caller knows is gone: the camera was removed, or its id now stands for
+    /// another camera or view (added again, or its address or stream changed). Nothing was read or
+    /// written.
+    #[error("the camera was removed or changed since; its motion mask was not read or written")]
+    CameraNotRegistered,
+    /// Somebody else wrote the areas of the motion mask since the caller read them. Nothing was
+    /// written: read them again and repeat the change.
+    #[error("the mask areas have changed since they were read (now revision {current})")]
+    OutdatedAreas {
+        /// The stored revision.
+        current: crate::masks::AreasRevision,
+    },
+    /// A stored motion mask violates the schema's bounds (a file edited outside SQLite). It names
+    /// the column only; the other value can still be read.
+    #[error("stored motion mask is invalid: {field}")]
+    CorruptMaskRow {
+        /// The offending column.
+        field: &'static str,
+    },
     /// A token with this id exists (active or revoked); nothing was written. Ids are never reused.
     #[error("a token with this id already exists")]
     TokenIdTaken,

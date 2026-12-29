@@ -111,7 +111,7 @@ fn a_version_6_index_migrates_with_every_row_unjudged_and_visible() {
 #[test]
 fn a_build_of_version_6_refuses_a_version_7_index_and_leaves_it_alone() {
     let f = fixture();
-    drop(Index::open(&f.path).unwrap());
+    drop(Index::open_with(&f.path, &MIGRATIONS[..7], || {}).unwrap());
     let before = snapshot(f.dir.path());
     let err = Index::open_with(&f.path, &MIGRATIONS[..6], || {}).unwrap_err();
     assert!(

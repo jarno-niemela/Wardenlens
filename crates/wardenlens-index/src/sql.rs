@@ -86,29 +86,30 @@ pub(crate) const LATEST_START: ReadSql =
 // on purpose, in the order `cameras::decode` reads it.
 
 /// ?1 id, ?2 model, ?3 port, ?4 main path, ?5 sub path or NULL, ?6 now, ?7 Basic opt-in (0 or 1). A new row gets `?6` as
-/// both timestamps; an existing row keeps `created_at_ms`.
+/// both timestamps; an existing row keeps `created_at_ms` and `registration` (see
+/// [`RENEW_REGISTRATION`]).
 pub(crate) const UPSERT_CAMERA: &str = "INSERT INTO cameras \
-    (id, model, rtsp_port, main_path, sub_path, created_at_ms, updated_at_ms, allow_basic_auth) \
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7) \
+    (id, model, rtsp_port, main_path, sub_path, created_at_ms, updated_at_ms, allow_basic_auth, \
+    registration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, random()) \
     ON CONFLICT (id) DO UPDATE SET model = excluded.model, rtsp_port = excluded.rtsp_port, \
     main_path = excluded.main_path, sub_path = excluded.sub_path, \
     updated_at_ms = excluded.updated_at_ms, allow_basic_auth = excluded.allow_basic_auth";
 
 /// Insert only: a row with the id makes this a constraint error (the caller checks first).
 pub(crate) const INSERT_CAMERA: &str = "INSERT INTO cameras \
-    (id, model, rtsp_port, main_path, sub_path, created_at_ms, updated_at_ms, allow_basic_auth) \
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)";
+    (id, model, rtsp_port, main_path, sub_path, created_at_ms, updated_at_ms, allow_basic_auth, \
+    registration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, random())";
 
 pub(crate) const GET_CAMERA: ReadSql = ReadSql(
     "SELECT id, model, rtsp_port, main_path, sub_path, created_at_ms, updated_at_ms, \
-    allow_basic_auth \
+    allow_basic_auth, registration \
     FROM cameras WHERE id = ?1",
 );
 
 /// ?1 the row count to fetch.
 pub(crate) const LIST_CAMERAS: ReadSql = ReadSql(
     "SELECT id, model, rtsp_port, main_path, sub_path, created_at_ms, updated_at_ms, \
-    allow_basic_auth \
+    allow_basic_auth, registration \
     FROM cameras ORDER BY id LIMIT ?1",
 );
 
@@ -120,7 +121,19 @@ pub(crate) const CAMERA_EXISTS: ReadSql = ReadSql("SELECT count(*) FROM cameras 
 
 pub(crate) const CAMERA_COUNT: ReadSql = ReadSql("SELECT count(*) FROM cameras");
 
-/// Removes the registry row only: segments carry no foreign key and stay (ADR 0005 section 5).
+/// ?1 id, ?2 port, ?3 main path, ?4 sub path or NULL: 1 when the camera has exactly these, so that
+/// it still shows the same view, as far as the index can know.
+pub(crate) const SAME_STREAMS: ReadSql = ReadSql(
+    "SELECT count(*) FROM cameras WHERE id = ?1 AND rtsp_port = ?2 AND main_path = ?3 \
+    AND sub_path IS ?4",
+);
+
+/// ?1 id. From here on the id stands for another view.
+pub(crate) const RENEW_REGISTRATION: &str =
+    "UPDATE cameras SET registration = random() WHERE id = ?1";
+
+/// Removes the registry row and, by the foreign key of `motion_masks`, the mask of the camera.
+/// Segments carry no foreign key and stay (ADR 0005 section 5).
 pub(crate) const DELETE_CAMERA: &str = "DELETE FROM cameras WHERE id = ?1";
 
 /// The camera ids that have segments but no registry row, ?1 the row count to fetch.
@@ -128,6 +141,46 @@ pub(crate) const ORPHAN_CAMERAS: ReadSql = ReadSql(
     "SELECT DISTINCT s.camera_id FROM segments s LEFT JOIN cameras c ON c.id = s.camera_id \
     WHERE c.id IS NULL ORDER BY s.camera_id LIMIT ?1",
 );
+
+// The motion masks (ticket #826, ADR 0017 section 4). Each value has its own statements, and none
+// names the other value. Both are in one row, so SQLite may rewrite both when one is saved.
+// The reads start at the camera, so that they find no row for a registration that is gone and NULL
+// for a camera without a mask.
+
+/// ?1 camera, ?2 the number of its registration.
+pub(crate) const REGISTRATION_EXISTS: ReadSql =
+    ReadSql("SELECT 1 FROM cameras WHERE id = ?1 AND registration = ?2");
+
+/// ?1 camera, ?2 the number of its registration.
+pub(crate) const LEARNED_MASK: ReadSql = ReadSql(
+    "SELECT m.learned FROM cameras c LEFT JOIN motion_masks m ON m.camera_id = c.id \
+    WHERE c.id = ?1 AND c.registration = ?2",
+);
+
+/// ?1 camera, ?2 the number of its registration.
+pub(crate) const MASK_AREAS: ReadSql = ReadSql(
+    "SELECT COALESCE(m.areas_revision, 0), m.areas FROM cameras c \
+    LEFT JOIN motion_masks m ON m.camera_id = c.id WHERE c.id = ?1 AND c.registration = ?2",
+);
+
+/// ?1 camera, ?2 the number of its registration.
+pub(crate) const AREAS_REVISION: ReadSql = ReadSql(
+    "SELECT COALESCE(m.areas_revision, 0) FROM cameras c \
+    LEFT JOIN motion_masks m ON m.camera_id = c.id WHERE c.id = ?1 AND c.registration = ?2",
+);
+
+/// ?1 camera.
+pub(crate) const DELETE_MASK: &str = "DELETE FROM motion_masks WHERE camera_id = ?1";
+
+/// ?1 camera, ?2 the learned state.
+pub(crate) const SAVE_LEARNED_MASK: &str = "INSERT INTO motion_masks (camera_id, learned) \
+    VALUES (?1, ?2) ON CONFLICT (camera_id) DO UPDATE SET learned = excluded.learned";
+
+/// ?1 camera, ?2 the new revision, ?3 the areas. The caller has compared the revision in the same
+/// transaction.
+pub(crate) const SAVE_MASK_AREAS: &str = "INSERT INTO motion_masks \
+    (camera_id, areas_revision, areas) VALUES (?1, ?2, ?3) ON CONFLICT (camera_id) DO UPDATE SET \
+    areas_revision = excluded.areas_revision, areas = excluded.areas";
 
 // The API tokens (ticket #65). Plain data access: nothing here hashes or compares a secret.
 
