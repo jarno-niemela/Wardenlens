@@ -301,6 +301,40 @@ async fn events_are_read_before_verdicts() {
     assert_eq!(r.next().await.event.verdict(), USUAL);
 }
 
+/// The judge logs a verdict before the engine takes it, so each one that is not taken is logged too.
+#[tokio::test(start_paused = true)]
+async fn a_refused_verdict_is_logged_with_its_event() {
+    let log = crate::test_support::ThreadLog::start();
+    let mut r = rig();
+    let refused = |id: &str| log.matching(&["DEBUG", "refused a verdict", id]).len();
+    // Nothing is analysed, so the event is `none`, and it can only become `real`.
+    r.motion(SignalState::Active).await;
+    r.verdict(1, USUAL).await;
+    r.verdict(1, USUAL).await;
+    assert_eq!(refused("event=1 "), 2, "{}", log.text());
+    r.verdict(7, Verdict::Real).await;
+    assert_eq!(refused("event=7 "), 1);
+    r.verdict(1, Verdict::Real).await;
+    r.verdict(1, Verdict::Real).await;
+    assert_eq!(refused("event=1 "), 2, "taken, or nothing new");
+    assert_eq!(r.next().await.event.verdict(), Verdict::None);
+    assert_eq!(r.next().await.event.verdict(), Verdict::Real);
+}
+
+/// Numbers that nobody counted are not told as zero.
+#[test]
+fn an_engine_that_failed_has_no_counters_to_log() {
+    for (counters, lines) in [(None, 0), (Some(EngineCounters::default()), 1)] {
+        let logs = capture_logs();
+        let hub = Hub::new();
+        hub.publish(vec![closed(1, 1)]);
+        log_verdicts(&hub, counters);
+        let count = |text: &str| logs.text().matches(text).count();
+        assert_eq!(count("refused=0"), lines);
+        assert_eq!(count("by verdict"), 1);
+    }
+}
+
 /// Without a judge the messages of nobody are waited for, and nothing spins.
 #[tokio::test(start_paused = true)]
 async fn the_engine_runs_on_when_every_judge_is_gone() {

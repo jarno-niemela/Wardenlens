@@ -22,12 +22,13 @@
 //! sub session, and no lock is held across an `.await`. Isolation covers **errors**. A panic is
 //! contained in its task's `JoinHandle` only in an unwinding build (the tests, a debug build): the
 //! release profile is `panic = "abort"`, where a panic anywhere ends the whole process. Where it is
-//! contained it is never silent: each `JoinError` is logged at `error` with the task (and camera),
+//! contained it is never silent: each `JoinError` of a task of this service is logged at `error` with the task (and camera),
 //! the engine and the other service tasks are watched while they run, and a source whose task
 //! panicked is treated like one that failed for good (its events close as `source_lost`).
 //!
 //! **The judges** ([`judges`]) are guests: the engine never waits for one, and reads their messages after
-//! those of the sources. Without them, or when one hangs, every event ends as shown.
+//! those of the sources. Without them, or when one hangs, every event ends as shown. Their tasks are not of this service:
+//! `wiring::judge` logs one that ends or panics while the service runs, with its camera.
 //!
 //! **Shutdown order** ([`Service::stop`]), stated here because the tests pin it:
 //! 1. the sources stop (their tasks are cancelled, close their sessions, at most 2 s for Baichuan and
@@ -525,7 +526,7 @@ async fn orchestrate<S, E>(
     drop(tx);
     let counters = engine.join().await.map(|e| e.counters());
     hub.close();
-    log_verdicts(&hub, counters.unwrap_or_default());
+    log_verdicts(&hub, counters);
     writer_stop.cancel();
     if let Some(c) = writer.join().await {
         tracing::info!(
@@ -540,8 +541,9 @@ async fn orchestrate<S, E>(
     maintenance.join().await;
 }
 
-/// What became of the `motion` events of each camera, and what the engine did not take from the judges.
-fn log_verdicts(hub: &Hub, engine: EngineCounters) {
+/// What became of the `motion` events of each camera, and what the engine did not take from the judges (`None`: it failed,
+/// and nobody knows).
+fn log_verdicts(hub: &Hub, engine: Option<EngineCounters>) {
     for (camera, counts) in hub.verdict_counts() {
         let [usual_motion, streak, light_change] = counts.filtered;
         tracing::info!(
@@ -554,6 +556,7 @@ fn log_verdicts(hub: &Hub, engine: EngineCounters) {
             "motion events since the start, by verdict"
         );
     }
+    let Some(engine) = engine else { return };
     tracing::info!(
         refused = engine.verdicts_refused,
         unknown_event = engine.verdicts_unknown_event,
