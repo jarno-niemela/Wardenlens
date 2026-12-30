@@ -47,6 +47,8 @@ pub enum VersionProblem {
     Timeout {
         /// The hang guard.
         guard: Duration,
+        /// What it had written until then, output and then errors, escaped.
+        wrote: String,
     },
     /// It exited successfully and printed nothing but whitespace. (A final line without a newline is
     /// accepted once the process has exited.)
@@ -61,7 +63,10 @@ impl fmt::Display for VersionProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Run(e) => write!(f, "could not run it: {e}"),
-            Self::Timeout { guard } => write!(f, "no answer within {guard:?}, killed"),
+            Self::Timeout { guard, wrote } => {
+                let wrote = if wrote.is_empty() { "nothing" } else { wrote };
+                write!(f, "no answer within {guard:?}, killed; it wrote: {wrote}")
+            }
             Self::NoOutput => f.write_str("exited but printed no version line"),
             Self::Status(s) => write!(f, "exited with {s}"),
             Self::Unparsable(out) => write!(

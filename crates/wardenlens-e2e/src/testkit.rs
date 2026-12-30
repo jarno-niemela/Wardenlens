@@ -1,6 +1,8 @@
 //! Test support shared by the crate's unit tests: a fake Chrome on a pair of pipes.
 
 use std::io::{BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -9,6 +11,28 @@ use serde_json::{Value, json};
 
 use crate::cdp::{Cdp, Config, MAX_FRAME, read_frame};
 use crate::diag::Diagnostics;
+
+/// Writes a program that a test then runs (mode 0755). A child writes it: a descriptor of this process that is open for writing
+/// could be inherited by the fork of a sibling test, and the start then fails with "Text file busy" (#697).
+pub(crate) fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 -- "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_ref())
+        .unwrap();
+    assert!(
+        writer.wait().unwrap().success(),
+        "cannot write {}",
+        path.display()
+    );
+}
 
 /// A peer that answers each command with what `responder` returns (replies and events, in order).
 pub(crate) fn fake_peer(

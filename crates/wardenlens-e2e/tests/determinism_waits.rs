@@ -182,7 +182,7 @@ const WIDTHS: [u32; 20] = [
 ];
 
 async fn twenty_changes(mode: &'static str) {
-    tokio::time::timeout(Duration::from_secs(55), async move {
+    tokio::time::timeout(GUARD, async move {
         let f = fixture(BODY, &shell_like(mode)).await;
         f.open("/").await.unwrap();
         f.wait_for("window.__loaded !== undefined && document.documentElement.hasAttribute('data-wl-ready')")
@@ -217,7 +217,7 @@ async fn twenty_changes(mode: &'static str) {
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn a_step_that_changes_nothing_does_not_hang() {
-    tokio::time::timeout(Duration::from_secs(55), async {
+    tokio::time::timeout(GUARD, async {
         let f = fixture(BODY, &shell_like("later")).await;
         f.open("/").await.unwrap();
         f.set_view(900, Theme::Light).await.unwrap();
@@ -294,7 +294,7 @@ async fn the_pages_own_requests_are_counted_and_none_is_left_once_it_has_settled
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn a_whole_shot_of_a_settled_page_is_a_png_and_two_shots_agree() {
-    tokio::time::timeout(Duration::from_secs(55), async {
+    tokio::time::timeout(GUARD, async {
         let f = fixture(BODY, &shell_like("later")).await;
         f.open("/").await.unwrap();
         let a = f.shot(800, Theme::Light).await.unwrap();

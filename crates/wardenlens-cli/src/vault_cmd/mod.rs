@@ -218,6 +218,28 @@ pub(crate) fn spawning() -> std::sync::RwLockReadGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Writes a program that a test then runs (mode 0755). A child writes it: a descriptor of this process that is open for writing
+/// could be inherited by the fork of a sibling test, and the start then fails with "Text file busy" (#697, #898).
+#[cfg(test)]
+pub(crate) fn write_script(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let _guard = spawning();
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 -- "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = writer.stdin.take().unwrap();
+    stdin.write_all(text.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(
+        writer.wait().unwrap().success(),
+        "cannot write {}",
+        path.display()
+    );
+}
+
 /// Write side of `SPAWN_GUARD`: held by a test while it relies on a `DirLock` being free.
 #[cfg(test)]
 pub(crate) fn lock_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {

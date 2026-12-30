@@ -253,7 +253,9 @@ fn a_storage_tick_past_the_deadline_does_not_hold_the_process_past_it() {
         release_runtime(runtime, false);
         let _ = dropped_tx.send(());
     });
-    let exited = dropped_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    // This finds a release that waits for the tick, not a slow one: that is for
+    // `round2::releasing_the_runtime_after_an_overrun_does_not_wait_for_blocking_tasks`.
+    let exited = dropped_rx.recv_timeout(Duration::from_secs(30)).is_ok();
     // Unblock the tick so the test cleans up either way.
     let _ = release_tx.send(());
     let _ = dropped_rx.recv_timeout(Duration::from_secs(10));
