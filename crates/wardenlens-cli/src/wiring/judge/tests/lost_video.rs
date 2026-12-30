@@ -454,6 +454,8 @@ async fn the_judge_takes_it_back_when_video_goes_unseen_after_the_loss() {
     let mut desk = Desk::decoding().await;
     tokio::time::sleep(ms(5_000)).await;
     desk.show(None).await;
+    // The judge has read it before video goes unseen.
+    tokio::time::sleep(ms(1)).await;
     assert_eq!(desk.words(), [COMPLETE]);
     desk.decoder(|video| video.unseen_after = Some(video.frames));
     tokio::time::sleep(ms(5_000)).await;

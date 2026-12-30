@@ -373,9 +373,6 @@ fn a_closed_event_is_forgotten_30_s_after_its_close_without_a_frame() {
         stage.judge.pass_time(MonoMs::from_millis(at + after));
         assert_eq!(would_lose(&stage), expected, "{after}");
     }
-    // Time never goes back.
-    stage.judge.pass_time(MonoMs::from_millis(at));
-    assert_eq!(would_lose(&stage), [0_u64; 0]);
     assert!(stage.judge.settled.is_empty());
 }
 

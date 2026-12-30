@@ -17,7 +17,7 @@ use bytes::Bytes;
 use common::{Fake, FakeClock, FakeVideo, Step, next, video};
 use ffmpeg::{at, clip, ffmpeg, harm};
 use tokio::time::{Instant, sleep, timeout};
-use wardenlens_core::live::LiveEndReason;
+use wardenlens_core::live::{LiveEndReason, LiveError};
 use wardenlens_decode::{Decoder, DecoderEvent, Intake, supervise};
 
 const STEP: Duration = Duration::from_millis(200);
@@ -149,4 +149,18 @@ async fn a_new_session_that_finds_video_at_once_has_missed_some() {
 async fn a_session_that_ends_while_video_goes_on_leaves_some_unseen() {
     let [first, _] = second_session(LiveEndReason::Lagged, Duration::from_millis(1100)).await;
     assert_eq!((first.frames, first.unseen_after), (1, Some(1)));
+}
+
+/// Nobody knows then whether there is video.
+#[tokio::test]
+async fn a_camera_that_cannot_be_asked_leaves_nothing_unseen() {
+    let fake = Fake::new("exit 1");
+    let (mut decoder, work) = supervise(fake.command(), FakeClock::default(), || async {
+        Err::<FakeVideo, _>(LiveError::SourceUnavailable)
+    });
+    tokio::spawn(work);
+    for _ in 0..2 {
+        assert!(matches!(next(&mut decoder).await, DecoderEvent::Ended(_)));
+    }
+    assert_eq!(*decoder.intake().borrow(), Intake::default());
 }

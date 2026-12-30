@@ -227,8 +227,6 @@ pub struct MotionJudge {
     /// closed, oldest first. While the engine keeps them it would show them when video is
     /// lost, unless it is told.
     settled: VecDeque<(EventId, MonoMs)>,
-    /// The latest time that is known.
-    now: MonoMs,
 }
 
 impl Default for MotionJudge {
@@ -246,7 +244,6 @@ impl MotionJudge {
             arrivals: VecDeque::with_capacity(KEPT_ARRIVALS),
             events: Vec::with_capacity(MOST_EVENTS),
             settled: VecDeque::with_capacity(MOST_SETTLED),
-            now: MonoMs::from_millis(0),
         }
     }
 
@@ -291,8 +288,7 @@ impl MotionJudge {
 
     /// It is `now`, though no frame says so: what the engine no longer keeps is forgotten.
     pub fn pass_time(&mut self, now: MonoMs) {
-        self.now = self.now.max(now);
-        let (now, kept) = (self.now, DurationMs::from_millis(KEEP_MS));
+        let kept = DurationMs::from_millis(KEEP_MS);
         self.settled
             .retain(|(_, closed)| now < closed.saturating_add(kept));
     }
@@ -328,7 +324,7 @@ impl MotionJudge {
     /// and no more will. What is no longer complete with them is shown.
     pub fn judge_last_frames(&mut self, out: &mut Vec<Judgement>) {
         for event in &mut self.events {
-            if event.is_named && !event.is_complete && !event.has_complete(&self.evidence) {
+            if event.is_named && !event.has_complete(&self.evidence) {
                 out.push(event.found(Finding::NoEvidence));
             }
         }

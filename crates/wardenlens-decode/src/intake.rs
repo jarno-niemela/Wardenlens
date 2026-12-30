@@ -102,11 +102,12 @@ impl Meter {
 
     /// The session is over.
     pub(crate) fn ended(&self, held: Held, cause: Option<&DecodeEnd>) {
+        // Video that arrived for too long without a frame was noticed when it did.
         let video_ended = matches!(
             cause,
             Some(DecodeEnd::InputEnded(LiveEndReason::SourceLost) | DecodeEnd::SilentVideo)
         );
-        if !video_ended || self.holds(held) || self.is_too_long(held) {
+        if !video_ended || self.holds(held) {
             went_unseen(&self.intake);
         }
         self.intake.send_modify(|intake| intake.holds = false);

@@ -190,6 +190,24 @@ mod tests {
         (from..to).step_by(100).map(move |t| (t, t + late))
     }
 
+    /// The longest delay of the last frames is normal, and never more than 1.8 s.
+    #[test]
+    fn what_the_decoder_normally_holds_follows_from_its_last_frames() {
+        let ms = Duration::from_millis;
+        for (delay, normal) in [(400, 400), (1800, 1800), (2400, 1800)] {
+            let mut line = Timeline::default();
+            line.feed(0, 9000, MonoMs::from_millis(0));
+            assert_eq!(line.held().normal, MOST_HELD, "nothing is known yet");
+            for at in (100..=delay).step_by(100) {
+                line.feed(at * 90, 9000, MonoMs::from_millis(at));
+            }
+            assert_eq!(line.held().now, ms(delay));
+            line.next_frame(false).unwrap();
+            let held = line.held();
+            assert_eq!((held.now, held.normal), (ms(delay - 200), ms(normal)));
+        }
+    }
+
     #[test]
     fn a_frame_has_the_arrival_of_the_newest_fragment_at_or_before_it() {
         let fed = [(0, 50), (199, 60), (200, 70), (201, 80), (399, 90)];

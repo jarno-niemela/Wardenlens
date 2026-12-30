@@ -240,7 +240,7 @@ struct Judge {
     last: Option<(MonoMs, Instant)>,
     /// The video, as of the last report or silence.
     video: Intake,
-    /// The video at the loss, until a valid frame of new video comes.
+    /// The video at the last loss.
     lost: Option<Intake>,
     lines: Lines,
 }
@@ -284,7 +284,11 @@ impl Judge {
         let (report, at) = (arrived.report.report(), arrived.at);
         self.mode = Some(report.mode);
         self.last = Some((at, Instant::now()));
-        self.doubt_loss_if_unseen(out);
+        // The first report after the loss is the first to know of it. A silence has checked it by itself.
+        let lost = self.lost.map(|lost| lost.frames);
+        if lost.is_some_and(|frames| self.video.unseen_after >= Some(frames)) {
+            self.doubt_loss(out);
+        }
         let mut found = Vec::new();
         self.events
             .observe(&report, None, at, self.kept.usable(), &mut found);
@@ -310,9 +314,6 @@ impl Judge {
         let is_new = self
             .lost
             .is_none_or(|lost| lost.newest != self.video.newest);
-        if is_valid && is_new {
-            self.lost = None;
-        }
         if is_valid && is_due && is_new {
             self.renewed = Some(at);
             let camera = self.camera.clone();
@@ -322,8 +323,6 @@ impl Judge {
 
     /// Nothing comes any more, and everything that came was judged.
     fn lose_video(&mut self, out: &mut Vec<FromJudge>) {
-        // Video that went unseen since an earlier loss is not made good by the silence after it.
-        self.doubt_loss_if_unseen(out);
         self.lost = Some(self.video);
         if let Some((at, read)) = self.last {
             let since = u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -336,13 +335,6 @@ impl Judge {
         self.tell(&found, out);
         // The next valid frame renews the lease whenever it arrived, which ends all this in the engine.
         self.renewed = None;
-    }
-
-    fn doubt_loss_if_unseen(&mut self, out: &mut Vec<FromJudge>) {
-        let lost = self.lost.map(|lost| lost.frames);
-        if lost.is_some_and(|frames| self.video.unseen_after >= Some(frames)) {
-            self.doubt_loss(out);
-        }
     }
 
     /// Video has arrived that nobody saw. Whatever waited for the end of a loss is shown.

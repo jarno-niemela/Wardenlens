@@ -229,9 +229,8 @@ impl Shared {
         }
     }
 
-    /// The evidence of an event may have ceased to be complete at instant `now`, or may have been called
-    /// complete too late. If the lease is over by then, whatever depended on it alone is shown at once: its
-    /// timer would lie in the past.
+    /// The evidence of an event may have ceased to be complete at instant `now`. If the lease is over by
+    /// then, whatever depended on it alone is shown at once: its timer would lie in the past.
     fn settle_without_lease(
         &mut self,
         out: &mut Vec<Transition>,
@@ -239,10 +238,6 @@ impl Shared {
         k: &mut KeyState,
         now: u64,
     ) {
-        let limit = k.unjudged.map(|since| since.saturating_add(UNJUDGED_MS));
-        if limit.is_some_and(|limit| now >= limit) {
-            k.forget_complete();
-        }
         if now >= k.lease_end() {
             self.on_verdict_due(out, who, k, now, true);
         }
@@ -256,7 +251,6 @@ impl Shared {
         k: &mut KeyState,
         now: u64,
     ) {
-        k.forget_kept(now);
         k.forget_complete();
         self.settle_without_lease(out, who, k, now);
     }
@@ -389,7 +383,6 @@ impl Shared {
     ) {
         k.forget_kept(now);
         k.frame = None;
-        k.unjudged = None;
         if let Some(e) = &mut k.ev {
             e.complete = false;
         }
