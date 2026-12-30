@@ -156,7 +156,7 @@ pub(crate) struct ReplayArgs {
     #[command(flatten)]
     pub(crate) play: MeasureArgs,
     /// The labelled events: a JSON array of `{"cam", "event", "start_ms", "end_ms", "label"}`. `cam` is a CAMERA of the list, `event` a
-    /// number or a name, `end_ms` when the motion stopped. The label is `real`, `wind`, `streak`, `cloth+streak`, `nothing` or `light`.
+    /// number or a name, `end_ms` when the motion stopped; an event without it is not judged. The label is `real`, `wind`, `streak`, `cloth+streak`, `nothing` or `light`.
     #[arg(long, value_name = "JSON")]
     pub(crate) labels: Option<PathBuf>,
     /// Judge with the masks in this file, and learn nothing.

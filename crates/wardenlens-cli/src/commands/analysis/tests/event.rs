@@ -101,7 +101,7 @@ async fn result(
 ) -> Result<Finding, Unjudged> {
     let mut player = Player::new(decoder, Arc::new(AtomicBool::new(false)));
     let result = judge(&mut player, learned(), "door", files, event).await;
-    result.unwrap()
+    result.unwrap().map(|judged| judged.finding)
 }
 
 /// What the judge says of an event from second 12 to 14 of a scene.
@@ -287,6 +287,33 @@ fn an_event_without_all_its_video_names_what_took_it() {
     }
 }
 
+/// A hole from before the 10 s of the event is its cause only if it is that of a last file, whose length is not known.
+#[test]
+fn a_hole_from_before_the_event_is_not_the_cause() {
+    use Cause::{Gap, MissingFile};
+    let none: &[(i64, i64)] = &[];
+    for (stretches, holes, expected) in [
+        (
+            &[(0, 1800)][..],
+            [hole(1, 2, Gap), hole(2, 2, MissingFile)],
+            Unjudged::Lost(MissingFile),
+        ),
+        (
+            none,
+            [hole(0, 2, MissingFile), hole(2, 5, Gap)],
+            Unjudged::NoVideo,
+        ),
+        (
+            none,
+            [hole(0, 0, MissingFile), hole(4, 6, Gap)],
+            Unjudged::Lost(Gap),
+        ),
+    ] {
+        let found = watched(stretches, event(15, 20), &holes);
+        assert_eq!(found, Err(expected), "{holes:?}");
+    }
+}
+
 /// A frame of a warm-up was played, but the judge can say nothing about it.
 #[test]
 fn an_event_with_a_warm_up_in_it_is_not_judged() {
@@ -353,6 +380,46 @@ fn only_the_files_around_an_event_are_read() {
     }
     let window = Window { from: 0, until: 1 };
     assert_eq!(around(&[], window), &[]);
+}
+
+/// The clock went back, so two files show the same time. Then nobody knows in which of them the event was. The files are 0 to 80 s, one
+/// that begins at 40 s, and one more with a break in it.
+#[tokio::test]
+async fn what_two_files_show_is_not_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let calm = picture(&[]);
+    let first = film(dir.path(), "first", 0, 80, |_| &calm);
+    let second = film(dir.path(), "second", 40_000, 60, |_| &calm);
+    let frames = || vec![calm.as_slice(); 10];
+    let gops = (0..22).chain(28..50).map(|n| (n * 2000, 200, frames()));
+    let broken = Segment {
+        path: write(dir.path(), "broken", &recording(&gops.collect::<Vec<_>>())),
+        start: START,
+    };
+    let judged = Ok(Finding::NoEvidence);
+    let overlap = Err(Unjudged::Lost(Cause::Overlap));
+    // The event needs from 10 s before its start to 0.4 s after its close.
+    for (file, start, close, expected) in [
+        (&first, 20_000, 27_000, judged),
+        // Up to a second is only a border of files.
+        (&first, 30_000, 40_600, judged),
+        (&first, 30_000, 40_601, overlap),
+        (&first, 45_000, 52_000, overlap),
+        // The second file begins before all that is played.
+        (&first, 72_000, 79_000, overlap),
+        (&first, 89_000, 94_000, judged),
+        (&first, 88_999, 94_000, overlap),
+        // Both show it, although the first one had a break where the second one began.
+        (&broken, 62_000, 69_000, overlap),
+    ] {
+        let event = EventTime {
+            start: START + start,
+            close: START + close,
+        };
+        let files = [file.clone(), second.clone()];
+        let found = result(pictures(dir.path(), ""), &files, event).await;
+        assert_eq!(found, expected, "{start} {close}");
+    }
 }
 
 /// A decoder can only start at a keyframe, and the pictures of a GOP belong together.

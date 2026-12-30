@@ -28,7 +28,7 @@ pub(crate) enum InputError {
     Line { line: usize, why: &'static str },
     #[error("the file list names no file")]
     NoFiles,
-    #[error("the labels are not a JSON array")]
+    #[error("the labels are not a JSON array of at most 100000 entries")]
     NotLabels,
 }
 

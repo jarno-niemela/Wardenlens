@@ -5,16 +5,17 @@
 //! (#897). **A mask does not say what it learned from.** Whether it may judge the event is for the caller to know:
 //! `replay` asks [`Taught`](super::taught::Taught).
 
-use wardenlens_core::events::{EventId, EventSource, EventSources, OpenTimes};
+use wardenlens_core::events::{EventId, EventSource, EventSources, OpenTimes, Verdict};
 use wardenlens_core::motion::{
-    ANALYSIS_DELAY_MS, Finding, Judgement, MotionJudge, MotionMask, RaisedBy, Report, Sensitivity,
+    ANALYSIS_DELAY_MS, Activity, Finding, Judgement, MotionJudge, MotionMask, RaisedBy, Report,
+    Sensitivity,
 };
 
 use super::RunError;
 use super::input::Segment;
 use super::measure::mono;
 use super::player::{Player, Window};
-use super::reader::{Cause, Hole, LONGEST_STEP_MS};
+use super::reader::{self, Cause, Hole, LONGEST_FILE_MS, LONGEST_STEP_MS};
 use super::taught::Ranges;
 
 /// Video that must be there before an event (ADR 0017 section 10): the warm-up of 5 s, the look-back of 3 s, and 2 s more.
@@ -43,6 +44,15 @@ impl EventTime {
     }
 }
 
+/// What the judge said of an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Judged {
+    pub(crate) finding: Finding,
+    /// How many cells the mask filters in the mode of the event, the fewest if the mode changed. With none, nothing could be filtered as
+    /// usual motion.
+    pub(crate) cells: u32,
+}
+
 /// Why there is no verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unjudged {
@@ -68,23 +78,39 @@ impl Unjudged {
 }
 
 /// Judges one event. `mask` is a learned mask as the index stores it, `files` are those of the camera in the order of time,
-/// and `name` is for the log. Only the files around the event are read.
+/// and `name` is for the log. Only the files around the event are read. If two of them show the same time, nobody knows which one the
+/// event was in, and it is not judged.
 ///
 /// The event is judged as one that the camera reported and that did not wait for its turn to open.
+///
+/// **What the service does and this does not** (#897 has to see to it):
+///
+/// - The areas that the user has drawn are not known here. While a camera has any that cannot be applied, the service filters nothing.
+/// - The mask of the service has learned from the sub stream. A recording is the main stream, which can show another part of the scene and
+///   has other noise.
+/// - Each frame is analysed on the task that calls this, so it needs a thread of its own, not one that serves requests.
+/// - The decoder runs at the priority of a live one. Work that can wait should have a lower one.
 pub(crate) async fn judge(
     player: &mut Player,
     mask: &[u8],
     name: &str,
     files: &[Segment],
     event: EventTime,
-) -> Result<Result<Finding, Unjudged>, RunError> {
+) -> Result<Result<Judged, Unjudged>, RunError> {
     let mask = MotionMask::from_bytes(mask)?;
     let window = Window {
         from: event.start.saturating_sub(LEAD_IN_MS),
         until: event.needs().1.saturating_add(TAIL_MS),
     };
+    let candidates = candidates(files, window).to_vec();
+    let look = move || survey(&candidates, window, event.needs());
+    let (files, twice) = tokio::task::spawn_blocking(look)
+        .await
+        .map_err(RunError::Reader)?;
+    if twice > LONGEST_STEP_MS && !player.is_stopped() {
+        return Ok(Err(Unjudged::Lost(Cause::Overlap)));
+    }
     let mut watch = Watch::new(event);
-    let files = around(files, window).to_vec();
     let play = player.play(name, files, Some(window), |shown| {
         watch.observe(shown.report, shown.at, &mask);
     });
@@ -92,7 +118,9 @@ pub(crate) async fn judge(
     Ok(if player.is_stopped() {
         Err(Unjudged::Stopped)
     } else {
-        watch.finish(&account.holes)
+        let cells = watch.cells.unwrap_or(0);
+        let found = watch.finish(&account.holes);
+        found.map(|finding| Judged { finding, cells })
     })
 }
 
@@ -104,6 +132,52 @@ pub(super) fn around(files: &[Segment], window: Window) -> &[Segment] {
     files.get(first..end.min(files.len())).unwrap_or_default()
 }
 
+/// The files of [`around`], and all before them that are not too old to reach into the window.
+fn candidates(files: &[Segment], window: Window) -> &[Segment] {
+    let oldest = window.from.saturating_sub(LONGEST_FILE_MS);
+    let old = files.partition_point(|file| file.start <= oldest);
+    let first = files.partition_point(|file| file.start <= window.from);
+    let end = files.partition_point(|file| file.start <= window.until);
+    let files = files.get(..end.saturating_add(1)).unwrap_or(files);
+    files
+        .get(old.min(first.saturating_sub(1))..)
+        .unwrap_or_default()
+}
+
+/// The files to play for the window, and how much of `needs` more than one file shows, in milliseconds. A clock that went back makes
+/// such files, so one can begin long before the window and end in it, although another one began since.
+fn survey(files: &[Segment], window: Window, needs: (i64, i64)) -> (Vec<Segment>, i64) {
+    let near = around(files, window);
+    let is_near = |file: &Segment| near.first().is_some_and(|first| file.start >= first.start);
+    let (mut played, mut borders) = (Vec::new(), Vec::new());
+    for file in files {
+        let shown = reader::stretches(file);
+        if is_near(file) || shown.iter().any(|(_, to)| *to > window.from) {
+            played.push(file.clone());
+        }
+        for (from, to) in shown {
+            let (from, to) = (from.max(needs.0), to.min(needs.1));
+            if from < to {
+                borders.extend([(from, true), (to, false)]);
+            }
+        }
+    }
+    borders.sort_unstable();
+    let (mut depth, mut since, mut twice) = (0_u32, 0, 0_i64);
+    for (at, begins) in borders {
+        if depth > 1 {
+            twice = twice.saturating_add(at.saturating_sub(since));
+        }
+        depth = if begins {
+            depth.saturating_add(1)
+        } else {
+            depth.saturating_sub(1)
+        };
+        since = at;
+    }
+    (played, twice)
+}
+
 /// The judge, and the one event it is told of.
 pub(super) struct Watch {
     event: EventTime,
@@ -113,6 +187,10 @@ pub(super) struct Watch {
     is_open: bool,
     is_closed: bool,
     found: Option<Finding>,
+    /// A frame of the event came in a warm-up.
+    has_missed: bool,
+    /// See [`Judged::cells`].
+    pub(super) cells: Option<u32>,
 }
 
 impl Watch {
@@ -125,6 +203,8 @@ impl Watch {
             is_open: false,
             is_closed: false,
             found: None,
+            has_missed: false,
+            cells: None,
         }
     }
 
@@ -149,6 +229,11 @@ impl Watch {
         }
         self.judge
             .observe(report, None, mono(at), mask, &mut self.out);
+        if (start..=self.event.needs().1).contains(&at) {
+            self.has_missed |= report.activity == Activity::WarmingUp;
+            let cells = mask.area(report.mode).len();
+            self.cells = Some(self.cells.map_or(cells, |fewest| fewest.min(cells)));
+        }
         // The last one counts.
         for judged in self.out.drain(..) {
             self.found = Some(judged.finding);
@@ -165,13 +250,20 @@ impl Watch {
             let end = end.unwrap_or(i64::MIN);
             // The last frame of a video can be so much older than the end of it.
             let near = end.max(from).saturating_add(LONGEST_STEP_MS);
-            let mut holes = holes.iter();
-            let hole = holes.find(|hole| hole.to >= end && hole.from <= near);
+            let mut near = holes
+                .iter()
+                .filter(|hole| hole.to >= end && hole.from <= near);
+            // One that ended before the event needs anything took nothing from it. But how long a lost last file was is not known.
+            let last = near.clone().next_back().filter(|hole| hole.ms() == 0);
+            let hole = near.find(|hole| hole.to > from).or(last);
             return Err(hole.map_or(Unjudged::NoVideo, |hole| Unjudged::Lost(hole.why)));
         }
-        match self.found {
-            Some(Finding::MissingFrames) => Err(Unjudged::MissingFrames),
-            found => Ok(found.unwrap_or(Finding::NoEvidence)),
+        let found = self.found.unwrap_or(Finding::NoEvidence);
+        // The judge says nothing more of an event that it could not decide in time. What is real stays so, whatever was missed.
+        let is_real = found.verdict() == Verdict::Real;
+        if found == Finding::MissingFrames || (self.has_missed && !is_real) {
+            return Err(Unjudged::MissingFrames);
         }
+        Ok(found)
     }
 }

@@ -24,7 +24,7 @@ use super::input::Segment;
 /// A longer step than this between two pictures is a gap, as for the analysis (ADR 0017 section 2, "gap").
 pub(super) const LONGEST_STEP_MS: i64 = 1000;
 /// The longest file the storage takes. Says how much is lost with a file that cannot be read.
-const LONGEST_FILE_MS: i64 = 600_000;
+pub(super) const LONGEST_FILE_MS: i64 = 600_000;
 /// The recorder ends a GOP at 16 MiB.
 const MAX_GOP_BYTES: u64 = 32 * 1024 * 1024;
 const TICKS_PER_MS: i64 = 90;
@@ -136,6 +136,34 @@ pub(super) fn play(segments: &[Segment], stop: &AtomicBool, send: impl FnMut(Pie
             return;
         }
     }
+}
+
+/// The stretches of wall clock that a file has video of, as its table says: in order, and none touches the next. Nothing for a file
+/// that cannot be read; playing it tells why.
+pub(super) fn stretches(segment: &Segment) -> Vec<(i64, i64)> {
+    let recording = open_regular_nofollow(&segment.path).ok();
+    let recording = recording.and_then(|(file, _)| Recording::open(file).ok());
+    let Some(recording) = recording else {
+        return Vec::new();
+    };
+    let entries = &recording.table.fragments;
+    let base = first_ticks(entries);
+    let longest = segment.start.saturating_add(LONGEST_FILE_MS);
+    let on_the_wall = |ticks: u64| segment.start.saturating_add(to_ms(ticks, base));
+    let gops = entries.iter().map(|entry| {
+        let end = on_the_wall(entry.tfdt.saturating_add(entry.duration_ticks));
+        (on_the_wall(entry.tfdt), end.min(longest))
+    });
+    let mut gops: Vec<_> = gops.collect();
+    gops.sort_unstable();
+    let mut apart: Vec<(i64, i64)> = Vec::new();
+    for (from, to) in gops {
+        match apart.last_mut() {
+            Some((_, last)) if from <= *last => *last = to.max(*last),
+            _ => apart.push((from, to)),
+        }
+    }
+    apart
 }
 
 /// Where a GOP lies on the wall clock.

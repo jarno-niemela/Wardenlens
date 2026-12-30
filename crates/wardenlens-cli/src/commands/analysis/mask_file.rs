@@ -1,7 +1,8 @@
 //! Learned masks in a file of their own, so that learning and judging can be two runs.
 //!
-//! The first line names the format. Each other line is one mask in the form in which the index stores it, in hex, with the
-//! time it learned from: without that, a later run could judge an event with a mask that saw it.
+//! The first line names the format. Each other line is a check sum and one mask in the form in which the index stores it, in hex, with the
+//! time it learned from: without that, a later run could judge an event with a mask that saw it. The sum is over all of the line. It finds
+//! damage, not a forger: the file is the user's own.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -56,8 +57,10 @@ pub(super) fn create(path: &Path, cameras: &[CameraFiles]) -> Result<File, MaskF
         let Ok(day) = day.canonicalize() else {
             continue;
         };
-        // The recorder has `camera/day/file` below its root. Of another file only the directory is known.
-        let is_recorders = recorder_start(&segment.path.to_string_lossy()).is_some();
+        // The recorder has `camera/day/file` below its root. Of another file only the directory is known. The list can write the path in
+        // another way, or begin it in the middle.
+        let file = day.join(segment.path.file_name().unwrap_or_default());
+        let is_recorders = recorder_start(&file.to_string_lossy()).is_some();
         let root = day.ancestors().nth(if is_recorders { 2 } else { 0 });
         if target.starts_with(root.unwrap_or(&day)) {
             return Err(MaskFileError::AmongRecordings);
@@ -86,13 +89,27 @@ pub(super) fn append(file: &mut File, camera: &str, masks: &[Taught]) -> Result<
             // Writing to a string cannot fail.
             let _ = write!(hex, "{byte:02x}");
         }
-        let line = json!({"camera": camera, "saw": saw.0, "mask": hex});
-        let _ = writeln!(lines, "{line}");
+        let is_complete = !taught.is_partial;
+        let text = json!({"camera": camera, "saw": saw.0, "complete": is_complete, "mask": hex});
+        lines.push_str(&line(&text.to_string()));
+        lines.push('\n');
     }
     let written = file.write_all(lines.as_bytes());
     written
         .and_then(|()| file.sync_all())
         .map_err(MaskFileError::Write)
+}
+
+/// A line of the file.
+pub(super) fn line(text: &str) -> String {
+    format!("{:016x} {text}", check_sum(text.as_bytes()))
+}
+
+/// FNV-1a, as in the stored form of a mask.
+fn check_sum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
+        (sum ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// The masks of each camera, in the order of the file.
@@ -107,16 +124,34 @@ pub(super) fn load(path: &Path) -> Result<Vec<(String, Taught)>, MaskFileError> 
     }
     let lines = lines.filter(|(_, text)| !text.is_empty());
     let masks = lines.map(|(line, text)| {
-        let (camera, bytes, saw) = parse(text).ok_or(MaskFileError::Line(line))?;
-        let mask = MotionMask::from_bytes(&bytes);
+        let kept = parse(text).ok_or(MaskFileError::Line(line))?;
+        let mask = MotionMask::from_bytes(&kept.mask);
         let mask = mask.map_err(|source| MaskFileError::Mask { line, source })?;
-        Ok((camera, Taught::restored(mask, saw)))
+        // It could judge what it learned from.
+        if kept.saw.0.is_empty() && kept.mask != MotionMask::new().to_bytes() {
+            return Err(MaskFileError::Line(line));
+        }
+        let mut taught = Taught::restored(mask, kept.saw);
+        taught.is_partial = !kept.is_complete;
+        Ok((kept.camera, taught))
     });
     masks.collect()
 }
 
-fn parse(line: &[u8]) -> Option<(String, Vec<u8>, Ranges)> {
-    let value: Value = serde_json::from_slice(line).ok()?;
+struct Kept {
+    camera: String,
+    saw: Ranges,
+    is_complete: bool,
+    mask: Vec<u8>,
+}
+
+fn parse(text: &[u8]) -> Option<Kept> {
+    let text = std::str::from_utf8(text).ok()?;
+    let (_, json) = text.split_once(' ')?;
+    if line(json) != text {
+        return None;
+    }
+    let value: Value = serde_json::from_str(json).ok()?;
     let camera = value.get("camera")?.as_str()?.to_owned();
     let saw = value.get("saw")?.as_array()?.iter().map(|range| {
         let [from, to] = range.as_array()?.as_slice() else {
@@ -126,8 +161,12 @@ fn parse(line: &[u8]) -> Option<(String, Vec<u8>, Ranges)> {
         (from <= to).then_some((from, to))
     });
     let saw = saw.collect::<Option<_>>()?;
-    let mask = from_hex(value.get("mask")?.as_str()?)?;
-    Some((camera, mask, Ranges(saw)))
+    Some(Kept {
+        camera,
+        saw: Ranges(saw),
+        is_complete: value.get("complete")?.as_bool()?,
+        mask: from_hex(value.get("mask")?.as_str()?)?,
+    })
 }
 
 fn from_hex(text: &str) -> Option<Vec<u8>> {

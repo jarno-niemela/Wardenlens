@@ -5,7 +5,7 @@ use std::path::Path;
 use wardenlens_core::motion::MotionMask;
 
 use super::super::input::{CameraFiles, Segment};
-use super::super::mask_file::{MaskFileError, append, create, load};
+use super::super::mask_file::{MaskFileError, append, create, line, load};
 use super::super::taught::{Ranges, Taught};
 use super::event::learned;
 
@@ -58,6 +58,12 @@ fn a_damaged_file_is_refused_with_its_line() {
     saved(&path);
     let good = std::fs::read_to_string(&path).unwrap();
     let whole = good.lines().nth(3).unwrap();
+    // The sum must fit, so that what stands in the line is looked at.
+    let json = whole.split_once(' ').unwrap().1;
+    let with = |old: &str, new: &str| {
+        assert!(json.contains(old), "{old}");
+        good.replace(whole, &line(&json.replace(old, new)))
+    };
     let read = |text: &str| {
         std::fs::write(&path, text).unwrap();
         load(&path).map(|masks| masks.len())
@@ -77,14 +83,30 @@ fn a_damaged_file_is_refused_with_its_line() {
         ("\"mask\":\"", "\"mask\":\"0"),
         ("\"mask\":\"", "\"mask\":\"x0"),
         ("\"mask\":\"", "\"mask\":\"+1"),
+        ("\"complete\"", "\"whole\""),
+        ("true", "1"),
         ("}", ""),
     ] {
-        assert!(whole.contains(old), "{old}");
-        let text = good.replace(whole, &whole.replace(old, new));
+        let text = with(old, new);
         assert!(matches!(read(&text), Err(MaskFileError::Line(4))), "{new}");
     }
+    // One digit of a time, and of the sum itself.
+    let sum = whole.split_once(' ').unwrap().0;
+    let other = if sum.starts_with('0') { "1" } else { "0" };
+    for damaged in [
+        whole.replace("[[-3,4]]", "[[-3,5]]"),
+        format!("{other}{}", &whole[1..]),
+        json.to_owned(),
+        whole.replacen(' ', "", 1),
+    ] {
+        let text = good.replace(whole, &damaged);
+        assert!(
+            matches!(read(&text), Err(MaskFileError::Line(4))),
+            "{damaged:.60}"
+        );
+    }
     // One byte more is not the stored form.
-    let text = good.replace(whole, &whole.replace("\"mask\":\"", "\"mask\":\"00"));
+    let text = with("\"mask\":\"", "\"mask\":\"00");
     let result = read(&text);
     assert!(
         matches!(result, Err(MaskFileError::Mask { line: 4, .. })),

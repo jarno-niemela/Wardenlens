@@ -4,7 +4,9 @@
 //! Then each event is judged with a mask that saw nothing near it, by [`event::judge`]. Masks can be written to a
 //! file and read back, so that learning and judging can be two runs.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -13,11 +15,12 @@ use serde_json::{Map, Value, json};
 use wardenlens_decode::DecoderCommand;
 
 use super::RunError;
-use super::event::{self, EventTime};
-use super::input::{CameraFiles, read};
+use super::event::{self, EventTime, Unjudged};
+use super::input::{CameraFiles, Segment, read};
 use super::labels::{self, Label, Labelled};
 use super::mask_file;
 use super::player::Player;
+use super::reader::LONGEST_FILE_MS;
 use super::score::{Fate, Outcome, Score};
 use super::taught::{Lessons, Taught};
 use crate::args::ReplayArgs;
@@ -46,11 +49,17 @@ impl NewFile {
             is_done: false,
         })
     }
+
+    /// Whether the path still leads to this file. The user can have removed it, and another run made one of the same name.
+    fn is_there(&self) -> std::io::Result<bool> {
+        let (own, there) = (self.file.metadata()?, self.path.symlink_metadata()?);
+        Ok((own.dev(), own.ino()) == (there.dev(), there.ino()))
+    }
 }
 
 impl Drop for NewFile {
     fn drop(&mut self) {
-        if !self.is_done {
+        if !self.is_done && self.is_there().unwrap_or(false) {
             // The run has failed and says why; what is left over is only in the way.
             let _ = std::fs::remove_file(&self.path);
         }
@@ -69,12 +78,13 @@ impl Plan {
             .map(|path| NewFile::create(path, &cameras))
             .transpose()?;
         // The events of a camera without files are counted too.
+        let mut known: HashSet<_> = cameras.iter().map(|camera| camera.name.clone()).collect();
         for name in labels
             .iter()
             .flatten()
             .filter_map(|entry| entry.camera.as_ref())
         {
-            if !cameras.iter().any(|camera| camera.name == *name) {
+            if known.insert(name.clone()) {
                 cameras.push(CameraFiles {
                     name: name.clone(),
                     segments: Vec::new(),
@@ -93,26 +103,47 @@ impl Plan {
 /// A labelled event that can be judged.
 struct Event {
     id: String,
-    label: Label,
+    label: Option<Label>,
     time: EventTime,
 }
 
-/// Sorts out the entries that name no event.
-fn events<'a>(entries: impl Iterator<Item = &'a Labelled>) -> (Vec<Event>, Vec<Outcome>) {
+/// Sorts out the entries that name no event, and those of a time that the files cannot have: one wrong time would keep nearly all of the
+/// video from the mask that judges the others.
+fn events(entries: &[&Labelled], files: &[Segment]) -> (Vec<Event>, Vec<Outcome>) {
+    let can_have = |time: EventTime| {
+        let (from, to) = time.needs();
+        let last = files.last().map(|file| file.start);
+        let is_after = last.is_some_and(|last| to > last.saturating_add(LONGEST_FILE_MS));
+        !is_after && files.first().is_none_or(|first| first.start <= from)
+    };
     let (mut events, mut wrong) = (Vec::new(), Vec::new());
     for entry in entries {
-        let id = entry.id.clone();
-        match entry.event {
-            Ok((label, time)) => events.push(Event { id, label, time }),
+        let (id, label) = (entry.id.clone(), entry.label);
+        let time = entry.event.and_then(|time| {
+            let no_video = Unjudged::NoVideo.as_str();
+            can_have(time).then_some(time).ok_or(no_video)
+        });
+        match time {
+            Ok(time) => events.push(Event { id, label, time }),
             Err(why) => wrong.push(Outcome {
                 id,
-                label: None,
+                label,
                 fate: Fate::Unjudged(why),
+                mask_cells: None,
             }),
         }
     }
     events.sort_by_key(|event| event.time.start);
     (events, wrong)
+}
+
+fn by_camera(entries: &[Labelled]) -> HashMap<Option<&str>, Vec<&Labelled>> {
+    let mut cameras: HashMap<_, Vec<_>> = HashMap::new();
+    for entry in entries {
+        let camera = cameras.entry(entry.camera.as_deref());
+        camera.or_default().push(entry);
+    }
+    cameras
 }
 
 pub(super) async fn replay(
@@ -122,14 +153,14 @@ pub(super) async fn replay(
 ) -> Result<Value, RunError> {
     let mut player = Player::new(command, stop);
     let (mut reports, mut total) = (Vec::new(), Score::default());
-    let labels = plan.labels.as_deref().unwrap_or_default();
+    let labels = by_camera(plan.labels.as_deref().unwrap_or_default());
+    let of = |camera| labels.get(&camera).map_or(&[][..], Vec::as_slice);
     for camera in &plan.cameras {
-        let own = |entry: &&Labelled| entry.camera.as_ref() == Some(&camera.name);
-        let (events, mut outcomes) = events(labels.iter().filter(own));
+        let (events, mut outcomes) = events(of(Some(&camera.name)), &camera.segments);
         let mut report = Map::new();
         report.insert("camera".to_owned(), camera.name.as_str().into());
         report.insert("files".to_owned(), camera.segments.len().into());
-        let masks = if let Some(given) = &plan.given {
+        let masks: Vec<_> = if let Some(given) = &plan.given {
             let own = given.iter().filter(|(name, _)| *name == camera.name);
             own.map(|(_, taught)| taught.clone()).collect()
         } else {
@@ -142,18 +173,27 @@ pub(super) async fn replay(
                 });
                 report.insert("learning".to_owned(), Box::pin(lesson).await?.json());
             }
-            lessons.into_masks()
+            let mut masks = lessons.into_masks();
+            for taught in &mut masks {
+                taught.is_partial = player.is_stopped();
+            }
+            masks
         };
+        if masks.iter().any(|taught| taught.is_partial) {
+            let camera = camera.name.as_str();
+            tracing::warn!(camera, "a mask is of a stopped run and has not learned all");
+        }
         report.insert("masks".to_owned(), masks.iter().map(size).collect());
         if let Some(out) = &mut plan.out {
             mask_file::append(&mut out.file, &camera.name, &masks)?;
         }
         for event in events {
-            let fate = fate(&mut player, camera, &masks, event.time).await?;
+            let (fate, mask_cells) = fate(&mut player, camera, &masks, event.time).await?;
             outcomes.push(Outcome {
                 id: event.id,
-                label: Some(event.label),
+                label: event.label,
                 fate,
+                mask_cells,
             });
         }
         if !outcomes.is_empty() {
@@ -174,8 +214,7 @@ pub(super) async fn replay(
     report.insert("speed".to_owned(), player.speed());
     report.insert("cameras".to_owned(), reports.into());
     if plan.labels.is_some() {
-        let nowhere = labels.iter().filter(|entry| entry.camera.is_none());
-        let (_, nowhere) = events(nowhere);
+        let (_, nowhere) = events(of(None), &[]);
         for outcome in &nowhere {
             total.add(outcome);
         }
@@ -189,28 +228,29 @@ pub(super) async fn replay(
     Ok(report.into())
 }
 
-/// Judges an event with the first mask that did not see it.
+/// Judges an event with the first mask that did not see it, and tells how many cells that one has.
 async fn fate(
     player: &mut Player,
     camera: &CameraFiles,
     masks: &[Taught],
     time: EventTime,
-) -> Result<Fate, RunError> {
+) -> Result<(Fate, Option<u32>), RunError> {
     if camera.segments.is_empty() {
-        return Ok(Fate::Unjudged("no_files"));
+        return Ok((Fate::Unjudged("no_files"), None));
     }
     if masks.is_empty() {
-        return Ok(Fate::Unjudged("no_mask"));
+        return Ok((Fate::Unjudged("no_mask"), None));
     }
     let Some(mask) = masks.iter().find_map(|taught| taught.to_judge(time)) else {
-        return Ok(Fate::Unjudged("mask_saw_the_event"));
+        return Ok((Fate::Unjudged("mask_saw_the_event"), None));
     };
     let files = &camera.segments;
     let result = event::judge(player, &mask, &camera.name, files, time).await?;
-    Ok(result.into())
+    let cells = result.ok().map(|judged| judged.cells);
+    Ok((result.map(|judged| judged.finding).into(), cells))
 }
 
 fn size(taught: &Taught) -> Value {
     let (ms, [day, infrared]) = taught.size();
-    json!({"learned_from_s": ms / 1000, "cells_by_day": day, "cells_in_infrared": infrared})
+    json!({"learned_from_s": ms / 1000, "cells_by_day": day, "cells_in_infrared": infrared, "complete": !taught.is_partial})
 }

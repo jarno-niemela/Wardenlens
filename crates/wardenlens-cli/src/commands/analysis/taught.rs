@@ -59,11 +59,17 @@ impl Ranges {
 pub(super) struct Taught {
     mask: MotionMask,
     seen: Ranges,
+    /// The user ended the run in which it learned, so it knows less than its files would have taught it.
+    pub(super) is_partial: bool,
 }
 
 impl Taught {
     pub(super) const fn restored(mask: MotionMask, seen: Ranges) -> Self {
-        Self { mask, seen }
+        Self {
+            mask,
+            seen,
+            is_partial: false,
+        }
     }
 
     pub(super) fn observe(&mut self, report: &Report<'_>, at: i64) {

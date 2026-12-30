@@ -35,9 +35,11 @@ impl From<Result<Finding, Unjudged>> for Fate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Outcome {
     pub(super) id: String,
-    /// `None`: the entry has no usable label, camera or time.
+    /// `None`: the entry has no usable label, or says again what another one says.
     pub(super) label: Option<Label>,
     pub(super) fate: Fate,
+    /// The cells of the mask that judged it (see [`Judged`](super::event::Judged)); `None` if none did.
+    pub(super) mask_cells: Option<u32>,
 }
 
 impl Outcome {
@@ -48,7 +50,9 @@ impl Outcome {
             Fate::Unjudged(why) => ("unjudged", why),
         };
         let label = self.label.map(Label::as_str);
-        json!({"event": self.id, "label": label, "result": result, "why": why})
+        json!({
+            "event": self.id, "label": label, "result": result, "why": why, "mask_cells": self.mask_cells,
+        })
     }
 }
 
@@ -57,6 +61,8 @@ struct Row {
     filtered: Tally,
     shown: Tally,
     unjudged: Tally,
+    /// Judged with a mask that had learned nothing, so it could not be filtered as usual motion.
+    empty: u64,
 }
 
 /// Events by label and by what became of them.
@@ -71,17 +77,21 @@ impl Score {
             Fate::Shown(found) => row.shown.count(found),
             Fate::Unjudged(why) => row.unjudged.count(why),
         }
+        row.empty = row
+            .empty
+            .saturating_add((outcome.mask_cells == Some(0)).into());
     }
 
     /// The events with these labels. One without a verdict counts as not filtered.
     fn sum(&self, is_meant: impl Fn(Label) -> bool) -> Value {
         let rows = self.0.iter();
         let rows = rows.filter(|(label, _)| label.is_some_and(&is_meant));
-        let (mut filtered, mut left, mut unjudged) = (0_u64, 0_u64, 0_u64);
+        let (mut filtered, mut left, mut unjudged, mut empty) = (0_u64, 0_u64, 0_u64, 0_u64);
         for (_, row) in rows {
             filtered = filtered.saturating_add(row.filtered.sum());
             left = left.saturating_add(row.shown.sum());
             unjudged = unjudged.saturating_add(row.unjudged.sum());
+            empty = empty.saturating_add(row.empty);
         }
         let judged = filtered.saturating_add(left);
         let events = judged.saturating_add(unjudged);
@@ -90,6 +100,7 @@ impl Score {
             "filtered": filtered,
             "left": left,
             "unjudged": unjudged,
+            "judged_with_empty_mask": empty,
             "filtered_share": share(filtered, events),
             "filtered_share_of_judged": share(filtered, judged),
         })
@@ -103,6 +114,7 @@ impl Score {
                 "filtered": row.filtered.json(),
                 "shown": row.shown.json(),
                 "unjudged": row.unjudged.json(),
+                "judged_with_empty_mask": row.empty,
             });
             (label.map_or("bad_entry", Label::as_str).to_owned(), value)
         });
