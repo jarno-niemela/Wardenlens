@@ -21,6 +21,9 @@ use crate::terminal::Terminal;
 const NOT_YET: &str =
     "note: this version stores these settings, but the service does not detect motion itself yet";
 
+/// What the owner has to know who chooses the difference (`docs/deploy.md`).
+const MISSES_SLOW: &str = "note: the method difference can miss slow movement and somebody who walks towards the camera; average does not have this weakness to that degree";
+
 /// The value of an option, or an error with the valid ones. What was typed is not repeated.
 fn value<T: Setting>(
     option: &'static str,
@@ -123,9 +126,9 @@ fn show(
     term: &mut impl Terminal,
 ) -> std::io::Result<()> {
     let choice = settings.detector();
-    let method = match choice.method {
-        BuiltMethod::Difference => "difference",
-        BuiltMethod::Average => "average",
+    let (method, weakness) = match choice.method {
+        BuiltMethod::Difference => ("difference", Some(MISSES_SLOW)),
+        BuiltMethod::Average => ("average", None),
     };
     let device = match choice.device {
         BuiltDevice::Cpu => "cpu",
@@ -152,6 +155,9 @@ fn show(
         settings.device.as_str(),
         instead(choice.device_fallback, device)
     )?;
+    if let Some(weakness) = weakness {
+        writeln!(term.err(), "{weakness}")?;
+    }
     writeln!(term.err(), "{NOT_YET}")
 }
 
