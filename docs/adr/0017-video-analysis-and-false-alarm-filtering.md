@@ -256,6 +256,16 @@ section 8, a revision, and a bitmap per mode of the learned cells that are *new 
 slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses what came after the last save: at most one slot of something new, and up to an hour of counted quiet time. Damaged,
 oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere; so does a change of its address or stream (below).
 
+**The user areas in detail (#830).** They hold for both modes, and a cell has at most one mark.
+
+- **The 42 blocks** begin with the block of the removal, as for the hours with motion. A date after the present block counts as made now, because a learned mask that was damaged starts its blocks again; so no
+  mark lasts longer. A cell that is still removed in the next edit keeps its date.
+- **Usual size:** what was measured in this mode, as soon as a cell was hit, else that of the table, for each cell by itself. **The cost:** in a wide added area somebody who touches moving cloth and stays
+  inside, moving less than 4 cells, is hidden up to twice that size as long as he touches a cell in which nothing moved yet (80 added cells: up to 80 cells). A learned area shows him. A locked cell has none, even if it is learned: it must not excuse somebody large beside it.
+- **New cells** are told only if they or a neighbour can be in `E`: not in the middle of a locked area, but as soon as it is unlocked. What is no longer learned is not new.
+- **After a restart** every mark is applied again to what was learned, so the areas are stored before the learned value.
+- The value has 3,476 bytes with name, version, check sum and revision; damaged, too long or of an unknown version is an error of its own and never "no areas". The switch `filter` is only kept there.
+
 **In the index (#826).** Table `motion_masks`, one row per camera: the learned value and the areas, each with its limit, and a write counter for the areas. The format version is
 inside each value, for the learned one in byte 3; the index reads neither. The counter serves compare-and-swap: whoever writes the areas value, the service or a user, names the
 count it read and is refused if another write came first. **It is not the revision of section 8.** That one is inside the value and changes only with a `PUT`, so a newly learned
@@ -279,7 +289,7 @@ drawn and renews the `registration`, and the camera stays. A running service fil
 |---|---|
 | start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy, or no turn within a minute (below): again after 1 s, doubling to 5 minutes, and one warning. If the read itself breaks off, nothing is filtered or saved until the next start |
 | the learned value is damaged or of an unknown version | one line in the log, the camera learns again, the next save replaces the value |
-| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start; learning and saving go on. Until #830 this holds for every stored areas value |
+| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start; learning and saving go on. Until #831 this holds for every stored areas value |
 | end of a slot with `should_save` | one save. It waits until no event waits to be written, and only one camera saves at a time, so an event waits for one mask at most. After a minute it gives up |
 | a save failed | the mask stays in memory, one attempt at the end of each next slot; one warning per hour and camera |
 | `CameraNotRegistered` | the camera is gone or shows another view: one line, no more saves. What was learned since the start goes on filtering, because this service still shows the old view; if it happens at the read, nothing is filtered |

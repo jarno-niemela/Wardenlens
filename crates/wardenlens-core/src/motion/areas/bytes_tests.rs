@@ -93,9 +93,10 @@ fn each_kind_of_damage_has_its_error() {
 fn values_that_no_areas_have_are_refused() {
     let added = 20;
     let (locked, removed) = (added + 96, added + 4 * 96);
-    let table: [(&str, &[usize]); 7] = [
+    let table: [(&str, &[usize]); 8] = [
         ("switch", &[8, 8]),
         ("zeros", &[9]),
+        ("off and a zero", &[8, 9]),
         ("the last zero", &[11]),
         ("added and locked", &[added, locked]),
         ("added and removed", &[added, removed]),

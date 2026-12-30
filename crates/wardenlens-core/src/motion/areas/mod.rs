@@ -4,7 +4,7 @@
 //! | mark | effect |
 //! |---|---|
 //! | locked | never ignored, whatever is learned or added there |
-//! | removed | what was learned is forgotten at once, and nothing is learned for 42 whole blocks (14 days). Then the mark is gone |
+//! | removed | what was learned is forgotten at once, and nothing is learned for 42 blocks (14 days), the one of the removal included. Then the mark is gone |
 //! | added | ignored at once like a learned area, so only its usual motion |
 //!
 //! A cell has at most one mark, which holds by day and in infrared. The marks are kept
@@ -32,7 +32,8 @@ use super::constants::{COLUMNS, ROWS};
 use super::grid::{Cell, CellSet, PerCell};
 use super::picture::Mode;
 
-/// Whole blocks in which nothing is learned in a removed cell. ADR 0017 section 4,
+/// Blocks in which nothing is learned in a removed cell, counted like those of the
+/// hours with motion: the block of the removal is the first. ADR 0017 section 4,
 /// "removed".
 const REMOVED_BLOCKS: u32 = 42;
 /// The least usual size of an added cell that was never hit. Section 4, "added".
@@ -128,13 +129,13 @@ impl UserAreas {
     }
 
     /// Takes marks that are over away in block `block`. A date that is still to come is
-    /// from before the learned mask was lost and its blocks began anew: it becomes
+    /// from before the learned mask was lost and its blocks began anew. It counts as
     /// `block`, or the mark would stay for as long as the old mask had lived.
     pub(super) fn pass_to(&mut self, block: u32) {
         let (before, dates) = (self.removed, self.removed_in.clone());
         let removed = before.iter();
         let removed = removed.map(|cell| (cell, at(&dates, cell).min(block)));
-        self.set_removed(removed.filter(|(_, date)| block.saturating_sub(*date) <= REMOVED_BLOCKS));
+        self.set_removed(removed.filter(|(_, date)| block.saturating_sub(*date) < REMOVED_BLOCKS));
     }
 
     /// Notes cells that were just learned.

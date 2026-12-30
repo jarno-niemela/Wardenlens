@@ -1,0 +1,240 @@
+//! The judge with areas a user added, removed or locked. Who adds an area must not hide
+//! the people there.
+
+use super::super::areas::AreaMark::{self, Added, Locked, Removed};
+use super::super::areas::{AreasEdit, FilterSwitch};
+use super::super::grid::CellSet;
+use super::super::mask::scenes::{Clip, area, clip, cloth, hits, mask_from, mask_of, play, windy};
+use super::super::scene::{block, union};
+use super::stage::*;
+use super::*;
+
+fn edit(mask: &mut MotionMask, marks: &[(AreaMark, CellSet)]) {
+    let mut all = Vec::new();
+    for (mark, cells) in marks {
+        all.extend(
+            cells
+                .iter()
+                .map(|c| (*mark, c.column().into(), c.row().into())),
+        );
+    }
+    mask.edit_areas(&AreasEdit::new(all, FilterSwitch::On).unwrap());
+}
+
+/// Columns 8 to 17, rows 6 to 13, so columns 7 to 18 and rows 5 to 14 are ignored.
+const PLACE: fn() -> CellSet = || block(8, 6, 10, 8);
+
+/// A camera with an added place in which nothing moved yet, and one in which cloth
+/// moved for one slot, so its size is measured and nothing is learned.
+fn added_places() -> [(&'static str, MotionMask); 2] {
+    let slot = hits(&play(1, &[(0, windy(9.0)), (0, windy(13.0))]));
+    [
+        ("never hit", MotionMask::new()),
+        ("hit", mask_from(&slot, &[0], 1)),
+    ]
+    .map(|(name, mut mask)| {
+        edit(&mut mask, &[(Added, PLACE())]);
+        assert!(mask.learned(Mode::Day).is_empty());
+        (name, mask)
+    })
+}
+
+#[test]
+fn the_usual_motion_of_an_added_area_is_filtered_at_once() {
+    for (name, mask) in added_places() {
+        assert_eq!(MaskUse::of(&mask, Mode::Day), MaskUse::Active);
+        assert_eq!(judged(&mask, &cloth(9.0, 60)), USUAL, "{name}");
+    }
+    let mut hit = added_places().map(|(_, mask)| mask);
+    let cell = super::super::grid::Cell::new(10, 11).unwrap();
+    let sizes = hit.each_mut().map(|mask| mask.usual_size(Mode::Day, cell));
+    assert_eq!(
+        sizes,
+        [Some(40.0), Some(9.0)],
+        "the two are different cases"
+    );
+}
+
+/// Somebody of 2x5 cells, with the cloth and without. The code of the API is part of
+/// what is promised.
+#[test]
+fn nobody_who_walks_into_out_of_or_through_an_added_area_is_filtered() {
+    let person = |column: f64| area(column, 8.0, 2, 5);
+    let walks: [(&str, Clip, Verdict, u8); 5] = [
+        (
+            "into it, and stays",
+            clip(80, |k| person((26.0 - k / 4.0).max(12.0))),
+            REAL,
+            2,
+        ),
+        (
+            "out of it, after standing there",
+            clip(80, |k| person((k / 4.0 - 5.0).max(0.0) + 12.0)),
+            REAL,
+            2,
+        ),
+        ("through it", clip(120, |k| person(k / 4.0)), REAL, 2),
+        (
+            "through it from above",
+            clip(90, |k| area(12.0, k / 4.0 - 5.0, 2, 5)),
+            REAL,
+            2,
+        ),
+        (
+            "through it, seen only inside",
+            clip(40, |k| person(7.0 + k / 4.0)),
+            NONE,
+            0,
+        ),
+    ];
+    for (name, mask) in added_places() {
+        for (way, person, expected, code) in &walks {
+            let beside: Clip = person
+                .iter()
+                .zip(cloth(9.0, person.len()))
+                .map(|(person, cloth)| union(&[*person, cloth]))
+                .collect();
+            assert_eq!(judged(&mask, person), *expected, "{way}, {name}");
+            assert_eq!(expected.code(), *code);
+            let verdict = judged(&mask, &beside);
+            assert!(verdict == REAL || verdict == NONE, "{way}, {name}, cloth");
+        }
+    }
+}
+
+/// Accepted (ADR 0017, residual risk 2): who drifts a few cells inside the area and
+/// touches the cloth is one track with it, whose centre moves less than he does. Then only
+/// the size tells: 19 cells are too many where 9 are usual. The cells of a wide added area
+/// expect half of it, here 40, each until something has moved in it, so he is hidden there
+/// while he touches one of them. In a learned area he is not.
+#[test]
+fn who_stays_beside_the_cloth_is_hidden_in_a_wide_added_area_but_not_in_a_learned_one() {
+    let alone = clip(45, |k| area(9.0 + k / 10.0, 8.0, 2, 5));
+    let cloth = cloth(9.0, alone.len());
+    let pairs = alone.iter().zip(&cloth);
+    let beside: Clip = pairs.map(|(a, b)| union(&[*a, *b])).collect();
+    let [(_, never_hit), (_, hit)] = added_places();
+    let table = [
+        ("never hit", never_hit, USUAL),
+        ("hit in some cells", hit, USUAL),
+        ("learned", mask_of(&PLACE(), 9), REAL),
+    ];
+    for (name, mask, expected) in table {
+        assert_eq!(judged(&mask, &alone), NONE, "4 cells alone, {name}");
+        assert_eq!(judged(&mask, &beside), expected, "{name}");
+    }
+}
+
+/// 12 added cells: half of them is 6, so up to 12 cells are usual. Of 4 it is 3, so 9.
+#[test]
+fn what_is_much_larger_than_an_added_area_expects_is_real() {
+    let judge = |added: CellSet, blob: CellSet| {
+        let mut mask = MotionMask::new();
+        edit(&mut mask, &[(Added, added)]);
+        assert!(blob.difference(&mask.area(Mode::Day)).is_empty());
+        judged(&mask, &[blob; 20])
+    };
+    let (middle, small) = (block(8, 8, 4, 3), block(8, 8, 2, 2));
+    assert_eq!(judge(middle, block(8, 8, 4, 3)), USUAL, "12 of 12");
+    let thirteen = union(&[block(8, 8, 4, 3), block(12, 8, 1, 1)]);
+    assert_eq!(judge(middle, thirteen), REAL, "13 of 12");
+    assert_eq!(judge(small, block(7, 7, 3, 3)), USUAL, "9 of 9");
+    let ten = union(&[block(7, 7, 3, 3), block(10, 7, 1, 1)]);
+    assert_eq!(judge(small, ten), REAL, "10 of 9");
+}
+
+#[test]
+fn a_locked_door_in_a_learned_area_is_never_filtered() {
+    let mut mask = plant_mask();
+    let at_the_door = vec![block(8, 10, 2, 2); 20];
+    assert_eq!(judged(&mask, &at_the_door), USUAL);
+    edit(&mut mask, &[(Locked, block(8, 9, 2, 5))]);
+    assert_eq!(judged(&mask, &at_the_door), REAL);
+    let beside = vec![block(5, 10, 3, 3); 20];
+    assert_eq!(judged(&mask, &beside), USUAL);
+}
+
+/// The size of a large motion that is learned in a locked cell excuses nobody beside it.
+#[test]
+fn a_locked_cell_does_not_make_somebody_beside_it_usual() {
+    let slot = |cells: CellSet, size: u8| {
+        let mut hits = [[0; 32]; 24];
+        for cell in cells.iter() {
+            hits[usize::from(cell.row())][usize::from(cell.column())] = size;
+        }
+        hits
+    };
+    let (small, large) = (block(4, 4, 6, 4), block(10, 4, 6, 4));
+    let slots = [[slot(small, 3); 3], [slot(large, 20); 3]];
+    let hours: Vec<_> = (0..35).collect();
+    let mut mask = mask_from(slots.as_flattened(), &hours, 6);
+    let person = vec![block(5, 4, 5, 3); 20];
+    assert_eq!(judged(&mask, &person), USUAL);
+    edit(&mut mask, &[(Locked, large)]);
+    assert_eq!(judged(&mask, &person), REAL);
+}
+
+#[test]
+fn a_removed_area_is_shown_from_the_next_frame_on() {
+    let mut stage = Stage::ready(plant_mask());
+    stage.open(1);
+    stage.play(&plant(10));
+    assert_eq!(stage.verdict(1), USUAL);
+    edit(&mut stage.mask, &[(Removed, block(5, 10, 4, 3))]);
+    stage.play(&plant(3));
+    assert_eq!(stage.verdict(1), REAL);
+}
+
+/// 14x10 added cells have an area of 192, a quarter of the picture.
+#[test]
+fn a_quarter_of_the_picture_is_counted_on_the_effective_mask() {
+    let wide = block(8, 8, 14, 10);
+    let corner = block(0, 0, 1, 1);
+    let motion: Clip = vec![block(10, 10, 3, 3); 20];
+    let table = vec![
+        ("added", MotionMask::new(), vec![(Added, wide)], 192),
+        (
+            "added and more",
+            MotionMask::new(),
+            vec![(Added, union(&[wide, corner]))],
+            196,
+        ),
+        (
+            "learned and added",
+            mask_of(&corner, 9),
+            vec![(Added, wide)],
+            196,
+        ),
+        (
+            "with 3 locked cells",
+            MotionMask::new(),
+            vec![
+                (Added, union(&[wide, corner])),
+                (Locked, block(1, 0, 1, 2)),
+                (Removed, block(0, 1, 1, 1)),
+            ],
+            193,
+        ),
+        (
+            "with 4 locked and removed cells",
+            mask_of(&corner, 9),
+            vec![
+                (Added, wide),
+                (Locked, block(0, 0, 2, 1)),
+                (Removed, block(0, 1, 2, 1)),
+            ],
+            192,
+        ),
+    ];
+    for (name, mut mask, marks, cells) in table {
+        edit(&mut mask, &marks);
+        assert_eq!(mask.area(Mode::Day).len(), cells, "{name}");
+        let (used, verdict) = if cells <= 192 {
+            (MaskUse::Active, USUAL)
+        } else {
+            (MaskUse::TooLarge, NONE)
+        };
+        assert_eq!(MaskUse::of(&mask, Mode::Day), used, "{name}");
+        assert_eq!(judged(&mask, &motion), verdict, "{name}");
+    }
+}

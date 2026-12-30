@@ -59,6 +59,8 @@ mod adversary_tests;
 #[cfg(test)]
 mod analysis_tests;
 #[cfg(test)]
+mod areas_tests;
+#[cfg(test)]
 mod event_tests;
 #[cfg(test)]
 mod naive_tests;
