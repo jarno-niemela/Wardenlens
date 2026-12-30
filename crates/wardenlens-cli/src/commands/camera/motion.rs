@@ -24,6 +24,9 @@ const NOT_YET: &str =
 /// What the owner has to know who chooses the difference (`docs/deploy.md`).
 const MISSES_SLOW: &str = "note: the method difference can miss slow movement and somebody who walks towards or away from the camera; average does not have this weakness to that degree";
 
+/// The same for the census.
+const MISSES_FAINT: &str = "note: the method census can miss somebody who hardly stands out from an even wall or whose outline is soft; average does not have this weakness to that degree";
+
 /// The value of an option, or an error with the valid ones. What was typed is not repeated.
 fn value<T: Setting>(
     option: &'static str,
@@ -129,6 +132,7 @@ fn show(
     let (method, weakness) = match choice.method {
         BuiltMethod::Difference => ("difference", Some(MISSES_SLOW)),
         BuiltMethod::Average => ("average", None),
+        BuiltMethod::Census => ("census", Some(MISSES_FAINT)),
     };
     let device = match choice.device {
         BuiltDevice::Cpu => "cpu",

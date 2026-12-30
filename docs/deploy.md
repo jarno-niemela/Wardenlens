@@ -131,7 +131,7 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
 | `--sensitivity` | `low`, `medium`, `high` | `medium` | how large something must be to count; `high` finds the smallest |
 | `--device` | `auto`, `cpu`, `gpu` | `auto` | where it is computed; `auto` is the CPU for now |
 
-* So far the methods `difference` and `average` exist, and only the CPU. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
+* So far the methods `difference`, `average` and `census` exist, and only the CPU. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
 * `difference` compares each picture only with the two before it. It forgets a changed light or a parked car at once, but **it misses slow movement**, and no sensitivity
   removes that. `average` does not have these weaknesses to that degree. At the 5 pictures per second that are analysed:
   * **Across the picture:** a person who stands out moderately is missed if crossing the whole picture would take more than about 90 s at best, and about a minute in a soft picture. One who hardly
@@ -140,6 +140,14 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
     calculated scene (a camera 2.5 m up that sees 90 degrees, walking up from 12 m) that was at 3.3 m instead of 9.2 m at `low`, and at 7.0 m instead of 10.3 m at `medium` and `high`.
   * **Away from the camera:** somebody who walks away and is already some metres off may not be noticed at all. In the same scene, starting at 8 m, no event started at any sensitivity; with `average` one did.
   * **A camera that sends 2 pictures per second or fewer:** `difference` starts no event, however fast somebody moves.
+* `census` compares the texture of the picture and not its brightness. So a cloud or a lamp that changes the light on one side only is no movement for it, while `average` starts an
+  event. But **it misses somebody who hardly stands out from an even wall**, and no sensitivity removes that:
+  * **Sharp outline:** a person in an even coat is missed up to 8 levels (of 255) from a dark wall, 12 from a brighter one and 14 from a white one. `average` sees them from 11 levels on.
+  * **Soft outline**, as from a cheap lens, strong compression or something close to the camera: on the brighter wall a person is missed up to about 16 levels if the outline is 4 pixels
+    wide, and up to about 28 if it is 8 pixels wide.
+  * **Far away** such a person is seen later. In the calculated scene above, but only 15 levels from the wall, that was at 2.8 m instead of 8.1 m at `low`, and at 7.8 m instead of 8.9 m
+    at `medium` and `high`.
+  * Light that becomes so weak or so strong that the texture disappears does count as movement. At half and at twice the brightness that does not happen yet.
 * For `auto` the command also looks whether the vault has a password for the camera. If the vault cannot be read, showing and changing still work, and the output says that the catalogue
   lists motion events and that the password was not checked. ONVIF is asked without a password too, so there a missing one is shown but is not taken for a fault.
 * An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.

@@ -117,3 +117,10 @@ fn the_difference_sees_the_scenes_as_its_prototype() {
     check::<Difference>(lamp, &[30], 40, 0x35da_6a6d);
     check::<Difference>(cloth, &[], 17, 0x916b_6241);
 }
+
+#[test]
+fn the_census_sees_the_scenes_as_its_prototype() {
+    check::<Census>(walker, &[], 29, 0x0198_d6f3);
+    check::<Census>(lamp, &[30], 101, 0x063e_3c46);
+    check::<Census>(cloth, &[], 31, 0x1dbe_d331);
+}
