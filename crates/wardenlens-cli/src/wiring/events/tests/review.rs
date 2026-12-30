@@ -427,3 +427,59 @@ async fn the_counts_follow_a_correction_while_the_event_is_remembered() {
     settle().await;
     assert_eq!(counts(&r), (1, 0, [0; 3]));
 }
+
+/// Only the writes of this event count, queued or under way, and the limit is for the wait and the statement together.
+#[tokio::test(start_paused = true)]
+async fn only_its_own_writes_are_waited_for_and_the_limit_is_for_everything() {
+    assert_eq!(LIMIT, Duration::from_secs(5), "ADR 0017 section 8");
+    let store = FakeStore::with(|s| {
+        for n in 7..=9 {
+            s.rows.insert(eid(n), old(n));
+        }
+    });
+    let hub = Arc::new(Hub::new());
+    let (engine, _hears) = mpsc::channel(8);
+    let click = |id, delay| {
+        let store = Arc::clone(&store);
+        let statement = Statement { store, delay };
+        tokio::spawn(make_real(
+            statement,
+            Arc::clone(&hub),
+            engine.clone(),
+            eid(id),
+        ))
+    };
+    let queue = |seq, id| {
+        let (change, event) = (Change::Updated, old(id));
+        hub.publish(vec![Transition { seq, change, event }]);
+    };
+    let log = || store.state(|s| s.log.clone());
+    let start = Instant::now();
+
+    queue(1, 7);
+    assert!(click(8, Duration::ZERO).await.unwrap().is_ok());
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "event 7 is not its concern"
+    );
+
+    let seven = click(7, Duration::from_secs(3));
+    settle().await;
+    assert_eq!(log(), ["real 8"], "queued");
+    assert_eq!(hub.take_batch(9).len(), 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(log(), ["real 8"], "under way");
+    hub.finish([eid(7)]);
+    assert_eq!(seven.await.unwrap(), Err(ReviewError::NotKnownYet));
+    assert_eq!(start.elapsed(), LIMIT);
+    assert_eq!(log(), ["real 8", "real 7"]);
+
+    // A stop with the write still waiting: the statement does not run, so nothing has changed.
+    queue(2, 9);
+    let nine = click(9, Duration::ZERO);
+    settle().await;
+    hub.close();
+    assert_eq!(nine.await.unwrap(), Err(ReviewError::Unavailable));
+    assert_eq!(log(), ["real 8", "real 7"]);
+}

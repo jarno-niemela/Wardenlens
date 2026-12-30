@@ -120,6 +120,7 @@ async fn a_viewer_and_a_stranger_are_refused_before_the_port_is_asked() {
 
 #[tokio::test]
 async fn any_other_body_is_400_and_changes_nothing() {
+    assert_eq!(MAX_BODY, 1024, "ADR 0017 section 8");
     let review = FakeReview::new(Ok(real_event()));
     let (app, admin, _) = app(Some(&review));
     let long = format!("{OK_BODY}{}", " ".repeat(MAX_BODY + 1 - OK_BODY.len()));
