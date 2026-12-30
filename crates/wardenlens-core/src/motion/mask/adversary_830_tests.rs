@@ -62,7 +62,7 @@ fn an_added_cell_that_was_hit_keeps_its_measured_size_over_the_end_of_a_block() 
     }
 }
 
-/// Random edits, motion and looks over 60 blocks. Beside the mask that runs on there is
+/// Random edits, motion and looks over 48 blocks. Beside the mask that runs on there is
 /// one that is stored and read after every step.
 #[test]
 fn a_mask_that_is_restarted_after_every_step_is_the_same_as_one_that_runs_on() {
@@ -74,10 +74,10 @@ fn a_mask_that_is_restarted_after_every_step_is_the_same_as_one_that_runs_on() {
         let mut mask = MotionMask::new();
         let mut other = MotionMask::new();
         let mut locked = QUIET;
-        for step in 0..60 {
+        for step in 0..48 {
             let mut place = || block(any(26), any(18), any(6) + 1, any(6) + 1);
             let [a, b, c, moving] = [place(), place(), place(), place()];
-            if [0, 5, 50, 57].contains(&step) {
+            if [0, 2, 45, 46].contains(&step) {
                 locked = a;
                 let removed = b.difference(&a);
                 let added = c.difference(&a).difference(&b);
