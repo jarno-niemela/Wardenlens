@@ -234,6 +234,10 @@ async fn damaged_video_is_told_and_starts_a_warm_up() {
     // The last frame with the mark is the first of the second warm-up.
     assert_eq!(count("warming_up"), 49, "{frames}");
     assert_eq!(count("damaged") + count("compared"), 51, "{frames}");
+    // What a damaged picture looks like says nothing about the camera.
+    let pictures = &report["cameras"][0]["learning"]["pictures"];
+    let undamaged = 100 - count("damaged");
+    assert_eq!(pictures["infrared"]["frames"], undamaged, "{pictures}");
 }
 
 /// A decoder that says nothing about its video and ends well, and one that ends at once. Neither is silent in the report.

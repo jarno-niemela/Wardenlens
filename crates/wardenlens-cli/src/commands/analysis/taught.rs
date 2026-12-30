@@ -93,11 +93,9 @@ impl Taught {
 pub(super) struct Lessons(Vec<(Option<(i64, i64)>, Taught)>);
 
 impl Lessons {
-    /// One mask for each half of the events, in the order of time, which does not see that half. `with_all` puts one before them
+    /// One mask for each half of the events, which does not see that half. They come in the order of time. `with_all` puts one before them
     /// that sees everything.
     pub(super) fn new(events: &[EventTime], with_all: bool) -> Self {
-        let mut events = events.to_vec();
-        events.sort_by_key(|event| event.start);
         let (early, late) = events.split_at(events.len().div_ceil(2));
         let held_out = [early, late].map(|half| {
             let needs = half.iter().map(|event| event.needs());

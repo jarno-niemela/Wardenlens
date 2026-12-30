@@ -193,14 +193,18 @@ fn an_event_needs_10_s_before_it_and_the_last_look() {
     }
 }
 
-#[test]
-fn an_event_without_all_its_video_names_what_took_it() {
-    use Cause::{DecoderFailed, Gap, MissingFile};
-    let hole = |from: i64, to: i64, why| Hole {
+/// Lost video, in seconds after START.
+fn hole(from: i64, to: i64, why: Cause) -> Hole {
+    Hole {
         from: START + from * 1000,
         to: START + to * 1000,
         why,
-    };
+    }
+}
+
+#[test]
+fn an_event_without_all_its_video_names_what_took_it() {
+    use Cause::{DecoderFailed, Gap, MissingFile};
     // The event needs 5 to 25.4 s.
     let lost = |why| Err(Unjudged::Lost(why));
     let all = (0, 30_000);
@@ -256,6 +260,12 @@ fn an_event_without_all_its_video_names_what_took_it() {
         // The last frames of a decoder can be missing, up to a second.
         ("short", vec![(0, 4400)], vec![hole(5, 40, Gap)], lost(Gap)),
         (
+            "short, and an older one",
+            vec![(2000, 4400)],
+            vec![hole(0, 2, MissingFile), hole(5, 40, Gap)],
+            lost(Gap),
+        ),
+        (
             "shorter",
             vec![(0, 11_000)],
             vec![hole(12, 40, Gap)],
@@ -303,6 +313,8 @@ fn only_what_moves_during_the_event_counts() {
         (11_400, 11_800, Finding::NoEvidence),
         (12_000, 12_400, Finding::MovedOutside),
         (25_000, 25_400, Finding::MovedOutside),
+        // Two of these three frames, which is too little.
+        (25_200, 25_600, Finding::NoEvidence),
         (25_600, 26_000, Finding::NoEvidence),
     ] {
         let mut watch = Watch::new(event(15, 20));
@@ -394,6 +406,27 @@ fn a_window_begins_with_a_keyframe_and_has_whole_gops() {
     assert_eq!(goes_on.iter().position(|goes_on| !goes_on), Some(9));
     // Who takes the pieces can end it too.
     assert!(!Window { from: 0, until: 60 }.cut(|_| false)(gop(5, true)));
+}
+
+/// Of a long file only what is around the event is decoded.
+#[tokio::test]
+async fn only_the_gops_of_a_window_are_played() {
+    let dir = tempfile::tempdir().unwrap();
+    let calm = picture(&[]);
+    let file = film(dir.path(), "1", 0, 12, |_| &calm);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut player = Player::new(pictures(dir.path(), ""), stop);
+    let window = Window {
+        from: START + 3000,
+        until: START + 5000,
+    };
+    let mut shown = Vec::new();
+    let play = player.play("door", vec![file], Some(window), |frame| {
+        shown.push(frame.at - START);
+    });
+    Box::pin(play).await.unwrap();
+    // GOPs of 2 s.
+    assert_eq!(shown, (2000..6000).step_by(200).collect::<Vec<_>>());
 }
 
 /// A missing file, one that is cut off, and a decoder that fails: from the files to the cause.

@@ -224,6 +224,27 @@ async fn learned_masks_are_kept_with_what_they_saw() {
     assert_eq!(door["masks"].as_array().unwrap().len(), 3);
 }
 
+#[tokio::test]
+async fn without_labels_it_only_learns() {
+    let (dir, away) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let calm = picture(&[]);
+    let file = film(dir.path(), "1", 0, 2, |_| &calm);
+    let list = format!("door {START} {}\n", file.path.display());
+    let saving = args(None, None, Some(away.path().join("masks")));
+    let decoder = pictures(dir.path(), "");
+    let report = run(&saving, &list, decoder).await.unwrap();
+    let keys = |value: &Value| {
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&report), ["cameras", "complete", "speed"]);
+    let camera = &report["cameras"][0];
+    assert_eq!(keys(camera), ["camera", "files", "learning", "masks"]);
+    let mask = json!({"learned_from_s": 1, "cells_by_day": 0, "cells_in_infrared": 0});
+    assert_eq!(camera["masks"], json!([mask]));
+}
+
 /// Without a use for a mask the video is not played. The launcher would fail the run.
 #[tokio::test]
 async fn a_camera_without_events_is_not_played() {

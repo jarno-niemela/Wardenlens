@@ -208,6 +208,7 @@ fn pictures_are_told_by_mode() {
         (Mode::Day, false, 512),
         (Mode::Day, true, 187),
         (Mode::Day, false, 930),
+        (Mode::Day, false, 600),
         (Mode::Infrared, true, 0),
     ] {
         let report = Report {
@@ -218,7 +219,7 @@ fn pictures_are_told_by_mode() {
         stage.measures.picture(&report, colour);
     }
     let expected = json!({
-        "day": {"frames": 3, "plain": 1, "colour_from": 1.87, "colour_to": 9.3},
+        "day": {"frames": 4, "plain": 1, "colour_from": 1.87, "colour_to": 9.3},
         "infrared": {"frames": 1, "plain": 1, "colour_from": 0.0, "colour_to": 0.0},
     });
     assert_eq!(stage.json()["pictures"], expected);
