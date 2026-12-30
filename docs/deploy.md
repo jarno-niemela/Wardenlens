@@ -131,7 +131,9 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
 | `--sensitivity` | `low`, `medium`, `high` | `medium` | how large something must be to count; `high` finds the smallest |
 | `--device` | `auto`, `cpu`, `gpu` | `auto` | where it is computed; `auto` is the CPU for now |
 
-* So far only the method `average` and the CPU exist. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
+* So far the methods `difference` and `average` exist, and only the CPU. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
+* `difference` compares each picture only with the two before it. It forgets a changed light or a parked car at once, but **it does not see slow movement**, whatever the sensitivity: a person who
+  stands out moderately is missed if crossing the whole picture would take more than about 90 s, and one who hardly stands out already from about 20 s on. `average` sees slow movement.
 * For `auto` the command also looks whether the vault has a password for the camera. If the vault cannot be read, showing and changing still work, and the output says that the catalogue
   lists motion events and that the password was not checked. ONVIF is asked without a password too, so there a missing one is shown but is not taken for a fault.
 * An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.

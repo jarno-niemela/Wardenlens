@@ -238,6 +238,21 @@ fn options() -> [(&'static str, Vec<&'static str>); 4] {
     ]
 }
 
+/// Only a choice that this version does not have gets a remark.
+#[test]
+fn a_remark_names_what_is_used_instead_of_what_is_not_built() {
+    let site = site();
+    for method in values::<MotionMethod>() {
+        let (out, _) = run(&site, &["yard", "--method", method]).unwrap();
+        let remark = match method {
+            "difference" | "average" => "",
+            _ => " (not in this version yet: average is used until an update brings it)",
+        };
+        let line = format!("  method       {method}{remark}");
+        assert!(out.lines().any(|l| l == line), "{line}: {out}");
+    }
+}
+
 #[test]
 fn an_unknown_value_lists_the_valid_ones_and_changes_nothing() {
     let site = site();

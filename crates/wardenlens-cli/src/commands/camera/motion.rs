@@ -124,6 +124,7 @@ fn show(
 ) -> std::io::Result<()> {
     let choice = settings.detector();
     let method = match choice.method {
+        BuiltMethod::Difference => "difference",
         BuiltMethod::Average => "average",
     };
     let device = match choice.device {
