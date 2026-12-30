@@ -5,7 +5,7 @@ use super::super::activity::{Activity, Report, ValidFrame};
 use super::super::grid::CellSet;
 use super::super::mask::{CENTRE_PARTS, MotionMask};
 use super::super::picture::Mode;
-use super::super::rules::{Sensitivity, is_further_step, moving_blobs};
+use super::super::rules::{BLIND_SPREAD, CLEAR_SPREAD, Sensitivity, is_further_step, moving_blobs};
 use super::super::track::{JoinedTracks, MOST_TRACKS, TrackId};
 use super::constants::{
     COMPLETE_FRAMES, DOUBT_CELLS, DOUBT_FRAMES, DOUBT_FRAMES_OF_EVENT, DOUBT_WINDOW, INSIDE_CELLS,
@@ -127,8 +127,10 @@ pub(super) struct Evidence {
     outside_of_event: Latest<DOUBT_FRAMES_OF_EVENT>,
     findings: Findings,
     /// The last frame with a cell outside the mask or a blob much larger than usual, however few
-    /// these were. Only of frames that are no doubt as a whole.
+    /// these were, or that was blind. The first two only of frames that are no doubt as a whole.
     unusual: Option<u64>,
+    /// The last picture was so plain that nothing could be seen in it (ADR 0019 section 3).
+    is_blind: bool,
     /// The last frame is a warm-up, and no report is missing before it.
     is_only_warming_up: bool,
     /// [`Finding::UsualMotion`] if one cell is enough. Not one of the findings,
@@ -146,6 +148,7 @@ impl Evidence {
             outside_of_event: Latest::NONE,
             findings: Findings::NONE,
             unusual: None,
+            is_blind: false,
             is_only_warming_up: false,
             any_usual: None,
         }
@@ -218,6 +221,16 @@ impl Evidence {
         self.last_report = Some(report.frame);
         if MaskUse::of(mask, report.mode) == MaskUse::TooLarge {
             self.found(Finding::MaskTooLarge);
+        }
+
+        let sees_from = if self.is_blind {
+            CLEAR_SPREAD
+        } else {
+            BLIND_SPREAD
+        };
+        self.is_blind = report.spread < sees_from;
+        if self.is_blind {
+            self.unusual = Some(self.frame);
         }
 
         if is_further_step(report) {

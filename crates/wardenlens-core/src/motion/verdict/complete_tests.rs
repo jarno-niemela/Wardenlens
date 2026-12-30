@@ -91,6 +91,42 @@ fn one_unusual_frame_among_the_last_25_is_not_complete() {
     }
 }
 
+/// Nobody is seen in a picture without contrast. It is blind below 5 grey levels, and then until 6.
+#[test]
+fn a_blind_picture_is_no_evidence() {
+    for (spreads, expected) in [
+        (&[499_u16][..], 1),
+        (&[500], 0),
+        (&[0, 599], 2),
+        (&[0, 600], 1),
+        (&[599], 0),
+        (&[0, 600, 599], 1),
+    ] {
+        let mut stage = filtered(30);
+        for spread in spreads {
+            stage.spread = *spread;
+            stage.play(&plant(1));
+        }
+        assert_eq!(stage.verdict(1), USUAL, "it is no doubt");
+        stage.spread = 4_000;
+        // The number of blind frames, all at the beginning.
+        let clear = spreads.len() - expected;
+        for since in clear..40 {
+            let told = if expected == 0 || since >= 25 {
+                vec![1]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                would_lose(&stage),
+                told,
+                "{spreads:?}, {since} clear frames"
+            );
+            stage.play(&plant(1));
+        }
+    }
+}
+
 /// A frame without any movement is as good as one with the plant.
 #[test]
 fn quiet_frames_are_complete_evidence() {

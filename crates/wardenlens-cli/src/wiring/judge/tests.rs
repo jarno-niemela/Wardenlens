@@ -116,7 +116,7 @@ impl Film {
             frame,
             mode: Mode::Day,
             is_plain: false,
-            spread: 0,
+            spread: 4_000,
             is_step_while_settling: false,
             is_repeat: false,
             ended: &ended,

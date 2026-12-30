@@ -44,6 +44,7 @@ use super::constants::LONGEST_STEP_MS;
 use crate::events::{Arrival, EventId, EventSource, EventSources};
 use crate::time::{DurationMs, MonoMs};
 use bucket::Bucket;
+pub(super) use constants::{BLIND_SPREAD, CLEAR_SPREAD};
 use constants::{QUIET_FRAMES, SILENCE_MS, START_FRAMES, STILL_FRAMES, WINDOW};
 use seen::Seen;
 use sight::Sight;

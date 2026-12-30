@@ -65,6 +65,8 @@ pub(super) struct Stage {
     pub(super) number: u64,
     /// When the next frame arrives.
     pub(super) now: u64,
+    /// Contrast of the next pictures.
+    pub(super) spread: u16,
     pub(super) out: Vec<Judgement>,
 }
 
@@ -76,6 +78,7 @@ impl Stage {
             tracker: Tracker::new(),
             mode: Mode::Day,
             number: 0,
+            spread: 4_000,
             now: 1_000_000,
             out: Vec::new(),
         }
@@ -123,7 +126,7 @@ impl Stage {
             frame: self.number,
             mode: self.mode,
             is_plain: false,
-            spread: 0,
+            spread: self.spread,
             is_step_while_settling: matches!(shot, Shot::FurtherStep),
             is_repeat: false,
             ended: self.tracker.ended(),
