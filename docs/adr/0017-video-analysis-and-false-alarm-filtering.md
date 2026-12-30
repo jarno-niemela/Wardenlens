@@ -281,7 +281,7 @@ drawn, switches included (they are on again), and renews the `registration`; the
 |---|---|
 | start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy, or no turn within a minute (below): again after 1 s, doubling to 5 minutes, and one warning. If the read itself breaks off, nothing is filtered or saved until the next start |
 | the learned value is damaged or of an unknown version | one line in the log, the camera learns again, the next save replaces the value |
-| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start; learning and saving go on. Until #830 this holds for every stored areas value |
+| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start or a start-over (section 12); learning and saving go on. Until #830 this holds for every stored areas value |
 | end of a slot with `should_save` | one save. It waits until no event waits to be written, and only one camera saves at a time, so an event waits for one mask at most. After a minute it gives up |
 | a save failed | the mask stays in memory, one attempt at the end of each next slot; one warning per hour and camera |
 | `CameraNotRegistered` | the camera is gone or shows another view: one line, no more saves. What was learned since the start goes on filtering, because this service still shows the old view; if it happens at the read, nothing is filtered |
@@ -466,8 +466,8 @@ page has loaded, so the listing is read again after it, and once more 5 s later,
 but an event can also be missing because it was deleted or is not stored yet. So a closed event that was being judged before the listing was asked for, and that a complete listing
 does not have, stays; one more read with `show=filtered` looks for it, and it leaves the tile only if its verdict there is `filtered`. Because the store can be behind, a tile also asks for a
 recap 1 s after the live message that made the event eligible (its close, or a later verdict).
-A user can also change an event that was `none` or `real`, and an old one. With #913 every snapshot and every message of such a change carries `changes`, a random id of the service run and the number of these
-changes in it. If the snapshot after a gap has another value than the page saw last, Recent and the grid read their lists anew, as at a load.
+A user can also change an event that was `none` or `real`, and an old one. With #913 the list (from before its read), every snapshot and every message of such a change carry `changes`: a random id of the service
+run and the number of these changes in it. If a snapshot has another value than the page has, Recent and the grid read their lists anew, as at a load.
 
 **A new learned area is announced.** When learned cells come into `E`, Recent and the Cameras page show "New ignored area on <camera>: check" until an admin has opened the mask page,
 where the area can be locked or removed. A viewer sees the text without the link. The notice never delays or blocks the filtering; with `filter` off there is none.
@@ -482,10 +482,10 @@ for a deleted event.
 |---|---|---|
 | `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (a new cursor version for `shown` and `filtered`; `all` keeps the old one, #819); a cursor of another choice is 400 |
 | `GET /api/v1/events/ws` | viewer, admin | `verdict` and `filter_reason` (or null) in every event, with #913 also `verdict_changes` (section 12; the list has it too). A change is `updated`, also for a closed event: `ended_at` tells. The snapshot holds the open events with their current verdict, filtered ones too, so a `resync` needs nothing new |
-| `POST /api/v1/events/{id}/verdict` | admin | body at most 1 KiB, `{"verdict":"real"}` or, with #913, `{"verdict":"filtered"}`, anything else is 400; with #913 first in the store, then through the engine, if it holds the event, to the sockets (section 12). 404 if unknown, 409 for a kind other than `motion`; for `filtered` also 409 `event_open` and `being_judged`. No revision: the last click wins, the same again changes nothing. The answer is the event and `moved` (section 12), once it is stored; 503 as below |
+| `POST /api/v1/events/{id}/verdict` | admin | body at most 1 KiB, `{"verdict":"real"}` or, with #913, `{"verdict":"filtered"}`, anything else is 400; with #913 first in the store, then through the engine, if it holds the event, to the sockets (section 12). 404 if unknown, 409 for a kind other than `motion`; for `filtered` also 409 `event_open` and `being_judged`. No revision: the last click wins, the same again changes nothing. The answer is the event and `moved` (section 12), once it is stored; 503 below |
 | `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `too_large` when the mask covers over a quarter of the picture and so filters nothing (section 5), `off`, or not analysed with cause; before all of these `loading` and `areas_unreadable`, both with `revision` null and without areas and switches); counts since start of real, none and filtered by reason, with #913 `marked`; `revision`, a text of the `registration` and the count of edits; with #915 `rules`, one switch per reason; `progress` or null (section 12) |
 | `PUT /api/v1/cameras/{id}/motion-mask` | admin | replaces the user areas and the switch `filter` (on or off); body at most 16 KiB; a cell outside the grid, listed twice or with two marks is 400; an old revision is 409 `outdated`; 409 `loading`, `areas_unreadable` and `other_view` as below. Works on the next frame, without a restart. With `filter` off no event is filtered; learning goes on. With #915 also `rules`: all three switches, or left out and then unchanged; an unknown or missing name in it is 400 |
-| `POST /api/v1/cameras/{id}/motion-mask/reset` | admin | body at most 1 KiB, `{"keep_areas":true,"revision":"..."}`, both required, else 400; an old revision is 409 `outdated`. With `loading` or `areas_unreadable` only `keep_areas` false and `revision` null are accepted, else 409 with that name. 409 `other_view`: the camera was removed, changed or told to `learn-again` since the service started, which must be restarted. The answer is that of the `GET` |
+| `POST /api/v1/cameras/{id}/motion-mask/reset` | admin | body at most 1 KiB, `{"keep_areas":true,"revision":"..."}`, both required, else 400; an old revision is 409 `outdated`. With `loading` or `areas_unreadable` only `keep_areas` false and `revision` null are accepted, else 409 with that name. 409 `other_view`: the camera was removed, changed or told to `learn-again` since the service started, which must be restarted. If only a start-over of this service came in between, a write is `outdated` instead, and a `GET` reads again. The answer is that of the `GET` |
 | `POST /api/v1/cameras/{id}/motion-mask/seen` | admin | sent by the mask page with the new cells it has drawn (at most 16 KiB); only these stop being new |
 
 - **Two kinds of 503** for the writes. `unavailable`: refused or failed for certain, nothing has changed. `not_known_yet`: the write has begun and has no result after 5 s; the change may still come, and the page says so and reads again.
@@ -515,7 +515,7 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 | the store refuses a mark or its undo | nothing has changed, on no page: the store comes first (section 12) |
 | the cells of an event are lost (queue full, store refuses, judge ended) | no record of them (section 12); event and verdict do not wait for them |
-| a start-over fails for certain | the old mask stays in use, and the page says so. If its job breaks off without a result, nothing is filtered or saved for the camera until the next start |
+| a start-over fails for certain | the old mask stays in use and due for saving, and the page says so. If its job breaks off without a result, nothing is filtered or saved for the camera until the next start |
 | stored switches with an unknown bit or version | `areas_unreadable`: nothing is filtered (section 4) |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names
@@ -592,26 +592,23 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 
 | what to do with an event that is still open | verdict |
 |---|---|
-| hide it until something new is seen | no: motion that goes on brings it back within a second, and without an analysis nobody would notice somebody who comes |
+| hide it until something new is seen | no: motion that goes on brings it back within a second, and without an analysis nobody watches |
 | hide it whatever comes | no: somebody who walks in would be in a hidden event |
 | close it and open a new one | no: the new card appears at once |
-| **refuse until it has ended** (409 `event_open`) | **chosen**. The card says "can be marked when it has ended", at most `max_open` later. `pending` is refused too (`being_judged`, at most 30 s) |
+| **refuse until it has ended** (409 `event_open`) | **chosen**. The card says "can be marked when it has ended", at most `max_open` later. 409 `being_judged` until the judge is done with it, or the engine no longer holds it (30 s after the close at most) |
 
 - **Result:** `filtered` with reason 4, from `none`, `real` or a rule's `filtered`. The card says "Filtered: marked as a false alarm by a person", without a name.
-- **Later evidence:** the engine keeps the event for up to 30 s after its close. If the judge says `real` in that time, the event is shown again, and a second click holds. Doubt, a lost lease, a stop
-  and a crash do not undo a mark, and the fresh frame that a late `filtered` needs is not asked for.
-- **A mark releases the sources that the event silenced** at `max_open`, or the wind would be hidden and nothing after it seen. The engine notes for each latched source which event latched it, until the source
-  reports `Inactive` or is lost. So this also works after the 30 s, and only for sources that are still latched by this event. They open a new event at once, as after a late `filtered`.
-- **Undo**, right after the click or later, is `{"verdict":"real"}`. An event that was `none` is `real` afterwards; both are shown.
-- **Which copy is newer.** Marks and undos can alternate, so the order of verdicts by which store and UI tell a late copy from a new one no longer suffices. A new column `verdict_changes` counts the
-  changes by a user and is sent with every event. **The copy with the higher count wins; with the same count the rules of section 6 hold, and `marked` can only become `real`.** This applies to the upsert as well, or a stored `real` would
-  swallow a mark that is written together with the close.
-- **The store comes first**, for a mark and an undo. The statement runs when no write of that event is queued or under way; then the engine is told, if it still holds the event or its latch; then every
-  socket. A page can therefore never hold a change that a crash took back, which its higher count would keep there for good.
-- **How long it is kept:** as long as a shown event, under rules 1 to 3 of ADR 0007 section 8. It neither counts among the 20 nor is deleted by rule 0. In the same 20 it would be
-  gone, and with it the undo, within hours on a windy day; 20 of their own would delete events only because somebody marked them. Rule 0 and the crash recovery get a partial index of the events filtered by a rule, and
-  the list of filtered events over all cameras one in the order of the start, because it now has to expect thousands of rows and not 64 per camera.
-- **The video is not touched.** It was recorded in any case, stays in the timeline and is deleted by the storage rules (ADR 0005) when it would have been without the mark.
+- **Evidence wins over a mark made before it.** The judge says when it is done with an event, after its last verdict and on the same queue, so normally no `real` crosses a mark. If one does, and the engine's
+  verdict is no longer the one for which it allowed the mark, `real` stays: with the new count, stored and sent. Doubt, a lost lease, a stop and a crash undo no mark.
+- **A mark releases the sources that the event silenced** at `max_open` and still silences, also after the 30 s: the engine notes for each latched source which event latched it. They open a new event at once, as after a late `filtered`.
+- **Undo**, right after the click or later, is `{"verdict":"real"}`. An event that was `none` is `real` afterwards.
+- **Which copy is newer.** Marks and undos can alternate, so the order of verdicts no longer tells. A new column `verdict_changes` counts the
+  changes by a user and is sent with every event. **The copy with the higher count wins; with the same count the rules of section 6 hold, and `marked` can only become `real`.** This holds in every statement.
+- **The store comes first**, for a mark and an undo, **one change of an event at a time:** the statement, when no write of that event or its cells is queued or under way; then the engine, if it still holds the event or
+  its latch (it ignores a lower count); then every socket. So no page holds a change that a crash took back. Once the statement has succeeded the rest follows, also if the client has gone or was told `not_known_yet`; the same mark again repeats it.
+- **How long it is kept:** as long as a shown event, under rules 1 to 3 of ADR 0007 section 8. It neither counts among the 20 nor is deleted by rule 0. In the same 20 it would be gone
+  within hours on a windy day. Rule 0 and the crash recovery get a partial index of the events filtered by a rule, and the list of filtered events over all cameras one in the order of the start: it can now have thousands of rows.
+- **The video is not touched.** It stays in the timeline, and the storage rules (ADR 0005) do not look at marks.
 
 ### Which cells moved (#913)
 
@@ -619,19 +616,18 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 |---|---|
 | in memory only | no: every restart loses last night |
 | **a column `moved` in `events`, 96 bytes (one bit per cell), null if not known** | **chosen**: at most 2 MB per camera at 20,000 rows, 100 MB at the backstop of 1,000,000; deleted with its event |
-| a table with its own limit | no: one more retention rule to save that space |
+| a table with its own limit | no: one more retention rule |
 
 - The judge keeps the cells of the frames whose arrival it remembers (45 s, 22 KB per camera) and unites, per event, the cells of all blobs in its frames (section 5, look-back included); settling frames
   and wide changes have none. When its judging is over, whatever the verdict, the event writer stores them after the event. Both modes give one set, because user areas have no mode.
-- The answer to the mark carries them; there is no route of their own. The UI then **offers** "Add this area to the mask": the editor opens with these cells selected and nothing saved. Locked cells are
-  not selected. It says so when `E` would then cover over a quarter. Without cells it opens without a selection.
+- The answer to the mark carries them. The UI then **offers** "Add this area to the mask": the editor opens with these cells selected and nothing saved. Locked cells are
+  not selected. Without cells it opens without a selection.
 
 | stored in `moved` | answer | text |
 |---|---|---|
 | 96 bytes | the cells | the offer; with no cell in it, "Nothing moved that an area could cover" and no offer |
 | 0 bytes: a frame was missing or in a warm-up, or the judge refused the event | `incomplete` | "The video of this event was not fully analysed, so it is not known where something moved." |
-| null, less than 2 s after the close | `not_yet` | "Not ready yet." The page asks once more with the same mark, which changes nothing |
-| null otherwise, or a damaged value | `no_record` | "There is no record of where something moved. The event may be older than this function, or the analysis was not running." |
+| null, or a damaged value | `no_record` | "There is no record of where something moved. The event may be older than this function, or the analysis was not running or did not finish." |
 
 ### A switch per rule (#915)
 
@@ -641,7 +637,7 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 - **It does not silence the source.** A `none` event latches at `max_open` and a filtered one does not, so in endless wind the switch would cost the event of somebody who comes later. If the switch is the only
   doubt (it is checked last), the judge says so with the `none`, and takes it back when another doubt comes. For the latch, and only there, the engine treats such an event as `filtered`, with the same
   conditions (lease, fresh frame, 30 s). The price: a new shown event every `max_open` while the wind lasts, 6 an hour, instead of one.
-- `filter` off means all three off, whatever they say; they keep their values, and the page shows them as without effect now.
+- `filter` off means all three off, whatever they say, and silences no source either; they keep their values, and the page shows them as without effect now.
 - Off works from the next frame on, also for an event being judged: if it was hidden by that rule, it is shown. An event that has seen a rule off stays in doubt when the rule is switched on again.
   Verdicts of events whose judging is over do not change. Learning always goes on.
 - While usual motion or `filter` is off, there is no notice of a new area. The cells stay new, and the notice comes with the switch.
@@ -658,13 +654,13 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 | recordings, events, verdicts of events whose judging is over, other cameras | kept | kept |
 
 - **One transaction** sets the learned value to null, writes the areas value and gives the camera a **new `registration`**, as `learn-again` does. Every save names the number it knows, so none that comes late can bring
-  the old mask back: not one that is already on its way, not that of a judge that has ended or panicked, not the last one at a stop. A crash leaves the old or the new state. A number of its own would need a column.
+  the old mask back: not one that is already on its way, not that of a judge that has ended or panicked, not the last one at a stop. A crash leaves the old or the new state.
 - **Who holds the old number.** The running judge takes over the new one with the empty mask when the transaction has succeeded; until then it uses the old mask. An answer to a read or save that named the old number then
   means nothing to it, also while the start-over is under way. An ended judge is refused at its last save. Another service is in the state after `learn-again`: it filters with its old mask until it is
   restarted, saves nothing, and its mask routes answer `other_view`. The service keeps the current number of each camera in one place, so the route works the same without a judge.
 - If the client has gone, a start-over that has begun still finishes. No open page can hold the revision that follows, because the number is part of it.
 - **Events.** The change is doubt in the frame in which it happens: an event being judged, and one that opens in the next 3 s, is shown.
-- `camera learn-again` remains the way out for a damaged row and for a camera whose service does not run.
+- With areas that cannot be read, also for a damaged write counter, the row is deleted and made anew. `camera learn-again` remains for a camera whose service does not run.
 - **Afterwards** the state is `learning`, or `active` where added areas are kept, with the progress at its start in both cases. Streaks and light changes need no mask and are still filtered, unless
   switched off; the question says that too.
 
@@ -674,7 +670,7 @@ The mask holds these numbers; `progress` gives them, or null: "It is not known h
 
 | number | sentence |
 |---|---|
-| analysed time since the learning began (blocks, hours, slots; one count for both modes) | "31 hours of video watched." Below 24: "A place can be learned after 24 hours of video at the earliest" (the 6 hours must lie in blocks 0 and 3 or later) |
+| analysed time since the learning began (blocks, hours, slots; one count for both modes) | "31 hours of video watched." Below 24: "A place can be learned after 24 hours of video at the earliest" |
 | per mode: learned cells | "By day: 12 squares learned.", or "nothing learned yet" |
 | per mode: cells not learned, removed or locked, with an hour with motion in the last 42 blocks | "8 more squares have moved.", or "Nothing else has moved often enough to count." |
 | the most hours of one of these, 1 to 5 | "The furthest has 4 of the 6 hours it needs." |
@@ -755,13 +751,13 @@ mask 8. **corrections**: table below. **tooling**: replay, measure the labelled 
 | ticket | from section 12 |
 |---|---|
 | #830 | no new field. A removal dated after the present block counts as made now, since a damaged mask starts its blocks again. A later version must be easy to add |
-| #831 | `progress`, with its accessor in core; the states `loading` and `areas_unreadable`, the revision with the `registration`, both 503. The judge task makes the writes of the areas value one at a time. The import and `learn-again` say that switches are on again. Tests: `PUT` on unreadable areas changes nothing; an open page is refused after `learn-again` and after the camera was removed and added |
+| #831 | `progress`, with its accessor in core; the states `loading` and `areas_unreadable`, the revision with the `registration`, both 503. The judge task makes the writes of the areas value one at a time. With `filter` off a `none` event does not silence its source (section 12, the switch per rule). The import and `learn-again` say that switches are on again. Tests: `PUT` on unreadable areas changes nothing; an open page is refused after `learn-again` and after the camera was removed and added |
 | #832, #914 | no notice while usual motion or `filter` is off; #832 says that the mask is not used then |
 | #833 | the editor can open with a selection that is not saved, and without one |
-| #841 | nothing of the mark; the answer waits for the store. #913 adds the count to its route and puts the store before the sockets |
+| #841 | nothing of the mark; the answer waits for the store, with both 503 of section 8. #913 adds the count to its route and puts the store before the sockets |
 | #912 | the sentences of "What the page can say", and no others about progress; a text for each state and each 503. Test: 6 hours in block 0, a quiet block 3, then one more hour |
-| #913 | reason 4, count, cells, index step, UI order by count, `changes`. The button is for events that have ended; an open live tile cannot be marked. `may_become` itself refuses `marked` to `none`, or the lease timer never ends. Tests: a mark after 30 s in lasting wind opens a new event; a crash between click and store leaves no page with a hidden event; a mark during a socket gap; a list with 20,000 marks |
-| #915 | the switches as doubt that does not latch, new version of the areas value; after #828. Test: endless wind with usual motion off, then somebody comes after `max_open` and has an event |
+| #913 | reason 4, count, cells, index step, UI order by count, `changes`. The button is for events that have ended; an open live tile cannot be marked. `may_become` itself refuses `marked` to `none`, or the lease timer never ends. Tests: a mark after 30 s in lasting wind opens a new event; a crash between click and store leaves no page with a hidden event; a mark during a socket gap, and between the list and the first snapshot; a mark before the judge is done is refused; mark and undo at once; a list with 20,000 marks |
+| #915 | the switches as doubt that does not latch (a lost lease takes that back, so its timer runs for these events too), new version of the areas value; after #828. Test: endless wind with usual motion off, then somebody comes after `max_open` and has an event; a lease lost and back before `max_open` |
 | #916 | the route and the question. Tests: the old mask stays away after a judge that ended or panicked, with a save on its way, and with a start-over during a stop; no result after 5 s is `not_known_yet`. "Learning" in its criteria reads as "progress at its start" where added areas are kept |
 
 ## Appendix A: measurements
