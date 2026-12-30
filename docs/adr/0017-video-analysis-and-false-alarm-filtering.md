@@ -263,7 +263,7 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
 - **The 42 blocks** begin with the block of the removal, as for the hours with motion. A date after the present block counts as made now, because a learned mask that was damaged starts its blocks again; so no
   mark lasts longer. A cell that is still removed in the next edit keeps its date.
 - **A page that was left open** does not begin a removal anew. The stored areas remember the removals that ended since the last
-  `PUT` (the highest bit of the block of the cell), and a `PUT` drops those that had not ended in its `read_in_block`. A removal
+  `PUT` (one more bitmap beside the block of the cell), and a `PUT` drops those that had not ended in its `read_in_block`. A removal
   that the user makes after a page was read in a later block begins as usual (#831).
 - **Usual size,** for each mode by itself: a cell that was hit has what was measured there. The first hit ends the default for the whole connected area: its other cells have the largest size measured in
   it, at least 3 and at most the default. A measured size stays over blocks and restarts, also where motion is too rare to be learned, until the area is removed or the learning starts over (section 12);

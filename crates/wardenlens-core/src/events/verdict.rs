@@ -57,7 +57,7 @@ impl FilterReason {
     }
 }
 
-/// How many closed `motion` events of a camera got which verdict.
+/// How many closed `motion` events of a camera got which verdict (ADR 0017 section 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VerdictCounts {
     /// A rule or a user said real.

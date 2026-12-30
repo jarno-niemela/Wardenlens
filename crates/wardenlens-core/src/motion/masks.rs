@@ -81,7 +81,9 @@ pub struct MaskEdit {
     pub revision: String,
     /// The marks and the switch that replace the present ones.
     pub areas: AreasEdit,
-    /// Who it is, for the log: a kind and an id, never a name or a secret.
+    /// Who it is, for the log: a kind and an id, never a name or a secret. Every stored change leaves
+    /// a line with it and the camera, written where the result of the store is known: also when
+    /// nobody waits for the answer any more, or it was [`MaskError::NotKnownYet`].
     pub by: String,
 }
 
@@ -125,7 +127,8 @@ pub trait MotionMasks {
     /// next frame on. The mask as it is then.
     ///
     /// # Errors
-    /// [`MaskError`]. Nothing has changed, except perhaps after [`MaskError::NotKnownYet`].
+    /// [`MaskError`]. Nothing has changed, except perhaps after [`MaskError::NotKnownYet`]; so what the
+    /// answer needs from the store is read before the change is final.
     fn edit(
         &self,
         camera: &CameraId,

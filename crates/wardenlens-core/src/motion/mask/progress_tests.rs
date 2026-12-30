@@ -208,7 +208,7 @@ fn an_ended_removal_does_not_come_back_with_a_new_count_of_blocks() {
     let mut new = MotionMask::new();
     assert!(new.restore_areas(mask.areas().clone()));
     assert_eq!(removed(&new), QUIET);
-    assert_eq!(new.areas().to_bytes()[404..], [0; 4 * 768]);
+    assert_eq!(new.areas().to_bytes()[404..], [0; 96 + 4 * 768]);
 }
 
 #[test]

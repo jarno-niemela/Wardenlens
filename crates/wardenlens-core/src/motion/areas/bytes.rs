@@ -12,7 +12,8 @@
 //! | 116..212 | locked cells |
 //! | 212..308 | cells that are new by day |
 //! | 308..404 | cells that are new in infrared |
-//! | 404.. | 4 bytes per cell in reading order: 0, or 1 more than the block in which it was removed; with the highest bit if that removal has ended since the last edit |
+//! | 404..500 | cells whose removal has ended since the last edit |
+//! | 500.. | 4 bytes per cell in reading order: 0, or 1 more than the block in which it was removed |
 //!
 //! A set of cells has 4 bytes per row, and bit `n` is column `n`. All numbers are little
 //! endian. Another version keeps the first 8 bytes and gets its own function beside
@@ -26,12 +27,10 @@ use super::edit::has_two_marks;
 use super::{FilterSwitch, UserAreas, at};
 
 /// The length of the stored form in bytes.
-pub const AREAS_BYTES: usize = 3_476;
+pub const AREAS_BYTES: usize = 3_572;
 
 const NAME: [u8; 3] = *b"WMA";
 const VERSION: u8 = 1;
-/// Marks the block of a removal that has ended. No camera is analysed for so many blocks.
-const ENDED: u32 = 1 << 31;
 
 /// Why bytes are not stored areas. **Each of them can hide a lock**, so it is not the
 /// same as no areas.
@@ -67,19 +66,14 @@ impl UserAreas {
             &self.locked,
             &self.new_by_day,
             &self.new_in_infrared,
+            &self.ended,
         ] {
             body.extend(cells.to_bytes());
         }
         for cell in Cell::all() {
-            let block = at(&self.removed_in, cell).saturating_add(1).min(!ENDED);
-            let value = if self.removed.contains(cell) {
-                block
-            } else if self.ended.contains(cell) {
-                block | ENDED
-            } else {
-                0
-            };
-            body.extend(value.to_le_bytes());
+            let is_dated = self.removed.contains(cell) || self.ended.contains(cell);
+            let block = at(&self.removed_in, cell).saturating_add(u32::from(is_dated));
+            body.extend(block.to_le_bytes());
         }
         let [a, b, c] = NAME;
         let head = [a, b, c, VERSION];
@@ -128,6 +122,7 @@ fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
     let (locked, body) = body.split_first_chunk().ok_or(wrong_length)?;
     let (by_day, body) = body.split_first_chunk().ok_or(wrong_length)?;
     let (in_infrared, body) = body.split_first_chunk().ok_or(wrong_length)?;
+    let (ended, body) = body.split_first_chunk().ok_or(wrong_length)?;
     let (blocks, _) = body.as_chunks();
     let set = |bytes: &[u8; CELL_SET_BYTES]| CellSet::from_bytes(bytes);
 
@@ -145,14 +140,15 @@ fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
         ..UserAreas::default()
     };
     let blocks = blocks.iter().map(|block| u32::from_le_bytes(*block));
-    let dated = Cell::all().zip(blocks).filter(|(_, value)| *value > 0);
-    let (ended, removed): (Vec<_>, Vec<_>) = dated.partition(|(_, value)| value & ENDED != 0);
-    let block = |(cell, value): (Cell, u32)| Some((cell, (value & !ENDED).checked_sub(1)?));
-    areas.set_removed(removed.into_iter().filter_map(block));
-    if ended.iter().any(|(_, value)| *value == ENDED) {
-        return Err(AreasBytesError::ImpossibleValue);
+    let dated = Cell::all().zip(blocks);
+    let dated = dated.filter_map(|(cell, block)| Some((cell, block.checked_sub(1)?)));
+    let all_ended = set(ended);
+    let (ended, removed): (Vec<_>, Vec<_>) = dated.partition(|(cell, _)| all_ended.contains(*cell));
+    areas.set_removed(removed.into_iter());
+    areas.set_ended(ended.into_iter());
+    if areas.ended != all_ended {
+        return Err(AreasBytesError::ImpossibleValue); // one without a block
     }
-    areas.set_ended(ended.into_iter().filter_map(block));
     if has_two_marks([&areas.added, &areas.removed, &areas.locked]) {
         return Err(AreasBytesError::ImpossibleValue);
     }
