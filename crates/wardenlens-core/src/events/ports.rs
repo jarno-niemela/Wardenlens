@@ -227,6 +227,37 @@ pub trait EventLister {
     ) -> impl Future<Output = Result<Option<Event>, EventListError>> + Send;
 }
 
+/// Why a user's word on an event was not taken. Carries no row data (SEC-6).
+///
+/// ADR 0017 section 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReviewError {
+    /// No event has the id (any more).
+    #[error("unknown event")]
+    UnknownEvent,
+    /// The event is of a kind that is never judged.
+    #[error("events of this kind are not judged")]
+    WrongKind,
+    /// The service could not take or store it in time; the same call can succeed later.
+    #[error("the event could not be changed in time")]
+    Unavailable,
+    /// The stored event cannot be changed.
+    #[error("the event could not be changed")]
+    Failed,
+}
+
+/// What a user says about an event (ADR 0017 sections 7 and 8).
+pub trait EventReview {
+    /// The event is no false alarm: [`Verdict::Real`](super::Verdict::Real), for good. When this returns
+    /// `Ok`, no later verdict, late write, retention rule for false alarms or restart hides the event
+    /// again, and every subscriber has been told or will be. Saying it twice is no error.
+    ///
+    /// # Errors
+    /// [`ReviewError`]. After [`ReviewError::Unavailable`] the event may have been changed all the same.
+    fn make_real(&self, id: EventId) -> impl Future<Output = Result<(), ReviewError>> + Send;
+}
+
 /// Why a feed ended or skipped (ADR 0007 section 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

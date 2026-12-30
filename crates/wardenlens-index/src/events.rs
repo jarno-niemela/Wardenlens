@@ -255,6 +255,24 @@ impl Index {
         })
     }
 
+    /// A user says that event `id` is no false alarm: its verdict becomes `Real`, whatever it was, and
+    /// nothing else changes. The event as it is stored now; `None` for an unknown id. An event of a kind
+    /// that is never judged comes back as it was. The first call writes; one that changes nothing
+    /// writes nothing.
+    ///
+    /// # Errors
+    /// [`IndexError::CorruptRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
+    pub fn make_event_real(&mut self, id: EventId) -> Result<Option<Event>, IndexError> {
+        let raw = raw_event_id(id)?;
+        sql::write_tx_opt(&mut self.conn, "make event real", |w| {
+            let n = w
+                .write(sql::MAKE_EVENT_REAL, params![raw])
+                .map_err(map_write("make event real"))?;
+            Ok((n > 0).then_some(()))
+        })?;
+        self.get_event(id)
+    }
+
     /// Heartbeat: raises `updated_at` of the open events in `ids` to `at`, never lowers it; closed
     /// and unknown ids are ignored. One transaction for the whole call; an empty `ids` takes no
     /// lock.
