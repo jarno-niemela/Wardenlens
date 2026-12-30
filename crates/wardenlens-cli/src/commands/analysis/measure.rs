@@ -21,7 +21,7 @@ const FRAME_MS: i64 = 200;
 /// takes 5 s.
 const BRIDGED_MS: i64 = 10_000;
 
-fn mono(at: i64) -> MonoMs {
+pub(super) fn mono(at: i64) -> MonoMs {
     MonoMs::from_millis(u64::try_from(at).unwrap_or(0))
 }
 
@@ -121,7 +121,8 @@ impl Bridged {
     }
 }
 
-fn hold_ms() -> i64 {
+/// The engine closes an event so long after the last movement.
+pub(super) fn hold_ms() -> i64 {
     i64::try_from(EnginePolicy::default().hold().as_millis()).unwrap_or(i64::MAX)
 }
 
@@ -276,6 +277,30 @@ pub(super) struct Measures {
     probe: Probe,
     /// The first and the last frame.
     span: Option<(i64, i64)>,
+    /// Pictures by mode.
+    pictures: [Pictures; 2],
+}
+
+/// How near the pictures of a mode came to the limits of ADR 0017 section 3, which were set with synthetic video.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pictures {
+    count: u64,
+    plain: u64,
+    /// The least and the most colour, in hundredths. Up to 1.00 is infrared, and from 2.00 on is day.
+    colour: Option<(u32, u32)>,
+}
+
+impl Pictures {
+    fn json(self) -> Value {
+        let level = |hundredths: u32| f64::from(hundredths) / 100.0;
+        let colour = self.colour;
+        json!({
+            "frames": self.count,
+            "plain": self.plain,
+            "colour_from": colour.map(|(least, _)| level(least)),
+            "colour_to": colour.map(|(_, most)| level(most)),
+        })
+    }
 }
 
 const fn mode_index(mode: Mode) -> usize {
@@ -331,6 +356,21 @@ impl Measures {
         }
     }
 
+    /// Takes what an undamaged picture looks like.
+    pub(super) fn picture(&mut self, report: &Report<'_>, colour: u32) {
+        for pictures in self
+            .pictures
+            .iter_mut()
+            .skip(mode_index(report.mode))
+            .take(1)
+        {
+            pictures.count = pictures.count.saturating_add(1);
+            pictures.plain = pictures.plain.saturating_add(report.is_plain.into());
+            let (least, most) = pictures.colour.unwrap_or((colour, colour));
+            pictures.colour = Some((least.min(colour), most.max(colour)));
+        }
+    }
+
     /// Starts a new day when the date changes.
     fn turn_page(&mut self, at: i64) {
         let number = at.div_euclid(DAY_MS);
@@ -377,6 +417,7 @@ impl Measures {
     pub(super) fn json(mut self) -> Value {
         self.movements.end();
         let [day, infrared] = self.slots;
+        let [day_pictures, infrared_pictures] = self.pictures.map(Pictures::json);
         let slots = |(seen, trained): (u32, u32)| json!({"seen": seen, "trained": trained, "trained_share": share(trained.into(), seen.into())});
         let both = (
             day.0.saturating_add(infrared.0),
@@ -399,6 +440,7 @@ impl Measures {
             "first_frame": self.span.and_then(|(first, _)| instant(first)),
             "last_frame": self.span.and_then(|(_, last)| instant(last)),
             "frames": self.frames.json(),
+            "pictures": {"day": day_pictures, "infrared": infrared_pictures},
             "slots_of_5_min": {
                 "all": slots(both),
                 "day": slots(day),

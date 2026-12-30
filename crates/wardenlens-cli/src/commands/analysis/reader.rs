@@ -35,7 +35,7 @@ const MOST_BOXES: u64 = MAX_FRAGMENTS * 3;
 
 /// Why video is not played.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Cause {
+pub(crate) enum Cause {
     /// No file has it.
     Gap,
     MissingFile,

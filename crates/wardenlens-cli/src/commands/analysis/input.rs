@@ -15,7 +15,7 @@ const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum InputError {
+pub(crate) enum InputError {
     #[error("cannot read {what}")]
     Read {
         what: &'static str,
@@ -28,13 +28,15 @@ pub(super) enum InputError {
     Line { line: usize, why: &'static str },
     #[error("the file list names no file")]
     NoFiles,
+    #[error("the labels are not a JSON array")]
+    NotLabels,
 }
 
 /// One recorded file and the wall clock of its first picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Segment {
-    pub(super) path: PathBuf,
-    pub(super) start: i64,
+pub(crate) struct Segment {
+    pub(crate) path: PathBuf,
+    pub(crate) start: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,13 +60,13 @@ pub(super) fn read(path: &Path, what: &'static str) -> Result<Vec<u8>, InputErro
     }
 }
 
-fn is_name(text: &str) -> bool {
+pub(super) fn is_name(text: &str) -> bool {
     let is_plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
     (1..=MAX_NAME_BYTES).contains(&text.len()) && text.bytes().all(is_plain)
 }
 
 /// The start in the name that the recorder gave the file.
-fn recorder_start(path: &str) -> Option<i64> {
+pub(super) fn recorder_start(path: &str) -> Option<i64> {
     let mut parts = path.rsplitn(4, '/');
     let (file, day, camera) = (parts.next()?, parts.next()?, parts.next()?);
     let name: RelPath = format!("{camera}/{day}/{file}").parse().ok()?;

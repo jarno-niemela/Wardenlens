@@ -165,7 +165,7 @@ Per frame, on the luma plane: 3x3 mean `b`; difference `d = b - g` to the backgr
 
 Frames of the 25-frame warm-up are not valid: they neither judge nor train. The 15 frames after a light step do not train either, but they are valid: they keep the lease of
 section 6 and are watched (R0). The grid code uses 1.2 % of a core per camera (prototype), about 6 % for five; with decoding about 17 % of one core. The limits for chroma and for
-a plain picture come from synthetic video only: the replay task checks them on real pictures. A wrong mode only uses the other mask version or leaves a streak visible.
+a plain picture come from synthetic video only: `wardenlens analysis measure` reports under `pictures` how near real ones come to them. A wrong mode only uses the other mask version or leaves a streak visible.
 
 **Track.** Blobs are groups of active cells that touch, diagonals included. Blobs that lie at most one cell apart in frames at most 3 apart belong to one track. Frames with a
 wide change or light step add no blobs, and a light step ends all tracks. A track is **ended** when it had no blob for more than 2 frames.
@@ -518,6 +518,18 @@ camera id and cause once per change, never an address; a new reason for the same
 
 The replay command is `wardenlens analysis replay` in `cli`: it uses the product's own crates and opens its input read-only.
 What is learned from continuous video, and what keeps places from being learned, is measured without labels by `wardenlens analysis measure` (#866).
+
+**How `replay` keeps the protocol (#825).**
+
+- One pass over all files of a camera teaches a mask for each half of its labelled events, in the order of time. The time of that half, from 10 s before its first event to the
+  last look at its last one and 5 minutes more on each side, is not shown to it.
+- Each mask carries the times it saw. It judges only events that lie more than 5 minutes from all of them, also when it comes from a file of an earlier run (`--save-masks`,
+  `--masks`). An event that every mask saw is unjudged, `mask_saw_the_event`. A frame that is not shown is a missing one for the mask, so a slot that was running then starts again.
+- An event is played from 30 s before it, and judged by the judge of the service with the learned value as the index stores it. That function knows no labels: whoever calls it without `replay`
+  must know himself what the mask saw.
+- **Unjudged** with the cause, and never filtered: a wrong entry, a camera without files or mask, video that is missing or cannot be decoded between 10 s before the start and the last look (0.4 s
+  after the close), a judge that missed frames in between (`missing_frames`), and a run that was stopped.
+- The label file gives when the motion stopped; the close is taken to come 5 s later (the usual `hold`), and the open at the start.
 
 **Result of the prototype.** 63 events of one evening: 3 real, 60 not real. The 60 are 52 wind or streak (among them 1 with nothing visible and 2 without usable frames) and 8
 light.

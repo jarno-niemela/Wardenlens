@@ -1,0 +1,167 @@
+use std::fs::File;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::Path;
+
+use wardenlens_core::motion::MotionMask;
+
+use super::super::input::{CameraFiles, Segment};
+use super::super::mask_file::{MaskFileError, append, create, load};
+use super::super::taught::{Ranges, Taught};
+use super::event::learned;
+
+fn taught(bytes: &[u8], saw: &[(i64, i64)]) -> Taught {
+    Taught::restored(MotionMask::from_bytes(bytes).unwrap(), Ranges(saw.to_vec()))
+}
+
+/// The masks that are written, in the order of the file.
+fn saved(path: &Path) {
+    let new = MotionMask::new().to_bytes();
+    let mut file = create(path, &[]).unwrap();
+    append(
+        &mut file,
+        "door",
+        &[taught(learned(), &[(1, 5), (9, 9)]), taught(&new, &[])],
+    )
+    .unwrap();
+    append(&mut file, "yard", &[taught(&new, &[(-3, 4)])]).unwrap();
+    append(&mut file, "gate", &[]).unwrap();
+}
+
+#[test]
+fn masks_come_back_as_they_were_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masks");
+    saved(&path);
+    let masks = load(&path).unwrap();
+    let new = MotionMask::new().to_bytes();
+    let expected = [
+        ("door", learned(), vec![(1, 5), (9, 9)]),
+        ("door", &new, vec![]),
+        ("yard", &new, vec![(-3, 4)]),
+    ];
+    assert_eq!(masks.len(), 3);
+    for ((name, taught), (camera, bytes, saw)) in masks.iter().zip(expected) {
+        let kept = taught.to_keep();
+        assert!(
+            name == camera && kept.0 == bytes && kept.1.0 == saw,
+            "{name}"
+        );
+    }
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_damaged_file_is_refused_with_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masks");
+    saved(&path);
+    let good = std::fs::read_to_string(&path).unwrap();
+    let whole = good.lines().nth(3).unwrap();
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        load(&path).map(|masks| masks.len())
+    };
+    for text in ["", "x", "[]", whole] {
+        assert!(matches!(read(text), Err(MaskFileError::Format)), "{text}");
+    }
+    for (old, new) in [
+        ("\"camera\":\"yard\"", "\"camera\":1"),
+        ("[[-3,4]]", "[[4,-3]]"),
+        ("[[-3,4]]", "[[4]]"),
+        ("[[-3,4]]", "[[4,5,6]]"),
+        ("[[-3,4]]", "[[4,\"5\"]]"),
+        ("[[-3,4]]", "3"),
+        // Without the time it saw, a mask could judge what it learned from.
+        ("\"saw\"", "\"see\""),
+        ("\"mask\":\"", "\"mask\":\"0"),
+        ("\"mask\":\"", "\"mask\":\"x0"),
+        ("\"mask\":\"", "\"mask\":\"+1"),
+        ("}", ""),
+    ] {
+        assert!(whole.contains(old), "{old}");
+        let text = good.replace(whole, &whole.replace(old, new));
+        assert!(matches!(read(&text), Err(MaskFileError::Line(4))), "{new}");
+    }
+    // One byte more is not the stored form.
+    let text = good.replace(whole, &whole.replace("\"mask\":\"", "\"mask\":\"00"));
+    let result = read(&text);
+    assert!(
+        matches!(result, Err(MaskFileError::Mask { line: 4, .. })),
+        "{result:?}"
+    );
+    assert!(matches!(read(&good), Ok(3)));
+    let missing = load(&dir.path().join("none"));
+    assert!(matches!(missing, Err(MaskFileError::Read(_))));
+}
+
+fn camera(paths: &[&Path]) -> Vec<CameraFiles> {
+    let segments = paths.iter().map(|path| Segment {
+        path: path.to_path_buf(),
+        start: 0,
+    });
+    vec![CameraFiles {
+        name: "door".to_owned(),
+        segments: segments.collect(),
+    }]
+}
+
+/// A file there would be foreign to the recorder.
+#[test]
+fn a_mask_file_is_not_put_among_the_recordings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("recordings");
+    let day = root.join("door/2026-01-31");
+    let (other, away) = (dir.path().join("clips"), dir.path().join("away"));
+    for made in [&day, &other.join("deep"), &away] {
+        std::fs::create_dir_all(made).unwrap();
+    }
+    symlink(&day, away.join("link")).unwrap();
+    let recording = day.join("134500-000.mp4");
+    let clip = other.join("clip.mp4");
+    let gone = away.join("gone/clip.mp4");
+    let cameras = camera(&[&gone, &recording, &clip]);
+    for (path, is_refused) in [
+        (day.join("masks"), true),
+        (root.join("door/masks"), true),
+        (root.join("masks"), true),
+        (away.join("link/masks"), true),
+        (other.join("masks"), true),
+        (other.join("deep/masks"), true),
+        (away.join("masks"), false),
+        (dir.path().join("masks"), false),
+        (dir.path().join("recordings-masks"), false),
+    ] {
+        let result = create(&path, &cameras);
+        if is_refused {
+            let is_right = matches!(result, Err(MaskFileError::AmongRecordings));
+            assert!(is_right, "{path:?}");
+        } else {
+            assert!(result.is_ok(), "{path:?} {result:?}");
+        }
+        assert_eq!(path.exists(), !is_refused, "{path:?}");
+    }
+}
+
+#[test]
+fn a_mask_file_never_replaces_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masks");
+    std::fs::write(&path, "mine").unwrap();
+    let place = dir.path().join("none/masks");
+    for path in [&path, &place] {
+        assert!(matches!(create(path, &[]), Err(MaskFileError::Create(_))));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+}
+
+/// A full disk is not silent. The file is opened for reading only here, so that a write fails.
+#[test]
+fn a_mask_that_cannot_be_written_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masks");
+    std::fs::write(&path, "").unwrap();
+    let mut file = File::open(&path).unwrap();
+    let result = append(&mut file, "door", &[Taught::default()]);
+    assert!(matches!(result, Err(MaskFileError::Write(_))));
+}

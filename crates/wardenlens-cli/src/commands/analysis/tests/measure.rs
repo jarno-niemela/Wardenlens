@@ -199,6 +199,34 @@ fn a_slot_with_a_light_step_is_told_apart() {
     assert_eq!(slots["untrained_by_cause"], causes);
 }
 
+/// The limits of ADR 0017 section 3 can be checked: how near each mode came to them, and how many pictures were plain.
+#[test]
+fn pictures_are_told_by_mode() {
+    let mut stage = Stage::new(MIDNIGHT);
+    let blank = super::event::report(0, &[]);
+    for (mode, is_plain, colour) in [
+        (Mode::Day, false, 512),
+        (Mode::Day, true, 187),
+        (Mode::Day, false, 930),
+        (Mode::Infrared, true, 0),
+    ] {
+        let report = Report {
+            mode,
+            is_plain,
+            ..blank
+        };
+        stage.measures.picture(&report, colour);
+    }
+    let expected = json!({
+        "day": {"frames": 3, "plain": 1, "colour_from": 1.87, "colour_to": 9.3},
+        "infrared": {"frames": 1, "plain": 1, "colour_from": 0.0, "colour_to": 0.0},
+    });
+    assert_eq!(stage.json()["pictures"], expected);
+    let nothing = json!({"frames": 0, "plain": 0, "colour_from": null, "colour_to": null});
+    let stage = Stage::new(MIDNIGHT).json();
+    assert_eq!(stage["pictures"]["day"], nothing);
+}
+
 /// A place is learned with 6 hours of motion over at least 17 hours. Each day says how large the mask was at its end.
 #[test]
 fn the_mask_is_told_by_day() {

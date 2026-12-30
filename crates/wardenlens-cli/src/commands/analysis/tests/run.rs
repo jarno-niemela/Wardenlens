@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use wardenlens_decode::{DECODER_ARGS, DecoderCommand, FRAME_BYTES};
 
 use super::super::input::file_list;
-use super::super::{MeasureError, measure};
+use super::super::{RunError, measure};
 use super::{START, clips, recording, write};
 
 /// A launcher that is a shell script. Written by a child process, see #697.
@@ -30,7 +30,7 @@ pub(super) fn launcher(dir: &Path, body: &str) -> DecoderCommand {
     DecoderCommand::new(path, "/fake/decoder").unwrap()
 }
 
-pub(super) async fn run(list: &str, decoder: DecoderCommand) -> Result<Value, MeasureError> {
+pub(super) async fn run(list: &str, decoder: DecoderCommand) -> Result<Value, RunError> {
     let cameras = file_list(list.as_bytes()).unwrap();
     let report = measure(cameras, decoder, Arc::new(AtomicBool::new(false))).await?;
     assert_adds_up(&report);
@@ -257,7 +257,7 @@ async fn a_decoder_that_cannot_run_ends_the_run() {
     let list = format!("a {START} {}\n", path.display());
     let missing = DecoderCommand::new(dir.path().join("none"), "/fake/decoder").unwrap();
     let ended = run(&list, missing).await;
-    assert!(matches!(ended, Err(MeasureError::Decoder(_))), "{ended:?}");
+    assert!(matches!(ended, Err(RunError::Decoder(_))), "{ended:?}");
 }
 
 /// After days of video, a decoder that can no longer be started must not cost the report of what was measured.
