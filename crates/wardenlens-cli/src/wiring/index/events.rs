@@ -96,9 +96,7 @@ impl SharedIndex {
             .map_err(request_error)?
             .map_err(|e| store_fault(&e))
     }
-}
 
-impl SharedIndex {
     /// Makes a `motion` event real, whatever its verdict was. The event as it is stored then; `None` for an unknown id.
     pub(crate) async fn make_event_real(
         &self,
