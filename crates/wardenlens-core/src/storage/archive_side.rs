@@ -14,8 +14,9 @@ pub struct Carried {
     /// Segments whose deletion failed: they are not chosen for deletion, and what they hold does
     /// not count as space that can be won back. They can still be moved.
     pub undeletable: HashSet<SegmentId>,
-    /// How often the deletion of a segment of the hot volume failed. When it is tried again (it is
-    /// not in `undeletable`), it comes before the others, the fewest failures first.
+    /// Segments of the hot volume whose deletion failed, with a number that tells when it was last
+    /// tried. When it is tried again (it is not in `undeletable`), it comes before the others, the
+    /// lowest number (the longest ago) first.
     pub retried: HashMap<SegmentId, u32>,
     /// Segments of the hot volume that could not be moved for a reason of their own (the file
     /// cannot be read). The others move instead; when the archive cannot keep what has to leave,

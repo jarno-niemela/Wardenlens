@@ -630,14 +630,21 @@ actions, and the hot volume would fill meanwhile.
   causes this: aged video that the archive cannot keep stays where it is.
 - *Files that cannot be deleted* (quarantined ones too) are left out of the plan and do not count as space to win back;
   the next file goes instead, in the same tick. After 16 ticks they are tried again: then all of them count as space to
-  win back. Quarantined files go first, then the video that refused, the fewest failures first, then the rest. The retry
-  lasts until a tick in which something refuses, however long nothing is needed, so no file is left out for ever. When a
+  win back. Quarantined files go first, then the video that refused, the one whose last try is the longest ago first,
+  then the rest. So each has its turn, also while new files go on refusing. The retry lasts until a tick in which
+  something refuses, however long nothing is needed, so no file is left out for ever. When a
   file that refused goes, all count again. An archive that comes or goes frees what refused there, not what refused on
   the hot volume. A tick plans again at most twice for this.
 - *What may refuse goes first when it decides (#906).* When the files that never refused are not enough for a floor, or
   for the room of a move, one that did refuse is tried before them, quarantined or video (on the archive only until the
   others are enough). So a retry deletes no good file, quarantined ones included, for a floor that stays out of reach. All video of an archive that
   deletes nothing (below) counts as such a file. For a move without enough to delete, nothing is deleted there.
+- *The hot volume's own quarantine (#906)* is judged again before each file. When its video and the files that never
+  refused are enough for the floor, nothing goes in vain: those files go first, then, in a retry, the ones that refused,
+  and only then the plan moves or deletes video. When a file that refuses puts the floor out of reach, quarantined files
+  (never video) still go until the emergency reserve is free. When a plan gives up video of the hot volume, quarantined
+  files go before it, and for one that refuses the next one goes. One warning per tick and volume tells how many
+  quarantined files were deleted.
 - *A floor of the archive that refusals put out of reach.* Its own deletions stop as soon as its free space plus the
   files that can still go no longer reach the floor: they would lose recordings for nothing (case 4 below). When only
   the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.
@@ -654,14 +661,20 @@ actions, and the hot volume would fill meanwhile.
   after a second failure is the segment deleted. Only when the hot volume is below its emergency reserve and the
   moves of the tick do not change that, the oldest that failed twice because the file cannot be read are deleted, until
   the reserve is free again.
-  Every 16 ticks those with the fewest failures may move again. Any failure in such a retry counts, one of the archive or
-  the index too, so that in a later retry the others have their turn.
+  Every 16 ticks those whose last try is the longest ago may move again. Any failure in such a retry counts as a try, one
+  of the archive or the index too, so in a later retry the others have their turn, also while new segments go on failing.
+  How long that takes depends on how many failed: at worst (one action per tick) 17 ticks for each that waits longer.
 - *Known limits.* The counts are in memory: restarts every few ticks, for hours, keep an archive that deletes nothing
   from being given up. When quarantine and video there both refuse, they are given up one after the other, so the hot
   volume gets free after about 21 ticks instead of 10. Whether quarantined files of the hot volume can restore its floor
   is judged with all its video, because what refuses to be deleted can still move. If it can do neither, quarantined files
   (never video) can go for a floor out of reach. A file that refuses for the first time is not known before: good
-  quarantined files may have gone by then.
+  quarantined files may have gone by then. After 10 ticks in which only refusals happened, the good quarantined files of
+  the hot volume wait for the retry too, also below the emergency reserve: at most 16 ticks. If then every retry finds as
+  many new quarantined files that refuse as it has actions, those that refused before wait as long as this goes on. With one action per tick and
+  a new segment every second tick, an archive at its floor needs every action (one deletion and one move for each
+  segment). Then none is left for refusals, and the hot volume can fill before the archive is given up. With a segment
+  every third tick nothing was lost in the tests. The default is 64 actions.
 - *Skipped.* After a deletion on the archive was skipped (it went away, or the index failed), nothing more is deleted
   there in that tick.
 

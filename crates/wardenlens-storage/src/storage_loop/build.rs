@@ -148,6 +148,7 @@ impl Storage {
             room_made: 0,
             writes: Writes::Work,
             unreadable_deleted: None,
+            evicted: super::Evictions::default(),
             probe_turn: false,
             observer: Box::new(NoObserver),
             snapshot: StorageSnapshot::initial(),

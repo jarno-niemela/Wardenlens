@@ -43,8 +43,6 @@ pub(super) struct TickState {
     pub(super) hot_quarantine_done: bool,
     /// Listed once per tick, when a plan first needs space on the archive.
     pub(super) archive_quarantine: Option<ArchiveQuarantine>,
-    /// The observer has been told about the archive's quarantine.
-    pub(super) announced: bool,
     pub(super) refusal_replans: u32,
     /// Segments that could not be moved in this tick for a reason of their own.
     pub(super) unmovable: Vec<SegmentId>,

@@ -37,7 +37,7 @@ type Rank = (Turn, Timestamp, SegmentId);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Turn {
     Quarantined,
-    /// How often it refused.
+    /// The tick of its last refusal: the longest ago goes first.
     Refused(u32),
     Good,
 }
@@ -53,14 +53,14 @@ const fn deletion(id: SegmentId, bytes: u64, kind: Kind) -> Step {
 }
 
 impl Candidates {
-    /// For the steps `todo` over `segments`, without what `excluded` names. `tries` tells
-    /// how often a file refused before; with `frozen` no video of the archive went for long.
+    /// For the steps `todo` over `segments`, without what `excluded` names. `last_try` tells
+    /// in which tick a file last refused (0: never); with `frozen` no video of the archive went for long.
     pub(crate) fn new(
         todo: &[Step],
         segments: &[StoredSegment],
         subjects: &Subjects,
         excluded: impl Fn(SegmentId) -> bool,
-        tries: impl Fn(SegmentId) -> u32,
+        last_try: impl Fn(SegmentId) -> u32,
         frozen: bool,
     ) -> Self {
         if todo.is_empty() {
@@ -89,8 +89,8 @@ impl Candidates {
                 Some(Place::Quarantine(at)) => Kind::DeleteQuarantined(at),
             };
             bytes = bytes.saturating_add(s.bytes);
-            let refusals = tries(s.id);
-            let turn = match (kind, refusals) {
+            let refused = last_try(s.id);
+            let turn = match (kind, refused) {
                 (Kind::DeleteQuarantined(_), _) => Turn::Quarantined,
                 (_, 0) => Turn::Good,
                 (_, n) => Turn::Refused(n),
@@ -98,7 +98,7 @@ impl Candidates {
             let entry = Entry {
                 rank: (turn, s.ended_at, s.id),
                 step: deletion(s.id, s.bytes, kind),
-                doubtful: refusals > 0 || (frozen && turn != Turn::Quarantined),
+                doubtful: refused > 0 || (frozen && turn != Turn::Quarantined),
             };
             if entry.doubtful {
                 doubtful = doubtful.saturating_add(s.bytes);

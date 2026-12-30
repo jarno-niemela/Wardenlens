@@ -1,6 +1,6 @@
 //! Carrying out the steps of a plan, and what goes in place of a step that refused.
 
-use wardenlens_core::storage::{Carried, SegmentId, SegmentIndex, StoredSegment, Tier};
+use wardenlens_core::storage::{Carried, SegmentId, SegmentIndex, StoredSegment};
 
 use super::run::{Effect, Ended, MAX_FREE_TRIES, Run};
 use super::{StorageLoop, Writes};
@@ -22,7 +22,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         carried: &Carried,
         run: &mut Run<'_>,
     ) -> Result<(), Ended> {
-        for (at, step) in todo.iter().enumerate() {
+        for step in todo {
             match step.kind {
                 Kind::Move { .. } => {
                     // The archive just came back: the pass of section 9 runs before any move.
@@ -64,7 +64,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     if step.reason == Reason::OwnFloor {
                         self.free_the_reserve(segments, carried, run)?;
                     }
-                    self.delete_on_archive(todo.get(at..).unwrap_or_default(), step.reason, run)?;
+                    self.delete_on_archive(step.reason, run)?;
                     continue;
                 }
             }
@@ -93,16 +93,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
     }
 
     /// Delete the oldest files of the archive while `reason` holds. One that refuses is passed over.
-    fn delete_on_archive(
-        &mut self,
-        rest: &[Step],
-        reason: Reason,
-        run: &mut Run<'_>,
-    ) -> Result<(), Ended> {
+    fn delete_on_archive(&mut self, reason: Reason, run: &mut Run<'_>) -> Result<(), Ended> {
         while run.still_due(reason)
             && let Some(next) = run.candidates.take_next(run.relies_on_doubtful(reason))
         {
-            self.announce(rest, &next, run);
             let effect = self.take_step(&Step { reason, ..next }, run)?;
             if effect == Effect::Undeletable && run.tick.probes_left > 0 {
                 run.tick.probes_left = run.tick.probes_left.saturating_sub(1);
@@ -235,18 +229,5 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             }
         }
         Ok(())
-    }
-
-    /// Tell the observer once a tick, before the first file of the archive's quarantine goes.
-    fn announce(&self, rest: &[Step], first: &Step, run: &mut Run<'_>) {
-        let left = run.max_actions.saturating_sub(*run.executed);
-        if run.tick.announced || left == 0 || !matches!(first.kind, Kind::DeleteQuarantined(_)) {
-            return;
-        }
-        run.tick.announced = true;
-        let files = rest.iter().take(left);
-        let files = files.filter(|s| matches!(s.kind, Kind::DeleteQuarantined(_)));
-        self.observer
-            .quarantine_eviction(Tier::Archive, files.count());
     }
 }

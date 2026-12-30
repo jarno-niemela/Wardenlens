@@ -40,6 +40,12 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         if files > 0 {
             self.observer.unreadable_deleted(files);
         }
+        for tier in [Tier::Hot, Tier::Archive] {
+            let files = self.evicted.take(tier);
+            if files > 0 {
+                self.observer.quarantine_eviction(tier, files);
+            }
+        }
         self.stuck.end_tick();
         planned?;
         if !report.hot_probe_failed {
@@ -212,16 +218,16 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             let failed = &tick.failed;
             let excluded = |id| carried.undeletable.contains(&id) || failed.contains(&(id, false));
             let listed = tick.archive_quarantine.as_deref().unwrap_or_default();
-            let tries = |id| match subjects.get(&id) {
+            let last_try = |id| match subjects.get(&id) {
                 Some((Place::Quarantine(at), _)) => {
                     let file = listed.get(*at).and_then(Option::as_ref);
-                    file.map_or(0, |(c, _)| self.stuck.archive_quarantine.tries(c))
+                    file.map_or(0, |(c, _)| self.stuck.archive_quarantine.last_try(c))
                 }
-                _ => self.stuck.archive.tries(&id),
+                _ => self.stuck.archive.last_try(&id),
             };
             let frozen = self.stuck.archive.frozen();
             let candidates =
-                Candidates::new(&todo, &plan_segments, &subjects, excluded, tries, frozen);
+                Candidates::new(&todo, &plan_segments, &subjects, excluded, last_try, frozen);
             let mut run = Run {
                 account,
                 candidates,
@@ -335,7 +341,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             room_made: self.room_made,
             undeletable,
             retried: of(Tier::Hot)
-                .map(|id| (*id, self.stuck.hot.tries(id)))
+                .map(|id| (*id, self.stuck.hot.last_try(id)))
                 .filter(|(_, n)| *n > 0)
                 .collect(),
             unmovable: self.stuck.unmovable(of(Tier::Hot), hot_complete),
@@ -395,7 +401,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
     }
 
     /// The emergency reserve in force (ADR 0005 section 6), for `hot_video` bytes of hot video.
-    fn reserve(&self, current: &ProbeResult, hot_video: u64) -> u64 {
+    pub(super) fn reserve(&self, current: &ProbeResult, hot_video: u64) -> u64 {
         let policy = &self.cfg.policy;
         current.hot.map_or(0, |space| {
             let capacity = space.capacity_bytes;

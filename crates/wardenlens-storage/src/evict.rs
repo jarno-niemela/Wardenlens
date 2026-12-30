@@ -58,20 +58,12 @@ impl Candidate {
     }
 }
 
-/// The files to delete, oldest first, and the free space they must restore.
-#[derive(Debug)]
-pub(crate) struct Selection {
-    pub(crate) files: Vec<Candidate>,
-    /// Free bytes at which the eviction stops: floor plus headroom when the quarantine can reach
-    /// it, else the floor.
-    pub(crate) goal: u64,
-}
-
 /// Every quarantined file of a tier with its length, oldest first.
 #[derive(Debug, Default)]
 pub(crate) struct SizedQuarantine {
     pub(crate) files: Vec<(Candidate, u64)>,
-    pub(crate) total: u64,
+    /// Bytes of the files that were left out: they cannot be deleted now.
+    pub(crate) held_back: u64,
     /// A listing hit the entry bound or failed: some quarantined files were not seen.
     pub(crate) incomplete: bool,
 }
@@ -79,11 +71,13 @@ pub(crate) struct SizedQuarantine {
 impl SizedQuarantine {
     /// Leave out the files of `excluded` (they cannot be deleted, so they free nothing).
     pub(crate) fn without(mut self, excluded: &HashSet<Candidate>) -> Self {
-        self.files.retain(|(c, _)| !excluded.contains(c));
-        self.total = self
-            .files
-            .iter()
-            .fold(0, |sum, (_, len)| sum.saturating_add(*len));
+        self.files.retain(|(c, len)| {
+            let held = excluded.contains(c);
+            if held {
+                self.held_back = self.held_back.saturating_add(*len);
+            }
+            !held
+        });
         self
     }
 }
@@ -106,73 +100,155 @@ pub(crate) fn scan_sized<F: Fs>(fs: &F, tier: Tier) -> SizedQuarantine {
         }
         // What deleting the file frees: allocated bytes, not the apparent length (a sparse file
         // frees little).
-        out.total = out.total.saturating_add(o.allocated);
         out.files.push((c, o.allocated));
     }
     out
 }
 
-/// The shortest oldest-first prefix of `files` whose lengths reach `need` (all of them when they
-/// do not).
-pub(crate) fn prefix(files: &[(Candidate, u64)], need: u64) -> Vec<Candidate> {
-    let mut freed = 0_u64;
-    let mut out = Vec::new();
-    for (c, len) in files {
-        if freed >= need {
-            break;
-        }
-        freed = freed.saturating_add(*len);
-        out.push(c.clone());
-    }
-    out
+/// What the hot volume needs, in free bytes, judged once a tick by the same figures as in the
+/// planner and the status (free space plus the indexed video).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Goals {
+    floor: u64,
+    /// The floor plus headroom.
+    target: u64,
+    /// The emergency reserve in force, at most the floor.
+    reserve: u64,
 }
 
-/// Choose what to delete from the hot quarantine `sized` before the plan runs, or nothing. This is
-/// the case where the plan deletes no hot video (a plan that does is handled after it is
-/// made, sized to its deletes): quarantine goes first, as an order (section 6). Reachability is
-/// judged on the combined goal, free space plus the whole quarantine plus the `hot_video` bytes
-/// of the indexed segments. Nothing is selected only when even that total cannot reach the
-/// floor (P2). Otherwise the selection is the shortest oldest-first prefix that reaches the goal,
-/// or the whole quarantine when it does not.
-///
-/// Files that `refused` before are chosen only when the others are not enough for the floor, and
-/// then alone: when they refuse again, nothing else went in vain.
-pub(crate) fn select(
-    sized: &SizedQuarantine,
-    refused: impl Fn(&Candidate) -> bool,
-    space: &VolumeSpace,
-    policy: &Policy,
-    hot_video: u64,
-) -> Option<Selection> {
-    // The floor is judged by the same figures as in the planner and the status (free space plus
-    // the indexed video); the quarantine only counts toward what the eviction can restore.
-    let (floor, target) = tier_floor(Tier::Hot, space, policy, hot_video)?;
-    let (doubtful, sure): (Vec<_>, Vec<_>) =
-        sized.files.iter().cloned().partition(|(c, _)| refused(c));
-    let others = sure
-        .iter()
-        .fold(hot_video, |sum, (_, len)| sum.saturating_add(*len));
-    let reachable = space.free_bytes.saturating_add(others);
-    let (files, goal) = if reachable >= target {
-        (sure, target)
-    } else if reachable >= floor {
-        (sure, floor)
-    } else if space
-        .free_bytes
-        .saturating_add(sized.total)
-        .saturating_add(hot_video)
-        >= floor
-    {
-        (doubtful, floor)
-    } else {
-        return None;
-    };
-    let files = prefix(&files, goal.saturating_sub(space.free_bytes));
-    if files.is_empty() {
-        None
-    } else {
-        Some(Selection { files, goal })
+impl Goals {
+    pub(crate) fn new(
+        space: &VolumeSpace,
+        policy: &Policy,
+        hot_video: u64,
+        reserve: u64,
+    ) -> Option<Self> {
+        let (floor, target) = tier_floor(Tier::Hot, space, policy, hot_video)?;
+        Some(Self {
+            floor,
+            target,
+            reserve,
+        })
     }
+}
+
+/// Which files of the hot quarantine go before the plan runs, one after the other. This is the case
+/// where the plan deletes no hot video (a plan that does is handled after it is made, sized to its
+/// deletes): quarantine goes first, as an order (section 6).
+///
+/// It is judged before each file, with the free space, the files that are left and the bytes of the
+/// indexed hot video (which can move):
+///
+/// 1. Without the files that refused before the floor can be reached: all go in their order, those
+///    that refused last, until the floor holds (with headroom when that can be reached too).
+///    Nothing goes in vain here, so a retry tries them although the others are enough.
+/// 2. Only with them it can be reached: they go first. When they refuse again, nothing else went in
+///    vain.
+/// 3. It cannot be reached because files refuse: only what the emergency reserve needs goes.
+/// 4. It cannot be reached at all: nothing goes (P2).
+///
+/// The listing is walked once, whatever refuses (SEC-2).
+#[derive(Debug)]
+pub(crate) struct HotEviction {
+    goals: Goals,
+    /// Free bytes: as probed, or as counted when the space of deleted files comes back late.
+    free: u64,
+    hot_video: u64,
+    sure: Files,
+    /// They refused before.
+    doubtful: Files,
+    /// Bytes of the files that are held back or refused in this tick.
+    refused: u64,
+}
+
+/// Files that are left, in their order, and their bytes.
+#[derive(Debug)]
+struct Files {
+    left: std::vec::IntoIter<(Candidate, u64)>,
+    bytes: u64,
+}
+
+impl Files {
+    fn new(files: Vec<(Candidate, u64)>) -> Self {
+        Self {
+            bytes: sum(&files),
+            left: files.into_iter(),
+        }
+    }
+
+    fn next(&mut self) -> Option<(Candidate, u64)> {
+        let next = self.left.next();
+        let bytes = next.as_ref().map_or(0, |(_, bytes)| *bytes);
+        self.bytes = self.bytes.saturating_sub(bytes);
+        next
+    }
+}
+
+impl HotEviction {
+    /// For the files of `sized` in their order; `refused` tells which refused before.
+    pub(crate) fn new(
+        sized: SizedQuarantine,
+        refused: impl Fn(&Candidate) -> bool,
+        goals: Goals,
+        free: u64,
+        hot_video: u64,
+    ) -> Self {
+        let (doubtful, sure) = sized.files.into_iter().partition(|(c, _)| refused(c));
+        Self {
+            goals,
+            free,
+            hot_video,
+            sure: Files::new(sure),
+            doubtful: Files::new(doubtful),
+            refused: sized.held_back,
+        }
+    }
+
+    /// The next file to delete, and its bytes. What came of it is told with
+    /// [`freed`](Self::freed) or [`refused`](Self::refused).
+    pub(crate) fn next(&mut self) -> Option<(Candidate, u64)> {
+        let Goals {
+            floor,
+            target,
+            reserve,
+        } = self.goals;
+        let without = self.free.saturating_add(self.hot_video);
+        let without = without.saturating_add(self.sure.bytes);
+        let with = without.saturating_add(self.doubtful.bytes);
+        let goal = if without >= target {
+            target
+        } else if without >= floor {
+            floor
+        } else if with >= floor {
+            // The free space alone is below the floor too.
+            return self.doubtful.next();
+        } else if with.saturating_add(self.refused) >= floor {
+            reserve
+        } else {
+            return None;
+        };
+        if self.free >= goal {
+            return None;
+        }
+        self.sure.next().or_else(|| self.doubtful.next())
+    }
+
+    /// The last file went, and the disk now has `free` bytes. Space may come back late, so what was
+    /// deleted counts, seen or not.
+    pub(crate) fn freed(&mut self, bytes: u64, free: u64) {
+        self.free = self.free.saturating_add(bytes).max(free);
+    }
+
+    /// The last file refused.
+    pub(crate) const fn refused(&mut self, bytes: u64) {
+        self.refused = self.refused.saturating_add(bytes);
+    }
+}
+
+fn sum(files: &[(Candidate, u64)]) -> u64 {
+    files
+        .iter()
+        .fold(0, |sum, (_, len)| sum.saturating_add(*len))
 }
 
 /// `capacity * percent / 100`, rounded down, checked (a floor is never a wrapped number).
@@ -377,10 +453,10 @@ mod tests {
         let (bad, good) = (Candidate::for_test(1), Candidate::for_test(2));
         let sized = SizedQuarantine {
             files: vec![(bad.clone(), 40), (good.clone(), 7)],
-            total: 47,
+            held_back: 0,
             incomplete: false,
         };
         let sized = sized.without(&HashSet::from([bad]));
-        assert_eq!((sized.files, sized.total), (vec![(good, 7)], 7));
+        assert_eq!((sized.files, sized.held_back), (vec![(good, 7)], 40));
     }
 }

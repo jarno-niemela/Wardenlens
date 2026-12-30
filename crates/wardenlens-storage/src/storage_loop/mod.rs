@@ -52,10 +52,11 @@ pub const RETURNED_PASS_BACKOFF_TICKS: u32 = 16;
 /// Most times one tick re-plans because the archive state changed under it.
 pub const MAX_REPLANS: u32 = 2;
 
-/// Told before quarantined files are evicted (the files are evidence of a corruption: an
-/// operator should hear about it first).
+/// Told when quarantined files were evicted: they are evidence of a corruption, and an operator
+/// should hear about it.
 pub trait Observer: Send {
-    /// `files` quarantined files of `tier` are about to be deleted, oldest first.
+    /// This tick deleted `files` quarantined files of `tier`. Called at most once a tick for each
+    /// tier, and only when at least one went: a file may refuse, so the number is not known before.
     fn quarantine_eviction(&self, tier: Tier, files: usize);
     /// `files` segments that cannot be read were deleted from the main disk: it was below its
     /// emergency reserve, and they could not move.
@@ -101,6 +102,8 @@ pub struct StorageLoop<I, F, U> {
     /// Hot segments this tick deleted for the emergency reserve because they cannot be read;
     /// `None` until it has looked for them.
     unreadable_deleted: Option<u32>,
+    /// Quarantined files this tick deleted, for the observer.
+    evicted: Evictions,
     /// With one action per tick: whether the next tick may probe a frozen archive. It may until a
     /// deletion there was tried; the tick after that belongs to the main disk.
     probe_turn: bool,
@@ -111,6 +114,32 @@ pub struct StorageLoop<I, F, U> {
     quarantine_count: Arc<AtomicU64>,
     /// The rows of both tiers as last read; kept when the index cannot be read.
     rows: (TierRows, TierRows),
+}
+
+/// Quarantined files deleted, by tier.
+#[derive(Debug, Default)]
+struct Evictions {
+    hot: usize,
+    archive: usize,
+}
+
+impl Evictions {
+    const fn of(&mut self, tier: Tier) -> &mut usize {
+        match tier {
+            Tier::Hot => &mut self.hot,
+            _ => &mut self.archive,
+        }
+    }
+
+    fn count(&mut self, tier: Tier) {
+        let n = self.of(tier);
+        *n = n.saturating_add(1);
+    }
+
+    /// How many of `tier`, and begin again.
+    fn take(&mut self, tier: Tier) -> usize {
+        std::mem::take(self.of(tier))
+    }
 }
 
 /// Whether the archive takes what is written to it. With few actions per tick, moves that fail
@@ -126,7 +155,7 @@ enum Writes {
 }
 
 impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
-    /// Install the observer told before quarantined files are evicted.
+    /// Install the observer told of quarantined files that were evicted.
     pub fn set_observer(&mut self, observer: Box<dyn Observer>) {
         self.observer = observer;
     }

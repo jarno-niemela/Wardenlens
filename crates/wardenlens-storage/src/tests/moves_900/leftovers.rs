@@ -553,5 +553,6 @@ fn a_quarantined_file_that_refuses_is_passed_over_when_video_has_to_go_anyway() 
         w.record(SEG);
     }
     let r = w.tick();
-    assert_eq!(r.quarantine_evicted, 1, "{r:?}");
+    // The five new segments are more than one file holds, so the next goes too.
+    assert_eq!(r.quarantine_evicted, 2, "{r:?}");
 }
