@@ -407,6 +407,24 @@ fn an_event_that_was_judged_to_its_end_is_named_for_30_s_after_its_close() {
     assert_eq!(lose(&mut stage), [0_u64; 0]);
 }
 
+/// The video is back for a moment, too short for new evidence, and the engine still keeps the event: its lease
+/// runs again and ends again.
+#[test]
+fn an_event_that_closed_during_lost_video_is_named_at_the_next_loss_too() {
+    for (is_told, expected) in [(true, vec![1]), (false, vec![])] {
+        let mut stage = filtered(30);
+        if is_told {
+            lose(&mut stage);
+        }
+        stage.close_at(1, stage.now + 2_000);
+        stage.now += 5_000;
+        warm_up(&mut stage, 25);
+        stage.play(&plant(3));
+        assert!(stage.judge.events.is_empty());
+        assert_eq!(lose(&mut stage), expected);
+    }
+}
+
 /// More events than the engine ever keeps: the newest are remembered, together with the open one.
 #[test]
 fn a_bounded_number_of_closed_events_is_remembered() {

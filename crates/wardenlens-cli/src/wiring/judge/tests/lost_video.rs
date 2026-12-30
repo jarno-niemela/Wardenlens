@@ -282,9 +282,12 @@ async fn the_judge_says_nothing_while_a_frame_has_no_report() {
 /// Otherwise the engine would go on with evidence that is no longer complete.
 #[tokio::test(start_paused = true)]
 async fn the_first_valid_frame_after_lost_video_renews_the_lease_however_soon_it_arrived() {
-    let mut desk = Desk::new().await;
     // The last frame renewed it or one of the 3 before; one that is only read late follows it by 200 ms.
-    for _ in 0..4 {
+    for more in 0..4 {
+        let mut desk = Desk::new().await;
+        desk.play(&plant(more)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        desk.told();
         let at = MonoMs::from_millis(desk.now().as_millis() + 200);
         tokio::time::sleep(Duration::from_millis(1_600)).await;
         assert_eq!(desk.complete(), 1);
@@ -294,7 +297,7 @@ async fn the_first_valid_frame_after_lost_video_renews_the_lease_however_soon_it
         let told = desk.told();
         assert!(
             matches!(told[..], [FromJudge::Analysed { frame, .. }] if frame == at),
-            "{told:?}"
+            "{more}: {told:?}"
         );
     }
 }
