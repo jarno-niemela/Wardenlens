@@ -16,6 +16,7 @@
 //! "archive returned" pass itself on the tick that reports [`TickReport::archive_returned`]; the
 //! hold on moves ends when the pass has run. [`ReconcileReport`] lists every count a pass can produce.
 
+mod candidates;
 mod config;
 mod error;
 mod evict;
@@ -26,7 +27,9 @@ mod mover;
 mod probe;
 mod reconcile;
 mod status;
+mod steps;
 mod storage_loop;
+mod stuck;
 
 #[cfg(test)]
 #[expect(

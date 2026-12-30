@@ -3,7 +3,6 @@
 use super::*;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 
 fn hostile_parent() -> BTreeMap<String, String> {
@@ -125,12 +124,10 @@ fn command_environment_is_the_allow_list_and_nothing_else() {
 fn stand_in(dir: &Path, name: &str) -> std::path::PathBuf {
     let p = dir.join(name);
     // Dumps its arguments and environment under TMPDIR, then echoes one line from fd 3 to fd 4.
-    std::fs::write(
+    crate::testkit::write_executable(
         &p,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TMPDIR/args.txt\"\n/usr/bin/env > \"$TMPDIR/env.txt\"\nread line <&3\necho \"got:$line\" >&4\necho 'to stderr' >&2\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     p
 }
 
@@ -224,8 +221,7 @@ fn the_kill_handle_kills_a_running_child_and_is_harmless_after_it_was_reaped() {
     let base = tempfile::tempdir().unwrap();
     let dir = BrowserDir::create(base.path()).unwrap();
     let sleeper = base.path().join("sleeper");
-    std::fs::write(&sleeper, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::write_executable(&sleeper, "#!/bin/sh\nexec sleep 60\n");
     let Spawned {
         mut child, killer, ..
     } = spawn_chrome(&sleeper, &dir, &BTreeMap::new()).unwrap();
@@ -246,16 +242,14 @@ fn the_kill_takes_every_process_of_the_group_and_not_one_that_left_it() {
     let records = base.path().join("pids");
     let ready = base.path().join("ready");
     let chrome = base.path().join("fake-chrome");
-    std::fs::write(
+    crate::testkit::write_executable(
         &chrome,
         format!(
             "#!/bin/sh\nsleep 60 &\necho $! > '{r}.member'\nsetsid sh -c 'echo $$ > \"$1\"; exec sleep 60' sh '{r}.escaped' &\ntouch '{ready}'\nexec sleep 60\n",
             r = records.display(),
             ready = ready.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let Spawned {
         mut child, killer, ..
     } = spawn_chrome(&chrome, &dir, &BTreeMap::new()).unwrap();
@@ -320,8 +314,7 @@ fn killing_after_the_reap_signals_nobody_and_is_success() {
     let base = tempfile::tempdir().unwrap();
     let dir = BrowserDir::create(base.path()).unwrap();
     let quick = base.path().join("quick");
-    std::fs::write(&quick, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&quick, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::write_executable(&quick, "#!/bin/sh\nexit 0\n");
     let Spawned {
         mut child, killer, ..
     } = spawn_chrome(&quick, &dir, &BTreeMap::new()).unwrap();

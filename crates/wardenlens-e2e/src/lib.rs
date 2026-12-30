@@ -83,7 +83,7 @@ mod testkit;
 mod waits;
 mod world;
 
-pub use browser::Browser;
+pub use browser::{Browser, START_GUARD};
 pub use bundle::{BundleFile, synthetic_bundle};
 pub use events::{EventQuery, EventSeed};
 pub use fixture::{BrowserPermit, Fixture};

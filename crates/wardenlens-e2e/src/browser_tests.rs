@@ -150,8 +150,7 @@ async fn evaluate_returns_the_value_and_reports_a_thrown_exception() {
 
 fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::write_executable(&p, format!("#!/bin/sh\n{body}\n"));
     p
 }
 
@@ -541,6 +540,36 @@ async fn a_chrome_that_never_answers_is_a_launch_timeout_naming_the_guard_and_th
     );
     assert!(err.to_string().contains("300ms"), "{err}");
     let _ = b.teardown().await;
+}
+
+/// The first command has a guard of its own that is shorter than that of the launch: it must not end the launch first (#898).
+/// Time is paused, so it jumps from one guard to the next.
+#[tokio::test(start_paused = true)]
+async fn a_chrome_that_never_answers_has_the_whole_guard_of_the_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chrome = write_script(tmp.path(), "chrome", "read x <&3");
+    let production = Guards::default();
+    let mut b = started_with(tmp.path(), &chrome, production);
+    let begin = tokio::time::Instant::now();
+    let err = b.bring_up().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::LaunchTimeout { guard, .. } if *guard == production.launch),
+        "{err}"
+    );
+    assert_eq!(begin.elapsed(), production.launch);
+    tokio::time::resume();
+    let _ = b.teardown().await;
+}
+
+#[test]
+fn the_guards_of_a_start_are_far_above_a_busy_host_and_a_test_can_wait_for_all_of_them() {
+    let production = Guards::default();
+    assert_eq!(production.launch, Duration::from_secs(60));
+    assert_eq!(production.kill_wait, Duration::from_secs(30));
+    assert_eq!(
+        START_GUARD,
+        production.version + production.launch + production.launch
+    );
 }
 
 #[tokio::test]

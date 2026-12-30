@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 use wardenlens_e2e::Theme;
 use wardenlens_e2e::error::Error;
 
+/// The guard of a wait that must succeed: that of the harness's own waits, so a busy host is no failure (#898).
+const SETTLES: Duration = Duration::from_secs(20);
+
 const BODY: &str = "<p id=\"w\">?</p><div id=\"host\"></div><div id=\"box\"></div>";
 
 const CSS: &str = "#box, #host { display: block; width: 60px; height: 30px; background: #36c; }";
@@ -299,7 +302,7 @@ async fn a_first_view_skipped_by_the_probe_still_shoots_at_scale_one() {
             .await
             .unwrap();
         f.page()
-            .set_view_within(1000, Theme::Light, Duration::from_secs(5))
+            .set_view_within(1000, Theme::Light, SETTLES)
             .await
             .unwrap();
         let png = f.shoot().await.unwrap();
@@ -342,7 +345,7 @@ async fn a_first_view_skipped_by_the_probe_still_has_reduced_motion() {
             .await
             .unwrap();
         f.page()
-            .set_view_within(1000, Theme::Light, Duration::from_secs(5))
+            .set_view_within(1000, Theme::Light, SETTLES)
             .await
             .unwrap();
         let s = evaluate_promise(
@@ -381,7 +384,7 @@ window.__frames = window.__loaded.then(() => new Promise((resolve) => {{ let n =
         f.finish().await.unwrap();
         png
     }
-    tokio::time::timeout(Duration::from_secs(55), async {
+    tokio::time::timeout(GUARD, async {
         let (early, late) = (shot_after(10).await, shot_after(60).await);
         let (early, late) = match (early, late) {
             (Err(a), Err(b)) => {

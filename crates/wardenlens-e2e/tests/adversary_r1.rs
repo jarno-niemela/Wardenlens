@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use wardenlens_e2e::error::Error;
 use wardenlens_e2e::{Browser, BrowserPermit};
@@ -49,9 +48,7 @@ fn leftovers(base: &Path) -> Vec<String> {
 
 /// A hang guard only (TEST-5 (a)).
 async fn guarded<T>(f: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(60), f)
-        .await
-        .unwrap()
+    tokio::time::timeout(common::GUARD, f).await.unwrap()
 }
 
 /// Launches `chrome` with `TMPDIR=base` and returns the error (every stand-in here must fail).

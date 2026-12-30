@@ -97,8 +97,12 @@ fn split<'a>(segs: &'a [StoredSegment], p: &Plan) -> Split<'a> {
         let s = by_id[&id_of(a)];
         match (a, s.tier) {
             (Action::Delete(_), Tier::Archive) => ad.push(s),
-            (Action::MoveToArchive(_), Tier::Hot) => mv.push(s),
-            (Action::Delete(_), Tier::Hot) => hd.push(s),
+            (Action::MoveToArchive(_), Tier::Hot) if mv.len() < p.kept_moves => mv.push(s),
+            (Action::Delete(id), Tier::Hot) if p.actions.contains(&Action::MoveToArchive(*id)) => {
+                ad.push(s);
+            }
+            // Given up: it passes through the archive or is deleted from the hot volume (#900).
+            (Action::MoveToArchive(_) | Action::Delete(_), Tier::Hot) => hd.push(s),
             _ => panic!("bad action {a:?}"),
         }
     }
@@ -173,7 +177,8 @@ fn reachable_exactly_at_floor_is_ok_and_deletes_all() {
 }
 
 /// Partially full archive, floor reachable but target not: moves count towards the floor
-/// goal and hot deletes stop at the floor.
+/// goal and what is given up stops at the floor. The oldest goes (#900): 2 is too large for the
+/// archive's room of 20 B, 3 takes the place of 1.
 #[test]
 fn full_archive_partial_moves_then_floor_goal_deletes() {
     // Hot: cap 1000, floor 250, target 260, free 200, video 55 -> reachable 255.
@@ -197,10 +202,11 @@ fn full_archive_partial_moves_then_floor_goal_deletes() {
         vec![
             Action::MoveToArchive(SegmentId::new(1)),
             Action::Delete(SegmentId::new(2)),
-            Action::Delete(SegmentId::new(3)),
+            Action::Delete(SegmentId::new(1)),
+            Action::MoveToArchive(SegmentId::new(3)),
         ]
     );
-    // 200 + 20 + 25 = 245 < 250: the third delete is needed for the floor.
+    // 200 + 20 + 25 = 245 < 250: the third segment has to leave for the floor.
     assert_eq!(p.hot, HotState::Ok);
 }
 

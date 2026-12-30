@@ -77,6 +77,9 @@ pub(crate) enum Outcome {
     /// No conclusion was possible (a non-ENOENT error, a non-regular file, an exhausted
     /// quarantine bound, ...): files and row stay as they are.
     Unverified,
+    /// As `Unverified`: the hot file is there and cannot be opened for reading, for a reason of its
+    /// own (see [`cannot_be_read`]).
+    Unreadable,
     /// An archive-side failure; counts toward the three.
     ArchiveFailure(Stage),
     /// An index call failed: skipped this tick, not the archive's fault.
@@ -99,23 +102,8 @@ impl Outcome {
         matches!(self, Self::ArchiveFailure(_))
     }
 
-    /// Whether the segment's row left the hot tier (moved, rolled forward to the archive,
-    /// dropped or deleted): its bytes no longer count as hot video.
-    #[must_use]
-    pub(crate) const fn removed_hot_copy(self) -> bool {
-        matches!(
-            self,
-            Self::Moved
-                | Self::MovedHotLeft
-                | Self::Deleted
-                | Self::DeletedTwinLeft
-                | Self::SourceQuarantined
-                | Self::RolledForward
-                | Self::RowDropped(_)
-        )
-    }
-
-    /// Whether the action took effect (the loop does not exclude the id from the rest of the tick
+    /// Whether the action took effect: the row of a hot segment left the hot tier then, so its
+    /// bytes no longer count as hot video (the loop does not exclude the id from the rest of the tick
     /// on success; every other outcome is never retried within the tick).
     #[must_use]
     pub(crate) const fn succeeded(self) -> bool {
@@ -145,6 +133,13 @@ enum ArchiveCopy {
     Unverified,
 }
 
+/// Whether opening a file failed for a reason of its own. Any other failure (too many open files,
+/// say) tells nothing about the file.
+fn cannot_be_read(e: &FsError) -> bool {
+    matches!(e, FsError::NotRegular)
+        || matches!(e.errno(), Some(Errno::ACCESS | Errno::PERM | Errno::IO))
+}
+
 /// Runs one action against the file system and the index.
 pub(crate) struct Mover<'a, F, I> {
     pub(crate) fs: &'a F,
@@ -171,10 +166,10 @@ impl<F: Fs, I: SegmentIndex> Mover<'_, F, I> {
         let src = match self.fs.open_read(Tier::Hot, &rel.comps()) {
             Ok(o) if o.len == bytes => o,
             Ok(_) => return self.bad_hot(&row, &rel, BadHot::WrongSize, archive_available),
-            Err(FsError::NotRegular) => return Outcome::Unverified,
             Err(e) if e.is_not_found() => {
                 return self.bad_hot(&row, &rel, BadHot::Missing, archive_available);
             }
+            Err(e) if cannot_be_read(&e) => return Outcome::Unreadable,
             Err(_) => return Outcome::Unverified,
         };
         if !archive_available {
@@ -196,6 +191,19 @@ impl<F: Fs, I: SegmentIndex> Mover<'_, F, I> {
         // Best effort: correctness does not depend on it.
         let _ = self.fs.sync_dir(Tier::Hot, &rel.dir());
         Outcome::Moved
+    }
+
+    /// Whether the hot file of segment `id` cannot be read now ([`cannot_be_read`]).
+    pub(crate) fn unreadable(&self, id: SegmentId) -> bool {
+        let Ok(Some(row)) = self.index.get(id) else {
+            return false;
+        };
+        let Some(rel) = Rel::of(&row).filter(|_| row.tier == Tier::Hot) else {
+            return false;
+        };
+        self.fs
+            .open_read(Tier::Hot, &rel.comps())
+            .is_err_and(|e| cannot_be_read(&e))
     }
 
     /// M2-M7 for a valid hot source. `Err` carries the final outcome.
@@ -584,4 +592,27 @@ impl<F: Fs, I: SegmentIndex> Mover<'_, F, I> {
 /// directories should be), so a planted object never pins a row.
 fn gone(e: &FsError) -> bool {
     e.is_not_found() || e.errno() == Some(Errno::NOTDIR)
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_reason_of_the_file_itself_makes_it_unreadable() {
+        let io = |source| FsError::Io { op: "open", source };
+        assert!(cannot_be_read(&FsError::NotRegular));
+        for errno in [Errno::ACCESS, Errno::PERM, Errno::IO] {
+            assert!(cannot_be_read(&io(errno)), "{errno:?}");
+        }
+        for errno in [
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOMEM,
+            Errno::NOENT,
+            Errno::STALE,
+        ] {
+            assert!(!cannot_be_read(&io(errno)), "{errno:?}");
+        }
+    }
 }

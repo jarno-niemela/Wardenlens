@@ -139,7 +139,7 @@ mod common;
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn adv654_r2_a_refused_upgrade_reconnects_from_the_same_document_and_keeps_the_session() {
-    use wardenlens_e2e::{Fixture, dist, password};
+    use wardenlens_e2e::{Fixture, START_GUARD, dist, password};
     const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
     fn ws_count(f: &Fixture) -> usize {
         f.world()
@@ -156,7 +156,7 @@ async fn adv654_r2_a_refused_upgrade_reconnects_from_the_same_document_and_keeps
         .with_camera("cam-main", "Garage")
         .unwrap();
     // A real-clock hang guard (TEST-5): the slowest idle run measured 8.0 s on a shared 4-core host, so 10x is 80 s.
-    tokio::time::timeout(Duration::from_secs(90), async {
+    tokio::time::timeout(START_GUARD.saturating_add(Duration::from_secs(90)), async {
         let f = Fixture::start(w, dist::load_default().unwrap())
             .await
             .unwrap();

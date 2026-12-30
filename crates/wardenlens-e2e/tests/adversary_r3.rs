@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
-use wardenlens_e2e::{Browser, BrowserPermit};
+use wardenlens_e2e::{Browser, BrowserPermit, START_GUARD};
 
 /// Every process (any owner) whose command line names `dir`, with the owner of its `/proc/<pid>`.
 fn naming_any_owner(dir: &Path) -> Vec<(u32, u32, String)> {
@@ -45,7 +45,7 @@ fn naming_any_owner(dir: &Path) -> Vec<(u32, u32, String)> {
 #[tokio::test]
 #[ignore = "needs Chrome"]
 async fn adv3_every_chrome_process_naming_the_directory_is_visible_to_the_uid_filtered_scan() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(START_GUARD.saturating_add(Duration::from_secs(60)), async {
         let uid = std::fs::metadata("/proc/self").unwrap().uid();
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
@@ -75,7 +75,7 @@ async fn adv3_every_chrome_process_naming_the_directory_is_visible_to_the_uid_fi
 #[tokio::test]
 #[ignore = "needs Chrome"]
 async fn adv3_a_symlinked_tmpdir_does_not_hide_chrome_processes_from_the_scan() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(START_GUARD.saturating_add(Duration::from_secs(60)), async {
         let real = tempfile::Builder::new()
             .prefix("adv3real")
             .tempdir_in("/tmp")

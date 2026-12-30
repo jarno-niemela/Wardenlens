@@ -1481,7 +1481,6 @@ fn the_path_byte_bound_has_its_own_refusal_text() {
 /// A git wrapper that logs every call's arguments, answers `version` as `version_line` and
 /// otherwise runs the real git. Returns the wrapper and the log's path.
 fn logging_git(dir: &Path, version_line: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let log = dir.join("calls.log");
     let exe = dir.join("logging-git");
     let real = Git::locate();
@@ -1491,8 +1490,7 @@ fn logging_git(dir: &Path, version_line: &str) -> (std::path::PathBuf, std::path
         log.display(),
         real.display()
     );
-    std::fs::write(&exe, script).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::vault_cmd::write_script(&exe, &script);
     (exe, log)
 }
 

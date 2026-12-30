@@ -352,18 +352,22 @@ proptest! {
         let st = archive.map_or(ArchiveState::Unavailable, ArchiveState::Available);
         let p = run(hot, st, &segs, policy, 1_000, ingested).unwrap();
 
-        // Every id exists, no repeats.
+        // Every id exists, at most one move and then one deletion of it, through a full archive (#900).
         let mut seen = HashSet::new();
         for a in &p.actions {
-            prop_assert!(seen.insert(id_of(a)));
+            let is_move = matches!(a, Action::MoveToArchive(_));
+            prop_assert!(seen.insert((id_of(a), is_move)));
+            let both = seen.contains(&(id_of(a), !is_move));
+            prop_assert!(!both || (!is_move && p.archive == ArchiveStatus::Full));
             prop_assert!(segs.iter().any(|s| s.id == id_of(a)));
         }
 
         // Moves and hot deletes form a contiguous oldest-first prefix of hot.
         let mut hot_sorted: Vec<_> = segs.iter().filter(|s| s.tier == Tier::Hot).collect();
         hot_sorted.sort_by_key(|s| (s.ended_at, s.id));
+        let mut left = HashSet::new();
         let hot_actions: Vec<SegmentId> = p.actions.iter().map(id_of)
-            .filter(|id| hot_sorted.iter().any(|s| s.id == *id)).collect();
+            .filter(|id| hot_sorted.iter().any(|s| s.id == *id) && left.insert(*id)).collect();
         let prefix: Vec<SegmentId> = hot_sorted.iter().take(hot_actions.len()).map(|s| s.id).collect();
         prop_assert_eq!(&hot_actions, &prefix);
 
