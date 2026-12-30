@@ -925,7 +925,6 @@ mod adversary_128 {
     //! Adversarial tests (#128) of the old-git guard with a fake old git: a shell wrapper that
     //! answers `version` as an old (or unparseable) git and runs the real git otherwise.
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     struct Fake {
@@ -945,8 +944,7 @@ mod adversary_128 {
             "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then printf '%s\\n' '{version_line}'; exit 0; fi; done\nexec '{}' \"$@\"\n",
             real_git().display()
         );
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::vault_cmd::write_script(&exe, &script);
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         let f = Fake {
@@ -1091,7 +1089,6 @@ mod adversary_128_r2 {
     //! inherits must not hide a partial clone from the guard while the object-reading calls
     //! still see it (`GIT_CONFIG` redirects `git config` only).
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     /// A fake git 2.43 that exports `extra_env` and then runs the real git.
@@ -1102,8 +1099,7 @@ mod adversary_128_r2 {
             "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\n{extra_env}\nexec '{}' \"$@\"\n",
             Git::locate().exe.display()
         );
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::vault_cmd::write_script(&exe, &script);
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         for a in [
@@ -1152,7 +1148,6 @@ mod adversary_128_r3 {
     //! full config: conditional includes (`includeIf "onbranch:"`, `includeIf "hasconfig:"`)
     //! and the global/system files. A promisor declared there makes an old git lazy-fetch.
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     const PROMISOR: &str = "[remote \"origin\"]\n\tpromisor = true\n";
@@ -1181,8 +1176,7 @@ mod adversary_128_r3 {
             "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\n{extra_env}\nexec '{}' \"$@\"\n",
             Git::locate().exe.display()
         );
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::vault_cmd::write_script(&exe, &script);
         let src = dir.path().join("src");
         std::fs::create_dir(&src).unwrap();
         real(&src, &["init", "-q"]);
@@ -1373,7 +1367,6 @@ mod adversary_128_r4 {
     //! at its FIRST `=` cuts the key inside the name, so `remote.a=b.promisor` reads as
     //! `remote.a` and the promisor is missed, while an old git lazy-fetches from that remote.
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     fn real(dir: &Path, args: &[&str]) -> Vec<u8> {
@@ -1398,8 +1391,7 @@ mod adversary_128_r4 {
             "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\nGIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL\nexec '{}' \"$@\"\n",
             Git::locate().exe.display()
         );
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::vault_cmd::write_script(&exe, &script);
         let src = dir.path().join("src");
         std::fs::create_dir(&src).unwrap();
         real(&src, &["init", "-q"]);
