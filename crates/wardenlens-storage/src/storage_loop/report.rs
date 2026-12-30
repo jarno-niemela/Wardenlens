@@ -66,9 +66,9 @@ pub struct TickReport {
     /// unavailable to available and no tick has completed `Ok` since. This tick planned no move.
     /// It is a pending flag, not an edge: it is reported once, by the first tick that completes.
     pub archive_returned: bool,
-    /// The index failed (an error on a segment, or a failed read) on [`INDEX_ERROR_TICKS`]
-    /// consecutive ticks. A tick that returns [`TickError::Index`] has no report: read
-    /// [`StorageLoop::index_health_error`] then.
+    /// The index failed (an error on a segment, or a failed read) on [`INDEX_ERROR_TICKS`](super::INDEX_ERROR_TICKS)
+    /// consecutive ticks. A tick that returns [`TickError::Index`](crate::TickError::Index) has no report: read
+    /// [`StorageLoop::index_health_error`](super::StorageLoop::index_health_error) then.
     pub index_health_error: bool,
     /// A quarantine listing hit the entry bound or failed: some quarantined files were not seen
     /// (health flag; what was seen was still evicted in order).
@@ -85,12 +85,12 @@ pub struct TickReport {
     pub cap_delete_failed: bool,
     /// The row cap ran out of its own per-tick bound with rows still over the cap.
     pub cap_truncated: bool,
-    /// Segments evicted (oldest first) because the rows of both tiers exceeded [`MAX_SEGMENTS`].
+    /// Segments evicted (oldest first) because the rows of both tiers exceeded [`MAX_SEGMENTS`](super::MAX_SEGMENTS).
     /// They are counted in `deleted` too.
     pub rows_evicted_over_cap: u32,
     /// The hot volume could not be probed after an action; the tick stopped.
     pub hot_probe_failed: bool,
-    /// The "archive returned" pass has been unfinished [`RETURNED_PASS_TRIES`] times in a row and
+    /// The "archive returned" pass has been unfinished [`RETURNED_PASS_TRIES`](super::RETURNED_PASS_TRIES) times in a row and
     /// is backed off (a persistent health error until a pass finishes).
     pub returned_pass_unfinished: bool,
     /// The "archive returned" pass of section 9 ran at the end of this tick (it is due on the
