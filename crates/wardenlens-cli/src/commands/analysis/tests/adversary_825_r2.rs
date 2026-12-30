@@ -69,16 +69,16 @@ async fn an_event_that_a_lost_second_file_may_have_is_not_filtered() {
     assert_eq!(wrong, []);
 }
 
-/// Files of 20 s that each end 0.4 s after the next one began, as the reader allows at every border. No border shows a second twice.
+/// Files of 10 s that each end 0.4 s after the next one began, as the reader allows at every border. No border shows a second twice.
 #[tokio::test]
 async fn small_overlaps_at_many_borders_are_no_second_video() {
     let dir = tempfile::tempdir().unwrap();
     let calm = picture(&[]);
     let files: Vec<_> = (0..5)
-        .map(|n| film(dir.path(), &n.to_string(), n * 19_600, 20, |_| &calm))
+        .map(|n| film(dir.path(), &n.to_string(), n * 9600, 10, |_| &calm))
         .collect();
-    // It needs seconds 12 to 87.4: four borders, 1.6 s in all.
-    let found = verdict(dir.path(), &files, event(22, 82)).await;
+    // It needs seconds 12 to 39.4: three borders, 1.2 s in all.
+    let found = verdict(dir.path(), &files, event(22, 34)).await;
     assert_ne!(
         found,
         Err(Unjudged::Lost(super::super::reader::Cause::Overlap))

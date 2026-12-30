@@ -159,7 +159,7 @@ pub(super) fn stretches(segment: &Segment, next: Option<i64>) -> Vec<(i64, i64)>
         let end = gops.iter().map(|(_, end)| *end).max();
         let end = end.unwrap_or(segment.start);
         let until = next.unwrap_or(i64::MAX).min(longest);
-        gops.push((end, until.max(end)));
+        gops.push((end, until));
     }
     gops.sort_unstable();
     let mut apart: Vec<(i64, i64)> = Vec::new();
