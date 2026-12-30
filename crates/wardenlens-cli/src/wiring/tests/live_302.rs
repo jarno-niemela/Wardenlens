@@ -11,6 +11,8 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 
+use wardenlens_core::live::{LiveLimits, LiveLimitsInput};
+
 use super::super::ui::tests::Capture;
 use super::*;
 
@@ -506,6 +508,20 @@ async fn a_failing_sub_session_never_affects_the_main_stream() {
     }
 }
 
+/// `tuning` with a stop that has 8 s, a time that a busy host can meet, and in which nothing but the stop ends a viewer or his
+/// wait: HTTP waits 30 s for open requests (5 s in the product) and a viewer as long for the first picture (8 s). A sub session
+/// stays 30 s without a viewer.
+pub(super) fn only_the_stop_ends_a_viewer(tuning: &mut Tuning) {
+    tuning.shutdown_deadline = Duration::from_secs(8);
+    tuning.http.grace = Duration::from_secs(30);
+    let limits = LiveLimitsInput {
+        sub_start_secs: 30,
+        max_streams_per_principal: 32,
+        ..LiveLimitsInput::default()
+    };
+    tuning.live_limits = Some(LiveLimits::new(limits).unwrap());
+}
+
 /// With the deadline shrunk to 8 s, a sub session that hangs in `open` and one that streams and never ends are
 /// both gone (their sources dropped, so their credentials with them) when `run` returns `Clean`.
 #[tokio::test(flavor = "multi_thread")]
@@ -520,8 +536,7 @@ async fn shutdown_stops_sub_sessions_within_the_deadline() {
             Script::Frames(Some(sub_rx))
         });
         let mut tuning = quick();
-        // Shorter than the 10 s that a sub session stays without a viewer.
-        tuning.shutdown_deadline = Duration::from_secs(8);
+        only_the_stop_ends_a_viewer(&mut tuning);
         let svc = site
             .start(
                 vec![CameraInput {

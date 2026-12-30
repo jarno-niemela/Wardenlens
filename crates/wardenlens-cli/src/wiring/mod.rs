@@ -189,6 +189,9 @@ pub(crate) struct Tuning {
     /// Test hook: every camera's sub-stream hub handle is pushed here when its session starts.
     #[cfg(test)]
     pub(crate) sub_probe: Option<LiveProbe>,
+    /// Test hook: the live limits, most of which have no config key.
+    #[cfg(test)]
+    pub(crate) live_limits: Option<wardenlens_core::live::LiveLimits>,
     /// Two directories of one filesystem as hot and archive (storage's test switch).
     #[cfg(test)]
     pub(crate) allow_same_filesystem: bool,
@@ -239,6 +242,8 @@ impl Default for Tuning {
             live_probe: None,
             #[cfg(test)]
             sub_probe: None,
+            #[cfg(test)]
+            live_limits: None,
             #[cfg(test)]
             allow_same_filesystem: false,
             #[cfg(test)]
@@ -483,7 +488,7 @@ where
     let cancel = CancelToken::new();
     // The config's validated limits: live, downloads, clips and recaps read this one value, so
     // they share one per-connection media budget (#598). `None` turns live off (none today).
-    let live_limits = Some(config.live_limits());
+    let live_limits = Some(live_limits(config, &tuning));
     let (running, directory) = start_cameras(
         cameras,
         &Shared {
@@ -767,6 +772,16 @@ async fn session_settings(
         background,
         sessions::prepare(config, listen, tls, key),
     ))
+}
+
+/// The live limits of the config, or those of the test hook.
+fn live_limits(config: &Config, tuning: &Tuning) -> wardenlens_core::live::LiveLimits {
+    #[cfg(test)]
+    if let Some(limits) = tuning.live_limits {
+        return limits;
+    }
+    let _ = tuning;
+    config.live_limits()
 }
 
 /// The bundle load, or a load that never finishes when the test hook says so.

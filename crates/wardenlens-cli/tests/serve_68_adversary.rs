@@ -75,13 +75,15 @@ impl Site {
         self.command(args).stdin(Stdio::null()).output().unwrap()
     }
 
-    fn serve(&self) -> Child {
-        self.command(&["serve"])
+    fn serve(&self) -> Serve {
+        let child = self
+            .command(&["serve"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        Serve(child)
     }
 
     fn http(&self, path: &str, token: Option<&str>) -> Option<(u16, String)> {
@@ -120,6 +122,44 @@ impl Site {
         }
         panic!("the API did not come up");
     }
+}
+
+/// A `serve` that does not outlive the test, also when an assertion fails.
+struct Serve(Child);
+
+impl std::ops::Deref for Serve {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Serve {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        // It has ended already unless the test failed.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The exit code and the errors of a `serve` that has to end by itself.
+fn refusal(child: &mut Child) -> (i32, String) {
+    let code = wait_exit(child, BUSY);
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    (code, err)
 }
 
 fn wait_exit(child: &mut Child, within: Duration) -> i32 {
@@ -214,9 +254,8 @@ fn a_world_writable_state_directory_is_refused_without_creating_files_in_it() {
     let site = Site::new(&hot, &archive);
     let state = site.dir.path().join("state");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
-    let out = site.run(&["serve"]);
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(2), "{err}");
+    let (code, err) = refusal(&mut site.serve());
+    assert_eq!(code, 2, "{err}");
     let left: Vec<_> = fs::read_dir(&state)
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -234,9 +273,8 @@ fn a_missing_state_directory_names_the_index() {
     let (_v, hot, archive) = volumes();
     let site = Site::new(&hot, &archive);
     fs::remove_dir(site.dir.path().join("state")).unwrap();
-    let out = site.run(&["serve"]);
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(2), "{err}");
+    let (code, err) = refusal(&mut site.serve());
+    assert_eq!(code, 2, "{err}");
     assert!(err.contains("index"), "{err}");
 }
 

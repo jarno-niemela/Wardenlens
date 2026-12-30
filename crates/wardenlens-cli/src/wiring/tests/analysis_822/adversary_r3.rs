@@ -52,7 +52,8 @@ async fn after_a_give_up_the_next_lease_is_analysed_and_logged_once() {
     turn.add_permits(1);
     rig.bench.until(State::WarmingUp).await;
     for _ in 0..5 {
-        assert!(matches!(reader.next().await, Some(Read::Report(_))));
+        let read = tokio::time::timeout(GUARD, reader.next()).await;
+        assert!(matches!(read, Ok(Some(Read::Report(_)))), "{read:?}");
     }
     assert_eq!(warm_up(&turn, &mut reader).await, 4, "and the one before");
     rig.bench.until(State::Analysing).await;

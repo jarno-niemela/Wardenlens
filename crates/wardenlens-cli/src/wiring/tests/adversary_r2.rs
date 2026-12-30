@@ -80,6 +80,8 @@ fn a_clean_stop_does_not_wait_for_a_hung_dns_lookup() {
         release_runtime(runtime, clean);
         let _ = done_tx.send(());
     });
+    // This finds a release that waits for the lookup, not a slow one: that is for
+    // `commands::serve::tests::a_late_clean_stop_releases_within_the_remaining_deadline`.
     let exited = done_rx.recv_timeout(Duration::from_secs(30)).is_ok();
     // Unblock the lookup so the test cleans up either way.
     let _ = release_tx.send(());

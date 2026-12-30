@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::ui::tests::Capture;
-use super::live_302::open_viewer_of;
+use super::live_302::{only_the_stop_ends_a_viewer, open_viewer_of};
 use super::*;
 
 const GUARD: Duration = Duration::from_secs(30);
@@ -280,10 +280,10 @@ async fn a_flapping_sub_stream_reconnects_with_backoff_and_a_bounded_log() {
 
 /// Many cameras, each with a failing (or hanging) sub session and a healthy main: every main records, every
 /// main link stays clean, and the shutdown is clean inside a shrunken deadline (the per-camera sub waits share
-/// one deadline, they do not add up).
+/// one deadline, they do not add up: 0.7 s for each would take 14 s).
 #[tokio::test(flavor = "multi_thread")]
 async fn many_cameras_each_with_a_failing_sub_all_record_and_stop_on_time() {
-    const N: usize = 8;
+    const N: usize = 20;
     let site = Site::new();
     let mut txs = Vec::new();
     let mut inputs = Vec::new();
@@ -304,8 +304,7 @@ async fn many_cameras_each_with_a_failing_sub_all_record_and_stop_on_time() {
         });
     }
     let mut tuning = quick();
-    // Shorter than the 10 s that a sub session stays without a viewer.
-    tuning.shutdown_deadline = Duration::from_secs(8);
+    only_the_stop_ends_a_viewer(&mut tuning);
     let svc = site.start(inputs, tuning).await;
     for tx in &txs {
         for f in frames(0, 3, base()) {
