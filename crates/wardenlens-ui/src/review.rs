@@ -18,7 +18,7 @@ pub enum Correction {
     Saving,
     /// Stored.
     Saved,
-    /// Not stored, in words. The card is as it was, and the button can be used again.
+    /// Not stored, or not known to be, in words. The card is as it was, and the button can be used again.
     Failed(&'static str),
 }
 
@@ -28,6 +28,16 @@ impl Correction {
         match result {
             Ok(_) => Self::Saved,
             Err(error) => Self::Failed(failure_text(error)),
+        }
+    }
+
+    /// What to show on a card whose event is real by now (`is_real`) or not: a request that failed or was never answered does not
+    /// matter once the event is what the user wanted.
+    #[must_use]
+    pub const fn shown(self, is_real: bool) -> Self {
+        match self {
+            Self::Failed(_) if is_real => Self::Saved,
+            other => other,
         }
     }
 
@@ -66,8 +76,9 @@ fn failure_text(error: &ApiError) -> &'static str {
         ApiError::Status(403) => {
             "Not saved: the server refused it. Try again, or ask an administrator."
         }
-        // Without an answer that can be read it may have been stored; the socket then tells.
-        _ => "Could not be saved. Try again.",
+        // Without an answer that can be read, or with `not_known_yet`, it may be stored all the same. The socket tells then, and
+        // saying it twice does no harm.
+        _ => "No confirmation that it was saved. Try again.",
     }
 }
 

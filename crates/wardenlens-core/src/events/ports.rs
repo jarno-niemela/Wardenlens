@@ -239,9 +239,14 @@ pub enum ReviewError {
     /// The event is of a kind that is never judged.
     #[error("events of this kind are not judged")]
     WrongKind,
-    /// The service could not take or store it in time; the same call can succeed later.
-    #[error("the event could not be changed in time")]
+    /// The service could not take it in time, or the store refused it: nothing has changed. The same call
+    /// can succeed later.
+    #[error("the event could not be changed for now")]
     Unavailable,
+    /// The change has begun and has no result in time: it may still come, and every subscriber hears of it
+    /// then.
+    #[error("it is not known yet whether the event was changed")]
+    NotKnownYet,
     /// The stored event cannot be changed.
     #[error("the event could not be changed")]
     Failed,
@@ -255,7 +260,7 @@ pub trait EventReview {
     /// Saying it twice is no error.
     ///
     /// # Errors
-    /// [`ReviewError`]. After [`ReviewError::Unavailable`] the event may have been changed all the same.
+    /// [`ReviewError`]. After [`ReviewError::NotKnownYet`] the event may have been changed all the same.
     fn make_real(&self, id: EventId) -> impl Future<Output = Result<Event, ReviewError>> + Send;
 }
 

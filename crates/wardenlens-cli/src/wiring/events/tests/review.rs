@@ -361,7 +361,11 @@ async fn a_client_that_goes_away_does_not_come_between_the_store_and_the_others(
     r.delay = LIMIT + Duration::from_secs(1);
     r.store.state(|s| s.rows.insert(eid(7), old(7)));
     let start = Instant::now();
-    assert_eq!(r.click(7).await, Err(ReviewError::Unavailable));
+    assert_eq!(
+        r.click(7).await,
+        Err(ReviewError::NotKnownYet),
+        "it may still be stored"
+    );
     assert_eq!(start.elapsed(), LIMIT);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(

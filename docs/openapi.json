@@ -1944,7 +1944,7 @@
                 }
               }
             },
-            "description": "Not stored within 5 s, or the service is starting or stopping; `Retry-After: 5`"
+            "description": "`unavailable`: nothing has changed, try again later (`Retry-After: 5`); `not_known_yet`: no result after 5 s, the event may still be changed"
           }
         },
         "summary": "Says that an event is no false alarm."

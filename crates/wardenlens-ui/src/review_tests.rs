@@ -47,9 +47,18 @@ fn a_failure_says_what_can_be_done_and_success_says_so() {
             ApiError::Status(403),
             "Not saved: the server refused it. Try again, or ask an administrator.",
         ),
-        (ApiError::Status(503), "Could not be saved. Try again."),
-        (ApiError::Status(500), "Could not be saved. Try again."),
-        (ApiError::Decode, "Could not be saved. Try again."),
+        (
+            ApiError::Status(503),
+            "No confirmation that it was saved. Try again.",
+        ),
+        (
+            ApiError::Status(500),
+            "No confirmation that it was saved. Try again.",
+        ),
+        (
+            ApiError::Decode,
+            "No confirmation that it was saved. Try again.",
+        ),
     ];
     for (error, text) in texts {
         let state = after(error);
@@ -74,4 +83,15 @@ fn a_failure_says_what_can_be_done_and_success_says_so() {
 #[test]
 fn there_is_no_link_to_a_page_that_does_not_exist() {
     assert_eq!(mask_link("cam-1"), None);
+}
+
+/// The socket can tell that it was stored after the request had failed, and before.
+#[test]
+fn a_failure_is_forgotten_once_the_event_is_real() {
+    let failed = Correction::Failed("why");
+    assert_eq!(failed.shown(true), Correction::Saved);
+    assert_eq!(failed.shown(false), failed);
+    for state in [Correction::Idle, Correction::Saving, Correction::Saved] {
+        assert_eq!((state.shown(true), state.shown(false)), (state, state));
+    }
 }

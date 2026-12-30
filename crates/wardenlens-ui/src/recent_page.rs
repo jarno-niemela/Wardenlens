@@ -950,20 +950,24 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
             }
         })
     };
-    let is_used = move || offered.get() || correction.get() != Correction::Idle;
+    let shown = Memo::new(move |_| {
+        let is_real = now.with(|e| e.verdict.as_deref() == Some("real"));
+        correction.get().shown(is_real)
+    });
+    let is_used = move || offered.get() || shown.get() != Correction::Idle;
     view! {
         <div
             class="event-review"
-            data-correction=move || correction.get().name()
+            data-correction=move || shown.get().name()
             hidden=move || !is_used()
         >
             {button}
             <p
                 class="event-review-text"
-                class:recent-error=move || matches!(correction.get(), Correction::Failed(_))
+                class:recent-error=move || matches!(shown.get(), Correction::Failed(_))
                 role="status"
             >
-                {move || correction.get().text()}
+                {move || shown.get().text()}
             </p>
         </div>
     }

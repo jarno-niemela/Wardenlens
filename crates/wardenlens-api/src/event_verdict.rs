@@ -1,8 +1,8 @@
 //! `POST /api/v1/events/{id}/verdict` (ADR 0017 section 8, ticket #841): an admin says that an event is no false alarm.
 //!
 //! The body is the JSON object `{"verdict":"real"}` and nothing else: another value, another or a repeated key, another shape
-//! or more than [`MAX_BODY`] bytes is a `400`. The route answers `200` only when the verdict is stored; whatever else it answers,
-//! the event may be as before.
+//! or more than [`MAX_BODY`] bytes is a `400`. The route answers `200` only when the verdict is stored. `503 unavailable` means that
+//! nothing has changed, `503 not_known_yet` that the change has begun and may still come.
 //!
 //! The port comes with the events port ([`EventSettings::with_review`]); without it the route answers `503`.
 
@@ -116,7 +116,7 @@ fn parse_body(body: &[u8]) -> Option<UserVerdictDto> {
         (status = 409, description = "`not_motion`: only `motion` events are judged", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),
         (status = 500, description = "The event could not be changed", body = ErrorBody),
-        (status = 503, description = "Not stored within 5 s, or the service is starting or stopping; `Retry-After: 5`", body = ErrorBody)
+        (status = 503, description = "`unavailable`: nothing has changed, try again later (`Retry-After: 5`); `not_known_yet`: no result after 5 s, the event may still be changed", body = ErrorBody)
     )
 )]
 pub(crate) async fn set_event_verdict(
@@ -151,6 +151,9 @@ pub(crate) async fn set_event_verdict(
         Err(ReviewError::UnknownEvent) => error_response(StatusCode::NOT_FOUND),
         Err(ReviewError::WrongKind) => coded_response(StatusCode::CONFLICT, "not_motion"),
         Err(ReviewError::Unavailable) => unavailable(),
+        Err(ReviewError::NotKnownYet) => {
+            coded_response(StatusCode::SERVICE_UNAVAILABLE, "not_known_yet")
+        }
         Err(cause) => {
             tracing::error!(event = id.get(), %cause, "the verdict of a user could not be stored");
             error_response(StatusCode::INTERNAL_SERVER_ERROR)

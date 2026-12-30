@@ -28,7 +28,7 @@ const IDS: &str =
 /// The cards that have the button.
 const OFFERED: &str = "[...document.querySelectorAll('.event-card')].filter((e) => e.querySelector('[data-hook=event-real]')).map((e) => e.dataset.eventId).join()";
 const FITS: &str = "document.documentElement.scrollWidth <= innerWidth";
-const FAILED: &str = "Could not be saved. Try again.";
+const FAILED: &str = "No confirmation that it was saved. Try again.";
 const SAVED: &str = "Saved: not a false alarm.";
 
 /// Events 1 to 5, a minute apart: 1 not judged, 2 to 4 false alarms of each reason, 5 real.
@@ -291,6 +291,13 @@ async fn a_failed_click_says_so_and_the_card_stays() {
         f.world().stop_answering_503_on(path);
         key(f, "Enter", 13, Some("\r")).await;
         wait(f, &says(3, SAVED, false)).await;
+
+        // Stored after all, or by somebody else: the card does not go on saying that it failed.
+        f.world().answer_503_on("/api/v1/events/4/verdict");
+        eval(f, &format!("{}.click()", button(4))).await;
+        wait(f, &says(4, FAILED, true)).await;
+        f.world().judge_event(4, Verdict::Real).unwrap();
+        wait(f, &says(4, SAVED, false)).await;
 
         // Deleted meanwhile by the retention.
         f.world().delete_event(2);

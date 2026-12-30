@@ -213,6 +213,19 @@ fn what_is_due_before_the_click_happens_before_it() {
     assert_eq!(got.last(), Some(&REAL_1));
 }
 
+/// A pending event stays with the engine until its deadline has run. If the click is what tells the engine the time, the event is
+/// forgotten first, and the change must be told as one of an event that the engine does not hold.
+#[test]
+fn a_pending_event_that_is_overdue_is_not_held_and_its_change_is_told() {
+    let mut r = Run::new();
+    r.frame(0);
+    r.on(0);
+    r.frame(1_000);
+    assert_eq!(r.off(1_000), [(1, Change::Closed, Verdict::Pending)]);
+    let none = (1, Change::Updated, Verdict::None);
+    assert_eq!(r.click(1, 31_000), (false, vec![none]));
+}
+
 #[test]
 fn an_event_that_closes_at_the_very_instant_of_the_click_is_real_in_either_order() {
     let mut first_the_click = Run::filtered(true);
@@ -251,6 +264,12 @@ fn only_the_event_of_that_camera_and_number_is_meant() {
     r.signal("b", MOTION, SignalState::Active, 0);
     assert_eq!(r.click_on("a", 2, 10), (false, vec![]), "of camera b");
     assert_eq!(r.click_on("c", 1, 10), (false, vec![]), "of camera a");
+    r.off(5);
+    assert_eq!(
+        r.click(7, 10),
+        (false, vec![]),
+        "camera a holds another one"
+    );
     let real_2 = (2, Change::Updated, Verdict::Real);
     assert_eq!(r.click_on("b", 2, 10), (true, vec![real_2]));
     assert_eq!(r.click(1, 10), (true, vec![REAL_1]));

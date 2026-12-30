@@ -234,6 +234,11 @@ async fn each_failure_has_its_answer() {
             "unavailable",
         ),
         (
+            ReviewError::NotKnownYet,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_known_yet",
+        ),
+        (
             ReviewError::Failed,
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
