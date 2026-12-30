@@ -9,19 +9,23 @@ use crate::fs::Fs;
 use crate::probe::{ProbeResult, VolumeUsage};
 
 impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
-    /// The quarantine of `tier` without what cannot be deleted. In a retry the files that failed
+    /// The quarantine of `tier` without what cannot be deleted. With `at_once` the files that never
+    /// refused do not wait, however many others did. In a retry the files that failed
     /// before come last, the one whose last try is the longest ago first of them.
-    pub(super) fn quarantine(&mut self, tier: Tier, report: &mut TickReport) -> SizedQuarantine {
+    pub(super) fn quarantine(
+        &mut self,
+        tier: Tier,
+        at_once: bool,
+        report: &mut TickReport,
+    ) -> SizedQuarantine {
         let sized = evict::scan_sized(&self.fs, tier);
         report.quarantine_incomplete |= sized.incomplete;
-        let (all, complete) = (sized.files.iter().map(|(c, _)| c), !sized.incomplete);
-        let (excluded, stuck) = if tier == Tier::Hot {
-            let stuck = &mut self.stuck.hot_quarantine;
-            (stuck.held_back(all, complete), stuck)
-        } else {
-            let stuck = &mut self.stuck.archive_quarantine;
-            (stuck.excluded(all, complete), stuck)
+        let stuck = match tier {
+            Tier::Hot => &mut self.stuck.hot_quarantine,
+            _ => &mut self.stuck.archive_quarantine,
         };
+        let (all, complete) = (sized.files.iter().map(|(c, _)| c), !sized.incomplete);
+        let excluded = stuck.excluded(all, complete, at_once);
         let mut sized = sized.without(&excluded);
         sized.files.sort_by_key(|(c, _)| stuck.last_try(c));
         sized
@@ -49,12 +53,15 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         if !evict::below_floor(Tier::Hot, &space, &policy, video) {
             return;
         }
-        let Some(goals) = Goals::new(&space, &policy, video, self.reserve(current, video)) else {
+        let reserve = self.reserve(current, video);
+        let Some(goals) = Goals::new(&space, &policy, video, reserve) else {
             return;
         };
-        let sized = self.quarantine(Tier::Hot, report);
+        let sized = self.quarantine(Tier::Hot, space.free_bytes < reserve, report);
+        let for_video = video > 0 && self.stuck.hot_quarantine.thawing();
         let refused = |c: &Candidate| self.stuck.hot_quarantine.tries(c) > 0;
-        let mut eviction = HotEviction::new(sized, refused, goals, space.free_bytes, video);
+        let mut eviction =
+            HotEviction::new(sized, refused, goals, space.free_bytes, video, for_video);
         while let Some((file, bytes)) = eviction.next() {
             if !self.take_action(video > 0, executed, report) {
                 return;
@@ -80,8 +87,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         executed: &mut usize,
         report: &mut TickReport,
     ) -> bool {
+        let reserve = self.reserve(current, self.hot_video_bytes());
+        let low = current.hot.is_ok_and(|s| s.free_bytes < reserve);
         let mut freed = 0_u64;
-        for (file, bytes) in self.quarantine(Tier::Hot, report).files {
+        for (file, bytes) in self.quarantine(Tier::Hot, low, report).files {
             if freed >= need || !self.take_action(true, executed, report) {
                 break;
             }

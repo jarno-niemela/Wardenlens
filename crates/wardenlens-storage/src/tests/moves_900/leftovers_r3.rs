@@ -101,20 +101,23 @@ fn in_a_retry_below_the_reserve_a_good_file_goes_first() {
     assert_eq!(count(&w.state, Op::Unlink(Tier::Hot)), 3);
 }
 
-/// More files than ten ticks can try refuse before a good one, and the plan gives up video.
+/// More files refuse than it takes to give up the quarantine, then come good ones. The floor is out
+/// of reach without those that refuse, and the plan gives up video.
 #[test]
-fn a_good_file_behind_many_that_refuse_goes_while_video_is_given_up() {
-    for (actions, refusing) in [(1, 12), (3, 33), (8, 90)] {
+fn good_files_go_instead_of_video_soon_after_the_quarantine_was_given_up() {
+    for (actions, refusing) in [(1, 11), (3, 21), (8, 42)] {
         let env = Env::new();
         for n in 0..30 {
             env.add("cam-1", n, SEG, Tier::Hot);
         }
-        quarantine(&env.hot, refusing + 1);
+        quarantine(&env.hot, refusing + 2);
         no_archive(&env);
+        let refused = 4_096 * u64::try_from(refusing).unwrap();
         let start = Start {
-            hot_cap: 2_000_000,
+            // The floor of 40 % needs two thirds of the files that refuse.
+            hot_cap: (46_692 + refused * 2 / 3) * 10 / 4,
             hot_free: 8_500,
-            hot_floor: 60,
+            hot_floor: 40,
             arch_free: 50_000,
             actions,
             ..SMALL
@@ -127,19 +130,50 @@ fn a_good_file_behind_many_that_refuse_goes_while_video_is_given_up() {
                 w.record(SEG);
             }
             w.tick();
-            if gone.is_none() && quarantined(&w) == refusing {
+            if gone.is_none() && quarantined(&w) < refusing + 2 {
                 gone = Some(t);
             }
         }
-        // Half of the actions try files, each once; a retry can take one more tick in 17.
-        let tries =
-            2 * (refusing + 1).div_ceil(actions.div_ceil(2) * if actions > 1 { 2 } else { 1 });
-        let most = tries + tries / 8 + 2;
+        // Given up after 10 ticks (20 with one action). At most two that refuse are left before the
+        // good one, and each retry comes to the next.
         assert!(
-            gone.is_some_and(|t| t <= most),
-            "{actions} actions: {gone:?} of {most}"
+            gone.is_some_and(|t| t <= 21 + 3 * 17),
+            "{actions}: {gone:?}"
         );
+        assert_eq!(quarantined(&w), refusing, "{actions} actions");
         assert_eq!(w.lost, 0, "{actions} actions");
+    }
+}
+
+/// The archive is at its floor, so that a segment costs a deletion and a move, and a folder of the
+/// quarantine refuses. What is left of the actions is enough for the video.
+#[test]
+fn a_folder_that_refuses_costs_no_recording_beside_a_full_archive() {
+    for (actions, every) in [(1, 3), (3, 1), (8, 1)] {
+        for refusing in [12, 100] {
+            let env = Env::new();
+            for n in 0..70 {
+                let tier = if n < 30 { Tier::Archive } else { Tier::Hot };
+                env.add("cam-1", n, SEG, tier);
+            }
+            quarantine(&env.hot, refusing);
+            let start = Start {
+                hot_cap: 600_000,
+                hot_free: 12_500,
+                hot_floor: 2,
+                actions,
+                ..SMALL
+            };
+            let mut w = World::over(env, &start, 70);
+            w.state.lock().unwrap().pinned = vec![(Tier::Hot, "_quarantine")];
+            for t in 0..200 {
+                if t % every == 0 {
+                    w.record(SEG);
+                }
+                w.tick();
+            }
+            assert_eq!(w.lost, 0, "{actions} actions, {refusing} files");
+        }
     }
 }
 

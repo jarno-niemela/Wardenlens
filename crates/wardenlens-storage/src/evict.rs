@@ -143,7 +143,8 @@ impl Goals {
 ///    that refused last, until the floor holds (with headroom when that can be reached too).
 ///    Nothing goes in vain here, so a retry tries them although the others are enough.
 /// 2. Only with them it can be reached: they go first. When they refuse again, nothing else went in
-///    vain. Below the emergency reserve 3 comes before this.
+///    vain. Below the emergency reserve 3 comes before this. After a freeze the plan comes first:
+///    where it gives up video, the files that never refused go in its place.
 /// 3. It cannot be reached because files refuse: only what the emergency reserve needs goes, first
 ///    the files that never refused.
 /// 4. It cannot be reached at all: nothing goes (P2).
@@ -158,6 +159,8 @@ pub(crate) struct HotEviction {
     sure: Files,
     /// They refused before.
     doubtful: Files,
+    /// The files that never refused wait for a plan that gives up video.
+    for_video: bool,
     /// Bytes of the files that are held back or refused in this tick.
     refused: u64,
 }
@@ -193,12 +196,14 @@ impl HotEviction {
         goals: Goals,
         free: u64,
         hot_video: u64,
+        for_video: bool,
     ) -> Self {
         let (doubtful, sure) = sized.files.into_iter().partition(|(c, _)| refused(c));
         Self {
             goals,
             free,
             hot_video,
+            for_video,
             sure: Files::new(sure),
             doubtful: Files::new(doubtful),
             refused: sized.held_back,
@@ -222,6 +227,9 @@ impl HotEviction {
             floor
         } else if with >= floor && self.free >= reserve {
             // The free space alone is below the floor too.
+            if self.for_video && self.sure.bytes > 0 {
+                return None;
+            }
             return self.doubtful.next();
         } else if with.saturating_add(self.refused) >= floor {
             reserve

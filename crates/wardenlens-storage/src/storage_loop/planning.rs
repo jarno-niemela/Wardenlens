@@ -156,7 +156,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     ArchiveStatus::Full | ArchiveStatus::BelowFloor
                 );
             if tick.archive_quarantine.is_none() && needs_space {
-                let files = self.quarantine(Tier::Archive, report).files;
+                let files = self.quarantine(Tier::Archive, false, report).files;
                 let found = !files.is_empty();
                 tick.archive_quarantine = Some(files.into_iter().map(Some).collect());
                 if found {
