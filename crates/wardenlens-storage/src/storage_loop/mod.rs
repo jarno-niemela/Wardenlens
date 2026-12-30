@@ -13,6 +13,7 @@ mod report;
 mod row_cap;
 mod rows;
 mod run;
+mod share;
 mod snapshot;
 
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use wardenlens_core::storage::{SegmentIndex, StorageSnapshot, Tier};
 use wardenlens_core::time::Timestamp;
 
 use self::row_cap::CapCursors;
+use self::share::Share;
 use crate::config::StorageConfig;
 use crate::error::TickError;
 use crate::fs::Fs;
@@ -104,9 +106,8 @@ pub struct StorageLoop<I, F, U> {
     unreadable_deleted: Option<u32>,
     /// Quarantined files this tick deleted, for the observer.
     evicted: Evictions,
-    /// With one action per tick: whether the next tick may probe a frozen archive. It may until a
-    /// deletion there was tried; the tick after that belongs to the main disk.
-    probe_turn: bool,
+    /// Who may use the actions of this tick.
+    share: Share,
     observer: Box<dyn Observer>,
     /// What the API reads (ticket #63): rebuilt after every tick.
     snapshot: StorageSnapshot,
@@ -246,7 +247,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         let mut current = first;
 
         // Quarantined files of the hot volume go first, when it is below its floor.
-        self.evict_hot_quarantine(&mut current, &mut executed, &mut report);
+        self.begin_actions(&mut current, &mut executed, &mut report);
 
         let result = self.run_plan(now, &mut current, &mut executed, &mut report);
         report.archive = current.archive;

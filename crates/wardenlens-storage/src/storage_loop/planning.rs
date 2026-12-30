@@ -7,6 +7,7 @@ use wardenlens_core::storage::{
 use wardenlens_core::time::Timestamp;
 
 use super::hot_state::{capped_budget, needs_hot_alert};
+use super::quarantine::HotNeed;
 use super::report::TickReport;
 use super::rows::Truncated;
 use super::run::{ArchiveQuarantine, Ended, MAX_FREE_TRIES, PlanMode, Run, TickState};
@@ -16,6 +17,7 @@ use crate::error::TickError;
 use crate::fs::Fs;
 use crate::probe::{ArchiveProbe, ProbeResult, VolumeUsage};
 use crate::steps::{Kind, Limits, Place, Subjects, delete_before_moves, given_up_bytes, steps};
+use crate::stuck::Tries;
 
 fn archive_state(p: &ArchiveProbe) -> ArchiveState {
     match p {
@@ -66,11 +68,14 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         report: &mut TickReport,
     ) -> Result<(), TickError> {
         let mut tick = TickState {
-            probes_left: self.probes(),
             free_tries: MAX_FREE_TRIES,
             ..TickState::default()
         };
         loop {
+            if !self.share.open() {
+                // None of these is tried any more in this tick.
+                tick.archive_quarantine = Some(Vec::new());
+            }
             current.hot.map_err(TickError::HotVolume)?;
             let (segments, truncated) = self.load_segments()?;
             report.segments_truncated |= truncated.any();
@@ -94,7 +99,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             } else {
                 (segments, None, false)
             };
-            let mut carried = self.carried(&loaded, truncated, standin, &tick);
+            let mut carried = self.carried(&loaded, truncated, standin);
             carried.unmovable.extend(&tick.unmovable);
             // The loaded rows and the quarantined files: every executed id must be one of them (the
             // `with_unseen_archive` stand-in, or any unloaded id, is never executed).
@@ -156,7 +161,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     ArchiveStatus::Full | ArchiveStatus::BelowFloor
                 );
             if tick.archive_quarantine.is_none() && needs_space {
-                let files = self.quarantine(Tier::Archive, false, report).files;
+                let files = self
+                    .quarantine(Tier::Archive, self.share.tries(), report)
+                    .files;
                 let found = !files.is_empty();
                 tick.archive_quarantine = Some(files.into_iter().map(Some).collect());
                 if found {
@@ -164,11 +171,19 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 }
             }
             let given_up = given_up_bytes(&todo);
-            if given_up > 0 && !tick.hot_quarantine_done {
-                tick.hot_quarantine_done = true;
-                if self.evict_hot_for_deletes(given_up, current, executed, report) {
-                    continue;
-                }
+            let need = if given_up > 0 {
+                let done = std::mem::replace(&mut tick.hot_quarantine_done, true);
+                (!done).then_some(HotNeed::GivenUp(given_up))
+            } else {
+                // One that was given up waited for this plan, and goes on waiting while a rolling
+                // buffer has nothing to give up: its files go in place of video.
+                let quarantine = &self.stuck.hot_quarantine;
+                let rolls = needs_hot_alert(planned.hot, planned.archive, false);
+                let due = quarantine.frozen() && quarantine.retrying() && !rolls;
+                due.then(|| HotNeed::Floor(self.hot_video_bytes()))
+            };
+            if need.is_some_and(|need| self.evict_hot(&need, current, executed, report)) {
+                continue;
             }
             let moves = todo.iter().any(|s| matches!(s.kind, Kind::Move { .. }));
             let mut owed = None;
@@ -313,28 +328,23 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
     }
 
     /// What earlier ticks left for the next plan of the loaded rows. While the archive is frozen
-    /// all its video counts as undeletable, except in the part of the tick that probes it. So does
+    /// all its video counts as undeletable, except while files that may refuse can be tried. So does
     /// `standin` (the rows not loaded) when none of the loaded ones can go.
     fn carried(
         &mut self,
         rows: &[StoredSegment],
         truncated: Truncated,
         standin: Option<SegmentId>,
-        tick: &TickState,
     ) -> Carried {
+        let tries = self.share.tries();
         let of = |tier| rows.iter().filter(move |s| s.tier == tier).map(|s| &s.id);
         let hot_complete = !truncated.hot;
-        let mut undeletable = self.stuck.hot.held_back(of(Tier::Hot), hot_complete);
+        let mut undeletable = self.stuck.hot.held_back(of(Tier::Hot), hot_complete, tries);
         let archive = of(Tier::Archive);
-        undeletable.extend(self.stuck.archive.held_back(archive, !truncated.archive));
-        // A retry lets in everything, but nothing twice in a tick.
-        let refused =
-            |id: &SegmentId| self.stuck.hot.tries(id) > 0 || self.stuck.archive.tries(id) > 0;
-        let failed = tick.failed.iter().filter(|(_, is_move)| !is_move);
-        undeletable.extend(failed.map(|(id, _)| *id).filter(refused));
-        let probing = tick.probes_left > 0;
+        let complete = !truncated.archive;
+        undeletable.extend(self.stuck.archive.held_back(archive, complete, tries));
         let left = of(Tier::Archive).any(|id| Some(*id) != standin && !undeletable.contains(id));
-        if !left || (self.stuck.archive.frozen() && !probing) {
+        if !left || (self.stuck.archive.frozen() && tries == Tries::Sure) {
             undeletable.extend(of(Tier::Archive).copied().chain(standin));
         }
         Carried {
@@ -346,21 +356,6 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 .collect(),
             unmovable: self.stuck.unmovable(of(Tier::Hot), hot_complete),
         }
-    }
-
-    /// How many deletions on a frozen archive may fail in this tick: half of the actions go to
-    /// files that were never tried, so that the first one that can be deleted is found soon. With one
-    /// action it is every second tick of those that need space there: were it every second tick of
-    /// all, the need could always fall on the others.
-    fn probes(&mut self) -> usize {
-        if !self.stuck.archive.frozen() {
-            return 0;
-        }
-        let half = self.cfg.max_actions_per_tick / 2;
-        if half > 0 {
-            return half;
-        }
-        usize::from(std::mem::replace(&mut self.probe_turn, true))
     }
 
     /// `segments` plus the archive's quarantined files as its oldest segments, so that the plan

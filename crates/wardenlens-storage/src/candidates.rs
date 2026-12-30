@@ -130,15 +130,17 @@ impl Candidates {
         }
     }
 
-    /// The next file to delete; with `doubtful` the first that may refuse.
-    pub(crate) fn take_next(&mut self, doubtful: bool) -> Option<Step> {
+    /// The next file to delete; with `doubtful` the first that may refuse. Also whether it waits
+    /// when the share of such files is spent: quarantined files do too.
+    pub(crate) fn take_next(&mut self, doubtful: bool) -> Option<(Step, bool)> {
         let first = self.queue.iter().position(|e| e.doubtful || !doubtful);
         let Entry { step, doubtful, .. } = self.queue.remove(first.unwrap_or(0))?;
         self.bytes = self.bytes.saturating_sub(step.bytes);
         if doubtful {
             self.doubtful = self.doubtful.saturating_sub(step.bytes);
         }
-        Some(step)
+        let waits = doubtful || matches!(step.kind, Kind::DeleteQuarantined(_));
+        Some((step, waits))
     }
 
     /// The part of [`bytes`](Self::bytes) that nothing speaks against.
@@ -230,7 +232,8 @@ mod tests {
         c.arrived(SegmentId::new(7), 10);
         c.arrived(SegmentId::new(8), 10);
         assert_eq!(c.bytes(), 40);
-        let all: Vec<Step> = std::iter::from_fn(|| c.take_next(false)).collect();
+        let all: Vec<Step> =
+            std::iter::from_fn(|| c.take_next(false).map(|(step, _)| step)).collect();
         assert_eq!(all[2].kind, after);
         // 5 refused once and 1 twice.
         assert_eq!(ids(all), [5, 1, 7]);
@@ -257,7 +260,7 @@ mod tests {
         let mut c = new(false);
         let mut taken = Vec::new();
         for (doubtful, sure) in [(true, 20), (false, 10), (true, 10), (true, 0)] {
-            taken.extend(c.take_next(doubtful));
+            taken.extend(c.take_next(doubtful).map(|(step, _)| step));
             assert_eq!(c.sure_bytes(), sure, "{taken:?}");
         }
         assert_eq!(ids(taken), [2, 1, 4, 3]);

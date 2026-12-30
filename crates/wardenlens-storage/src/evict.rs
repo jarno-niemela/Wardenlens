@@ -132,19 +132,29 @@ impl Goals {
     }
 }
 
-/// Which files of the hot quarantine go before the plan runs, one after the other. This is the case
-/// where the plan deletes no hot video (a plan that does is handled after it is made, sized to its
-/// deletes): quarantine goes first, as an order (section 6).
-///
-/// It is judged before each file, with the free space, the files that are left and the bytes of the
-/// indexed hot video (which can move):
+/// What the quarantine of the main disk is asked for.
+#[derive(Debug)]
+pub(crate) enum Goal {
+    /// What the volume needs, with its free bytes (as probed, or as counted when the space of
+    /// deleted files comes back late) and the bytes of its indexed video, which can move.
+    Floor {
+        goals: Goals,
+        free: u64,
+        hot_video: u64,
+    },
+    /// So many bytes, in place of the video that a plan gives up.
+    Bytes(u64),
+}
+
+/// Which quarantined files of the main disk go, one after the other: quarantine before video, as an
+/// order (section 6). In place of video the files that never refused go first, up to its bytes. For
+/// the floor it is judged before each file:
 ///
 /// 1. Without the files that refused before the floor can be reached: all go in their order, those
 ///    that refused last, until the floor holds (with headroom when that can be reached too).
 ///    Nothing goes in vain here, so a retry tries them although the others are enough.
 /// 2. Only with them it can be reached: they go first. When they refuse again, nothing else went in
-///    vain. Below the emergency reserve 3 comes before this. After a freeze the plan comes first:
-///    where it gives up video, the files that never refused go in its place.
+///    vain. Below the emergency reserve 3 comes before this.
 /// 3. It cannot be reached because files refuse: only what the emergency reserve needs goes, first
 ///    the files that never refused.
 /// 4. It cannot be reached at all: nothing goes (P2).
@@ -152,15 +162,10 @@ impl Goals {
 /// The listing is walked once, whatever refuses (SEC-2).
 #[derive(Debug)]
 pub(crate) struct HotEviction {
-    goals: Goals,
-    /// Free bytes: as probed, or as counted when the space of deleted files comes back late.
-    free: u64,
-    hot_video: u64,
+    goal: Goal,
     sure: Files,
     /// They refused before.
     doubtful: Files,
-    /// The files that never refused wait for a plan that gives up video.
-    for_video: bool,
     /// Bytes of the files that are held back or refused in this tick.
     refused: u64,
 }
@@ -193,17 +198,11 @@ impl HotEviction {
     pub(crate) fn new(
         sized: SizedQuarantine,
         refused: impl Fn(&Candidate) -> bool,
-        goals: Goals,
-        free: u64,
-        hot_video: u64,
-        for_video: bool,
+        goal: Goal,
     ) -> Self {
         let (doubtful, sure) = sized.files.into_iter().partition(|(c, _)| refused(c));
         Self {
-            goals,
-            free,
-            hot_video,
-            for_video,
+            goal,
             sure: Files::new(sure),
             doubtful: Files::new(doubtful),
             refused: sized.held_back,
@@ -213,39 +212,44 @@ impl HotEviction {
     /// The next file to delete, and its bytes. What came of it is told with
     /// [`freed`](Self::freed) or [`refused`](Self::refused).
     pub(crate) fn next(&mut self) -> Option<(Candidate, u64)> {
-        let Goals {
-            floor,
-            target,
-            reserve,
-        } = self.goals;
-        let without = self.free.saturating_add(self.hot_video);
-        let without = without.saturating_add(self.sure.bytes);
-        let with = without.saturating_add(self.doubtful.bytes);
-        let goal = if without >= target {
-            target
-        } else if without >= floor {
-            floor
-        } else if with >= floor && self.free >= reserve {
-            // The free space alone is below the floor too.
-            if self.for_video {
-                return None;
+        let enough = match self.goal {
+            Goal::Bytes(left) => left == 0,
+            Goal::Floor {
+                goals,
+                free,
+                hot_video,
+            } => {
+                let without = free.saturating_add(hot_video);
+                let without = without.saturating_add(self.sure.bytes);
+                let with = without.saturating_add(self.doubtful.bytes);
+                let goal = if without >= goals.target {
+                    goals.target
+                } else if without >= goals.floor {
+                    goals.floor
+                } else if with >= goals.floor && free >= goals.reserve {
+                    // The free space alone is below the floor too.
+                    return self.doubtful.next();
+                } else if with.saturating_add(self.refused) >= goals.floor {
+                    goals.reserve
+                } else {
+                    return None;
+                };
+                free >= goal
             }
-            return self.doubtful.next();
-        } else if with.saturating_add(self.refused) >= floor {
-            reserve
-        } else {
-            return None;
         };
-        if self.free >= goal {
+        if enough {
             return None;
         }
         self.sure.next().or_else(|| self.doubtful.next())
     }
 
-    /// The last file went, and the disk now has `free` bytes. Space may come back late, so what was
-    /// deleted counts, seen or not.
-    pub(crate) fn freed(&mut self, bytes: u64, free: u64) {
-        self.free = self.free.saturating_add(bytes).max(free);
+    /// The last file went, and the disk now has `now` free bytes. Space may come back late, so what
+    /// was deleted counts, seen or not.
+    pub(crate) fn freed(&mut self, bytes: u64, now: u64) {
+        match &mut self.goal {
+            Goal::Bytes(left) => *left = left.saturating_sub(bytes),
+            Goal::Floor { free, .. } => *free = free.saturating_add(bytes).max(now),
+        }
     }
 
     /// The last file refused.

@@ -4,18 +4,26 @@ use wardenlens_core::storage::{SegmentIndex, Tier};
 
 use super::StorageLoop;
 use super::report::TickReport;
-use crate::evict::{self, Candidate, Goals, HotEviction, SizedQuarantine};
+use crate::evict::{self, Candidate, Goal, Goals, HotEviction, SizedQuarantine};
 use crate::fs::Fs;
 use crate::probe::{ProbeResult, VolumeUsage};
+use crate::stuck::Tries;
+
+/// What quarantined files of the main disk are deleted for.
+pub(super) enum HotNeed {
+    /// The volume's floor, with so many bytes of indexed video.
+    Floor(u64),
+    /// So many bytes of video that a plan gives up. The files go in its place.
+    GivenUp(u64),
+}
 
 impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
-    /// The quarantine of `tier` without what cannot be deleted. With `at_once` the files that never
-    /// refused do not wait, however many others did. In a retry the files that failed
-    /// before come last, the one whose last try is the longest ago first of them.
+    /// The quarantine of `tier` without what is not to be tried now. In a retry the files that
+    /// failed before come last, the one whose last try is the longest ago first of them.
     pub(super) fn quarantine(
         &mut self,
         tier: Tier,
-        at_once: bool,
+        tries: Tries,
         report: &mut TickReport,
     ) -> SizedQuarantine {
         let sized = evict::scan_sized(&self.fs, tier);
@@ -25,94 +33,93 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             _ => &mut self.stuck.archive_quarantine,
         };
         let (all, complete) = (sized.files.iter().map(|(c, _)| c), !sized.incomplete);
-        let excluded = stuck.excluded(all, complete, at_once);
+        let excluded = stuck.excluded(all, complete, tries);
         let mut sized = sized.without(&excluded);
         sized.files.sort_by_key(|(c, _)| stuck.last_try(c));
         sized
     }
 
-    /// Before the plan: delete quarantined files of the hot volume when it is below its floor
-    /// (section 6 eviction order; the plan may then need to move or delete less video, or none).
-    /// [`HotEviction`] chooses each file. They never move, so they do not wait for the archive.
-    /// Counts toward the per-tick bound, failed attempts included ([`take_action`](Self::take_action)).
-    pub(super) fn evict_hot_quarantine(
+    /// A tick begins: share out its actions, and delete quarantined files of the hot volume when it
+    /// is below its floor (section 6 eviction order; the plan may then need to move or delete less
+    /// video, or none). Once given up they wait for the plan, unless no video is left that can go.
+    pub(super) fn begin_actions(
         &mut self,
         current: &mut ProbeResult,
         executed: &mut usize,
         report: &mut TickReport,
     ) {
+        let actions = self.cfg.max_actions_per_tick;
         let Ok(totals) = self.index.totals() else {
             // Without the true totals the reachability cannot be judged: skip, and count the
             // index error.
+            self.share.begin(actions, true);
             report.index_errors = report.index_errors.saturating_add(1);
             return;
         };
-        let (Ok(space), policy, video) = (current.hot, self.cfg.policy, totals.hot.bytes) else {
-            return;
-        };
-        if !evict::below_floor(Tier::Hot, &space, &policy, video) {
-            return;
-        }
-        let reserve = self.reserve(current, video);
-        let Some(goals) = Goals::new(&space, &policy, video, reserve) else {
-            return;
-        };
-        let sized = self.quarantine(Tier::Hot, space.free_bytes < reserve, report);
-        let for_video = video > 0 && self.stuck.hot_quarantine.thawing();
-        let refused = |c: &Candidate| self.stuck.hot_quarantine.tries(c) > 0;
-        let mut eviction =
-            HotEviction::new(sized, refused, goals, space.free_bytes, video, for_video);
-        while let Some((file, bytes)) = eviction.next() {
-            if !self.take_action(video > 0, executed, report) {
-                return;
-            }
-            if self.evict_one(Tier::Hot, &file, report) {
-                *current = self.probe_now(false);
-                let Ok(space) = current.hot else { return };
-                eviction.freed(bytes, space.free_bytes);
-            } else {
-                eviction.refused(bytes);
-            }
+        let refusing = u64::try_from(self.stuck.hot.len()).unwrap_or(u64::MAX);
+        let video = totals.hot.bytes > 0
+            && (current.archive.is_available() || refusing < totals.hot.segments);
+        self.share.begin(actions, video);
+        if !video || !self.stuck.hot_quarantine.frozen() {
+            let need = HotNeed::Floor(totals.hot.bytes);
+            self.evict_hot(&need, current, executed, report);
         }
     }
 
-    /// After a plan that gives up `need` bytes of hot video: delete the hot quarantine
-    /// first, oldest first, up to `need` bytes (all of it when that is less); one that refuses is
-    /// passed over. No reachability gate: the plan gives up video anyway, so the evidence goes
-    /// first. Returns whether anything was deleted (the caller plans again).
-    pub(super) fn evict_hot_for_deletes(
+    /// Delete quarantined files of the hot volume for `need`; [`HotEviction`] chooses each. They
+    /// never move, so they do not wait for the archive. Failed attempts count as actions too, and
+    /// all of it ends when the share of what may refuse is spent. Returns whether anything was
+    /// deleted.
+    pub(super) fn evict_hot(
         &mut self,
-        need: u64,
+        need: &HotNeed,
         current: &mut ProbeResult,
         executed: &mut usize,
         report: &mut TickReport,
     ) -> bool {
-        let reserve = self.reserve(current, self.hot_video_bytes());
-        let low = current.hot.is_ok_and(|s| s.free_bytes < reserve);
-        let mut freed = 0_u64;
-        for (file, bytes) in self.quarantine(Tier::Hot, low, report).files {
-            if freed >= need || !self.take_action(true, executed, report) {
+        let Ok(space) = current.hot else { return false };
+        let hot_video = match need {
+            HotNeed::Floor(video) => *video,
+            HotNeed::GivenUp(_) => self.hot_video_bytes(),
+        };
+        let (policy, reserve) = (self.cfg.policy, self.reserve(current, hot_video));
+        let goal = match need {
+            HotNeed::GivenUp(bytes) => Goal::Bytes(*bytes),
+            HotNeed::Floor(_) => {
+                let below = evict::below_floor(Tier::Hot, &space, &policy, hot_video);
+                let goals = Goals::new(&space, &policy, hot_video, reserve);
+                let Some(goals) = goals.filter(|_| below) else {
+                    return false;
+                };
+                Goal::Floor {
+                    goals,
+                    free: space.free_bytes,
+                    hot_video,
+                }
+            }
+        };
+        let tries = self.share.hot_quarantine(space.free_bytes < reserve);
+        let sized = self.quarantine(Tier::Hot, tries, report);
+        let refused = |c: &Candidate| self.stuck.hot_quarantine.tries(c) > 0;
+        let mut eviction = HotEviction::new(sized, refused, goal);
+        let mut any = false;
+        while let Some((file, bytes)) = eviction.next() {
+            if *executed >= self.cfg.max_actions_per_tick || !self.share.open() {
+                report.truncated = true;
                 break;
             }
+            *executed = executed.saturating_add(1);
             if self.evict_one(Tier::Hot, &file, report) {
-                freed = freed.saturating_add(bytes);
+                any = true;
                 *current = self.probe_now(false);
+                let Ok(space) = current.hot else { break };
+                eviction.freed(bytes, space.free_bytes);
+            } else {
+                self.share.spend();
+                eviction.refused(bytes);
             }
         }
-        freed > 0
-    }
-
-    /// Take one action for a quarantined file of the hot volume; `false` when none is left for it.
-    /// While there is `video`, files that refuse take at most half of a tick's actions, so that a
-    /// folder that refuses never stops the moves and deletions of the video.
-    fn take_action(&self, video: bool, executed: &mut usize, report: &mut TickReport) -> bool {
-        let actions = self.cfg.max_actions_per_tick;
-        if *executed >= actions || (video && !self.stuck.hot_quarantine.leaves_half(actions)) {
-            report.truncated = true;
-            return false;
-        }
-        *executed = executed.saturating_add(1);
-        true
+        any
     }
 
     pub(super) fn evict_one(&mut self, tier: Tier, c: &Candidate, report: &mut TickReport) -> bool {

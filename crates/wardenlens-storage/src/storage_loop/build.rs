@@ -7,6 +7,7 @@ use wardenlens_core::storage::{SegmentIndex, StorageSnapshot};
 use wardenlens_fsutil::RootDir;
 
 use super::row_cap::CapCursors;
+use super::share::Share;
 use super::{MAX_SEGMENTS, NoObserver, StorageLoop, Writes};
 use crate::config::StorageConfig;
 use crate::error::StorageError;
@@ -149,7 +150,7 @@ impl Storage {
             writes: Writes::Work,
             unreadable_deleted: None,
             evicted: super::Evictions::default(),
-            probe_turn: false,
+            share: Share::default(),
             observer: Box::new(NoObserver),
             snapshot: StorageSnapshot::initial(),
             quarantine_count,

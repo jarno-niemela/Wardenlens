@@ -68,7 +68,13 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     continue;
                 }
             }
-            match self.take_step(step, run)? {
+            let effect = if step.kind == Kind::DeleteHot && self.waits(step.id) {
+                // As if it had refused again: the next one goes in its place.
+                Effect::Undeletable
+            } else {
+                self.take_step(step, run)?
+            };
+            match effect {
                 Effect::Undeletable if run.owed == Some(step.id) => {
                     self.delete_next(segments, carried, run)?;
                 }
@@ -92,21 +98,23 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         Ok(())
     }
 
+    /// Whether the video `id` of the main disk refused before and is not to be tried now.
+    fn waits(&self, id: SegmentId) -> bool {
+        self.stuck.hot.tries(&id) > 0 && !self.share.open()
+    }
+
     /// Delete the oldest files of the archive while `reason` holds. One that refuses is passed over.
     fn delete_on_archive(&mut self, reason: Reason, run: &mut Run<'_>) -> Result<(), Ended> {
         while run.still_due(reason)
-            && let Some(next) = run.candidates.take_next(run.relies_on_doubtful(reason))
+            && let Some((next, may_refuse)) =
+                run.candidates.take_next(run.relies_on_doubtful(reason))
         {
-            let effect = self.take_step(&Step { reason, ..next }, run)?;
-            if effect == Effect::Undeletable && run.tick.probes_left > 0 {
-                run.tick.probes_left = run.tick.probes_left.saturating_sub(1);
-                if run.tick.probes_left == 0 {
-                    // The other half of the actions is for the main disk, with a plan that expects
-                    // nothing from the archive.
-                    run.tick.refusal_replans = run.tick.refusal_replans.saturating_add(1);
-                    return Err(Ended::Replan);
-                }
+            if may_refuse && !self.share.open() {
+                // What is left of the actions is for a plan that expects nothing from such files.
+                run.tick.refusal_replans = run.tick.refusal_replans.saturating_add(1);
+                return Err(Ended::Replan);
             }
+            let effect = self.take_step(&Step { reason, ..next }, run)?;
             if effect == Effect::Done && reason == Reason::WaitingMoves {
                 break;
             }
@@ -127,6 +135,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         let failed = &run.tick.failed;
         let excluded = |id| carried.undeletable.contains(&id) || failed.contains(&(id, false));
         for next in hot_spares(&[], segments, excluded) {
+            if self.waits(next.id) {
+                continue;
+            }
             if self.take_step(&next, run)? != Effect::Undeletable {
                 // It may be in the plan too. It is gone, or the index refused: either way this
                 // plan neither moves nor deletes it.
@@ -155,6 +166,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         for spare in hot_spares(todo, segments, excluded) {
             if run.hot_short == 0 {
                 break;
+            }
+            if self.waits(spare.id) {
+                continue;
             }
             if !run.archive_cannot_take(spare.bytes) {
                 run.refused = true;

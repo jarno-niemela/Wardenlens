@@ -232,12 +232,12 @@ fn quarantined_files_that_refuse_never_stop_the_deletion_of_video() {
     }
 }
 
-/// Files that were never tried wait for the retry once the quarantine was given up, but not below
-/// the reserve: whether the floor is in reach, or a plan gives up video for the reserve.
+/// Files that were never tried wait for the retry once the quarantine was given up, also below the
+/// reserve: the video frees it, whether the floor is in reach or a plan gives up video for the reserve.
 #[test]
-fn only_below_the_reserve_are_files_tried_after_the_quarantine_was_given_up() {
+fn beside_video_files_wait_below_the_reserve_too_once_the_quarantine_was_given_up() {
     for hot_floor in [10, 85] {
-        for (free, least, most) in [(4_999, 10, 21), (5_000, 1, 3)] {
+        for free in [4_999, 5_000] {
             let env = Env::new();
             for n in 0..60 {
                 env.add("cam-1", n, SEG, Tier::Hot);
@@ -268,7 +268,7 @@ fn only_below_the_reserve_are_files_tried_after_the_quarantine_was_given_up() {
                 }
             }
             assert!(
-                (least..=most).contains(&tries),
+                (1..=3).contains(&tries),
                 "{hot_floor} %, {free} free: {tries}"
             );
         }

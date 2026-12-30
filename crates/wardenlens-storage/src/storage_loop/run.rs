@@ -46,8 +46,6 @@ pub(super) struct TickState {
     pub(super) refusal_replans: u32,
     /// Segments that could not be moved in this tick for a reason of their own.
     pub(super) unmovable: Vec<SegmentId>,
-    /// While the archive is frozen: deletions there that may still fail in this tick.
-    pub(super) probes_left: usize,
     /// A deletion on the archive was skipped (it went away, or the index failed): nothing newer
     /// goes there in this tick.
     pub(super) archive_closed: bool,
