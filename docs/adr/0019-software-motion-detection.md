@@ -102,7 +102,7 @@ which bounds the time. Sources: [Jain and Jain 1981](https://doi.org/10.1109/TCO
 | the same with weak contrast | 42 of 43; 0.6 s | 42; 0.6 s | 42; 0.6 s | 42; 0.6 s | 39; 1.2 s |
 | even surface on an even wall, 12 levels apart; after H.264 | 0.6 s; 0.6 s | 0.6 s; 0.6 s | 0.6 s; 0.6 s | 0.8 s; **2.8 s, at low missed** | 1.2 s; 1.4 s |
 | person walks past the swaying texture after 140 s | joins the open event | joins the open event | **own event, 0.4 s** | joins the open event | own event, 1.2 s |
-| slow, 0.5 pixels per frame | 113 of 225; 0.6 s | 225; 0.4 s | 225; 0.4 s | 225; 0.4 s | **0; missed** |
+| slow, 0.5 pixels per frame | 113 of 225; 0.6 s (see the note) | 225; 0.4 s | 225; 0.4 s | 225; 0.4 s | **0; missed** |
 | fast, 40 pixels per frame | 9 of 9; 0.4 s | 9; 0.4 s | 9; 0.4 s | 9; 0.4 s | **0; missed** |
 | small and far, 6x12 pixels: event at low, medium, high | **missed**, 1.8, 0.4 s | **missed**, 1.4, 0.4 s | **missed**, 1.0, 0.4 s | 1.4, 1.0, 0.4 s | **missed at all three** |
 | three bright spots of 7 pixels, 20 apart (a coat like the wall); 30 apart | 0.6 s; 1.6 s | 0.6 s; **29.6 s** | 0.6 s; **missed** | 0.6 s; 1.0 s | 2.8 s; **missed** |
@@ -117,6 +117,8 @@ which bounds the time. Sources: [Jain and Jain 1981](https://doi.org/10.1109/TCO
 | person at 30 % and 20 % of the daylight | 0.6 s | 0.6 s | 0.6 s | 0.6 s | 1.2 s |
 | at 10 %: person; torch | **missed**; 0.6 s | **missed**; 0.6 s | **missed**; 0.6 s | **missed**; 0.6 s | 1.4 s; 1.2 s |
 | at 10 % with one street lamp in the middle, person comes in from the dark side | 3.0 s | 2.8 s | 2.8 s | 2.8 s | 1.4 s |
+
+**Note on "slow" (#850):** the figure of the difference comes from hard edges on whole pixels: the object jumps one pixel in every second frame. With soft edges, as a lens shows them, a person 45 levels from the wall is not seen below about 0.7 pixels per frame.
 
 After an H.264 round trip (100 kbit/s at 5 fps) the same events were found and missed at medium, up to 0.4 s earlier or later except where the table says more and for the spots 30 apart (average 18.6 s). Beside the swaying texture mixture and flow gave 1 false event each. For the mixture it is new, the price of joining blobs over an empty cell.
 

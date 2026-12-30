@@ -173,7 +173,7 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   under that load. On a shared host, use at least 10x the slowest idle run and
   at least 30 s, or measure on another host; report the measurement. Exempt: a
   paused-clock timeout (`start_paused`, virtual time) is no hang guard, and a
-  guard an ADR fixes explicitly (ADR 0011: 8 s and 20 s) follows that ADR; (b) a
+  guard an ADR fixes explicitly (ADR 0011: 20 s) follows that ADR; (b) a
   cost bound that sits below the smallest plausible regression (state it and
   measure the mutant) AND above a run under heavy load, measured under
   same-priority CPU-bound load of at least 4x nproc, taking at least 10 loaded

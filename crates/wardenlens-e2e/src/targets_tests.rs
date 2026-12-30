@@ -235,4 +235,16 @@ mod adoption {
         );
         done(&cdp, peer);
     }
+
+    /// The guard of a command must not end the wait for the page first (#898): then comes the list for the error, which has it.
+    /// Time is paused, so it jumps from one guard to the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_chrome_that_never_lists_its_targets_has_the_whole_guard_of_the_page() {
+        let (cdp, peer) = fake_peer(|_| Vec::new());
+        let (begin, guard) = (tokio::time::Instant::now(), Duration::from_secs(60));
+        let err = wait_for_the_starting_page(&cdp, guard).await.unwrap_err();
+        assert!(matches!(err, Error::CommandTimeout { .. }), "{err}");
+        assert_eq!(begin.elapsed(), guard + crate::cdp::COMMAND_TIMEOUT);
+        done(&cdp, peer);
+    }
 }

@@ -1,7 +1,7 @@
 //! Test kit: a temporary hot and archive directory, the real SQLite index behind a fault
 //! switch, and a fake volume-usage source that measures the two directories.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,6 +33,8 @@ pub(crate) struct IdxFaults {
     pub(crate) get: bool,
     pub(crate) delete: bool,
     pub(crate) oldest: bool,
+    /// Times the hot rows were read from their start: how often the loop loaded all rows.
+    pub(crate) loads: u32,
     pub(crate) newest: bool,
     pub(crate) totals: bool,
     /// The next `n` inserts fail.
@@ -131,6 +133,9 @@ impl SegmentIndex for TestIndex {
         n: usize,
     ) -> Result<Vec<StoredSegment>, Self::Error> {
         self.faulty(|f| f.oldest)?;
+        if tier == Tier::Hot && after.is_none() {
+            self.faults.lock().unwrap().loads += 1;
+        }
         Ok(self.with(|i| i.oldest(tier, after, n))?)
     }
     fn newest(&self, tier: Tier) -> Result<Option<StoredSegment>, Self::Error> {
@@ -155,6 +160,8 @@ pub(crate) struct FakeUsage {
     pub(crate) caps: Arc<Mutex<HashMap<&'static str, u64>>>,
     /// Tiers whose probe fails with an I/O error.
     pub(crate) io_error: Arc<Mutex<Vec<Tier>>>,
+    /// The next probes of the archive, in order: `false` finds it gone. Empty: it is there.
+    pub(crate) arch_script: Arc<Mutex<VecDeque<bool>>>,
     /// Report more free space than capacity for the hot volume.
     pub(crate) hot_overfull: Arc<Mutex<bool>>,
 }
@@ -178,6 +185,9 @@ impl VolumeUsage for FakeUsage {
             _ => (&self.arch, "arch"),
         };
         if self.io_error.lock().unwrap().contains(&tier) {
+            return Err(ProbeError::Io(Some(rustix::io::Errno::IO)));
+        }
+        if tier == Tier::Archive && self.arch_script.lock().unwrap().pop_front() == Some(false) {
             return Err(ProbeError::Io(Some(rustix::io::Errno::IO)));
         }
         if tier == Tier::Hot && *self.hot_overfull.lock().unwrap() {
@@ -234,6 +244,7 @@ impl Env {
             arch: arch.clone(),
             caps,
             io_error: Arc::default(),
+            arch_script: Arc::default(),
             hot_overfull: Arc::default(),
         };
         Self {

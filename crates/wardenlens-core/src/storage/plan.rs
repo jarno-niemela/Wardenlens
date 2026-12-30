@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::time::Timestamp;
 
+use super::archive_side::{ArchiveAccount, Carried, Evictable, falls_below};
 use super::types::{
     ArchiveState, Policy, SegmentId, StoredSegment, Tier, VolumeSpace, effective_reserve_bytes,
     hot_floor,
@@ -32,11 +33,12 @@ pub enum ArchiveStatus {
     /// free space than capacity); it is treated like an unavailable archive and its rows
     /// are not touched.
     Unusable,
-    /// The archive is available but cannot absorb a wanted move even after
-    /// evicting everything it holds.
+    /// The archive is available but cannot keep everything the hot volume has to give, even after
+    /// evicting all it held. What does not fit passes through it, oldest first; a segment
+    /// that does not fit even alone is deleted from the hot volume.
     Full,
-    /// Foreign or quarantined data keeps the archive below its floor: even evicting every
-    /// archived segment cannot restore it. Nothing is evicted (it would only lose
+    /// Foreign data, or files that cannot be deleted, keep the archive below its floor: even
+    /// evicting every archived segment cannot restore it. Nothing is evicted (it would only lose
     /// recordings, ADR 0005 section 6 case 4) and no move that needs eviction is planned.
     BelowFloor,
 }
@@ -57,8 +59,8 @@ pub enum HotState {
     /// video to restore it.
     /// State, never an error.
     Unsatisfiable,
-    /// As `Unsatisfiable`, and this tick's plan deletes hot video to hold it at the rolling
-    /// budget because the archive cannot absorb it. Raise an alert. The adapter must alert on
+    /// As `Unsatisfiable`, and this tick's plan gives up video to hold the hot video at the
+    /// rolling budget because the archive cannot absorb it. Raise an alert. The adapter must alert on
     /// `RollingBuffer`; on `Unsatisfiable` while the plan's `archive` is not `Available` (the
     /// buffer is then rolling but this tick happened to delete nothing); and on `Unsatisfiable`
     /// whenever `reserve_floor_unreachable` is set, whatever the archive state. When
@@ -71,8 +73,18 @@ pub enum HotState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Plan {
-    /// Archive deletions first, then moves, then hot deletions; oldest first within each.
+    /// What leaves the hot volume, oldest first, each move right after the archive deletions
+    /// that make room for it: an archive deletion serves the next `MoveToArchive` in the list.
+    /// Then, after the last move, the archive's own deletions. When the archive cannot
+    /// keep all that moves (`ArchiveStatus::Full`), a segment can be moved and deleted later in
+    /// the same plan.
     pub actions: Vec<Action>,
+    /// How many of the moves, from the first, the archive can keep. The later ones pass through
+    /// it instead of a deletion from the hot volume.
+    pub kept_moves: usize,
+    /// The archive's space before the plan, for the adapter to step while it carries the plan
+    /// out. `None` when the archive takes no part.
+    pub archive_account: Option<ArchiveAccount>,
     /// State of the archive for health and metrics.
     pub archive: ArchiveStatus,
     /// State of the hot volume.
@@ -92,8 +104,8 @@ pub struct Plan {
     /// Ceiling of the rolling budget, `Some` exactly when `rolling_budget` is: the level the
     /// budget may recover to. The adapter feeds it back as [`PlanInput::rolling_ceiling`].
     pub rolling_ceiling: Option<u64>,
-    /// Foreign or quarantined data keeps the archive below its floor even when everything
-    /// it holds is evicted. Kept separate because `ArchiveStatus::Full` takes precedence
+    /// Foreign data, or files that cannot be deleted, keep the archive below its floor even when
+    /// everything else it holds is evicted. Kept separate because `ArchiveStatus::Full` takes precedence
     /// over `BelowFloor` in `archive`.
     pub archive_below_floor: bool,
     /// The emergency reserve would raise the hot floor above the percentage floor but the
@@ -280,47 +292,30 @@ struct HotNeed {
     reserve: u64,
 }
 
-/// Archive-side facts.
-struct ArchiveFacts {
-    floor: u64,
-    /// Most free space the archive can offer once everything it holds is evicted.
-    room: u64,
-}
-
-/// Plans one tick.
-///
-/// Order of actions: archive deletions, then `MoveToArchive` oldest first, then hot deletions.
-/// Hot video is deleted only when the archive cannot take it, and never to restore a floor that
-/// deleting it cannot reach (ADR 0005 section 6 case 4); then moves are still planned and,
-/// without a usable archive, a rolling buffer deletes the oldest hot video until it is at
-/// most the rolling budget (see [`PlanInput::rolling_budget`]) and the emergency reserve is free.
-/// The same holds for the archive: its video is evicted only when that can restore its floor.
-///
-/// # Errors
-/// [`PlanError`] for an unusable hot volume, duplicate segment ids or byte overflow.
-pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
-    if !input.hot.is_usable() {
-        return Err(PlanError::HotVolumeUnusable);
-    }
-    let mut seen = HashSet::new();
-    if let Some(dup) = input.segments.iter().find(|s| !seen.insert(s.id)) {
-        return Err(PlanError::DuplicateSegment(dup.id));
-    }
-    let archive = match input.archive {
-        ArchiveState::Available(space) if space.is_usable() => Some(space),
-        _ => None,
-    };
-    let hot = tier_segments(input.segments, Tier::Hot);
-    let hot_total = sum_bytes(&hot, OverflowQuantity::HotTotal)?;
+/// What the hot volume needs, and whether its emergency reserve cannot be reached
+/// ([`Plan::reserve_floor_unreachable`]).
+fn hot_need(
+    input: &PlanInput<'_>,
+    hot: &[&StoredSegment],
+    carried: &Carried,
+) -> Result<(HotNeed, bool), PlanError> {
+    let hot_total = sum_bytes(hot, OverflowQuantity::HotTotal)?;
     let free = input.hot.free_bytes;
-    let reachable = free
+    let held = free
         .checked_add(hot_total)
         .ok_or(PlanError::Overflow(OverflowQuantity::HotTotal))?;
-    let floor = hot_floor(input.hot.capacity_bytes, free, hot_total, &input.policy);
+    // A file that cannot be deleted gives no space back.
+    let stuck = hot
+        .iter()
+        .filter(|s| carried.undeletable.contains(&s.id))
+        .fold(0_u64, |sum, s| sum.saturating_add(s.bytes));
+    let reachable = held.saturating_sub(stuck);
+    let deletable = hot_total.saturating_sub(stuck);
+    let floor = hot_floor(input.hot.capacity_bytes, free, deletable, &input.policy);
     let (hot_floor, hot_target) = (floor.floor_bytes, floor.target_bytes);
     let below = free < hot_floor;
     let unsatisfiable = reachable < hot_floor;
-    let (budget, ceiling) = rolling_levels(input, hot_total, reachable);
+    let (budget, ceiling) = rolling_levels(input, hot_total, held);
     let need = HotNeed {
         needed: if below {
             hot_target.saturating_sub(free)
@@ -339,22 +334,74 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         budget,
         ceiling,
     };
-    let mut actions = Vec::new();
-    let mut below_floor = false;
-    let moves = match archive {
-        Some(space) => {
-            let (moves, unreachable) = plan_archive_side(input, space, &hot, &need, &mut actions)?;
-            below_floor = unreachable;
-            moves
-        }
+    Ok((need, floor.reserve_unreachable))
+}
+
+/// Plans one tick with nothing carried over from earlier ones: see [`plan_carried`].
+///
+/// # Errors
+/// As [`plan_carried`].
+pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
+    plan_carried(input, &Carried::default())
+}
+
+/// Plans one tick.
+///
+/// Order of actions: what leaves the hot volume, oldest first, each move right after the archive
+/// deletions it needs ([`ArchiveAccount::shortfall`]); then the archive's own deletions. A large
+/// deletion on the archive so never holds up the hot volume.
+/// Hot video is deleted only when the archive cannot take it, and never to restore a floor that
+/// deleting it cannot reach (ADR 0005 section 6 case 4); then moves are still planned and,
+/// without a usable archive, a rolling buffer deletes the oldest hot video until it is at
+/// most the rolling budget (see [`PlanInput::rolling_budget`]) and the emergency reserve is free.
+/// The same holds for the archive: its video is evicted only when that can restore its floor.
+///
+/// # Errors
+/// [`PlanError`] for an unusable hot volume, duplicate segment ids or byte overflow.
+pub fn plan_carried(input: &PlanInput<'_>, carried: &Carried) -> Result<Plan, PlanError> {
+    if !input.hot.is_usable() {
+        return Err(PlanError::HotVolumeUnusable);
+    }
+    let mut seen = HashSet::new();
+    if let Some(dup) = input.segments.iter().find(|s| !seen.insert(s.id)) {
+        return Err(PlanError::DuplicateSegment(dup.id));
+    }
+    let archive = match input.archive {
+        ArchiveState::Available(space) if space.is_usable() => Some(space),
+        _ => None,
+    };
+    let hot = tier_segments(input.segments, Tier::Hot);
+    let (need, reserve_unreachable) = hot_need(input, &hot, carried)?;
+    let side = archive
+        .map(|space| ArchiveSide::new(input, space, carried))
+        .transpose()?;
+    let moves = match &side {
+        Some(side) => choose_moves(input, side, &hot, &need, &carried.unmovable)?,
         None => Moves {
             count: 0,
             bytes: 0,
             archive_full: false,
         },
     };
-    let archive_cannot_help = archive.is_none() || moves.archive_full || below_floor;
-    let rolling = plan_hot_deletes(&hot, &need, &moves, archive_cannot_help, &mut actions);
+    let below_floor = side.as_ref().is_some_and(|s| s.room < s.floor);
+    let archive_cannot_help = side.is_none() || moves.archive_full || below_floor;
+    let can_move = |s: &StoredSegment| {
+        side.as_ref().is_some_and(|side| side.fits_alone(s.bytes))
+            && !carried.unmovable.contains(&s.id)
+    };
+    let given_up = give_up(&hot, &need, &moves, archive_cannot_help, carried, can_move);
+    let kept = hot.iter().filter(|s| !carried.unmovable.contains(&s.id));
+    let kept = kept.take(moves.count).copied();
+    let leaving = kept.chain(given_up.segments.iter().copied());
+    let (actions, archive_account) = match side {
+        Some(side) => {
+            let passes =
+                |s: &&StoredSegment| side.fits_alone(s.bytes) && !carried.unmovable.contains(&s.id);
+            let passing = given_up.segments.iter().any(passes);
+            side.order(leaving, passing, carried)?
+        }
+        None => (leaving.map(|s| Action::Delete(s.id)).collect(), None),
+    };
     let archive_status = match (input.archive, archive) {
         (ArchiveState::Available(_), None) => ArchiveStatus::Unusable,
         (_, None) => ArchiveStatus::Unavailable,
@@ -364,79 +411,126 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     };
     Ok(Plan {
         actions,
+        kept_moves: moves.count,
+        archive_account,
         archive: archive_status,
         archive_below_floor: below_floor,
-        reserve_floor_unreachable: floor.reserve_unreachable,
-        hot: match (need.unsatisfiable, rolling.deleted) {
-            (false, _) if floor.reserve_unreachable => HotState::Unsatisfiable,
+        reserve_floor_unreachable: reserve_unreachable,
+        hot: match (need.unsatisfiable, given_up.rolling) {
+            (false, _) if reserve_unreachable => HotState::Unsatisfiable,
             (false, _) => HotState::Ok,
             (true, false) => HotState::Unsatisfiable,
             (true, true) => HotState::RollingBuffer,
         },
-        rolling_budget: rolling.budget,
-        rolling_ceiling: rolling.budget.map(|_| need.ceiling),
+        rolling_budget: given_up.budget,
+        rolling_ceiling: given_up.budget.map(|_| need.ceiling),
     })
 }
 
-/// Pushes archive evictions then the moves; returns what was moved and whether the archive
-/// floor is unreachable even by evicting everything.
-fn plan_archive_side(
-    input: &PlanInput<'_>,
-    space: VolumeSpace,
-    hot: &[&StoredSegment],
-    need: &HotNeed,
-    actions: &mut Vec<Action>,
-) -> Result<(Moves, bool), PlanError> {
-    let archive_segments = tier_segments(input.segments, Tier::Archive);
-    let archive_total = sum_bytes(&archive_segments, OverflowQuantity::ArchiveTotal)?;
-    let (floor, target) =
-        floor_and_target(space.capacity_bytes, input.policy.archive_min_free.get())?;
-    let facts = ArchiveFacts {
-        floor,
-        room: space
-            .free_bytes
-            .checked_add(archive_total)
-            .ok_or(PlanError::Overflow(OverflowQuantity::ArchiveRoom))?,
-    };
-    let moves = choose_moves(input, &facts, hot, need)?;
-    let breach = space.free_bytes < floor
-        || space
-            .free_bytes
-            .checked_sub(moves.bytes)
-            .is_none_or(|left| left < floor);
-    if breach {
-        let eviction_goal = |extra: u64| {
-            moves
-                .bytes
-                .checked_add(extra)
-                .ok_or(PlanError::Overflow(OverflowQuantity::EvictionGoal))
-        };
-        let to_target = eviction_goal(target)?;
-        let to_floor = eviction_goal(floor)?;
-        let goal = if facts.room >= to_target {
-            Some(to_target)
-        } else if facts.room >= to_floor {
-            Some(to_floor)
+/// The archive at the start of a plan.
+struct ArchiveSide<'a> {
+    /// Oldest first, without what cannot be deleted.
+    evictable: Vec<&'a StoredSegment>,
+    free: u64,
+    floor: u64,
+    /// The floor plus the headroom.
+    target: u64,
+    /// Most free space the archive can offer once everything it holds is evicted.
+    room: u64,
+}
+
+impl<'a> ArchiveSide<'a> {
+    fn new(
+        input: &PlanInput<'a>,
+        space: VolumeSpace,
+        carried: &Carried,
+    ) -> Result<Self, PlanError> {
+        let mut evictable = tier_segments(input.segments, Tier::Archive);
+        evictable.retain(|s| !carried.undeletable.contains(&s.id));
+        let total = sum_bytes(&evictable, OverflowQuantity::ArchiveTotal)?;
+        let (floor, target) =
+            floor_and_target(space.capacity_bytes, input.policy.archive_min_free.get())?;
+        Ok(Self {
+            evictable,
+            free: space.free_bytes,
+            floor,
+            target,
+            room: space
+                .free_bytes
+                .checked_add(total)
+                .ok_or(PlanError::Overflow(OverflowQuantity::ArchiveRoom))?,
+        })
+    }
+
+    /// Whether the archive could hold a segment of `bytes` if it held nothing else.
+    fn fits_alone(&self, bytes: u64) -> bool {
+        self.floor
+            .checked_add(bytes)
+            .is_some_and(|needed| needed <= self.room)
+    }
+
+    /// The free space at which the archive's own deletions stop once `moved` bytes came in: the
+    /// target, or the floor when only that can be reached; `None` when neither can.
+    fn goal(&self, moved: u64) -> Result<Option<u64>, PlanError> {
+        if self.room < self.floor || !falls_below(self.free, moved, self.floor) {
+            return Ok(None);
+        }
+        let with_headroom = moved
+            .checked_add(self.target)
+            .ok_or(PlanError::Overflow(OverflowQuantity::EvictionGoal))?;
+        Ok(Some(if self.room >= with_headroom {
+            self.target
         } else {
-            None
-        };
-        if let Some(goal) = goal {
-            let mut free = space.free_bytes;
-            for seg in &archive_segments {
-                if free >= goal {
-                    break;
-                }
+            self.floor
+        }))
+    }
+
+    /// The actions for the segments that leave the hot volume, each move after the deletions it
+    /// needs, then the archive's own deletions. With `passing` the archive cannot keep all that
+    /// moves, so what moved in can be deleted again, in its turn.
+    fn order(
+        self,
+        leaving: impl Iterator<Item = &'a StoredSegment> + Clone,
+        passing: bool,
+        carried: &Carried,
+    ) -> Result<(Vec<Action>, Option<ArchiveAccount>), PlanError> {
+        let can_move =
+            |s: &StoredSegment| self.fits_alone(s.bytes) && !carried.unmovable.contains(&s.id);
+        let moved = leaving
+            .clone()
+            .filter(|s| can_move(s))
+            .fold(0_u64, |sum, s| sum.saturating_add(s.bytes));
+        let start =
+            ArchiveAccount::new(self.free, self.floor, self.goal(moved)?, carried.room_made);
+        let mut account = start;
+        let mut evictable = Evictable::new(self.evictable.iter().copied().collect());
+        let mut actions = Vec::new();
+        for seg in leaving {
+            if !can_move(seg) {
                 actions.push(Action::Delete(seg.id));
-                free = free.saturating_add(seg.bytes);
+                continue;
+            }
+            while account.shortfall(seg.bytes) > 0
+                && let Some(old) = evictable.pop_oldest()
+            {
+                actions.push(Action::Delete(old.id));
+                account.deleted_for_move(old.bytes);
+            }
+            actions.push(Action::MoveToArchive(seg.id));
+            account.moved_in(seg.bytes);
+            if passing {
+                evictable.arrived(seg);
             }
         }
+        // The goal is one that the evictable video reaches.
+        while account.own_excess_due(u64::MAX)
+            && let Some(old) = evictable.pop_oldest()
+        {
+            actions.push(Action::Delete(old.id));
+            account.deleted(old.bytes);
+        }
+        Ok((actions, Some(start)))
     }
-    actions.extend(
-        hot.iter()
-            .take(moves.count)
-            .map(|s| Action::MoveToArchive(s.id)),
-    );
-    Ok((moves, facts.room < floor))
 }
 
 /// Picks the oldest hot segments to move: those past `hot_max_age`, plus as many as the hot
@@ -444,16 +538,17 @@ fn plan_archive_side(
 /// while keeping its floor.
 fn choose_moves(
     input: &PlanInput<'_>,
-    facts: &ArchiveFacts,
+    side: &ArchiveSide<'_>,
     hot: &[&StoredSegment],
     need: &HotNeed,
+    unmovable: &HashSet<SegmentId>,
 ) -> Result<Moves, PlanError> {
     let mut moves = Moves {
         count: 0,
         bytes: 0,
         archive_full: false,
     };
-    for seg in hot {
+    for seg in hot.iter().filter(|s| !unmovable.contains(&s.id)) {
         let aged = input.now.saturating_duration_since(seg.ended_at) > input.policy.hot_max_age;
         if !aged && moves.bytes >= need.needed {
             break;
@@ -463,9 +558,9 @@ fn choose_moves(
             .checked_add(seg.bytes)
             .ok_or(PlanError::Overflow(OverflowQuantity::MoveBytes))?;
         let needed_room = after
-            .checked_add(facts.floor)
+            .checked_add(side.floor)
             .ok_or(PlanError::Overflow(OverflowQuantity::EvictionGoal))?;
-        if facts.room < needed_room {
+        if side.room < needed_room {
             moves.archive_full = true;
             break;
         }
@@ -475,17 +570,23 @@ fn choose_moves(
     Ok(moves)
 }
 
-/// Outcome of the hot-delete step.
-struct HotDeletes {
-    /// Hot video was deleted to hold an unreachable floor (the rolling buffer).
-    deleted: bool,
+/// The hot video the archive cannot keep.
+struct GivenUp<'a> {
+    /// Oldest first.
+    segments: Vec<&'a StoredSegment>,
+    /// Hot video is given up to hold an unreachable floor (the rolling buffer).
+    rolling: bool,
     /// The rolling budget, set exactly in the rolling-buffer case.
     budget: Option<u64>,
 }
 
-/// Pushes hot deletions when the archive cannot take the load.
+/// The hot video that has to go although the archive cannot keep it, after the moves it can.
 ///
-/// Deletion goes to the target only when deleting all hot video can reach it; when only the
+/// It is moved all the same when the archive can hold it at all, so that the oldest video is
+/// lost and not this (see [`ArchiveSide::order`]). Files that cannot be deleted are left out: they
+/// would free nothing. Those that are tried again come first: they decide what can be reached.
+///
+/// Giving up goes to the target only when deleting all hot video can reach it; when only the
 /// floor is reachable it stops there, since deleting further loses recordings for no gain.
 /// When the floor is unreachable (the rolling buffer) it deletes the oldest hot video until
 /// what remains after the moves is at most the budget and the free space after the moves is at
@@ -493,53 +594,68 @@ struct HotDeletes {
 /// the budget, the reported budget is the video that remains (a ratchet down); otherwise it is
 /// the budget unchanged. Ratcheting on every tick would drain the buffer whenever new segments
 /// are smaller than the evicted ones.
-fn plan_hot_deletes(
-    hot: &[&StoredSegment],
+fn give_up<'a>(
+    hot: &[&'a StoredSegment],
     need: &HotNeed,
     moves: &Moves,
     archive_cannot_help: bool,
-    actions: &mut Vec<Action>,
-) -> HotDeletes {
-    let none = HotDeletes {
-        deleted: false,
+    carried: &Carried,
+    can_move: impl Fn(&StoredSegment) -> bool,
+) -> GivenUp<'a> {
+    let mut out = GivenUp {
+        segments: Vec::new(),
+        rolling: false,
         budget: None,
     };
     if !archive_cannot_help {
-        return none;
+        return out;
     }
-    let mut deleted = false;
+    let mut kept = moves.count;
+    let mut candidates: Vec<&StoredSegment> = hot
+        .iter()
+        .copied()
+        .filter(move |s| {
+            // The first movable ones move and stay in the archive.
+            let moves = kept > 0 && !carried.unmovable.contains(&s.id);
+            kept = kept.saturating_sub(usize::from(moves));
+            !moves
+        })
+        .filter(|s| !carried.undeletable.contains(&s.id))
+        .collect();
+    candidates.sort_by_key(|s| match carried.retried.get(&s.id) {
+        Some(n) if !can_move(s) => (false, *n),
+        _ => (true, 0),
+    });
     if need.unsatisfiable {
         let mut remaining = need.hot_total.saturating_sub(moves.bytes);
         let mut free = need.free.saturating_add(moves.bytes);
         let mut reserve_forced = false;
-        for seg in hot.iter().skip(moves.count) {
+        for seg in candidates {
             let over_budget = remaining > need.budget;
             if !over_budget && free >= need.reserve {
                 break;
             }
             // Deleting at or below the budget happens only for the emergency reserve.
             reserve_forced |= !over_budget;
-            actions.push(Action::Delete(seg.id));
-            deleted = true;
+            out.segments.push(seg);
+            out.rolling = true;
             remaining = remaining.saturating_sub(seg.bytes);
             free = free.saturating_add(seg.bytes);
         }
-        return HotDeletes {
-            deleted,
-            budget: Some(if reserve_forced {
-                need.budget.min(remaining)
-            } else {
-                need.budget
-            }),
-        };
+        out.budget = Some(if reserve_forced {
+            need.budget.min(remaining)
+        } else {
+            need.budget
+        });
+        return out;
     }
     let mut gone = moves.bytes;
-    for seg in hot.iter().skip(moves.count) {
+    for seg in candidates {
         if gone >= need.delete_goal {
             break;
         }
-        actions.push(Action::Delete(seg.id));
+        out.segments.push(seg);
         gone = gone.saturating_add(seg.bytes);
     }
-    none
+    out
 }

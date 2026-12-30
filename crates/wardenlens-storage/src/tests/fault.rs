@@ -2,7 +2,7 @@
 //! call after the fault fails too, which leaves the files exactly as a power cut at that point
 //! would (the cleanup of the mover cannot run either).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -63,6 +63,16 @@ pub(crate) struct State {
     pub(crate) log: Vec<Op>,
     /// `list_dir` reports every entry as kind `Other` (a filesystem that gives `DT_UNKNOWN`).
     pub(crate) unknown_kinds: bool,
+    /// Files below these top directories of a tier (a camera, or `_quarantine`) cannot be
+    /// unlinked.
+    pub(crate) pinned: Vec<(Tier, &'static str)>,
+    /// Single files (by name) that cannot be unlinked.
+    pub(crate) pinned_files: HashSet<(Tier, String)>,
+    /// Below these top directories every call fails with `EACCES`: what a folder with another
+    /// owner does. The root itself still works.
+    pub(crate) locked: Vec<(Tier, &'static str)>,
+    /// Runs after each file that was unlinked.
+    pub(crate) after_unlink: Option<Box<dyn Fn(Tier) + Send>>,
 }
 
 pub(crate) type Shared = Arc<Mutex<State>>;
@@ -108,6 +118,20 @@ impl FaultFs {
             }),
             None => Ok(()),
         }
+    }
+}
+
+impl FaultFs {
+    fn enter(&self, tier: Tier, dir: &[&str]) -> Result<(), FsError> {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let shut = |(t, top): &(Tier, &str)| *t == tier && dir.first() == Some(top);
+        if s.locked.iter().any(shut) {
+            return Err(FsError::Io {
+                op: "locked",
+                source: Errno::ACCESS,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -166,6 +190,7 @@ impl PartFile for FaultPart {
 impl Fs for FaultFs {
     fn open_read(&self, tier: Tier, comps: &[&str]) -> Result<Opened, FsError> {
         self.check(Op::Open(tier))?;
+        self.enter(tier, comps)?;
         let o = self.inner.open_read(tier, comps)?;
         Ok(Opened {
             file: Box::new(FaultSource {
@@ -178,15 +203,36 @@ impl Fs for FaultFs {
     }
     fn mkdir(&self, tier: Tier, parent: &[&str], name: &str) -> Result<(), FsError> {
         self.check(Op::Mkdir(tier))?;
+        self.enter(tier, parent)?;
         self.inner.mkdir(tier, parent, name)
     }
     fn sync_dir(&self, tier: Tier, dir: &[&str]) -> Result<(), FsError> {
         self.check(Op::SyncDir(tier))?;
+        self.enter(tier, dir)?;
         self.inner.sync_dir(tier, dir)
     }
     fn unlink(&self, tier: Tier, dir: &[&str], name: &str) -> Result<(), FsError> {
         self.check(Op::Unlink(tier))?;
-        self.inner.unlink(tier, dir, name)
+        self.enter(tier, dir)?;
+        let pinned = {
+            let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.pinned
+                .iter()
+                .any(|(t, top)| *t == tier && dir.first() == Some(top))
+                || s.pinned_files.contains(&(tier, name.to_owned()))
+        };
+        if pinned {
+            return Err(FsError::Io {
+                op: "pinned",
+                source: Errno::PERM,
+            });
+        }
+        self.inner.unlink(tier, dir, name)?;
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(then) = &s.after_unlink {
+            then(tier);
+        }
+        Ok(())
     }
     fn create_part(
         &self,
@@ -195,6 +241,7 @@ impl Fs for FaultFs {
         name: &str,
     ) -> Result<Box<dyn PartFile>, FsError> {
         self.check(Op::CreatePart)?;
+        self.enter(tier, dir)?;
         let f = self.inner.create_part(tier, dir, name)?;
         Ok(Box::new(FaultPart {
             inner: f,
@@ -209,14 +256,17 @@ impl Fs for FaultFs {
         to: &str,
     ) -> Result<(), FsError> {
         self.check(Op::Rename)?;
+        self.enter(tier, dir)?;
         self.inner.rename_noreplace(tier, dir, from, to)
     }
     fn quarantine(&self, tier: Tier, comps: &[&str]) -> Result<QuarantineOutcome, FsError> {
         self.check(Op::Quarantine(tier))?;
+        self.enter(tier, comps)?;
         self.inner.quarantine(tier, comps)
     }
     fn list_dir(&self, tier: Tier, dir: &[&str], max: usize) -> Result<Listing, FsError> {
         self.check(Op::List(tier))?;
+        self.enter(tier, dir)?;
         let mut v = self.inner.list_dir(tier, dir, max)?;
         if self
             .state

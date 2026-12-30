@@ -21,10 +21,10 @@ use std::time::Duration;
 use serde_json::json;
 use wardenlens_core::live::ClientClass;
 use wardenlens_core::user::Role;
-use wardenlens_e2e::{Fixture, LiveHub, World, dist, password};
+use wardenlens_e2e::{Fixture, LiveHub, START_GUARD, World, dist, password};
 
 /// The hang guard: the test runs about 12 s idle (two 5 s product timeouts); more than 10x that, on a shared host.
-const GUARD: Duration = Duration::from_secs(150);
+const GUARD: Duration = START_GUARD.saturating_add(Duration::from_secs(150));
 
 const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
 const TILE: &str = ".live-tile[data-camera-id=\"cam-sub\"]";

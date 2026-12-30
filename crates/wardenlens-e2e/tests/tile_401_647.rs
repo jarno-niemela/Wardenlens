@@ -27,10 +27,10 @@ use common::GUARD;
 use serde_json::json;
 use wardenlens_core::live::ClientClass;
 use wardenlens_core::user::Role;
-use wardenlens_e2e::{Fixture, LiveHub, World, dist, password};
+use wardenlens_e2e::{Fixture, LiveHub, START_GUARD, World, dist, password};
 
 /// The hang guard of the WebSocket row: the server's re-validation period is 30 s of real time.
-const WS_GUARD: Duration = Duration::from_secs(150);
+const WS_GUARD: Duration = START_GUARD.saturating_add(Duration::from_secs(150));
 /// How long the wait for the server's re-validation may take (its period is 30 s).
 const REVOKE_WAIT: Duration = Duration::from_secs(60);
 const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";

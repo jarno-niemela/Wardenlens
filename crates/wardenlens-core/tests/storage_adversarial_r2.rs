@@ -72,7 +72,9 @@ fn pct(c: u64, p: u8) -> u128 {
     u128::from(c) * u128::from(p) / 100
 }
 
-/// Splits a plan into (archive deletes, moves, hot deletes) as segment lists.
+/// Splits a plan into (archive deletes, moves the archive keeps, hot video given up) as segment
+/// lists. What is given up is deleted from the hot volume or passes through the archive (#900);
+/// what passes and is deleted there counts as an archive delete too.
 fn split<'a>(
     segs: &'a [StoredSegment],
     p: &Plan,
@@ -87,8 +89,12 @@ fn split<'a>(
         let s = by_id[&id_of(a)];
         match (a, s.tier) {
             (Action::Delete(_), Tier::Archive) => ad.push(s),
-            (Action::MoveToArchive(_), Tier::Hot) => mv.push(s),
-            (Action::Delete(_), Tier::Hot) => hd.push(s),
+            (Action::MoveToArchive(_), Tier::Hot) if mv.len() < p.kept_moves => mv.push(s),
+            (Action::Delete(id), Tier::Hot) if p.actions.contains(&Action::MoveToArchive(*id)) => {
+                ad.push(s);
+            }
+            // Given up: it passes through the archive or is deleted from the hot volume (#900).
+            (Action::MoveToArchive(_) | Action::Delete(_), Tier::Hot) => hd.push(s),
             _ => panic!("bad action {a:?}"),
         }
     }
@@ -382,6 +388,12 @@ fn check(
             .sum();
         let room = afree + atotal;
         let adel = sum(&ad);
+        // Everything that came into the archive, what only passed included.
+        let moved = moved
+            + hd.iter()
+                .filter(|s| p.actions.contains(&Action::MoveToArchive(s.id)))
+                .map(|s| u128::from(s.bytes))
+                .sum::<u128>();
         // Archive deletion minimality.
         if let Some(last) = ad.last() {
             let goal = if room >= moved + atarget {
@@ -416,8 +428,8 @@ fn check(
             ));
         }
         if p.archive == ArchiveStatus::Available && !unsat && hfree < hfloor {
-            prop_assert!(hfree + moved >= htarget.min(hfree + hot_total));
             prop_assert!(hd.is_empty());
+            prop_assert!(hfree + moved >= htarget.min(hfree + hot_total));
         }
     }
     // Hot floor restored whenever reachable.

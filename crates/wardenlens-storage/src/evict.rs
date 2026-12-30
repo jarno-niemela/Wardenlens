@@ -1,9 +1,11 @@
-//! Quarantined files, evicted first (ADR 0005 section 6, "Eviction order", item 1).
+//! Quarantined files, evicted before video (ADR 0005 section 6, "Eviction order", item 1).
 //!
-//! They are not in the index and not in the pure plan, so the executor deletes them before it
-//! runs the plan whenever a volume is below its floor. Only names that match the section 3
+//! They are not in the index. The executor deletes those of the hot volume before it runs the
+//! plan, whenever that volume is below its floor; those of the archive are the first thing the plan
+//! deletes there. Only names that match the section 3
 //! quarantine pattern are ours; anything else under `_quarantine` is left alone.
 
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use wardenlens_core::camera::CameraId;
@@ -17,7 +19,7 @@ use crate::fs::Fs;
 pub const MAX_QUARANTINE_ENTRIES: usize = 100_000;
 
 /// One quarantined file, ordered oldest first by the time in its name.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Candidate {
     day: String,
     time: String,
@@ -38,6 +40,17 @@ impl Candidate {
         let text = format!("{}/{}/{}.mp4", self.camera, self.day, self.time);
         let path = wardenlens_core::recording::RelPath::from_str(&text).ok()?;
         Some((self.camera.clone(), path.started_at()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(second: u8) -> Self {
+        Self {
+            day: "2026-01-01".to_owned(),
+            time: format!("0000{second:02}-000"),
+            camera: "cam-1".to_owned(),
+            suffix: 0,
+            name: format!("0000{second:02}-000.mp4"),
+        }
     }
 
     fn comps(&self) -> [&str; 4] {
@@ -61,6 +74,18 @@ pub(crate) struct SizedQuarantine {
     pub(crate) total: u64,
     /// A listing hit the entry bound or failed: some quarantined files were not seen.
     pub(crate) incomplete: bool,
+}
+
+impl SizedQuarantine {
+    /// Leave out the files of `excluded` (they cannot be deleted, so they free nothing).
+    pub(crate) fn without(mut self, excluded: &HashSet<Candidate>) -> Self {
+        self.files.retain(|(c, _)| !excluded.contains(c));
+        self.total = self
+            .files
+            .iter()
+            .fold(0, |sum, (_, len)| sum.saturating_add(*len));
+        self
+    }
 }
 
 /// List and size the quarantine of `tier`. The length is that of the descriptor that was opened
@@ -102,30 +127,26 @@ pub(crate) fn prefix(files: &[(Candidate, u64)], need: u64) -> Vec<Candidate> {
     out
 }
 
-/// Choose what to delete from the quarantine of `tier` before the plan runs, or nothing. This is
-/// the case where the plan deletes no video of the tier (a plan that does is handled after it is
+/// Choose what to delete from the hot quarantine `sized` before the plan runs, or nothing. This is
+/// the case where the plan deletes no hot video (a plan that does is handled after it is
 /// made, sized to its deletes): quarantine goes first, as an order (section 6). Reachability is
-/// judged on the combined goal, free space plus the whole quarantine plus the `deletable_bytes`
-/// of the tier's indexed segments. Nothing is selected only when even that total cannot reach the
+/// judged on the combined goal, free space plus the whole quarantine plus the `hot_video` bytes
+/// of the indexed segments. Nothing is selected only when even that total cannot reach the
 /// floor (P2). Otherwise the selection is the shortest oldest-first prefix that reaches the goal,
 /// or the whole quarantine when it does not.
-pub(crate) fn select<F: Fs>(
-    fs: &F,
-    tier: Tier,
+pub(crate) fn select(
+    sized: &SizedQuarantine,
     space: &VolumeSpace,
     policy: &Policy,
-    deletable_bytes: u64,
-    incomplete: &mut bool,
+    hot_video: u64,
 ) -> Option<Selection> {
-    let sized = scan_sized(fs, tier);
-    *incomplete |= sized.incomplete;
     // The floor is judged by the same figures as in the planner and the status (free space plus
     // the indexed video); the quarantine only counts toward what the eviction can restore.
-    let (floor, target) = tier_floor(tier, space, policy, deletable_bytes)?;
+    let (floor, target) = tier_floor(Tier::Hot, space, policy, hot_video)?;
     let reachable = space
         .free_bytes
         .saturating_add(sized.total)
-        .saturating_add(deletable_bytes);
+        .saturating_add(hot_video);
     if reachable < floor {
         return None;
     }
@@ -333,5 +354,17 @@ mod tests {
                 "capacity 0 is unusable, not below a floor"
             );
         }
+    }
+
+    #[test]
+    fn what_cannot_be_deleted_does_not_count_as_space_the_quarantine_can_give() {
+        let (bad, good) = (Candidate::for_test(1), Candidate::for_test(2));
+        let sized = SizedQuarantine {
+            files: vec![(bad.clone(), 40), (good.clone(), 7)],
+            total: 47,
+            incomplete: false,
+        };
+        let sized = sized.without(&HashSet::from([bad]));
+        assert_eq!((sized.files, sized.total), (vec![(good, 7)], 7));
     }
 }
