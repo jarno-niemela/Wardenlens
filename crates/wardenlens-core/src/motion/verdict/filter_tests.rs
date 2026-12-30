@@ -95,6 +95,30 @@ fn every_other_reason_comes_before_the_switch() {
     }
 }
 
+/// The deadline of 10 s is the same frame for both: with the switch off exactly those events have it
+/// as their only doubt that would be filtered otherwise.
+#[test]
+fn the_switch_moves_no_deadline() {
+    let mut seen = Vec::new();
+    for quiet in 40..=52 {
+        let [on, off] = [FilterSwitch::On, FilterSwitch::Off].map(|filter| {
+            let mut stage = running(filter, 0);
+            stage.play(&vec![QUIET; quiet]);
+            stage.play(&plant(20));
+            findings(&stage)
+        });
+        let expected = match on[..] {
+            [Finding::UsualMotion] => Finding::FilterOff,
+            [Finding::NoEvidence] => Finding::NoEvidence,
+            _ => panic!("{on:?}"),
+        };
+        assert_eq!(off, [expected], "{quiet}");
+        seen.push(expected);
+    }
+    seen.dedup();
+    assert_eq!(seen, [Finding::FilterOff, Finding::NoEvidence]);
+}
+
 #[test]
 fn another_doubt_or_a_reason_takes_the_word_back() {
     let mut stage = running(FilterSwitch::Off, 10);
