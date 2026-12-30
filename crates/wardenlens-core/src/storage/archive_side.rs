@@ -61,10 +61,14 @@ impl ArchiveAccount {
 
     /// Whether the archive's own deletions go on: it was below its floor, or the moves that
     /// succeeded would have put it there, and the goal (the floor plus the headroom when that can
-    /// be reached) is not met.
+    /// be reached) is not met. `left` is what can still be deleted: files that refused may have put
+    /// the goal out of reach, then it is the floor, and nothing goes for a floor out of reach.
     #[must_use]
-    pub fn own_excess_due(&self) -> bool {
-        falls_below(self.start, self.moved, self.floor) && self.goal.is_some_and(|g| self.free < g)
+    pub fn own_excess_due(&self, left: u64) -> bool {
+        let reach = self.free.saturating_add(left);
+        let goal = self.goal.map(|g| if g <= reach { g } else { self.floor });
+        falls_below(self.start, self.moved, self.floor)
+            && goal.is_some_and(|g| g <= reach && self.free < g)
     }
 
     /// `bytes` were deleted for a move.

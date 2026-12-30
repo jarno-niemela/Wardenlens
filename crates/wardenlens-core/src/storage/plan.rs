@@ -518,7 +518,8 @@ impl<'a> ArchiveSide<'a> {
                 evictable.arrived(seg);
             }
         }
-        while account.own_excess_due()
+        // The goal is one that the evictable video reaches.
+        while account.own_excess_due(u64::MAX)
             && let Some(old) = evictable.pop_oldest()
         {
             actions.push(Action::Delete(old.id));

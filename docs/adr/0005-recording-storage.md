@@ -627,7 +627,11 @@ actions, and the hot volume would fill meanwhile.
   causes this: aged video that the archive cannot keep stays where it is.
 - *Files that cannot be deleted* (quarantined ones too) are left out of the plan and do not count as space to win back;
   the next file goes instead, in the same tick. They are tried again in one tick of 16, those with the fewest failures
-  first; one success frees all, and so does an archive that comes or goes. A tick plans again at most twice for this.
+  first, before any other file; when one of them goes, all count again. An archive that comes or goes frees what
+  refused there, not what refused on the hot volume. A tick plans again at most twice for this.
+- *A floor of the archive that refusals put out of reach.* Its own deletions stop as soon as its free space plus the
+  files that can still go no longer reach the floor: they would lose recordings for nothing (case 4 below). When only
+  the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.
 - *An archive that deletes nothing.* After 10 ticks in which deletions of a kind (video or quarantine) only failed,
   nothing of that kind counts as deletable, so the hot volume falls back to case 3 below in time. For archive video half
   of the actions (with one action: every second tick) then still go to files never tried, oldest first, so that a long
@@ -636,9 +640,14 @@ actions, and the hot volume would fill meanwhile.
   for its copy on the archive; if that look fails, only the hot file goes. When the archive's writes have failed until it
   counted as unavailable, one hot segment is deleted before each further try, until a move works.
 - *Hot files that cannot be read* cannot move. One the archive could not keep anyway is deleted at once; any other stays,
-  and after two failures the next segments move instead. Only when the hot volume is below its emergency reserve and the
+  and after two failures the next segments move instead. When the move of a segment that the archive could not keep
+  fails for another cause (the copy cannot be checked, the index fails), it is tried again in a later tick, and only
+  after a second failure is the segment deleted. Only when the hot volume is below its emergency reserve and the
   moves of the tick do not change that, the oldest that failed twice because the file cannot be read are deleted, until
   the reserve is free again.
+- *Known limits.* The counts are in memory: restarts every few ticks, for hours, keep an archive that deletes nothing
+  from being given up. When quarantine and video there both refuse, they are given up one after the other, so the hot
+  volume gets free after about 21 ticks instead of 10.
 - *Skipped.* After a deletion on the archive was skipped (it went away, or the index failed), nothing more is deleted
   there in that tick.
 

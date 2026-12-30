@@ -20,6 +20,11 @@ const UNREAD_TRIES: u32 = 2;
 
 /// The files of one kind that refused. A file that is gone leaves with the next complete listing,
 /// so this is bounded by the rows, or by the quarantine listing.
+///
+/// `failing_ticks` only decides whether all of the kind is held back (frozen); `wait` runs while
+/// anything is held back, and when it is over `retrying` lets files in for the next tick that
+/// deletes, frozen or not. Rows are asked for with [`failed_among`](Self::failed_among) (for the
+/// archive's the loop itself adds the freeze), quarantined files with [`excluded`](Self::excluded).
 #[derive(Debug)]
 pub(crate) struct Stuck<K> {
     /// Failed tries per file.
@@ -115,12 +120,19 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         self.failed_among(all, complete)
     }
 
+    /// Whether `key` refused before: a retry begins with these.
+    pub(crate) fn refused(&self, key: &K) -> bool {
+        self.failures.contains_key(key)
+    }
+
     /// Try all of them again: the archive came or went, and with it perhaps the cause. The count of
-    /// failing ticks stays, or an archive that comes and goes would never be given up.
+    /// failing ticks stays, or an archive that comes and goes would never be given up. While frozen
+    /// this is a retry; if the last one was in the tick before, it waits one tick, so that such an
+    /// archive does not take every action.
     fn forget(&mut self) {
         self.failures.clear();
+        self.retrying = self.frozen() && self.wait > 0;
         self.wait = 0;
-        self.retrying = false;
     }
 
     /// A deletion of `key` worked or failed.
@@ -146,7 +158,7 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         if self.retrying && (self.failed || self.deleted) {
             self.retrying = false;
             self.wait = 0;
-        } else if !self.failures.is_empty() {
+        } else if self.frozen() || !self.failures.is_empty() {
             self.wait = self.wait.saturating_add(1);
             self.retrying = self.wait >= RETRY_TICKS;
         }
@@ -226,11 +238,10 @@ impl StuckFiles {
         self.moves.end_tick();
     }
 
-    /// The archive came or went: every deletion that failed is tried again.
+    /// The archive came or went: what failed there is tried again. The main disk's files keep their
+    /// marks, or one that refuses would be tried in every tick of an archive that comes and goes.
     pub(crate) fn archive_changed(&mut self) {
-        self.hot.forget();
         self.archive.forget();
-        self.hot_quarantine.forget();
         self.archive_quarantine.forget();
     }
 }
@@ -354,34 +365,42 @@ mod tests {
         assert_eq!(out(&mut s, 90..95).len(), 5);
     }
 
+    /// One deletion of each kind fails.
+    fn fail(s: &mut StuckFiles, id: SegmentId, file: &Candidate) {
+        s.hot.record(&id, false);
+        s.archive.record(&id, false);
+        s.hot_quarantine.record(file, false);
+        s.archive_quarantine.record(file, false);
+    }
+
+    /// How many files of each kind are left out, asked for as the loop does.
+    fn held_back(s: &mut StuckFiles, id: SegmentId, file: &Candidate) -> [usize; 4] {
+        [
+            s.hot.failed_among([id].iter(), true).len(),
+            s.archive.failed_among([id].iter(), true).len(),
+            s.hot_quarantine.excluded([file].into_iter(), true).len(),
+            s.archive_quarantine
+                .excluded([file].into_iter(), true)
+                .len(),
+        ]
+    }
+
     #[test]
     fn every_kind_of_file_has_its_own_retry() {
         let file = Candidate::for_test(1);
-        let mut s = StuckFiles::default();
         let id = SegmentId::new(1);
-        s.hot.record(&id, false);
-        s.archive.record(&id, false);
-        s.hot_quarantine.record(&file, false);
-        s.archive_quarantine.record(&file, false);
-        s.moves.record(&id, false);
-        assert_eq!(s.moves.failed_among([id].iter(), true).len(), 0);
-        s.moves.record(&id, false);
-        let out = |s: &mut StuckFiles| {
-            [
-                s.hot.excluded([id].iter(), true).len(),
-                s.archive.excluded([id].iter(), true).len(),
-                s.hot_quarantine.excluded([file.clone()].iter(), true).len(),
-                s.archive_quarantine
-                    .excluded([file.clone()].iter(), true)
-                    .len(),
-                s.moves.excluded([id].iter(), true).len(),
-            ]
-        };
-        assert_eq!(out(&mut s), [1; 5]);
+        let mut s = StuckFiles::default();
+        fail(&mut s, id, &file);
+        s.not_moved(id, false);
+        assert_eq!(s.unmovable([id].iter(), true).len(), 0);
+        s.not_moved(id, false);
+        assert_eq!(held_back(&mut s, id, &file), [1; 4]);
+        assert_eq!(s.unmovable([id].iter(), true).len(), 1);
         for _ in 0..RETRY_TICKS {
             s.end_tick();
         }
-        assert_eq!(out(&mut s), [0; 5]);
+        assert_eq!(held_back(&mut s, id, &file), [0; 4]);
+        assert_eq!(s.unmovable([id].iter(), true).len(), 0);
     }
 
     #[test]
@@ -412,39 +431,55 @@ mod tests {
     }
 
     #[test]
-    fn when_the_archive_comes_or_goes_every_deletion_is_tried_again() {
+    fn when_the_archive_comes_or_goes_only_its_own_files_are_tried_again() {
         let file = Candidate::for_test(1);
         let id = SegmentId::new(1);
         let mut s = StuckFiles::default();
-        let fail = |s: &mut StuckFiles| {
-            s.hot.record(&id, false);
-            s.archive.record(&id, false);
-            s.hot_quarantine.record(&file, false);
-            s.archive_quarantine.record(&file, false);
-        };
-        let out = |s: &mut StuckFiles| {
-            [
-                s.hot.excluded([id].iter(), true).len(),
-                s.archive.excluded([id].iter(), true).len(),
-                s.hot_quarantine.excluded([file.clone()].iter(), true).len(),
-                s.archive_quarantine
-                    .excluded([file.clone()].iter(), true)
-                    .len(),
-            ]
-        };
-        fail(&mut s);
+        fail(&mut s, id, &file);
         for _ in 0..5 {
             s.end_tick();
         }
         s.archive_changed();
-        assert_eq!(out(&mut s), [0; 4]);
-        // The wait for the next retry starts anew.
-        fail(&mut s);
+        assert_eq!(held_back(&mut s, id, &file), [1, 0, 1, 0]);
+        // Those of the main disk keep their own retry; the archive's starts anew.
+        fail(&mut s, id, &file);
+        for _ in 0..RETRY_TICKS - 5 {
+            s.end_tick();
+        }
+        assert_eq!(held_back(&mut s, id, &file), [0, 1, 0, 1]);
+        for _ in 0..5 {
+            s.end_tick();
+        }
+        assert_eq!(held_back(&mut s, id, &file), [0; 4]);
+    }
+
+    #[test]
+    fn a_frozen_quarantine_is_tried_again_after_the_archive_changed() {
+        let file = |n| Candidate::for_test(n);
+        let all: Vec<Candidate> = (0..20).map(file).collect();
+        let mut s = StuckFiles::default();
+        let out = |s: &mut StuckFiles| s.archive_quarantine.excluded(all.iter(), true).len();
+        for n in 0..10 {
+            s.archive_quarantine.record(&file(n), false);
+            s.end_tick();
+        }
+        assert_eq!(out(&mut s), 20, "frozen");
+        s.archive_changed();
+        assert_eq!(out(&mut s), 0, "a retry at once");
+        // It fails: still frozen, and another change right after it does not make a retry due.
+        s.archive_quarantine.record(&file(0), false);
+        s.end_tick();
+        s.archive_changed();
+        assert_eq!(out(&mut s), 20);
+        // The retry comes by itself although nothing is marked.
         for _ in 0..RETRY_TICKS - 1 {
             s.end_tick();
         }
-        assert_eq!(out(&mut s), [1; 4]);
+        assert_eq!(out(&mut s), 20);
         s.end_tick();
-        assert_eq!(out(&mut s), [0; 4]);
+        assert_eq!(out(&mut s), 0);
+        s.archive_quarantine.record(&file(0), true);
+        s.end_tick();
+        assert_eq!(out(&mut s), 0, "not frozen any more");
     }
 }

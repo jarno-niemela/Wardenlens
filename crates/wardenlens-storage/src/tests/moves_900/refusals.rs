@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use super::super::fault::count;
 use super::*;
 
-const ARCHIVE_FLOOR: Start = Start {
+pub(super) const ARCHIVE_FLOOR: Start = Start {
     hot: 40,
     hot_cap: 200_000,
     hot_free: 25_000,
@@ -17,14 +17,14 @@ const ARCHIVE_FLOOR: Start = Start {
     actions: 4,
 };
 
-fn unreadable(w: &World, numbers: std::ops::Range<i64>) {
+pub(super) fn unreadable(w: &World, numbers: std::ops::Range<i64>) {
     for n in numbers {
         let file = w.env.hot_file("cam-1", n);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
     }
 }
 
-fn fail_writes(w: &World, sticky: bool) {
+pub(super) fn fail_writes(w: &World, sticky: bool) {
     let nth = count(&w.state, Op::CreatePart) + 1;
     w.state.lock().unwrap().fault = Some(Fault {
         sticky,
@@ -103,7 +103,7 @@ fn while_the_archive_refuses_the_main_disk_deletes_without_asking_it() {
 }
 
 #[test]
-fn an_archive_that_comes_back_is_tried_again_at_once_and_so_is_the_main_disk() {
+fn an_archive_that_comes_back_is_tried_again_at_once() {
     let mut w = World::new(&Start {
         hot_free: 18_000,
         actions: 64,
@@ -476,7 +476,7 @@ fn segments_that_cannot_be_moved_are_replaced_in_the_same_tick() {
 }
 
 #[test]
-fn a_move_the_index_refuses_and_the_archive_cannot_keep_is_deleted_in_the_same_tick() {
+fn a_move_the_index_refuses_twice_and_the_archive_cannot_keep_is_deleted() {
     let mut w = World::new(&Start {
         hot: 60,
         hot_cap: 100_000,
@@ -489,8 +489,12 @@ fn a_move_the_index_refuses_and_the_archive_cannot_keep_is_deleted_in_the_same_t
         actions: 64,
     });
     w.env.index.faults.lock().unwrap().set_tier = true;
+    // Only the archive's own two go in the first tick.
     let r = w.tick();
-    assert!(r.deleted > 0 && r.moved == 0, "{r:?}");
+    assert!(r.moved == 0 && r.index_errors > 0, "{r:?}");
+    assert_eq!(w.gone_since(5), 0, "{r:?}");
+    let r = w.tick();
+    assert!(w.gone_since(5) > 0 && r.moved == 0, "{r:?}");
 }
 
 #[test]
@@ -762,7 +766,7 @@ fn one_failed_read_and_failures_with_another_cause_delete_nothing() {
 }
 
 /// Other files take `bytes` more of the main disk, or give them back.
-fn other_files(w: &World, bytes: i64) {
+pub(super) fn other_files(w: &World, bytes: i64) {
     other_files_of(&w.env.hot, bytes);
 }
 

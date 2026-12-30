@@ -9,13 +9,20 @@ use wardenlens_core::time::Timestamp;
 use crate::steps::{Kind, Place, Reason, Step, Subjects};
 
 /// The files of the archive that may be deleted now, in the order of the plan. The loop takes the
-/// first each time a deletion is due, so nothing goes before something older that can go.
+/// first each time a deletion is due, so nothing goes before something older that can go. In a
+/// retry the video that refused before comes first: it decides what can still be reached. (Such
+/// quarantined files come before all other video anyway.)
 #[derive(Debug, Default)]
 pub(crate) struct Candidates {
-    queue: VecDeque<(Timestamp, Step)>,
+    queue: VecDeque<(Rank, Step)>,
+    /// Bytes of `queue`, and of the archive's rows that are not loaded.
+    bytes: u64,
     /// What the plan moves in and deletes again: a candidate from the moment it has arrived.
     passing: HashMap<SegmentId, Timestamp>,
 }
+
+/// Whether it never refused, its time and its id.
+type Rank = (bool, Timestamp, SegmentId);
 
 const fn deletion(id: SegmentId, bytes: u64, kind: Kind) -> Step {
     let reason = Reason::OwnFloor;
@@ -28,12 +35,14 @@ const fn deletion(id: SegmentId, bytes: u64, kind: Kind) -> Step {
 }
 
 impl Candidates {
-    /// For the steps `todo` over `segments`, without what `excluded` names.
+    /// For the steps `todo` over `segments`, without what `excluded` names. `refused` tells
+    /// which video refused before.
     pub(crate) fn new(
         todo: &[Step],
         segments: &[StoredSegment],
         subjects: &Subjects,
         excluded: impl Fn(SegmentId) -> bool,
+        refused: impl Fn(SegmentId) -> bool,
     ) -> Self {
         if todo.is_empty() {
             return Self::default();
@@ -42,23 +51,32 @@ impl Candidates {
         let passing: HashSet<SegmentId> = todo.iter().filter(passes).map(|s| s.id).collect();
         let mut queue = Vec::new();
         let mut arriving = HashMap::new();
+        let mut bytes = 0_u64;
         for s in segments {
-            let kind = match subjects.get(&s.id) {
-                Some((Place::Archive, _)) => Kind::DeleteArchived { after_move: false },
-                Some((Place::Quarantine(at), _)) => Kind::DeleteQuarantined(*at),
-                Some((Place::Hot, _)) if passing.contains(&s.id) => {
-                    arriving.insert(s.id, s.ended_at);
+            let place = subjects.get(&s.id).map(|(place, _)| *place);
+            let kind = match place {
+                Some(Place::Hot) => {
+                    if passing.contains(&s.id) {
+                        arriving.insert(s.id, s.ended_at);
+                    }
                     continue;
                 }
-                _ => continue,
+                _ if excluded(s.id) => continue,
+                None => {
+                    bytes = bytes.saturating_add(s.bytes);
+                    continue;
+                }
+                Some(Place::Archive) => Kind::DeleteArchived { after_move: false },
+                Some(Place::Quarantine(at)) => Kind::DeleteQuarantined(at),
             };
-            if !excluded(s.id) {
-                queue.push((s.ended_at, deletion(s.id, s.bytes, kind)));
-            }
+            bytes = bytes.saturating_add(s.bytes);
+            let good = !refused(s.id);
+            queue.push(((good, s.ended_at, s.id), deletion(s.id, s.bytes, kind)));
         }
-        queue.sort_unstable_by_key(|(ended_at, s)| (*ended_at, s.id));
+        queue.sort_unstable_by_key(|(rank, _)| *rank);
         Self {
             queue: queue.into(),
+            bytes,
             passing: arriving,
         }
     }
@@ -66,15 +84,23 @@ impl Candidates {
     /// A segment has moved into the archive.
     pub(crate) fn arrived(&mut self, id: SegmentId, bytes: u64) {
         if let Some(ended_at) = self.passing.remove(&id) {
-            let older = |(at, s): &(Timestamp, Step)| (*at, s.id) < (ended_at, id);
+            let rank = (true, ended_at, id);
             let step = deletion(id, bytes, Kind::DeleteArchived { after_move: true });
-            let at = self.queue.partition_point(older);
-            self.queue.insert(at, (ended_at, step));
+            let at = self.queue.partition_point(|(other, _)| *other < rank);
+            self.queue.insert(at, (rank, step));
+            self.bytes = self.bytes.saturating_add(bytes);
         }
     }
 
     pub(crate) fn take_oldest(&mut self) -> Option<Step> {
-        self.queue.pop_front().map(|(_, step)| step)
+        let (_, step) = self.queue.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(step.bytes);
+        Some(step)
+    }
+
+    /// Bytes that can still be deleted.
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -145,13 +171,18 @@ mod tests {
         let after = Kind::DeleteArchived { after_move: true };
         let todo = [deletion(SegmentId::new(7), 10, after)];
         let two = |id: SegmentId| id.as_u64() == 2;
-        let mut c = Candidates::new(&todo, &segments, &subjects, two);
+        let mut c = Candidates::new(&todo, &segments, &subjects, two, |id| id.as_u64() == 5);
+        // 1, 5 and the one that is not loaded.
+        assert_eq!(c.bytes(), 30);
         c.arrived(SegmentId::new(7), 10);
         c.arrived(SegmentId::new(8), 10);
+        assert_eq!(c.bytes(), 40);
         let all: Vec<Step> = std::iter::from_fn(|| c.take_oldest()).collect();
-        assert_eq!(all[1].kind, after);
-        assert_eq!(ids(all), [1, 7, 5]);
+        assert_eq!(all[2].kind, after);
+        // 5 refused before.
+        assert_eq!(ids(all), [5, 1, 7]);
         assert!(c.is_empty());
+        assert_eq!(c.bytes(), 10);
     }
 
     #[test]

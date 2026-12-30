@@ -71,6 +71,8 @@ pub(crate) struct State {
     /// Below these top directories every call fails with `EACCES`: what a folder with another
     /// owner does. The root itself still works.
     pub(crate) locked: Vec<(Tier, &'static str)>,
+    /// Runs after each file that was unlinked.
+    pub(crate) after_unlink: Option<Box<dyn Fn(Tier) + Send>>,
 }
 
 pub(crate) type Shared = Arc<Mutex<State>>;
@@ -225,7 +227,12 @@ impl Fs for FaultFs {
                 source: Errno::PERM,
             });
         }
-        self.inner.unlink(tier, dir, name)
+        self.inner.unlink(tier, dir, name)?;
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(then) = &s.after_unlink {
+            then(tier);
+        }
+        Ok(())
     }
     fn create_part(
         &self,
