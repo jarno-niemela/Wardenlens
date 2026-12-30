@@ -45,6 +45,8 @@ wardenlens-storage = { path = "../wardenlens-storage" }
 wardenlens-tls = { path = "../wardenlens-tls" }
 wardenlens-index = { path = "../wardenlens-index" }
 wardenlens-live = { path = "../wardenlens-live" }
+# The recorder's own writer: `analysis measure` cuts recorded GOPs into the fragments of live video (#866).
+wardenlens-mp4 = { path = "../wardenlens-mp4" }
 wardenlens-onvif = { path = "../wardenlens-onvif" }
 wardenlens-secrets = { path = "../wardenlens-secrets" }
 wardenlens-vault = { path = "../wardenlens-vault" }
@@ -62,6 +64,8 @@ tempfile = { workspace = true }
 # Tests drive the real accept loop with raw sockets, and build the storage loop on one filesystem.
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "test-util"] }
 wardenlens-storage = { path = "../wardenlens-storage", features = ["test-support"] }
+# Reports of moving cells without pictures, for the judge of the events (#824) and `analysis measure` (#866).
+wardenlens-core = { workspace = true, features = ["test-support"] }
 # `Index::busy_timeout`: the tests read the scoped busy timeout back.
 wardenlens-index = { path = "../wardenlens-index", features = ["test-support"] }
 

@@ -25,7 +25,8 @@ use tower::ServiceExt as _;
 use wardenlens_core::camera::{Camera, CameraId, DisplayName, Host, ModelRef, RtspPath, StreamSet};
 use wardenlens_core::events::{
     EndReason, Event, EventCursor, EventEnd, EventFilter, EventId, EventKind, EventLimit,
-    EventListError, EventLister, EventPage, EventParts, EventSource, EventSources,
+    EventListError, EventLister, EventPage, EventParts, EventSource, EventSources, FilterReason,
+    Verdict,
 };
 use wardenlens_core::live::ClipLimits;
 use wardenlens_core::mp4box::{SliceSource, fragment_table, init_fields};
@@ -499,6 +500,10 @@ impl Env {
     }
 
     fn put_event(&self, id: u64, kind: EventKind, start: i64, end: EventEnd) {
+        self.put_judged(id, kind, start, end, Verdict::None);
+    }
+
+    fn put_judged(&self, id: u64, kind: EventKind, start: i64, end: EventEnd, verdict: Verdict) {
         let ev = Event::new(EventParts {
             id: EventId::new(id).unwrap(),
             camera: CameraId::new("cam-1").unwrap(),
@@ -507,7 +512,7 @@ impl Env {
             started_at: UnixMs::new(start).unwrap(),
             end,
             updated_at: UnixMs::new(start).unwrap(),
-            verdict: wardenlens_core::events::Verdict::None,
+            verdict,
         })
         .unwrap();
         self.events.events.lock().unwrap().push(ev);
@@ -1332,6 +1337,67 @@ async fn recap_picks_the_latest_eligible_closed_event_inside_the_window() {
         (status, code.as_str()),
         (StatusCode::NOT_FOUND, "no_qualifying_event")
     );
+}
+
+/// ADR 0017 section 7: a false alarm and an event that is being judged are passed over for an older eligible one, and are
+/// `404` alone. The verdict is read when the recap is asked for, so a later `none` or `real` makes the event eligible.
+#[tokio::test]
+async fn recap_passes_over_filtered_and_pending_events_until_they_are_judged_otherwise() {
+    let end = |at| EventEnd::Closed {
+        at: UnixMs::new(at).unwrap(),
+        reason: EndReason::Stopped,
+    };
+    let verdicts = FilterReason::ALL
+        .map(Verdict::Filtered)
+        .into_iter()
+        .map(|v| (v, false))
+        .chain([
+            (Verdict::Pending, false),
+            (Verdict::None, true),
+            (Verdict::Real, true),
+        ]);
+    for (verdict, eligible) in verdicts {
+        for query in ["", "?kind=motion"] {
+            let uri = format!("/api/v1/cameras/cam-1/recap{query}");
+            let e = env();
+            e.put(1, Tier::Hot, T0, seg(AVCC_A, 60), 60_000);
+            e.put_judged(2, EventKind::Motion, T0 + 30_000, end(T0 + 31_000), verdict);
+            let resp = e.get(&uri).await;
+            if eligible {
+                assert_eq!(resp.status(), StatusCode::OK, "{verdict:?} alone");
+                let _ = bytes_of(resp).await;
+            } else {
+                assert_eq!(
+                    error_code(resp).await,
+                    (StatusCode::NOT_FOUND, "no_qualifying_event".to_owned()),
+                    "{verdict:?} alone"
+                );
+            }
+            // With an older one that was never judged: the recap starts 2 s before the event it shows.
+            e.put_event(1, EventKind::Motion, T0 + 10_000, end(T0 + 11_000));
+            let starts = async |want: i64, what: &str| {
+                let resp = e.get(&uri).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{verdict:?} {what}");
+                assert_eq!(
+                    hdr(resp.headers(), "wardenlens-clip-start-ms"),
+                    Some(&*want.to_string()),
+                    "{verdict:?} {what}"
+                );
+                let _ = bytes_of(resp).await;
+            };
+            let newer = T0 + 28_000;
+            starts(if eligible { newer } else { T0 + 8_000 }, "with an older").await;
+            for later in [Verdict::None, Verdict::Real] {
+                e.events
+                    .events
+                    .lock()
+                    .unwrap()
+                    .retain(|ev| ev.id().get() != 2);
+                e.put_judged(2, EventKind::Motion, T0 + 30_000, end(T0 + 31_000), later);
+                starts(newer, "judged otherwise").await;
+            }
+        }
+    }
 }
 
 #[tokio::test]

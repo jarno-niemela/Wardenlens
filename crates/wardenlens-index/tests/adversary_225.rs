@@ -65,7 +65,8 @@ fn v3_fixture(f: &Fx, rows: &[&str]) {
     // dropped too: this is the schema of version 3.
     c.execute_batch(
         "ALTER TABLE cameras DROP COLUMN allow_basic_auth; \
-         DROP TABLE event_counts; DROP TABLE events; \
+         ALTER TABLE cameras DROP COLUMN motion_detect; ALTER TABLE cameras DROP COLUMN motion_method; ALTER TABLE cameras DROP COLUMN motion_sensitivity; ALTER TABLE cameras DROP COLUMN motion_device; \
+             DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration; DROP TABLE event_recovery; DROP TABLE event_counts; DROP TABLE events; \
          DROP TRIGGER tokens_auth_ins; DROP TRIGGER tokens_auth_del; DROP TRIGGER tokens_auth_upd; \
          ALTER TABLE api_tokens DROP COLUMN role; \
          DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; DROP TABLE auth_generation; \
@@ -98,7 +99,7 @@ fn every_out_of_range_flag_is_corrupt_on_both_read_paths() {
             c.execute_batch("PRAGMA ignore_check_constraints = ON;")
                 .unwrap();
             c.execute(
-                "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, ?1, ?1, ?2)",
+                "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, ?1, ?1, ?2, 0, 'auto', 'average', 'medium', 'auto')",
                 rusqlite::params![T0, bad],
             )
             .unwrap();
@@ -143,7 +144,7 @@ fn the_strict_table_refuses_a_non_integer_flag_even_with_checks_ignored() {
         .unwrap();
     for bad in ["'yes'", "1.5", "x'01'", "NULL"] {
         let r = c.execute_batch(&format!(
-            "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, {T0}, {T0}, {bad})"
+            "INSERT INTO cameras VALUES ('cam1', 'acme/c1', 554, '/main', NULL, {T0}, {T0}, {bad}, 0, 'auto', 'average', 'medium', 'auto')"
         ));
         assert!(r.is_err(), "{bad} was stored");
     }
@@ -177,7 +178,7 @@ fn a_live_wal_version_3_index_is_needs_migration_read_only_then_migrates() {
     assert_eq!(user_version(&w), 3);
     let idx = Index::open(&f.path).unwrap();
     assert_eq!(flags(&idx), [("live1".to_owned(), false)]);
-    assert_eq!(user_version(&w), 6);
+    assert_eq!(user_version(&w), 9);
 }
 
 /// A reader holding a snapshot of the version-3 schema does not block migration 4, keeps reading
@@ -200,7 +201,7 @@ fn a_concurrent_reader_does_not_block_migration_and_sees_the_column_afterwards()
     // Still the old snapshot inside the open transaction.
     assert_eq!(user_version(&r), 3);
     r.execute_batch("COMMIT").unwrap();
-    assert_eq!(user_version(&r), 6);
+    assert_eq!(user_version(&r), 9);
     let v: i64 = r
         .query_row(
             "SELECT allow_basic_auth FROM cameras WHERE id = 'old1'",

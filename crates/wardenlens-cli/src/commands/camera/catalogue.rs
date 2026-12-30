@@ -9,8 +9,9 @@ use std::num::NonZeroU16;
 
 use wardenlens_core::camera::{CameraError, DEFAULT_RTSP_PORT, ModelRef, RtspPath};
 use wardenlens_core::catalogue::{
-    CatalogueEntry, CatalogueError, EventSource, ProtocolKind, validate,
+    CatalogueEntry, CatalogueError, EventKind, EventSource, ProtocolKind, validate,
 };
+use wardenlens_core::motion::{CameraMotion, ChannelFault};
 
 /// Every entry of `cameras/`, in directory order.
 const SOURCES: [&str; 4] = [
@@ -170,6 +171,58 @@ pub(crate) fn event_channel(
         EventChannel::NoPort
     } else {
         EventChannel::NotListed
+    }
+}
+
+/// What is known of the login of a camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredLogin {
+    /// The vault has one.
+    Present,
+    /// The vault has none.
+    Missing,
+    /// The vault could not be read, or nobody looked.
+    NotChecked,
+}
+
+/// What the catalogue and the login say about the motion events of a camera of `model` whose main
+/// stream is `main`. Only its [`event_channel`] counts, because the service listens to no other one.
+/// The vendor channels do nothing without a login. ONVIF is asked without one too, and some cameras
+/// answer that, so a missing login is no fault there.
+pub(crate) fn camera_motion(
+    entries: &[CatalogueEntry],
+    model: &ModelRef,
+    main: &RtspPath,
+    login: StoredLogin,
+) -> CameraMotion {
+    let lists = |source| {
+        find(entries, model).is_some_and(|entry| {
+            let mut events = entry.events.iter();
+            events.any(|e| e.kind == EventKind::Motion && e.source == source)
+        })
+    };
+    let with_login = match login {
+        StoredLogin::Missing => CameraMotion::Unusable(ChannelFault::NoPassword),
+        StoredLogin::Present | StoredLogin::NotChecked => CameraMotion::Reported,
+    };
+    let (is_listed, motion) = match event_channel(entries, model, main) {
+        EventChannel::Unlisted | EventChannel::NotListed => (false, CameraMotion::None),
+        EventChannel::Onvif(_) => (lists(EventSource::Onvif), CameraMotion::Reported),
+        EventChannel::Baichuan(_) => (lists(EventSource::Baichuan), with_login),
+        EventChannel::Cgi { .. } => (lists(EventSource::Cgi), with_login),
+        EventChannel::NoChannel => (
+            lists(EventSource::Cgi),
+            CameraMotion::Unusable(ChannelFault::NoChannelNumber),
+        ),
+        EventChannel::NoPort => (
+            lists(EventSource::Baichuan) || lists(EventSource::Cgi),
+            CameraMotion::Unusable(ChannelFault::NoPort),
+        ),
+    };
+    if is_listed {
+        motion
+    } else {
+        CameraMotion::None
     }
 }
 
@@ -354,6 +407,78 @@ mod tests {
                 let model = parse_model("acme/m1").unwrap();
                 let got = event_channel(&[entry], &model, &main_path("/live?channel=5"));
                 assert_eq!(got, want, "{sources:?} {baichuan:?} {cgi:?}");
+            }
+        }
+    }
+
+    /// TEST-9: motion or something else on each channel, with a port for the vendor channels or not, and
+    /// a main stream path that has a channel number or not.
+    #[test]
+    fn motion_counts_only_on_the_channel_that_is_used() {
+        use CameraMotion::{None as No, Reported as Yes, Unusable};
+        const M: &str = "motion";
+        const P: &str = "person";
+        type Row = (&'static [(&'static str, &'static str)], [CameraMotion; 3]);
+        let no_port = Unusable(ChannelFault::NoPort);
+        let no_number = Unusable(ChannelFault::NoChannelNumber);
+        // events; the answer with ports and a number, with ports only, without ports
+        let table: [Row; 14] = [
+            (&[], [No, No, No]),
+            (&[("onvif", M)], [Yes, Yes, Yes]),
+            (&[("onvif", P)], [No, No, No]),
+            (&[("onvif", P), ("onvif", M)], [Yes, Yes, Yes]),
+            (&[("baichuan", M)], [Yes, Yes, no_port]),
+            (&[("baichuan", P)], [No, No, No]),
+            (&[("cgi", M)], [Yes, no_number, no_port]),
+            (&[("cgi", P)], [No, No, No]),
+            // Motion on a channel that gives way to another one is not received.
+            (&[("baichuan", P), ("onvif", M)], [No, No, Yes]),
+            (&[("cgi", P), ("onvif", M)], [No, No, Yes]),
+            (&[("baichuan", P), ("cgi", M)], [No, No, no_port]),
+            (&[("baichuan", M), ("cgi", P)], [Yes, Yes, no_port]),
+            (&[("baichuan", M), ("onvif", P)], [Yes, Yes, No]),
+            (&[("cgi", M), ("onvif", P)], [Yes, no_number, No]),
+        ];
+        for (events, wants) in table {
+            for ((port, main), want) in [
+                ("port = 8123\n", "/live?channel=5"),
+                ("port = 8123\n", "/live"),
+                ("", "/live?channel=5"),
+            ]
+            .into_iter()
+            .zip(wants)
+            {
+                let mut text = format!(
+                    "vendor = \"Acme\"\nmodel = \"M1\"\nsupport = \"partial\"\n\
+                     [[protocols]]\nkind = \"baichuan\"\n{port}\
+                     [[protocols]]\nkind = \"dahua_cgi\"\n{port}\
+                     [[evidence]]\nreference = \"synthetic\"\n"
+                );
+                for (source, kind) in events {
+                    write!(text, "[[events]]\nkind = \"{kind}\"\nsource = \"{source}\"\nstatus = \"observed\"\n").unwrap();
+                }
+                let entries = [CatalogueEntry::from_toml_str(&text).unwrap()];
+                let of = |model, login| {
+                    let model = parse_model(model).unwrap();
+                    camera_motion(&entries, &model, &main_path(main), login)
+                };
+                let is_onvif = matches!(
+                    event_channel(&entries, &parse_model("acme/m1").unwrap(), &main_path(main)),
+                    EventChannel::Onvif(_)
+                );
+                let without = match want {
+                    Yes if !is_onvif => Unusable(ChannelFault::NoPassword),
+                    other => other,
+                };
+                for (login, want) in [
+                    (StoredLogin::Present, want),
+                    (StoredLogin::NotChecked, want),
+                    (StoredLogin::Missing, without),
+                ] {
+                    let case = format!("{events:?} {port:?} {main} {login:?}");
+                    assert_eq!(of("acme/m1", login), want, "{case}");
+                    assert_eq!(of("acme/none", login), No, "{case}");
+                }
             }
         }
     }

@@ -230,6 +230,47 @@ fn rerun_is_idempotent_and_updates_the_credential() {
     assert_eq!(site.vault().list().unwrap().len(), 3);
 }
 
+/// #826: the import says which camera lost its motion mask, and no other row does. The service that
+/// runs meanwhile cannot save the old mask back.
+#[test]
+fn a_reimport_with_another_host_tells_that_the_motion_mask_was_dropped() {
+    let site = Site::new();
+    site.init_key();
+    let two = |host: &str| {
+        site.xml(&format!(
+            "{}{}",
+            cam(1, NAME, host, "/stream1", USER, PASSWORD),
+            cam(2, "Other", "192.0.2.78", "/stream1", USER, PASSWORD)
+        ))
+    };
+    assert!(site.import(&two(HOST), &[]).status.success());
+    let mut service = wardenlens_index::Index::open(&site.p("state/index.db")).unwrap();
+    let known: Vec<_> = service
+        .list_cameras(&[])
+        .unwrap()
+        .iter()
+        .map(wardenlens_index::StoredCamera::registration)
+        .collect();
+    for of in &known {
+        service.save_learned_mask(of, b"learned").unwrap();
+    }
+    let out = site.import(&two("192.0.2.79"), &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let told: Vec<_> = stdout
+        .lines()
+        .filter(|l| l.contains("motion mask was dropped"))
+        .collect();
+    assert_eq!(told.len(), 1, "{stdout}");
+    assert!(told[0].starts_with("agentdvr-1 "), "{stdout}");
+    no_secrets(&out);
+    assert!(matches!(
+        service.save_learned_mask(&known[0], b"learned"),
+        Err(wardenlens_index::IndexError::CameraNotRegistered)
+    ));
+    service.save_learned_mask(&known[1], b"more").unwrap();
+}
+
 /// #225: an import never turns the Basic opt-in on, and a re-import writes the registry row
 /// again with it off (fail closed): the operator sets it afterwards with `camera set`.
 #[test]

@@ -2,6 +2,7 @@
 //! frame on, in fixed memory.
 
 use super::super::grid::CellSet;
+use super::cause::Passing;
 use super::constants::{
     CENTRE_PARTS, DIRECTED_WAY, EDGE_REACH, LARGEST_USUAL_BLOB, MOVING_SWELL_TENTHS, MOVING_WAY,
     PASSING_WAY, SWELL_CELLS, SWELL_FRAMES, SWELL_TENTHS,
@@ -249,10 +250,18 @@ impl Way {
         })
     }
 
-    /// Whether somebody or something goes through, comes near or is too large.
-    pub(super) fn passes(&self) -> bool {
+    /// Whether somebody or something goes through, comes near or is too large, and
+    /// by which of these.
+    pub(super) fn passing(&self) -> Option<Passing> {
         let extent = self.extent();
-        self.has_large_blob || extent.passes() || self.swells(extent.way() >= MOVING_WAY)
+        if self.has_large_blob {
+            Some(Passing::Size)
+        } else if extent.passes() {
+            Some(Passing::Movement)
+        } else {
+            let is_moving = extent.way() >= MOVING_WAY;
+            self.swells(is_moving).then_some(Passing::Swelling)
+        }
     }
 
     /// Whether the size at the end is another one than at the start.

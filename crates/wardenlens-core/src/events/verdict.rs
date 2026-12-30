@@ -7,6 +7,9 @@ use super::EventKind;
 pub(super) const JUDGED_KIND: EventKind = EventKind::Motion;
 
 /// Why an event was filtered (ADR 0017 sections 5 and 6; stored codes are append-only).
+///
+/// A new reason needs a new migration of the index that at least raises its schema version, so that
+/// an older build refuses the file as too new instead of reporting a corrupt row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FilterReason {
@@ -92,6 +95,16 @@ impl Verdict {
             (Self::Real | Self::None | Self::Filtered(_), _) | (Self::Pending, Self::Pending) => {
                 false
             }
+        }
+    }
+
+    /// Whether a closed event with this verdict can have a recap (ADR 0017 section 7): not a false alarm, nor one that is
+    /// still being judged.
+    #[must_use]
+    pub const fn recap_eligible(self) -> bool {
+        match self {
+            Self::None | Self::Real => true,
+            Self::Pending | Self::Filtered(_) => false,
         }
     }
 

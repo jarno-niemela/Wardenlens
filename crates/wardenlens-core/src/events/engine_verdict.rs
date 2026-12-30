@@ -7,14 +7,14 @@ use super::engine::{Engine, sync};
 use super::engine_key::{DueKind, KeyState, OpenEv};
 use super::engine_rules::{Shared, Who};
 use super::verdict::JUDGED_KIND;
-use super::{Arrival, Change, EndReason, EventId, EventSources, Transition, Verdict};
+use super::{Arrival, Change, EndReason, EventId, EventSources, OpenTimes, Transition, Verdict};
 use crate::camera::CameraId;
-use crate::time::UnixMs;
+use crate::time::{MonoMs, UnixMs};
 
 /// How long the newest valid frame keeps the analysis of its camera alive.
 const LEASE_MS: u64 = 5_000;
-/// A pending verdict becomes `None` this long after the open.
-const PENDING_MS: u64 = 10_000;
+/// A pending verdict becomes `None` this long after the open. The judge gives up then, too.
+pub(crate) const PENDING_MS: u64 = 10_000;
 /// The same with a second look running.
 const SECOND_LOOK_MS: u64 = 30_000;
 /// How long a closed event is kept for a late verdict.
@@ -22,8 +22,9 @@ const KEEP_MS: u64 = 30_000;
 /// Closed events kept per camera. The open limit allows 10 + 3 opens in [`KEEP_MS`] and one event
 /// was open before, so the engine's own policy never needs more.
 const MAX_KEPT: usize = 14;
-/// An event closes as filtered only if the newest valid frame is at most this old.
-const FRESH_MS: u64 = 2_000;
+/// An event closes as filtered only if the newest valid frame is at most this old. The judge asks for
+/// the same.
+pub(crate) const FRESH_MS: u64 = 2_000;
 
 /// A closed event that a late verdict may still change.
 #[derive(Debug, Clone)]
@@ -237,21 +238,24 @@ impl Shared {
     /// released at once; otherwise a late `filtered` within its 30 s releases them.
     ///
     /// `wall` is `d` on the clock of the input that fired the close, not the stored end, which is
-    /// counted from the old start: a step of the wall clock would never heal in endless motion.
+    /// counted from the old start: a step of the wall clock would never heal in endless motion. It is
+    /// `None` if that clock is broken; then the stored end is the better start, because an event of the
+    /// year 2000 is pruned at once.
     pub(super) fn latched_by_last(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
         sources: u8,
-        (wall, d): (UnixMs, u64),
+        (wall, d): (Option<UnixMs>, u64),
     ) {
         let Some(kept) = k.kept.back_mut() else {
             return; // not a judged kind
         };
         if kept.ev.verdict.filter_reason().is_some() {
             // It was judged after its open, so `d` is after the open too.
-            self.unlatch(out, who, k, sources, wall, d);
+            let start = wall.unwrap_or(kept.end.0);
+            self.unlatch(out, who, k, sources, start, d);
         } else {
             kept.latched = sources;
         }
@@ -322,6 +326,18 @@ impl Shared {
 }
 
 impl Engine {
+    /// When `motion` event `id` of `camera` began. The engine knows it while the event is open and
+    /// for 30 s after its close, so ask after the step that opened it, also if the same step closed it.
+    #[must_use]
+    pub fn open_times(&self, camera: &CameraId, id: EventId) -> Option<OpenTimes> {
+        let k = self.keys.get(camera)?.get(&JUDGED_KIND)?;
+        let mut held = k.kept.iter().map(|kept| &kept.ev).chain(&k.ev);
+        held.find(|e| e.id == id).map(|e| OpenTimes {
+            started: MonoMs::from_millis(e.started_mono),
+            opened: MonoMs::from_millis(e.opened_mono),
+        })
+    }
+
     /// `EngineInput::Analysis`.
     pub(super) fn analysis(&mut self, camera: &CameraId, at: Arrival, out: &mut Vec<Transition>) {
         let m = self.advance(at);

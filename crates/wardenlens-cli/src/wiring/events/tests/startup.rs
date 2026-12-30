@@ -153,3 +153,21 @@ async fn a_failed_start_up_attempt_logs_the_stores_error() {
         "{text}"
     );
 }
+
+/// Every retry asks with the time of the start: what the recorders store meanwhile must not count
+/// as the end of the last run.
+#[tokio::test(start_paused = true)]
+async fn every_attempt_of_the_recovery_gets_the_time_of_the_start() {
+    let store = FakeStore::with(|s| s.recover_failures = 2);
+    let now = Arc::new(AtomicU64::new(u64::try_from(T0).unwrap()));
+    let clock = wall_clock(&now);
+    let ticking = move || {
+        now.fetch_add(1_000, Ordering::SeqCst);
+        clock()
+    };
+    let wall = WallClock(Some(Arc::new(ticking)));
+    startup(&*store, &wall, &tuning(), &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(store.state(|s| s.recover_nows.clone()), [ms(T0 + 1_000); 3]);
+}

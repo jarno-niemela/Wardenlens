@@ -41,6 +41,7 @@ use wardenlens_core::camera::{
 };
 use wardenlens_core::config::Config;
 use wardenlens_core::entry::EntryKind;
+use wardenlens_decode::DecoderCommand;
 use wardenlens_fsutil::{FileLock, FsError, PrivateFile, check_parent, open_private_file};
 use wardenlens_index::{Index, IndexError};
 use wardenlens_ingest::{InstantClock, OpenOptions, RetinaSource};
@@ -54,9 +55,9 @@ use super::import::vault_path;
 use super::{Context, report_error};
 use crate::config_file::{ConfigFileError, load, resolve_path};
 use crate::wiring::{
-    Accept, CameraInput, EventInputs, FingerprintKey, FingerprintKeyUnavailable, RELOAD_POLL,
-    ServeError, Stopped, SystemClock, TlsFileError, TlsFiles, TlsListener, Tuning, clean_budget,
-    load_tls, raise_nofile_limit, release_runtime_within, run,
+    Accept, AnalysisTuning, CameraInput, EventInputs, FingerprintKey, FingerprintKeyUnavailable,
+    RELOAD_POLL, ServeError, Stopped, SystemClock, TlsFileError, TlsFiles, TlsListener, Tuning,
+    clean_budget, load_tls, raise_nofile_limit, release_runtime_within, run,
 };
 
 /// Why `serve` failed.
@@ -154,7 +155,13 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
         .build()
         .map_err(CommandError::Runtime)?;
     let signalled = Arc::new(OnceLock::new());
-    let tuning = Tuning::default();
+    let tuning = Tuning {
+        analysis: AnalysisTuning {
+            decoder: decoder(),
+            ..AnalysisTuning::default()
+        },
+        ..Tuning::default()
+    };
     let limit = tuning.shutdown_deadline;
     let result = runtime.block_on(async {
         let listener = TcpListener::bind(config.listen())
@@ -195,6 +202,20 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
         }
     });
     finish(runtime, result, signalled.get().copied(), limit)
+}
+
+/// The decoder of the video analysis as the container image has it (ADR 0017 section 2).
+const DECODER_PROGRAM: &str = "/usr/local/libexec/wardenlens/ffmpeg";
+
+/// How the decoder is started: by this program, which locks itself in and then becomes [`DECODER_PROGRAM`]. Without
+/// its own path the service runs without the analysis.
+fn decoder() -> Option<DecoderCommand> {
+    let launcher = std::env::current_exe()
+        .inspect_err(|e| tracing::error!(error = %e, "the path of this program is not known"))
+        .ok()?;
+    DecoderCommand::new(launcher, DECODER_PROGRAM)
+        .inspect_err(|e| tracing::error!(error = %e, "the decoder cannot be started"))
+        .ok()
 }
 
 /// What [`run`] is given besides the listener.
@@ -382,6 +403,7 @@ pub(super) fn camera_set(
                     camera,
                     source,
                     sub,
+                    registration: Some(s.registration()),
                 });
             }
             Err(reason) => {
@@ -442,6 +464,18 @@ mod tests {
     use wardenlens_vault::Scan;
 
     use super::*;
+
+    #[test]
+    fn the_decoder_is_the_one_of_the_image_and_this_program_starts_it() {
+        let decoder = decoder().unwrap();
+        assert_eq!(
+            decoder.program(),
+            Path::new("/usr/local/libexec/wardenlens/ffmpeg")
+        );
+        let command = format!("{decoder:?}");
+        let me = std::env::current_exe().unwrap();
+        assert!(command.contains(me.to_str().unwrap()), "{command}");
+    }
 
     /// A log writer the test reads back.
     #[derive(Clone, Default)]
@@ -717,6 +751,22 @@ mod tests {
         for camera in ["camera=cam-a", "camera=cam-c"] {
             let none = log.matching(&["WARN", "no event source", camera]);
             assert_eq!(none.len(), 1, "{camera}: {}", log.text());
+        }
+    }
+
+    /// What is learned is kept under the registration of the listing that started the camera (#827).
+    #[test]
+    fn a_camera_brings_its_registration_from_the_listing() {
+        let site = Site::new();
+        site.add("cam-a", true, true, None);
+        site.add("cam-b", true, true, None);
+        let set = site.camera_set(FingerprintKey::random());
+        let index = Index::open(site.config.database_path()).unwrap();
+        let catalogue = crate::commands::camera::catalogue().unwrap();
+        let listed = index.list_cameras(&catalogue).unwrap();
+        assert_eq!((set.cameras.len(), listed.len()), (2, 2));
+        for (input, stored) in set.cameras.iter().zip(&listed) {
+            assert_eq!(input.registration, Some(stored.registration()));
         }
     }
 

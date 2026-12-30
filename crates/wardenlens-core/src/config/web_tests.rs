@@ -57,8 +57,9 @@ fn every_new_key_has_the_adr_default() {
     assert!(!c.has_tls());
     assert_eq!(c.allowed_origins(), []);
     assert_eq!(c.hsts_max_age_secs(), 86_400);
-    assert_eq!(c.session_idle_secs(), 43_200);
-    assert_eq!(c.session_absolute_secs(), 604_800);
+    assert_eq!(c.session_idle_secs(), 34_560_000);
+    assert_eq!(c.session_absolute_secs(), 0);
+    assert!(c.session_limits_unset());
     assert_eq!(c.assets_dir(), None);
     assert_eq!(c.environment(), Environment::Production);
     assert_eq!(c.trusted_proxies(), []);
@@ -332,29 +333,41 @@ fn hsts_max_age_range() {
 #[test]
 fn session_lifetime_ranges_and_order() {
     let auth = |lines: &str| parse(&plus(&format!("[auth]\n{lines}")));
-    for (v, ok) in [(599, false), (600, true), (604_800, true), (604_801, false)] {
+    for (v, ok) in [
+        (599, false),
+        (600, true),
+        (34_560_000, true),
+        (34_560_001, false),
+    ] {
         let r = auth(&format!(
-            "session_idle_secs = {v}\nsession_absolute_secs = 2592000"
+            "session_idle_secs = {v}\nsession_absolute_secs = 34560000"
         ));
         assert_eq!(r.is_ok(), ok, "idle {v}: {r:?}");
         if !ok {
-            assert_eq!(r, Err(out_of_range("auth.session_idle_secs", 600, 604_800)));
+            assert_eq!(
+                r,
+                Err(out_of_range("auth.session_idle_secs", 600, 34_560_000))
+            );
         }
     }
     for (v, ok) in [
+        (-1, false),
+        (0, true),
+        (1, false),
         (3_599, false),
         (3_600, true),
-        (2_592_000, true),
-        (2_592_001, false),
+        (34_560_000, true),
+        (34_560_001, false),
     ] {
         let r = auth(&format!(
             "session_idle_secs = 600\nsession_absolute_secs = {v}"
         ));
         assert_eq!(r.is_ok(), ok, "absolute {v}: {r:?}");
         if !ok {
+            let e = r.unwrap_err();
             assert_eq!(
-                r,
-                Err(out_of_range("auth.session_absolute_secs", 3_600, 2_592_000))
+                e.to_string(),
+                "key auth.session_absolute_secs must be 0 (no limit) or in the range 3600 to 34560000"
             );
         }
     }
@@ -365,14 +378,57 @@ fn session_lifetime_ranges_and_order() {
         Err(ConfigError::SessionIdleAboveAbsolute)
     );
     assert_eq!(
-        auth("session_absolute_secs = 3600"),
-        Err(ConfigError::SessionIdleAboveAbsolute),
-        "default idle 43200 above an absolute of 3600"
-    );
-    assert_eq!(
         auth("session_idle_secs = \"1\""),
         Err(ConfigError::WrongType {
             key: "auth.session_idle_secs"
+        })
+    );
+}
+
+/// ADR 0020 section 1: what each combination of set and unset keys means, `(idle, absolute, unset)`.
+#[test]
+fn session_limits_that_are_not_set_follow_the_ones_that_are() {
+    for (lines, want) in [
+        ("", (34_560_000, 0, true)),
+        // Only the absolute limit: the idle default is capped by it, so the install still starts.
+        ("session_absolute_secs = 3600", (3_600, 3_600, false)),
+        ("session_absolute_secs = 604800", (604_800, 604_800, false)),
+        (
+            "session_absolute_secs = 34560000",
+            (34_560_000, 34_560_000, false),
+        ),
+        ("session_absolute_secs = 0", (34_560_000, 0, false)),
+        // Only the idle limit: no absolute limit any more.
+        ("session_idle_secs = 43200", (43_200, 0, false)),
+        ("session_idle_secs = 34560000", (34_560_000, 0, false)),
+        // Explicit values keep their meaning, also when they are the former defaults, and with
+        // no absolute limit no idle limit is above it.
+        (
+            "session_idle_secs = 43200\nsession_absolute_secs = 604800",
+            (43_200, 604_800, false),
+        ),
+        (
+            "session_idle_secs = 604800\nsession_absolute_secs = 2592000",
+            (604_800, 2_592_000, false),
+        ),
+        (
+            "session_idle_secs = 600\nsession_absolute_secs = 0",
+            (600, 0, false),
+        ),
+    ] {
+        let c = parse(&plus(&format!("[auth]\n{lines}"))).unwrap();
+        let got = (
+            c.session_idle_secs(),
+            c.session_absolute_secs(),
+            c.session_limits_unset(),
+        );
+        assert_eq!(got, want, "{lines}");
+    }
+    let bad = parse(&plus("[auth]\nsession_absolute_secs = \"0\""));
+    assert_eq!(
+        bad,
+        Err(ConfigError::WrongType {
+            key: "auth.session_absolute_secs"
         })
     );
 }
@@ -712,7 +768,8 @@ fn example_file_documents_every_key_and_the_documented_values_parse() {
     assert!(c.has_tls());
     assert_eq!(c.allowed_origins().len(), 1);
     assert_eq!(c.hsts_max_age_secs(), 86_400);
-    assert_eq!(c.session_idle_secs(), 43_200);
+    assert_eq!(c.session_idle_secs(), 34_560_000);
+    assert_eq!(c.session_absolute_secs(), 0);
     assert!(c.assets_dir().is_some());
     assert_eq!(c.trusted_proxies().len(), 1);
     assert_eq!(c.local_networks().len(), 1);

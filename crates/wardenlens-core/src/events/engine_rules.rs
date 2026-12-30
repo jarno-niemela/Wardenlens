@@ -44,6 +44,12 @@ pub(super) fn wall_before(wall: UnixMs, ms: u64) -> UnixMs {
     UnixMs::new(wall.as_i64().saturating_sub(ms)).unwrap_or(UnixMs::MIN)
 }
 
+/// Whether `wall` is a value to which the wall clock is clamped when it shows a time outside 2000 to
+/// 2099. It then says nothing about the time.
+pub(super) fn is_clamp(wall: UnixMs) -> bool {
+    wall == UnixMs::MIN || wall == UnixMs::MAX
+}
+
 impl Shared {
     pub(super) fn max_open_ms(&self) -> u64 {
         self.policy.max_open().as_millis()
@@ -147,13 +153,13 @@ impl Shared {
     }
 
     /// Handles the key's earliest deadline `due`, at instant `d`, which is `wall` on the wall clock of
-    /// the input that fires it.
+    /// the input that fires it; `None` if that clock is broken.
     pub(super) fn on_due(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
-        (wall, d): (UnixMs, u64),
+        (wall, d): (Option<UnixMs>, u64),
         due: DueKind,
     ) {
         let hold = self.hold_ms();

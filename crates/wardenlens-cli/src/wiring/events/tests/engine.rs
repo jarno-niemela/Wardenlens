@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use wardenlens_core::events::{
-    Engine, EnginePolicy, EventFeed, EventSubscribe, FeedError, SignalState,
+    Engine, EngineCounters, EnginePolicy, EventFeed, EventSubscribe, FeedError, SignalState,
 };
 use wardenlens_core::time::{DurationMs, MonotonicClock};
 use wardenlens_ingest::InstantClock;
@@ -27,12 +27,13 @@ fn rig(policy: EnginePolicy) -> Rig {
     let hub = Arc::new(Hub::new());
     let feed = hub.subscribe().feed;
     let (tx, rx) = mpsc::channel(engine_task::INTAKE_CAPACITY);
+    let (_, judged) = mpsc::channel(1);
     let mono = InstantClock::new();
     let wall = WallClock::system();
     let task = tokio::spawn(engine_task::run(
         Engine::new(policy, eid(1)),
         Arc::clone(&hub),
-        rx,
+        (rx, judged),
         (wall, mono),
         engine_task::TICK,
     ));
@@ -208,4 +209,35 @@ async fn the_engine_task_never_waits_for_the_store() {
         assert_eq!(r.feed.recv().await.unwrap().change, Change::Opened);
     }
     assert_eq!(r.hub.queued(), 50);
+}
+
+/// Each counter that should stay 0 is logged at `error` once per increase, with its value.
+#[test]
+fn a_counter_that_should_stay_zero_is_logged_once_per_increase() {
+    type Set = fn(&mut EngineCounters, u64);
+    let table: [(&str, &str, Set); 2] = [
+        ("invalid=", "invalid transition", |c, n| {
+            c.invalid_transitions = n;
+        }),
+        ("evicted=", "gave up closed events", |c, n| {
+            c.kept_evicted = n;
+        }),
+    ];
+    for (field, text, set) in table {
+        let logs = capture_logs();
+        let mut seen = engine_task::Seen::default();
+        let mut counters = EngineCounters::default();
+        engine_task::report(counters, &mut seen);
+        assert_eq!(logs.text(), "");
+        for n in [2, 2, 3] {
+            set(&mut counters, n);
+            engine_task::report(counters, &mut seen);
+        }
+        let log = logs.text();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        for (line, n) in log.lines().zip([2, 3]) {
+            assert!(line.contains("ERROR") && line.contains(text), "{line}");
+            assert!(line.contains(&format!("{field}{n}")), "{line}");
+        }
+    }
 }

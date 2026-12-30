@@ -34,6 +34,10 @@
 //! and the shutdown order. All of it runs in tasks of its own, so a source or the store failing never reaches a
 //! camera's recorder, live hub or sub session.
 //!
+//! **Video analysis** (ADR 0017, #822): one task per camera with a sub stream decodes that stream in a child process
+//! and keeps the cell activity of the last seconds; see [`analysis`]. It holds the sub session, asks for it only
+//! while the main stream runs, and `analysis.enabled = false` turns all of it off.
+//!
 //! Per camera: a recorder (on a blocking thread), an ingest supervisor (async), and two small
 //! watcher tasks (connection state for the API, a full-volume wake for the storage loop). A camera
 //! that cannot be set up is logged by id and skipped; the others run. Decrypted credentials exist
@@ -50,10 +54,12 @@
 //! moves, a recorder stuck in `fsync`). Abandoning a tier move or a `.part` file is crash-safe
 //! (ADR 0005 sections 7 and 9: the same state a power cut leaves, repaired at the next start).
 
+mod analysis;
 mod backoff_log;
 mod events;
 mod http;
 mod index;
+mod judge;
 mod limits;
 mod live;
 mod lock;
@@ -77,11 +83,12 @@ use wardenlens_api::{
 };
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
-use wardenlens_core::connection::Backoff;
+use wardenlens_core::connection::{Backoff, ConnectionState};
+use wardenlens_core::motion::MotionMask;
 use wardenlens_core::recording::{RecordingError, SegmentConfig};
 use wardenlens_core::time::Timestamp;
 use wardenlens_fsutil::RootDir;
-use wardenlens_index::Index;
+use wardenlens_index::{Index, Registration};
 use wardenlens_ingest::{
     CancelToken, InstantClock, SplitMixJitter, StreamSource, Supervisor, SupervisorConfig,
 };
@@ -93,6 +100,7 @@ use wardenlens_storage::{
     VolumeUsage,
 };
 
+pub(crate) use self::analysis::Tuning as AnalysisTuning;
 #[cfg(test)]
 pub(crate) use self::events::NoSource;
 pub(crate) use self::events::{
@@ -125,11 +133,32 @@ pub(crate) struct CameraInput<S> {
     pub(crate) camera: Camera,
     pub(crate) source: S,
     pub(crate) sub: Option<S>,
+    /// Which camera and view this is, from the listing that `camera` comes from: what is learned of it is kept under
+    /// this. `None`: it is not kept.
+    pub(crate) registration: Option<Registration>,
 }
 
 /// The hub handles of the cameras that started (a test hook).
 #[cfg(test)]
 pub(crate) type LiveProbe = Arc<std::sync::Mutex<Vec<wardenlens_live::HubHandle<InstantClock>>>>;
+
+/// What the analysis shows of the cameras that started (a test hook).
+#[cfg(test)]
+pub(crate) type AnalysisProbe = Arc<std::sync::Mutex<Vec<(CameraId, analysis::View)>>>;
+
+/// Any monotonic clock (a test hook).
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestClock(
+    pub(crate) Arc<dyn wardenlens_core::time::MonotonicClock + Send + Sync>,
+);
+
+#[cfg(test)]
+impl wardenlens_core::time::MonotonicClock for TestClock {
+    fn now(&self) -> wardenlens_core::time::MonoMs {
+        self.0.now()
+    }
+}
 
 /// Knobs with production defaults; tests shrink them.
 #[derive(Clone)]
@@ -146,6 +175,14 @@ pub(crate) struct Tuning {
     pub(crate) events: events::Tuning,
     /// Connections served now and at most; read at shutdown.
     pub(crate) stats: ConnectionStats,
+    /// The decoder of the video analysis, and its timing.
+    pub(crate) analysis: analysis::Tuning,
+    /// Test hook: what the analysis shows of each camera is pushed here when it starts.
+    #[cfg(test)]
+    pub(crate) analysis_probe: Option<AnalysisProbe>,
+    /// Test hook: what gives the video of the analysis its arrival times, in place of the clock of the events.
+    #[cfg(test)]
+    pub(crate) analysis_clock: Option<TestClock>,
     /// Test hook run before each recorder is built (to hold a camera in start-up).
     #[cfg(test)]
     pub(crate) before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -194,6 +231,11 @@ impl Default for Tuning {
             recorder: RecorderConfig::default(),
             events: events::Tuning::default(),
             stats: ConnectionStats::default(),
+            analysis: analysis::Tuning::default(),
+            #[cfg(test)]
+            analysis_probe: None,
+            #[cfg(test)]
+            analysis_clock: None,
             #[cfg(test)]
             before_recorder: None,
             #[cfg(test)]
@@ -266,7 +308,11 @@ impl wardenlens_core::time::Clock for SystemClock {
 /// A camera whose tasks are running.
 struct Running {
     id: CameraId,
+    /// As in [`CameraInput`].
+    registration: Option<Registration>,
     supervisor: JoinHandle<()>,
+    /// The state of the main stream.
+    link: watch::Receiver<ConnectionState>,
     /// The on-demand sub-stream session's handle and actor; `None` for a camera without a sub stream, or with
     /// live off. The actor ends with the service's ingest token and is joined after every main stream.
     sub: Option<(live::SubCamera, JoinHandle<()>)>,
@@ -435,6 +481,7 @@ where
     let (snapshots_tx, snapshots_rx) = watch::channel(looper.snapshot());
     let storage = storage_task::spawn(looper, tuning.storage_interval, snapshots_tx, wall_now)
         .map_err(ServeError::Thread)?;
+    let mono = event_sources.mono;
     let (event_service, event_ports) =
         events::start(&index, event_sources, snapshots_rx.clone(), tuning.events);
     let links = Links::default();
@@ -460,7 +507,8 @@ where
         &storage,
     )
     .await;
-    tracing::info!(cameras = %running.len(), "recording started");
+    let judged = (&event_service, &index);
+    let analysis = start_analysis((config, &tuning), &running, mono, judged, &cancel);
 
     let parts = (session_settings, directory, snapshots_rx);
     let ui = (config.assets_dir(), &tuning);
@@ -485,6 +533,7 @@ where
     let parts = Parts {
         running,
         events: event_service,
+        analysis,
         storage,
         http,
         stop_http,
@@ -578,6 +627,49 @@ fn layer_routes(
     live::with_route(router, config, hubs, live_limits, stop_http)
 }
 
+/// Starts the video analysis of the cameras that started, and the judges between it and `events`, which keep what they
+/// learn in `index`.
+fn start_analysis(
+    (config, tuning): (&Config, &Tuning),
+    running: &[Running],
+    clock: InstantClock,
+    (events, index): (&events::Service, &SharedIndex),
+    cancel: &CancelToken,
+) -> (analysis::Service, judge::Service) {
+    let cameras = running.iter().map(|r| analysis::Input {
+        id: r.id.clone(),
+        sub: r.sub.as_ref().map(|(sub, _)| sub.clone()),
+        main: r.link.clone(),
+    });
+    let enabled = config.analysis_enabled();
+    #[cfg(test)]
+    let clock = tuning
+        .analysis_clock
+        .clone()
+        .unwrap_or(TestClock(Arc::new(clock)));
+    let service = analysis::start(cameras, enabled, &tuning.analysis, &clock, cancel);
+    #[cfg(test)]
+    if let Some(probe) = &tuning.analysis_probe {
+        let mut probe = probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        probe.extend(service.views.iter().cloned());
+    }
+    let masks = judge::Masks::new(index.clone(), events.has_unwritten(), cancel);
+    let inputs = service.analysed().map(|(camera, view)| {
+        let of = running.iter().find(|r| r.id == *camera);
+        let of = of.and_then(|r| r.registration.clone());
+        judge::Input {
+            camera: camera.clone(),
+            view: view.clone(),
+            mask: MotionMask::new(),
+            home: of.map(|of| (masks.clone(), of)),
+        }
+    });
+    let judges = judge::start(inputs, events.judges(), cancel);
+    (service, judges)
+}
+
 /// The live source over the cameras that started: their main hubs, and the sub sessions of those with a sub
 /// stream.
 fn hubs_of(running: &[Running]) -> live::Hubs {
@@ -664,7 +756,7 @@ fn recorder_config(config: &Config, tuning: &Tuning) -> Result<RecorderConfig, S
 }
 
 /// The settings of the session routes. The CSRF key is created on the first start and read on
-/// every start (blocking, so on the blocking pool); a failure is logged once by
+/// every start, and the session limits are applied to the stored sessions (blocking, so on the blocking pool); a failure is logged once by
 /// `sessions::prepare` and never stops the service.
 async fn session_settings(
     config: &Config,
@@ -672,8 +764,9 @@ async fn session_settings(
     bound: Option<std::net::SocketAddr>,
     tls: bool,
 ) -> Result<(SharedIndex, BackgroundIndex, sessions::Sessions), ServeError> {
+    let limits_of = config.clone();
     let (index, key) = tokio::task::spawn_blocking(move || {
-        let key = sessions::load_csrf_key(&mut index);
+        let key = sessions::start(&mut index, &limits_of, wall_now());
         (index, key)
     })
     .await
@@ -754,6 +847,7 @@ fn build_router(
 struct Parts {
     running: Vec<Running>,
     events: events::Service,
+    analysis: (analysis::Service, judge::Service),
     storage: storage_task::StorageTask,
     http: JoinHandle<()>,
     stop_http: CancelToken,
@@ -774,8 +868,15 @@ async fn shut_down(
     // and persisted, so the index, which `run` drops after this returns, closes after the last event
     // row. A store that is down cannot cost a recorder its final flush: no recorder waits for it.
     let events = tokio::spawn(parts.events.stop(deadline));
+    // The analysis began to stop with the ingest token. Its children die with it.
+    let (analysis, judges) = parts.analysis;
+    let analysis = tokio::spawn(analysis.stop(deadline));
     let mut on_time = stop_all(parts.running, parts.storage, parts.http, deadline).await;
     on_time &= within(deadline, events).await.unwrap_or(false);
+    on_time &= within(deadline, analysis).await.unwrap_or(false);
+    // They end by themselves: their reports and the engine are gone. What they learned is saved last, so that it takes no
+    // time from a recording or an event.
+    on_time &= judges.stop(deadline).await;
     tracing::info!(peak_connections = stats.peak(), "API connections at most");
     if on_time {
         Ok(Stopped::Clean)
@@ -823,6 +924,7 @@ async fn start_cameras<S: StreamSource>(
             shared,
             wake: storage.waker(),
             seed: u64::try_from(position).unwrap_or(0),
+            registration: input.registration,
         };
         if let Ok(r) = setup.start(&id, input.source, input.sub).await {
             running.push(r);
@@ -831,6 +933,7 @@ async fn start_cameras<S: StreamSource>(
             tracing::error!(camera = %id, "camera skipped: its recorder could not be set up");
         }
     }
+    tracing::info!(cameras = %running.len(), "recording started");
     (running, directory)
 }
 
@@ -940,6 +1043,7 @@ struct Setup<'a> {
     shared: &'a Shared<'a>,
     wake: Sender<Wake>,
     seed: u64,
+    registration: Option<Registration>,
 }
 
 impl Setup<'_> {
@@ -997,7 +1101,7 @@ impl Setup<'_> {
         );
         tokio::spawn(track_link(
             id.clone(),
-            state,
+            state.clone(),
             shared.links.clone(),
             wall_now,
         ));
@@ -1018,7 +1122,9 @@ impl Setup<'_> {
         });
         Ok(Running {
             id: id.clone(),
+            registration: self.registration,
             supervisor,
+            link: state,
             sub,
             live: tasks,
             live_hub: hub,

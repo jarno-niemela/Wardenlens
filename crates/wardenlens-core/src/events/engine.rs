@@ -10,7 +10,9 @@
 //!
 //! Deadlines run on the monotonic clock (`Arrival::mono`); stored times are wall-clock. Every input
 //! first expires the deadlines at or before the engine's own clock `m = max(input.mono, last m)`,
-//! then is applied, then expires again, so a rule's result does not depend on when a `Tick` ran. The
+//! then is applied, then expires again, so a rule's result does not depend on when a `Tick` ran. One
+//! exception: the event that follows a filtered one at `max_open` starts on the wall clock of the input
+//! that triggers the close, so across a step of that clock its start does depend on it. The
 //! two verdict inputs skip the second time: `Judged` can open an event too (a late `Filtered`
 //! releases the sources that a `max_open` close latched), but every timer they set, that event's
 //! included, lies after `m`.
@@ -28,13 +30,13 @@ use super::engine_key::OpenEv;
 use super::engine_key::{BURST, KeyState};
 #[cfg(test)]
 use super::engine_rules::clamp_end;
-use super::engine_rules::{Shared, Who, wall_before};
+use super::engine_rules::{Shared, Who, is_clamp, wall_before};
 use super::{
     Arrival, EndReason, EventId, EventKind, EventSource, EventSources, RawSignal, SignalState,
     Transition, Verdict,
 };
 use crate::camera::CameraId;
-use crate::time::{DurationMs, UnixMs};
+use crate::time::{DurationMs, MonoMs, UnixMs};
 
 /// Most `(camera, kind)` keys the engine keeps: 1,024 cameras (the registry's `MAX_CAMERAS`) times
 /// the 8 event kinds (ADR 0007 section 4). A signal for a key beyond this is dropped and counted
@@ -196,6 +198,15 @@ pub struct OpenEventView<'a> {
     pub sources: EventSources,
     /// Wall-clock arrival of the first active signal.
     pub started_at: UnixMs,
+}
+
+/// When an event began, on the monotonic clock. The judge needs both (ADR 0017 section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenTimes {
+    /// When its first activity arrived.
+    pub started: MonoMs,
+    /// When the engine opened it: up to 40 s later if it had to wait for a token (rule 7).
+    pub opened: MonoMs,
 }
 
 /// What the engine counted instead of doing (ADR 0007 section 4). Every field only grows.
@@ -463,7 +474,8 @@ impl Engine {
                     camera: &camera,
                     kind,
                 };
-                let due_wall = wall_before(wall, m.saturating_sub(due_at));
+                let due_wall =
+                    (!is_clamp(wall)).then(|| wall_before(wall, m.saturating_sub(due_at)));
                 self.shared.on_due(out, who, k, (due_wall, due_at), due);
             }
             sync(&mut self.deadlines, &self.shared, &camera, kind, k);

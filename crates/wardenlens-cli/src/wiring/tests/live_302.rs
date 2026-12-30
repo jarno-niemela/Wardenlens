@@ -27,10 +27,19 @@ pub(super) fn base() -> i64 {
 pub(super) enum Script {
     /// Frames pushed by the test.
     Frames(Option<mpsc::UnboundedReceiver<Frame>>),
+    /// Frames pushed by the test. The stream breaks when it drops its sender, and every later `open` fails with this
+    /// error.
+    FramesThen(Option<mpsc::UnboundedReceiver<Frame>>, IngestError),
     /// `open` succeeds every time and the stream never delivers (a connected, silent camera).
     Idle,
     /// `open` fails every time.
     Fails,
+    /// `open` fails every time with this error.
+    Refuses(IngestError),
+    /// Every stream has a picture each second, without an end.
+    Endless,
+    /// The first `open` fails, and then it is [`Script::Endless`].
+    RefusesFirst(IngestError),
     /// `open` never completes.
     Hangs,
     /// Connects and delivers these frames, then blocks its worker thread in the stream until the test releases
@@ -89,7 +98,10 @@ pub(super) struct SrcStream {
 
 enum Kind {
     Live(FakeStream),
+    UntilClosed(mpsc::UnboundedReceiver<Frame>),
     Idle,
+    /// The number of the next picture.
+    Endless(u32),
     Err(VecDeque<Frame>),
     Stall(
         VecDeque<Frame>,
@@ -109,7 +121,16 @@ impl FrameSource for SrcStream {
     async fn next_frame(&mut self) -> Result<Option<Frame>, IngestError> {
         match &mut self.kind {
             Kind::Live(s) => s.next_frame().await,
+            Kind::UntilClosed(rx) => match rx.recv().await {
+                Some(frame) => Ok(Some(frame)),
+                None => Err(IngestError::StreamFailed),
+            },
             Kind::Idle => std::future::pending().await,
+            Kind::Endless(next) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                *next += 1;
+                Ok(frames(*next - 1, 1, base()).pop())
+            }
             Kind::Err(q) => q
                 .pop_front()
                 .map_or(Err(IngestError::OpenFailed), |f| Ok(Some(f))),
@@ -146,8 +167,20 @@ impl StreamSource for Src {
                     .map(|rx| stream(Kind::Live(FakeStream(VecDeque::new(), rx))))
                     .ok_or(IngestError::OpenFailed),
             ),
+            Script::FramesThen(rx, error) => Some(
+                rx.take()
+                    .map(|rx| stream(Kind::UntilClosed(rx)))
+                    .ok_or(*error),
+            ),
             Script::Idle => Some(Ok(stream(Kind::Idle))),
             Script::Fails => Some(Err(IngestError::OpenFailed)),
+            Script::Refuses(error) => Some(Err(*error)),
+            Script::Endless => Some(Ok(stream(Kind::Endless(0)))),
+            Script::RefusesFirst(error) => {
+                let error = *error;
+                self.script = Script::Endless;
+                Some(Err(error))
+            }
             Script::Hangs => None,
             Script::StallAfter(q, release) => {
                 // The receiver moves into the one stream this source opens; a reopen fails.
@@ -264,6 +297,7 @@ async fn recorded(sub: bool, viewer: Viewer) -> Vec<Vec<u8>> {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: if sub {
                     camera_with_sub("cam-ok")
                 } else {
@@ -372,11 +406,13 @@ async fn a_camera_without_a_sub_path_runs_main_only_and_logs_once() {
         .start(
             vec![
                 CameraInput {
+                    registration: None,
                     camera: camera("cam-a", "192.0.2.10"),
                     source: Src::live(rx),
                     sub: None,
                 },
                 CameraInput {
+                    registration: None,
                     camera: camera_with_sub("cam-b"),
                     source: Src::new(Script::Fails).0,
                     sub: Some(sub_src),
@@ -425,6 +461,7 @@ async fn a_failing_sub_session_never_affects_the_main_stream() {
         let svc = site
             .start(
                 vec![CameraInput {
+                    registration: None,
                     camera: camera_with_sub("cam-ok"),
                     source: Src::live(rx),
                     sub: Some(sub),
@@ -491,6 +528,7 @@ async fn shutdown_stops_sub_sessions_within_the_deadline() {
         let svc = site
             .start(
                 vec![CameraInput {
+                    registration: None,
                     camera: camera_with_sub("cam-ok"),
                     source: Src::live(rx),
                     sub: Some(sub),
@@ -533,6 +571,7 @@ async fn a_blocked_sub_session_fails_the_shutdown_but_not_the_mains_flush() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera_with_sub("cam-ok"),
                 source: Src::live(rx),
                 sub: Some(sub),
@@ -592,6 +631,7 @@ async fn every_main_stream_is_stopped_before_any_sub_session_is_joined() {
         let (tx, rx) = mpsc::unbounded_channel();
         keep.push(tx);
         inputs.push(CameraInput {
+            registration: None,
             camera: camera_with_sub(id),
             source: Src::live(rx),
             sub: Some(Src::new(Script::Idle).0),

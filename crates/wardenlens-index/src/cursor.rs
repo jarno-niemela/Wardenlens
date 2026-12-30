@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::events::{EventCursor, EventFilter, EventKind};
+use wardenlens_core::events::{EventCursor, EventFilter, EventKind, EventShow};
 use wardenlens_core::storage::SegmentCursor;
 use wardenlens_core::time::UnixMs;
 
@@ -103,15 +103,17 @@ pub(crate) fn decode(camera: &CameraId, cursor: &SegmentCursor) -> Result<Positi
 }
 
 // The event listing cursor (ticket #312, ADR 0007 section 8): the same canonical hex of
-// `e1:<started_at_ms>:<id>:<kind mask>:<from>:<to>:<camera>`. It carries the filter fields
+// `<version>:<started_at_ms>:<id>:<kind mask>:<from>:<to>:<camera>`. The version tells which verdicts
+// the listing has (ADR 0017 section 8): `e1` is every event, as before verdicts existed, `e2s` all but
+// the filtered ones and `e2f` only those. It carries the filter fields
 // themselves (never a hash of them, which would not be stable across builds), so a cursor of
 // another filter is recognised by comparing values. An absent `from`, `to` or camera is the empty
 // text, which no number and no camera id can be.
 
-/// The most bytes an event cursor can have: `e1:` + 13 + `:` + 19 + `:` + 3 + `:` + 13 + `:` + 13
-/// + `:` + 32 bytes of payload, in hex (202), under the 256 of `EventCursor`.
+/// The most bytes an event cursor can have: `e2s:` + 13 + `:` + 19 + `:` + 3 + `:` + 13 + `:` + 13
+/// + `:` + 32 bytes of payload, in hex (204), under the 256 of `EventCursor`.
 const _: () = assert!(
-    (3 + 13 + 1 + 19 + 1 + 3 + 1 + 13 + 1 + 13 + 1 + 32) * 2
+    (4 + 13 + 1 + 19 + 1 + 3 + 1 + 13 + 1 + 13 + 1 + 32) * 2
         <= wardenlens_core::events::MAX_CURSOR_BYTES
 );
 
@@ -122,6 +124,7 @@ pub(crate) type EventPosition = Position;
 /// The filter fields as the cursor carries them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EventFilterFields {
+    show: EventShow,
     mask: u16,
     from: Option<i64>,
     to: Option<i64>,
@@ -145,10 +148,20 @@ pub(crate) fn kind_mask(filter: &EventFilter) -> u16 {
 
 fn fields_of(filter: &EventFilter) -> EventFilterFields {
     EventFilterFields {
+        show: filter.show(),
         mask: kind_mask(filter),
         from: filter.from().map(UnixMs::as_i64),
         to: filter.to().map(UnixMs::as_i64),
         camera: filter.camera().map(|c| c.as_str().to_owned()),
+    }
+}
+
+/// The cursor version of a choice of verdicts.
+fn version(show: EventShow) -> &'static str {
+    match show {
+        EventShow::All => "e1",
+        EventShow::Shown => "e2s",
+        EventShow::Filtered => "e2f",
     }
 }
 
@@ -158,7 +171,8 @@ fn opt_num(n: Option<i64>) -> String {
 
 fn event_payload(fields: &EventFilterFields, position: Position) -> String {
     format!(
-        "e1:{}:{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{}:{}",
+        version(fields.show),
         position.started_at_ms,
         position.id,
         fields.mask,
@@ -217,7 +231,7 @@ fn parse_opt(text: &str) -> Result<Option<i64>, IndexError> {
 /// # Errors
 /// [`CursorFault::Malformed`] for anything that is not exactly what [`encode_event`] produces
 /// (bad hex, version, number, camera or a non-canonical spelling), [`CursorFault::WrongFilter`]
-/// for a well-formed cursor whose camera, kinds or range differ from `filter`'s.
+/// for a well-formed cursor whose camera, kinds, range or choice of verdicts differ from `filter`'s.
 pub(crate) fn decode_event(
     filter: &EventFilter,
     cursor: &EventCursor,
@@ -226,7 +240,7 @@ pub(crate) fn decode_event(
     let payload = unhex_all(token).ok_or_else(malformed)?;
     let text = std::str::from_utf8(&payload).map_err(|_| malformed())?;
     let mut parts = text.splitn(7, ':');
-    let (Some("e1"), Some(started), Some(id), Some(mask), Some(from), Some(to), Some(camera)) = (
+    let (Some(tag), Some(started), Some(id), Some(mask), Some(from), Some(to), Some(camera)) = (
         parts.next(),
         parts.next(),
         parts.next(),
@@ -237,6 +251,10 @@ pub(crate) fn decode_event(
     ) else {
         return Err(malformed());
     };
+    let show = EventShow::ALL
+        .into_iter()
+        .find(|s| version(*s) == tag)
+        .ok_or_else(malformed)?;
     let started: i64 = started.parse().map_err(|_| malformed())?;
     let id: i64 = id.parse().map_err(|_| malformed())?;
     if UnixMs::new(started).is_err() || id < 1 {
@@ -250,6 +268,7 @@ pub(crate) fn decode_event(
         Some(camera.to_owned())
     };
     let fields = EventFilterFields {
+        show,
         mask,
         from: parse_opt(from)?,
         to: parse_opt(to)?,

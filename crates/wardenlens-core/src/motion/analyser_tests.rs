@@ -344,6 +344,50 @@ fn reports_can_be_made_without_pictures() {
 }
 
 #[test]
+fn a_kept_report_says_all_that_the_report_said() {
+    let track = TrackId::for_test;
+    let cells = block(3, 4, 2, 2);
+    let blobs = [
+        Blob::for_test(cells, track(7)),
+        Blob::for_test(cells, track(8)),
+    ];
+    let joined = [JoinedTracks {
+        from: track(8),
+        into: track(7),
+    }];
+    let ended = [EndedTrack {
+        id: track(5),
+        first: 30,
+        last: 41,
+    }];
+    let step = |cause| LightStep {
+        cause,
+        changed: cells,
+    };
+    for activity in [
+        Activity::WarmingUp,
+        Activity::LightStep(step(StepCause::Brightness)),
+        Activity::LightStep(step(StepCause::ModeChange)),
+        Activity::Valid(ValidFrame::for_test(cells, true, &blobs, &joined)),
+        Activity::Valid(ValidFrame::for_test(CellSet::default(), false, &[], &[])),
+    ] {
+        for (mode, is_plain) in [(Mode::Day, true), (Mode::Infrared, false)] {
+            let report = Report {
+                frame: 44,
+                mode,
+                is_plain,
+                spread: 25_500,
+                is_step_while_settling: is_plain,
+                is_repeat: !is_plain,
+                ended: &ended,
+                activity,
+            };
+            assert_eq!(KeptReport::from(report).report(), report);
+        }
+    }
+}
+
+#[test]
 fn a_first_picture_between_the_limits_counts_as_day() {
     let between = Picture::flat(100).with_chroma_distance(60_000);
     let mut camera = Camera::new();
@@ -525,4 +569,28 @@ proptest! {
             }
         }
     }
+}
+
+/// The reference of `detector_tests` compares the bytes of all its scenes as well.
+#[test]
+fn a_repeat_is_the_same_picture_as_the_frame_before() {
+    let mut camera = Camera::new();
+    let wall = Picture::wall();
+    assert!(!camera.report(&Picture::flat(0)).is_repeat, "the first one");
+    assert!(camera.report(&Picture::flat(0)).is_repeat);
+    assert!(!camera.report(&wall).is_repeat);
+    assert!(camera.report(&wall).is_repeat);
+    // The last pixel, by one level, and back.
+    let mut other = wall.clone();
+    let level = 1 + other.frame().luma()[FRAME_WIDTH * FRAME_HEIGHT - 1];
+    other.fill(FRAME_WIDTH - 1, FRAME_HEIGHT - 1, 1, 1, level);
+    for picture in [&other, &wall] {
+        assert!(!camera.report(picture).is_repeat);
+        assert!(camera.report(picture).is_repeat);
+    }
+    // Colour does not count, and a gap does not hide that the stream is stuck.
+    assert!(camera.report(&wall.clone().with_chroma(140)).is_repeat);
+    camera.arrival += 60_000;
+    let report = camera.report(&wall);
+    assert!(report.is_repeat && report.activity == Activity::WarmingUp);
 }

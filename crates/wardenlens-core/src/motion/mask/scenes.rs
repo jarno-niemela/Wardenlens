@@ -19,13 +19,13 @@ use super::history::History;
 use super::slot::{Hits, Slot};
 
 /// What moves in each frame.
-pub(super) type Clip = Vec<CellSet>;
+pub(in crate::motion) type Clip = Vec<CellSet>;
 
-pub(super) const QUIET: CellSet = CellSet::EMPTY;
+pub(in crate::motion) const QUIET: CellSet = CellSet::EMPTY;
 
 /// A rectangle of cells whose corner is rounded down; the part outside the
 /// picture is left out.
-pub(super) fn area(column: f64, row: f64, width: i32, height: i32) -> CellSet {
+pub(in crate::motion) fn area(column: f64, row: f64, width: i32, height: i32) -> CellSet {
     let (left, top) = (column.floor() as i32, row.floor() as i32);
     let cells = (top..top + height).flat_map(|r| (left..left + width).map(move |c| (c, r)));
     cells
@@ -33,27 +33,27 @@ pub(super) fn area(column: f64, row: f64, width: i32, height: i32) -> CellSet {
         .collect()
 }
 
-pub(super) fn overlap(a: &CellSet, b: &CellSet) -> CellSet {
+pub(in crate::motion) fn overlap(a: &CellSet, b: &CellSet) -> CellSet {
     a.iter().filter(|cell| b.contains(*cell)).collect()
 }
 
-pub(super) fn clip(frames: usize, at: impl Fn(f64) -> CellSet) -> Clip {
+pub(in crate::motion) fn clip(frames: usize, at: impl Fn(f64) -> CellSet) -> Clip {
     (0..u32::try_from(frames).unwrap())
         .map(|k| at(f64::from(k)))
         .collect()
 }
 
 /// A random number from 0 to below 1.
-pub(super) fn random(dice: &mut Dice) -> f64 {
+pub(in crate::motion) fn random(dice: &mut Dice) -> f64 {
     f64::from(dice.roll(10_000)) / 10_000.0
 }
 
-pub(super) fn between(dice: &mut Dice, low: f64, high: f64) -> f64 {
+pub(in crate::motion) fn between(dice: &mut Dice, low: f64, high: f64) -> f64 {
     low + (high - low) * random(dice)
 }
 
 /// Lays clips over `slots` quiet slots, each from its first frame on.
-pub(super) fn play(slots: usize, clips: &[(usize, Clip)]) -> Clip {
+pub(in crate::motion) fn play(slots: usize, clips: &[(usize, Clip)]) -> Clip {
     let mut frames = vec![QUIET; slots * usize::from(SLOT_FRAMES)];
     for (first, clip) in clips {
         for (frame, cells) in frames[*first..].iter_mut().zip(clip) {
@@ -64,7 +64,7 @@ pub(super) fn play(slots: usize, clips: &[(usize, Clip)]) -> Clip {
 }
 
 /// One slot with `times` clips, evenly spread.
-pub(super) fn spread(times: usize, mut next: impl FnMut() -> Clip) -> Clip {
+pub(in crate::motion) fn spread(times: usize, mut next: impl FnMut() -> Clip) -> Clip {
     let clips: Vec<_> = (0..times)
         .map(|n| (110 + n * (1300 / times), next()))
         .collect();
@@ -72,7 +72,7 @@ pub(super) fn spread(times: usize, mut next: impl FnMut() -> Clip) -> Clip {
 }
 
 /// Runs whole slots through the real tracks and returns the hits of each.
-pub(super) fn hits(frames: &[CellSet]) -> Vec<Hits> {
+pub(in crate::motion) fn hits(frames: &[CellSet]) -> Vec<Hits> {
     let (mut tracker, mut slot) = (Tracker::new(), Slot::new());
     let mut slots = Vec::new();
     for (number, cells) in (0_u64..).zip(frames) {
@@ -82,7 +82,7 @@ pub(super) fn hits(frames: &[CellSet]) -> Vec<Hits> {
         slot.observe(number, &frame, at / 50);
         slot.end_tracks(tracker.ended(), number);
         if at + 1 == SLOT_FRAMES {
-            slots.push(slot.finish());
+            slots.push(slot.finish().hits);
         }
     }
     slots
@@ -111,13 +111,27 @@ pub(super) fn teach(history: &mut History, slots: &[Hits], hours: &[u32], per_ho
 }
 
 pub(super) fn learned_from(slots: &[Hits], hours: &[u32], per_hour: u8) -> CellSet {
+    *mask_from(slots, hours, per_hour).learned(Mode::Day)
+}
+
+/// The same as a whole mask, for the judge.
+pub(in crate::motion) fn mask_from(slots: &[Hits], hours: &[u32], per_hour: u8) -> MotionMask {
     let mut history = History::new();
     teach(&mut history, slots, hours, per_hour);
-    history.day.learned
+    MotionMask::with_history(history)
+}
+
+/// A mask that has learned exactly `cells` by day, with one usual size.
+pub(in crate::motion) fn mask_of(cells: &CellSet, size: u8) -> MotionMask {
+    let mut hits = all_hit(0);
+    for (cell, peak) in Cell::all().zip(hits.as_flattened_mut()) {
+        *peak = if cells.contains(cell) { size } else { 0 };
+    }
+    mask_from(&[hits], &SEVEN_HOURS, 3)
 }
 
 /// More hours than section 4 asks for: 7 over 30 hours.
-pub(super) const SEVEN_HOURS: [u32; 7] = [0, 5, 10, 15, 20, 25, 30];
+pub(in crate::motion) const SEVEN_HOURS: [u32; 7] = [0, 5, 10, 15, 20, 25, 30];
 
 /// What people teach who come in 3 slots of each of [`SEVEN_HOURS`].
 pub(super) fn traffic(frames: &[CellSet]) -> CellSet {
@@ -133,14 +147,14 @@ pub(super) fn is_hidden(learned: &CellSet, clip: &[CellSet]) -> bool {
 }
 
 /// Cloth of 3x3 cells that swings by one cell.
-pub(super) fn cloth(column: f64, frames: usize) -> Clip {
+pub(in crate::motion) fn cloth(column: f64, frames: usize) -> Clip {
     clip(frames, |k| {
         area(column + (k / 2.0).floor() % 2.0, 10.0, 3, 3)
     })
 }
 
 /// A slot in which the cloth moves 8 times for 4 s.
-pub(super) fn windy(column: f64) -> Clip {
+pub(in crate::motion) fn windy(column: f64) -> Clip {
     let gusts: Vec<_> = (0..8).map(|n| (n * 150, cloth(column, 20))).collect();
     play(1, &gusts)
 }
@@ -154,7 +168,7 @@ pub(super) fn windy_days() -> Vec<u32> {
 
 /// A hedge in which branches of 2x2 cells move for 1 to 2 s, at random places
 /// and on average every `every` seconds.
-pub(super) fn hedge(dice: &mut Dice, width: u32, every: f64) -> Clip {
+pub(in crate::motion) fn hedge(dice: &mut Dice, width: u32, every: f64) -> Clip {
     let mut clips = Vec::new();
     for first in 0..usize::from(SLOT_FRAMES) {
         if random(dice) < 0.2 / every {
@@ -197,7 +211,7 @@ pub(super) fn with_insects(dice: &mut Dice, mut frames: Clip, rate: f64) -> Clip
 
 /// Somebody of `width` x `height` cells walks behind a row of posts: of every
 /// `seen + hidden` columns the first `seen` are visible.
-pub(super) fn behind_posts(
+pub(in crate::motion) fn behind_posts(
     (width, height): (i32, i32),
     (seen, hidden): (u8, u8),
     speed: f64,
@@ -212,7 +226,7 @@ pub(super) fn behind_posts(
 
 /// Somebody crosses the picture and is seen only in the first `seen` of every
 /// 10 frames, beginning at `phase`.
-pub(super) fn blinking_walker(speed: f64, seen: usize, phase: usize) -> Clip {
+pub(in crate::motion) fn blinking_walker(speed: f64, seen: usize, phase: usize) -> Clip {
     let mut frames = clip((32.0 / speed) as usize, |k| area(speed * k, 8.0, 2, 5));
     for (k, cells) in frames.iter_mut().enumerate() {
         if (k + phase) % 10 >= seen {
@@ -223,12 +237,12 @@ pub(super) fn blinking_walker(speed: f64, seen: usize, phase: usize) -> Clip {
 }
 
 /// A camera: height in metres, tilt in degrees, focal length in pixels.
-pub(super) type Camera = (f64, f64, f64);
+pub(in crate::motion) type Camera = (f64, f64, f64);
 
 /// Somebody walks between `far` and `near` metres, towards or away from the
 /// camera, each with another height, speed and lane. A cell is active when the
 /// body covers 20 of its 100 pixels.
-pub(super) fn approach(dice: &mut Dice, camera: Camera, near: f64, far: f64) -> Clip {
+pub(in crate::motion) fn approach(dice: &mut Dice, camera: Camera, near: f64, far: f64) -> Clip {
     let (high, tilt, focal) = camera;
     let (tall, speed) = (between(dice, 1.6, 1.85), between(dice, 1.1, 1.6));
     let (lane, is_leaving) = (between(dice, -0.4, 0.4), dice.roll(2) == 0);
@@ -291,6 +305,9 @@ impl Player {
             frame: self.next,
             mode,
             is_plain: false,
+            spread: 0,
+            is_step_while_settling: false,
+            is_repeat: false,
             ended: self.tracker.ended(),
             activity: Activity::Valid(frame),
         };
@@ -309,6 +326,9 @@ impl Player {
             frame: self.next,
             mode,
             is_plain: false,
+            spread: 0,
+            is_step_while_settling: false,
+            is_repeat: false,
             ended: self.tracker.ended(),
             activity,
         };
@@ -317,7 +337,11 @@ impl Player {
     }
 
     /// Plays whole slots and returns how each ended.
-    pub(super) fn play(&mut self, mode: Mode, frames: &[CellSet]) -> Vec<super::SlotEnd> {
+    pub(in crate::motion) fn play(
+        &mut self,
+        mode: Mode,
+        frames: &[CellSet],
+    ) -> Vec<super::SlotEnd> {
         let ends = frames.iter().filter_map(|c| self.show(mode, *c, false));
         ends.collect()
     }

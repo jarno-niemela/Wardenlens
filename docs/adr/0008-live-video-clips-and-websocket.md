@@ -11,7 +11,8 @@
   configuration, `api.allowed_origins`) is the login ADR, ADR 0009 (`0009-ui-authentication-roles-csrf-and-mandatory-tls.md`, proposed, #275), referred to as
   "the login ADR". ADR 0007 (#273, merged) owns the event model, the event store and the event WebSocket; ADR 0010 (merged) owns the UI build.
 - Amended by ADR 0015 (#372): section 8 (a tailnet peer is `Remote`; the class comes from the listener a connection arrived on, `remote.proxy_listen`, not from an address or a header; ADR 0015 section 4).
-- Amended by ADR 0017 (#813): section 1 (the sub session of an analysed camera is permanent) and section 10 (a filtered or pending event gives no recap); ADR 0017 sections 1 and 7.
+- Amended by ADR 0020 (#876): sections 6 and 7 (all API keys of one user are one principal; a change of a credential wakes the re-validation, about 2 s).
+- Amended by ADR 0017 (#813): section 1 (the sub session of an analysed camera is held whenever the camera serves it) and section 10 (a filtered or pending event gives no recap); ADR 0017 sections 1 and 7.
 
 Cameras are referred to by their ADR 0005 bitrate class, never by name (ARCH-7). Examples use `192.0.2.x`
 (TEST-NET-1) or `*.invalid`. Crate facts come from files in the local cargo registry cache and `Cargo.lock`
@@ -81,7 +82,8 @@ Constraints: no decode or re-encode on any path; recording must never be slowed 
 
 ### 1. Pipeline: one hub per stream, transport-neutral subscribers
 
-> Amended by ADR 0017 (#813): the analysis holds the sub lease of an analysed camera all the time, so its sub hub is no longer on demand (ADR 0017 section 1).
+> Amended by ADR 0017 (#813): the analysis holds the sub lease of an analysed camera whenever the main stream runs and the camera serves both (ADR 0017 section 1), so its sub hub is
+> mostly there before a viewer comes. Its release starts no linger time. The first viewer after the linger time gets a new session if that of the analysis has no video (#822).
 
 ```
 ingest Frame --(supervisor try_send)--> recorder channel --> recorder thread (TeedSource) --> recorder (original, unchanged)

@@ -61,7 +61,88 @@ cause (ADR 0017 section 9):
 | `sandbox_unavailable` | a kernel before 6.12 or without Landlock, the service runs as root, or a limit could not be set | see the check below for the reason |
 | `decoder_failed` | the decoder ended or gave no pictures; it is started again after 1 to 60 s | look at the log; it has the decoder's last messages |
 
-To see the reason by hand:
+**What the filter decides** is in the log too (#824): one line `motion event judged` per judgement, with the camera id, the event, the verdict and the
+reason. `usual_motion` hides the event from Recent, unless the verdict came too late; every other reason shows it. The line is written before the event
+service takes the verdict, so **Recent is right where the two differ**; a verdict that was not taken has the line `the engine refused a verdict` at `debug`.
+
+The value `mask` in these lines says how what was learned is used:
+
+| `mask` | meaning |
+|---|---|
+| `learning` | nothing is learned yet, so nothing is hidden. That takes days of running analysis; a restart or an update does not start it again |
+| `active` | usual motion in the learned places is hidden |
+| `too_large` | the learned places cover more than a quarter of the picture, so nothing is hidden |
+| `loading` | what was learned before the start is not read yet, so nothing is hidden |
+| `not_used` | nothing is hidden for this camera until the next start; an earlier warning names the reason |
+
+A line `a place with usual motion was learned` comes when a place is added; its `mask` says whether motion there is hidden from now on. The warning `the judge of
+the motion events has ended` means that nothing of that camera is filtered until the next start; its events are all shown. A clean stop logs the number of
+events by verdict for each camera.
+
+**What was learned survives a restart and an update** (#827). It is in the index (`index.db`), so a backup of that file has it too. **Restore
+`index.db` and `vault.db` from the same backup**: the addresses are in `vault.db`, and what was learned belongs to the address of its time. Otherwise run
+`camera learn-again` (below) for every camera whose address changed since the backup. Right after a start there is one line per analysed camera, `usual motion known at the start`:
+
+| field | meaning |
+|---|---|
+| `is_stored` | `true`: the camera goes on with what it learned before. `false`: nothing was stored, or it could not be used |
+| `day_cells`, `infrared_cells` | how much of the picture is known as a place with usual motion, by day and in infrared, of 768 cells (32 across, 24 down). 0 is normal in the first days |
+| `mask_by_day`, `mask_in_infrared` | how it is used, as in the table above |
+
+Filtering begins about 8 s after the first video of the sub stream. The time while the service is off does not count for the learning, and the clock of the
+host does not matter. What was learned is saved at the end of 5 minutes with something new, otherwise once an hour of analysed video, and at a clean stop. **A crash loses
+the learning since the last save**: up to 5 minutes of something new, and up to about an hour of counted quiet time. No learned place is lost.
+
+| warning | what to do |
+|---|---|
+| `the stored motion mask cannot be used; the camera learns again` | nothing; it comes once. The next save replaces the damaged value |
+| `the stored motion mask could not be read` | nothing if `the stored motion mask was read at last` follows. All events are shown until then |
+| `what is learned was not saved` | look for a full disk or another program that uses the index. It is tried every 5 minutes, and the line comes at most once an hour |
+| `what is learned of this camera is no longer saved`, `the camera was removed or shows another view` | an import, `camera learn-again` or `camera remove` changed the camera while the service ran: restart the service |
+| `reading what is known of this camera has failed` | a bug in the service, please report it. Nothing is filtered or saved for the camera until the next start: restart the service |
+| `what was learned since the last save is lost` | nothing; the stop had no time left for it. The learning goes on from the last save |
+
+**After a camera was turned** or moved to another place, what it learned belongs to the old view and could hide events in the new one for up to 30 days
+of analysed video. A restart does not clear it. Delete it, then restart the service, because the running one filters with it until then:
+
+```sh
+docker compose exec wardenlens wardenlens camera learn-again <camera id>
+docker compose restart wardenlens
+```
+
+Areas drawn by hand are deleted with it. The camera, its login, its recordings and its events stay, and it learns its usual motion again. The other
+cameras keep theirs.
+
+### Motion detection per camera
+
+Wardenlens can look for motion in the video itself, for cameras that send no motion events of their own (ADR 0019). **This version only stores the settings for
+that; the service does not detect motion itself yet** (#849). They belong to the camera and are in the index (`index.db`), not in the configuration file:
+
+```sh
+docker compose exec wardenlens wardenlens camera motion <camera id>                        # show
+docker compose exec wardenlens wardenlens camera motion <camera id> --detect on            # change one
+docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivity high --method census
+```
+
+| option | values | default | meaning |
+|---|---|---|---|
+| `--detect` | `auto`, `on`, `off` | `auto` | `auto` is on if the camera's model has no entry in the catalogue, or its entry lists no motion events that the service gets. If they are listed but cannot be received (no port, no channel number, no password), it stays off, because that is a fault to repair. Only the channel that the service uses counts: if a vendor channel with motion has no port, and the service therefore uses ONVIF, which lists no motion, `auto` is on |
+| `--method` | `difference`, `average`, `mixture`, `census`, `flow` | `average` | how movement is found |
+| `--sensitivity` | `low`, `medium`, `high` | `medium` | how large something must be to count; `high` finds the smallest |
+| `--device` | `auto`, `cpu`, `gpu` | `auto` | where it is computed; `auto` is the CPU for now |
+
+* So far only the method `average` and the CPU exist. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
+* For `auto` the command also looks whether the vault has a password for the camera. If the vault cannot be read, showing and changing still work, and the output says that the catalogue
+  lists motion events and that the password was not checked. ONVIF is asked without a password too, so there a missing one is shown but is not taken for a fault.
+* An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.
+* Each change is logged with `by="cli"`, the camera id, the setting, the old and the new value. The line is in the output of the command, **not in the log of the service**
+  (`docker compose logs`), and `RUST_LOG=warn` hides it.
+* An import and a new address keep the settings. `camera remove` deletes them: a camera that is added again under the same id starts with the defaults.
+
+**Before the update** that brings these settings, stop the service and copy its state directory (`index.db` and `vault.db`, with any file beside them). The update
+changes the index, and an older version then refuses it; see "Going back a version".
+
+To see by hand why a decoder does not start:
 
 ```sh
 docker compose exec -T wardenlens wardenlens decode-child /usr/local/libexec/wardenlens/ffmpeg </dev/null
@@ -295,6 +376,90 @@ refuses to start with it. Before `docker compose up -d` with the new image:
 3. Pull the new `compose.yaml` (it declares the two secrets). `scripts/tests/docker.test.sh` fails when a `/run/secrets/...` path
    in `docs/config.docker.toml` or in `compose.yaml` is not a declared and mounted secret, so the two cannot drift apart again.
 4. The port is now HTTPS: browsers and scripts that used `http://` on the published port need `https://`.
+
+## How long a login lasts
+
+A browser stays logged in while it is used at least once every 400 days, the longest time a browser keeps a cookie (ADR 0020 section 1). Two keys
+of `[auth]` shorten that; `serve` logs both at start.
+
+| key | default | range | a session ends |
+|---|---|---|---|
+| `session_idle_secs` | 34560000 (400 days) | 600 to 34560000 | when nobody used it for this long |
+| `session_absolute_secs` | 0 (none) | 0, or 3600 to 34560000 | this long after the login, also when it is used |
+
+* `session_idle_secs` must not exceed a non-zero `session_absolute_secs`. If only `session_absolute_secs` is set, it is also the idle time.
+* A shorter value works from the next start on, also for the logins that exist. A longer one counts for a login from its next use on.
+* A user has at most 8 logins. A ninth ends the one that was not used for the longest time.
+* A new password, `user disable`, `user delete` and a change with `user role` end all logins of that user. Open video ends within about 30 s.
+
+### Updating from a version with a 12 h login
+
+Before, a login ended after 12 h without use and after 7 days at the latest.
+
+**Check the clock of the host first** (`timedatectl`). If it is behind at the first start, logins that had already ended stay and can be used again.
+
+* **Neither key is set:** nothing to do. Logins that still worked go on and last 400 days from their next use. A login that had already ended stays ended.
+  A device that was not used since the update can be logged out once by a later restart. That is on purpose: its 12 h are over.
+* **One or both keys are set:** they keep their meaning, also when the values are the old defaults (43200 and 604800). With only `session_idle_secs` set, the old limit of
+  7 days is gone; set `session_absolute_secs = 604800` to keep it.
+* **To change the keys at the update:** start the new version once with the old lines, or with neither key if none was set. **Only then** set new values, or remove the lines to
+  get the 400 days, and restart. If the first start already has other values, logins that had already ended can come back.
+* **After the lines are removed,** a device that was not used in the 12 h before that restart may have to log in once more. This happens to logins whose end was exactly 7 days after
+  the login: they look like logins of the old version. It can happen when either key was 604800.
+
+### Going back a version
+
+**The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings does (schema version 9). An older version then stops with
+`index schema version 9 is newer than the supported 8` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
+copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is.
+
+Without a copy, version 9 can be turned back into version 8; only the motion settings are lost. **Only on version 9** (`sqlite3 index.db 'PRAGMA user_version'` prints 9), with the service
+stopped, as the owner of the file, and **with `-bail`**: without it `sqlite3` goes on after an error and can store the wrong version, and then no version opens the index.
+
+```sh
+sqlite3 -bail index.db <<'SQL'
+BEGIN;
+ALTER TABLE cameras DROP COLUMN motion_detect;
+ALTER TABLE cameras DROP COLUMN motion_method;
+ALTER TABLE cameras DROP COLUMN motion_sensitivity;
+ALTER TABLE cameras DROP COLUMN motion_device;
+PRAGMA user_version = 8;
+COMMIT;
+SQL
+```
+
+For the logins:
+
+1. Remove `session_absolute_secs = 0` and any `session_idle_secs` above 604800 or `session_absolute_secs` above 2592000 from the config. The previous version refuses to start with
+   them. It also refuses `session_absolute_secs` below 43200 without a `session_idle_secs`.
+2. Start the previous version. It reads the logins of the new one, but it does not move their end:
+   * **`session_idle_secs` was not set:** its 12 h without use end them, not its 7 days. Such a login can go on for up to 400 days while it is used.
+   * **`session_idle_secs` was set:** each login ends once, also when it is in use, at the latest that long after its last use in the new version. Then people log in again.
+
+   To end them all, stop the service and give every user a new password, as in step 3 below.
+
+### After restoring an old index
+
+An old copy of the index brings back what was ended or changed since: logins, now with up to 400 days, old passwords, old roles, disabled or deleted users and revoked tokens. Do this **before the
+restored service starts**. The service is stopped, so each command runs in a container of its own, with the volumes and the config of the service:
+
+1. `docker compose run --rm wardenlens user list` shows every user and role.
+2. For who should not be there: `docker compose run --rm wardenlens user disable <name>`, or `user delete <name>`. For a wrong role: `user role <name> <viewer|admin>`.
+3. `docker compose run --rm wardenlens user passwd <name>` for every user that is left. It asks for the new password and ends the logins of that user.
+4. `docker compose run --rm wardenlens token list`, then `token revoke <id>` in the same form for what should not be there.
+5. `docker compose up -d`.
+
+### The web login answers 503 after a start
+
+If `serve` cannot apply the limits to the stored logins, it switches the web login off, because a login past its limit could still work. Recording and the API with tokens go on. The
+log has one line "session routes are disabled" with the reason:
+
+| reason | meaning | do |
+|---|---|---|
+| `sessions_busy` | another program held the index for longer than 5 s | end that program, then restart the service |
+| `sessions_not_updated` | the index could not be changed, for example because its disk is full | free space or repair the disk, then restart the service |
+
+`serve` does not try again by itself: `docker compose restart wardenlens`.
 
 ## Volumes
 

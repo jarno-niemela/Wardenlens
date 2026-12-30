@@ -5,21 +5,21 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use wardenlens_core::events::{Change, EventId, Transition};
+use wardenlens_core::events::{EventId, Transition};
 
-/// Entries after which an `Opened` or `Updated` for a **new** id is dropped (one per key at the
+/// Entries after which a transition of an open event for a **new** id is dropped (one per key at the
 /// registry's cap, ADR 0007 section 6).
 pub(crate) const SOFT_LIMIT: usize = 8_192;
-/// Entries after which the oldest `Closed` is dropped to make room for a new one.
+/// Entries after which the oldest closed event is dropped to make room for a new one.
 pub(crate) const HARD_LIMIT: usize = 65_536;
 
 /// What the queue dropped instead of storing. Every field only grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct QueueCounters {
-    /// `Opened` or `Updated` for a new id refused at the soft limit (`events_write_overflow`); the
+    /// An open event with a new id refused at the soft limit (`events_write_overflow`); the
     /// event's `Closed` upserts the row later.
     pub(crate) write_overflow: u64,
-    /// A `Closed` dropped at the hard ceiling (`events_lost_closed`): a health error.
+    /// A closed event dropped at the hard ceiling (`events_lost_closed`): a health error.
     pub(crate) lost_closed: u64,
 }
 
@@ -44,8 +44,9 @@ impl WriteQueue {
             }
             return;
         }
-        let closed = t.change == Change::Closed;
-        if !closed && self.entries.len() >= SOFT_LIMIT {
+        // By the event, not by the change: a late verdict is an `Updated` of a closed event, and it may
+        // have replaced the queued close.
+        if t.event.is_open() && self.entries.len() >= SOFT_LIMIT {
             self.counters.write_overflow = self.counters.write_overflow.saturating_add(1);
             return;
         }
@@ -60,11 +61,11 @@ impl WriteQueue {
     }
 
     fn drop_oldest_closed(&mut self) -> bool {
-        let Some(pos) = self.fifo.iter().position(|id| {
-            self.entries
-                .get(id)
-                .is_some_and(|t| t.change == Change::Closed)
-        }) else {
+        let Some(pos) = self
+            .fifo
+            .iter()
+            .position(|id| self.entries.get(id).is_some_and(|t| !t.event.is_open()))
+        else {
             return false;
         };
         if let Some(id) = self.fifo.remove(pos) {
@@ -103,7 +104,6 @@ impl WriteQueue {
     }
 
     /// Whether nothing waits and nothing is in flight.
-    #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         self.entries.is_empty() && self.in_flight.is_empty()
     }

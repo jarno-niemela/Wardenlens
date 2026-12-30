@@ -43,6 +43,13 @@
 //!   cannot share a transaction, so a run that fails midway is repaired by running it again
 //!   (every write is an upsert). The registry row is last so a listed camera always has its
 //!   vault entries.
+//! * **The motion mask (ADR 0017 section 4).** When the host, the port or the path of a known camera
+//!   changes, the id may stand for another camera or view: its mask is deleted, a running service
+//!   can no longer save the old one, and the row says so. For a new host this comes before the
+//!   vault writes; otherwise a crash after them would make the next run see the same host and keep
+//!   the mask. It is done once more after them, for a service that started in between with the old
+//!   host, also when a vault write fails. A vault without a readable host counts as a new host. Another name, login or model
+//!   keeps the mask. The dry run does not tell, because it does not open the vault.
 //! * **A run that fails midway leaves orphans.** If the registry write fails after the vault
 //!   writes of that camera (the registry refuses the row, the disk is full), the vault holds
 //!   `cam:<id>:host` and `:name` (and the login) for an id that no registry row lists. Nothing
@@ -91,7 +98,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aho_corasick::AhoCorasick;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use wardenlens_agentdvr::{CameraDraft, Logins, MAX_INPUT_BYTES, SkipReason, Skipped};
 use wardenlens_core::camera::{CameraError, CameraId, MAX_PATH_LEN, ModelRef, RtspPath, StreamSet};
 use wardenlens_core::catalogue::{CatalogueEntry, ProtocolKind, query_allowed};
@@ -99,7 +106,7 @@ use wardenlens_core::config::Config;
 use wardenlens_core::entry::EntryKind;
 use wardenlens_core::time::UnixMs;
 use wardenlens_fsutil::{FsError, is_symlink_refusal, open_regular_nofollow};
-use wardenlens_index::{CameraRecord, Index, IndexError, ReadOnlyIndex, StoredCamera};
+use wardenlens_index::{CameraRecord, Index, IndexError, MaskFate, ReadOnlyIndex, StoredCamera};
 use wardenlens_secrets::{Credentials, KeyFile, SecretsError};
 use wardenlens_vault::{Scan, Value, Vault, VaultError};
 use zeroize::Zeroizing;
@@ -181,6 +188,19 @@ pub(crate) enum ImportError {
     /// The index refused.
     #[error("the camera registry cannot be used")]
     Index(#[source] IndexError),
+    /// The mask of a camera could not be dropped after its host was written, or could have been: a service that started in
+    /// between may save the old view, and the next import sees the same host.
+    #[error(
+        "the motion mask of camera {camera} could not be dropped a second time ({cause}); run `wardenlens camera learn-again {camera}`, \
+         import again and restart the service, or it may filter with what it learned of the old view"
+    )]
+    MaskNotDropped {
+        camera: CameraId,
+        cause: IndexError,
+        /// The write of the host and the login, if that failed too.
+        #[source]
+        written: Option<Box<ImportError>>,
+    },
     /// A built-in camera constant or entry id was refused (cannot happen today).
     #[error("internal camera value refused")]
     Camera(#[source] CameraError),
@@ -254,6 +274,10 @@ pub(super) enum Status {
     WouldImportAfter(Prelude),
     Imported,
     Updated,
+    /// Updated, and the motion mask of the old view was deleted.
+    UpdatedWithoutMask,
+    /// Updated. The host in the vault could not be decrypted, so it was replaced and the mask deleted.
+    Repaired,
     Skipped(SkipWhy),
 }
 
@@ -317,6 +341,14 @@ impl Status {
             }
             Self::Imported => "imported".to_owned(),
             Self::Updated => "updated".to_owned(),
+            Self::UpdatedWithoutMask => {
+                "updated; its motion mask was dropped (address or stream changed), so it learns again"
+                    .to_owned()
+            }
+            Self::Repaired => {
+                "updated; its stored address could not be decrypted and was replaced, so it learns its usual motion again"
+                    .to_owned()
+            }
             Self::Skipped(why) => format!("skipped: {}", why.text()),
         }
     }
@@ -908,26 +940,93 @@ pub(super) fn write_all(
             rows.push(row_of(d, None, Status::Skipped(why)));
             continue;
         }
-        write_vault(&mut vault, d)?;
+        // Before the vault has the new host: see the module docs.
+        let stored = stored_host(&vault, d)?;
+        let mut mask = Vec::new();
+        if existing.is_some() && stored != StoredHost::Same {
+            mask.extend(around_move(&mut index, &d.id, |_| {
+                write_vault(&mut vault, d)
+            })?);
+        } else {
+            write_vault(&mut vault, d)?;
+        }
         let record = CameraRecord::new(
             d.id.clone(),
             r.model.clone(),
             d.port,
             StreamSet::new(d.path.clone(), None),
         );
-        index
-            .upsert_camera(&record, catalogue, now()?)
-            .map_err(ImportError::Index)?;
+        mask.push(
+            index
+                .upsert_camera(&record, catalogue, now()?)
+                .map_err(ImportError::Index)?,
+        );
         rows.push(row(
             r,
-            if existing.is_some() {
-                Status::Updated
-            } else {
+            if existing.is_none() {
                 Status::Imported
+            } else if stored == StoredHost::Unreadable {
+                Status::Repaired
+            } else if mask.contains(&MaskFate::Dropped) {
+                Status::UpdatedWithoutMask
+            } else {
+                Status::Updated
             },
         ));
     }
     Ok(rows)
+}
+
+/// Drops the mask of a camera before and after `write` puts its new host into the vault. Before, because a crash in between
+/// must not keep the mask; after, because a service that started in between shows the old view and may save it. That second
+/// time comes also when `write` fails, which can be after the host.
+fn around_move(
+    index: &mut Index,
+    id: &CameraId,
+    write: impl FnOnce(&Index) -> Result<(), ImportError>,
+) -> Result<[MaskFate; 2], ImportError> {
+    let before = index.forget_view(id).map_err(ImportError::Index)?;
+    let written = write(index);
+    match (again_if_busy(|| index.forget_view(id)), written) {
+        (Ok(after), written) => written.map(|()| [before, after]),
+        (Err(cause), written) => Err(ImportError::MaskNotDropped {
+            camera: id.clone(),
+            cause,
+            written: written.err().map(Box::new),
+        }),
+    }
+}
+
+/// Another program may write to the index just then. Each try waits for it as long as every write does.
+fn again_if_busy<T>(mut forget: impl FnMut() -> Result<T, IndexError>) -> Result<T, IndexError> {
+    match forget() {
+        Err(IndexError::Busy { .. }) => forget(),
+        done => done,
+    }
+}
+
+/// What the vault has as the host of a camera, seen from the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredHost {
+    Same,
+    /// Also none, or a value of another kind.
+    Another,
+    /// It cannot be decrypted. The import writes a new one.
+    Unreadable,
+}
+
+fn stored_host(vault: &Vault, d: &CameraDraft) -> Result<StoredHost, ImportError> {
+    let id =
+        d.id.entry_id(EntryKind::Host)
+            .map_err(ImportError::Camera)?;
+    let stored = match vault.get(&id) {
+        Err(VaultError::CorruptEntry { .. }) => return Ok(StoredHost::Unreadable),
+        stored => stored.map_err(ImportError::Vault)?,
+    };
+    Ok(match stored.map(|e| e.value) {
+        Some(Value::Text(host)) if host.expose_secret() == d.host.expose() => StoredHost::Same,
+        _ => StoredHost::Another,
+    })
 }
 
 /// Writes one camera's vault entries. The order matters: the old login goes first and the new one
@@ -1011,7 +1110,6 @@ fn print_table(rows: &[Row], out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use secrecy::ExposeSecret as _;
 
     #[test]
     fn the_default_input_is_the_first_existing_candidate_and_a_given_file_wins() {
@@ -1721,6 +1819,321 @@ key_file = "/srv/wl/keys/secrets.key"
         let key = KeyFile::load(config.key_file()).unwrap();
         let rows = write_all(&config, key, &mk(model("acme", "c1")), &cat).unwrap();
         assert_eq!(rows[0].status, Status::Updated);
+    }
+
+    // ---- the motion mask of a camera that an import changes (#826, ADR 0017 section 4) ----
+
+    /// Camera 1 of the file, `rtsp://<at>`.
+    fn camera_at(at: &str, name: &str, password: &str) -> CameraDraft {
+        let xml = format!(
+            "<objects><cameras><camera id=\"1\" name=\"{name}\"><settings>\
+             <videosourcestring>rtsp://{at}</videosourcestring>\
+             <login>user-one</login><password>{password}</password></settings></camera>\
+             </cameras></objects>"
+        );
+        wardenlens_agentdvr::parse(xml.as_bytes())
+            .unwrap()
+            .cameras
+            .remove(0)
+    }
+
+    fn import_one(config: &Config, d: &CameraDraft, m: ModelRef) -> Result<Status, ImportError> {
+        let ready = Ready {
+            draft: d.clone(),
+            model: m,
+        };
+        let key = KeyFile::load(config.key_file()).unwrap();
+        write_all(config, key, &[ready], &catalogue()).map(|rows| rows[0].status.clone())
+    }
+
+    const AT: &str = "192.0.2.5:554/stream1";
+
+    /// A site with the camera at `AT`, a learned mask and areas, and the registration that a running
+    /// service knows.
+    fn masked_site() -> (tempfile::TempDir, Config, wardenlens_index::Registration) {
+        let dir = tempfile::tempdir().unwrap();
+        make_dirs(dir.path());
+        let config = site_config(dir.path());
+        KeyFile::generate(config.key_file()).unwrap();
+        let d = camera_at(AT, "First", "pass-one-1");
+        let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+        assert_eq!(status, Status::Imported);
+        let mut index = Index::open(config.database_path()).unwrap();
+        let of = registration(&index);
+        index.save_learned_mask(&of, b"old view").unwrap();
+        index
+            .save_mask_areas(&of, wardenlens_index::AreasRevision::default(), b"areas")
+            .unwrap();
+        (dir, config, of)
+    }
+
+    fn registration(index: &Index) -> wardenlens_index::Registration {
+        let id = CameraId::new("agentdvr-1").unwrap();
+        let stored = index.get_camera(&id, &catalogue()).unwrap().unwrap();
+        stored.registration()
+    }
+
+    /// The camera has no mask, and the service that still shows the old view can neither read the
+    /// new one nor bring the old one back.
+    fn assert_mask_is_gone(config: &Config, old: &wardenlens_index::Registration, label: &str) {
+        let mut index = Index::open(config.database_path()).unwrap();
+        for result in [
+            index.save_learned_mask(old, b"old view"),
+            index.learned_mask(old).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(IndexError::CameraNotRegistered)),
+                "{label}: {result:?}"
+            );
+        }
+        let new = registration(&index);
+        assert_eq!(index.learned_mask(&new).unwrap(), None, "{label}");
+        assert_eq!(index.mask_areas(&new).unwrap(), None, "{label}");
+    }
+
+    #[test]
+    fn an_import_that_changes_host_port_or_path_drops_the_mask_and_says_so() {
+        for at in [
+            "192.0.2.6:554/stream1",
+            "192.0.2.5:8554/stream1",
+            "192.0.2.5:554/stream2",
+            "198.51.100.8:8554/stream2",
+        ] {
+            let (_dir, config, old) = masked_site();
+            let d = camera_at(at, "First", "pass-one-1");
+            let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+            assert_eq!(status, Status::UpdatedWithoutMask, "{at}");
+            let text = status.text();
+            assert!(text.contains("motion mask was dropped"), "{text}");
+            assert!(
+                !text.contains("192.") && !text.contains("stream1"),
+                "{text}"
+            );
+            assert_mask_is_gone(&config, &old, at);
+            // Once: the next import finds nothing to drop and keeps what is learned from now on.
+            let mut index = Index::open(config.database_path()).unwrap();
+            let new = registration(&index);
+            index.save_learned_mask(&new, b"new view").unwrap();
+            drop(index);
+            let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+            assert_eq!(status, Status::Updated, "{at}");
+            let index = Index::open(config.database_path()).unwrap();
+            assert_eq!(index.learned_mask(&new).unwrap().unwrap(), b"new view");
+        }
+    }
+
+    #[test]
+    fn an_import_that_changes_only_name_login_or_model_keeps_the_mask() {
+        for (name, password, m) in [
+            ("First", "pass-one-1", default_model().unwrap()),
+            ("Second", "pass-one-1", default_model().unwrap()),
+            ("First", "pass-two-2", default_model().unwrap()),
+            ("First", "pass-one-1", model("acme", "c1")),
+        ] {
+            let (_dir, config, of) = masked_site();
+            let d = camera_at(AT, name, password);
+            assert_eq!(import_one(&config, &d, m).unwrap(), Status::Updated);
+            let mut index = Index::open(config.database_path()).unwrap();
+            assert_eq!(registration(&index), of);
+            assert_eq!(index.learned_mask(&of).unwrap().unwrap(), b"old view");
+            assert_eq!(index.mask_areas(&of).unwrap().unwrap().bytes, b"areas");
+            index.save_learned_mask(&of, b"more").unwrap();
+        }
+    }
+
+    /// Also when the address changes, so that the mask is dropped (#848).
+    #[test]
+    fn an_import_keeps_the_motion_settings() {
+        use wardenlens_core::motion::{MotionDetect, MotionSettingsEdit};
+        let (_dir, config, _) = masked_site();
+        let id = CameraId::new("agentdvr-1").unwrap();
+        let edit = MotionSettingsEdit {
+            detect: Some(MotionDetect::Off),
+            ..Default::default()
+        };
+        let mut index = Index::open(config.database_path()).unwrap();
+        let set = index.edit_motion_settings(&id, edit, now().unwrap());
+        let set = set.unwrap().unwrap().new;
+        drop(index);
+        for at in [AT, "198.51.100.8:8554/stream2"] {
+            let d = camera_at(at, "Second", "pass-two-2");
+            import_one(&config, &d, default_model().unwrap()).unwrap();
+            let index = Index::open(config.database_path()).unwrap();
+            let stored = index.motion_settings(&id).unwrap().unwrap();
+            assert_eq!(stored.settings, set, "{at}");
+        }
+    }
+
+    /// The run stops after the vault has the new host and before the row is written (here: the
+    /// registry refuses the path). The rerun sees the same host, so the mask must be gone already.
+    #[test]
+    fn a_new_host_drops_the_mask_even_when_the_run_stops_after_the_vault() {
+        let (_dir, config, old) = masked_site();
+        let refused = camera_at(
+            "192.0.2.6:554/cam?channel=1&amp;subtype=0",
+            "First",
+            "pass-one-1",
+        );
+        let err = import_one(&config, &refused, default_model().unwrap()).unwrap_err();
+        assert!(matches!(err, ImportError::Index(_)), "{err:?}");
+        let d = camera_at("192.0.2.6:554/stream1", "First", "pass-one-1");
+        assert_eq!(
+            vault_values(&config, &d.id)[0].as_deref(),
+            Some("192.0.2.6"),
+            "the vault has the new host"
+        );
+        assert_mask_is_gone(&config, &old, "stopped");
+        let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+        assert_eq!(status, Status::Updated);
+        assert_mask_is_gone(&config, &old, "rerun");
+    }
+
+    #[test]
+    fn a_camera_whose_host_is_not_in_the_vault_loses_its_mask() {
+        let (_dir, config, old) = masked_site();
+        let d = camera_at(AT, "First", "pass-one-1");
+        let key = KeyFile::load(config.key_file()).unwrap();
+        let mut vault = Vault::open(&vault_path(&config), key).unwrap();
+        assert!(vault.rm(&d.id.entry_id(EntryKind::Host).unwrap()).unwrap());
+        drop(vault);
+        let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+        assert_eq!(status, Status::UpdatedWithoutMask);
+        assert_mask_is_gone(&config, &old, "no host");
+    }
+
+    /// The host in the vault is damaged: the import does not stop, and repairs it.
+    #[test]
+    fn a_host_that_does_not_decrypt_counts_as_another_one_and_is_replaced() {
+        let (_dir, config, old) = masked_site();
+        let d = camera_at(AT, "First", "pass-one-1");
+        damage(&config, &d.id.entry_id(EntryKind::Host).unwrap());
+        let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+        assert_eq!(status, Status::Repaired);
+        let text = status.text();
+        assert!(text.contains("could not be decrypted and was replaced"));
+        assert!(
+            !text.contains("192.") && !text.contains("changed"),
+            "{text}"
+        );
+        assert_mask_is_gone(&config, &old, "damaged host");
+        assert_eq!(
+            vault_values(&config, &d.id)[0].as_deref(),
+            Some("192.0.2.5")
+        );
+    }
+
+    /// Changes one byte in the sealed value of `id`. The id is in the file more than once.
+    fn damage(config: &Config, id: &wardenlens_core::entry::EntryId) {
+        let path = vault_path(config);
+        let good = std::fs::read(&path).unwrap();
+        let name = id.as_str().as_bytes();
+        let places = good.windows(name.len()).enumerate();
+        for (at, _) in places.filter(|(_, text)| *text == name) {
+            let mut bad = good.clone();
+            let Some(byte) = bad.iter_mut().skip(at).nth(name.len().saturating_add(30)) else {
+                continue;
+            };
+            *byte ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            let key = KeyFile::load(config.key_file()).unwrap();
+            let read = Vault::open(&path, key).and_then(|vault| vault.get(id));
+            if matches!(read, Err(VaultError::CorruptEntry { .. })) {
+                return;
+            }
+        }
+        panic!("the value was not found");
+    }
+
+    /// A service that starts while the vault gets the new host has read the old one. What it learns there is not kept.
+    #[test]
+    fn a_service_that_starts_during_the_move_can_save_nothing() {
+        let (_dir, config, old) = masked_site();
+        let id = CameraId::new("agentdvr-1").unwrap();
+        let mut index = Index::open(config.database_path()).unwrap();
+        let mut between = None;
+        let fates = around_move(&mut index, &id, |index| {
+            between = Some(registration(index));
+            let of = between.as_ref().unwrap();
+            assert_eq!(index.learned_mask(of).unwrap(), None, "dropped before");
+            Ok(())
+        });
+        assert_eq!(fates.unwrap(), [MaskFate::Dropped, MaskFate::Kept]);
+        for stale in [&old, &between.unwrap()] {
+            let saved = index.save_learned_mask(stale, b"old view");
+            assert!(matches!(saved, Err(IndexError::CameraNotRegistered)));
+        }
+    }
+
+    /// The vault takes the host and then fails: the next run sees the same host, so the second drop comes all the same.
+    #[test]
+    fn a_write_that_fails_after_the_host_still_drops_the_mask_again() {
+        let (_dir, config, _) = masked_site();
+        let id = CameraId::new("agentdvr-1").unwrap();
+        let mut index = Index::open(config.database_path()).unwrap();
+        let mut between = None;
+        let result = around_move(&mut index, &id, |index| {
+            between = Some(registration(index));
+            Err(ImportError::Screen)
+        });
+        assert!(matches!(result, Err(ImportError::Screen)), "{result:?}");
+        let saved = index.save_learned_mask(&between.unwrap(), b"old view");
+        assert!(matches!(saved, Err(IndexError::CameraNotRegistered)));
+    }
+
+    /// The index is in use for too long: the message says how to get rid of the mask, and what else failed.
+    #[test]
+    fn a_second_drop_that_fails_names_the_way_out() {
+        let (_dir, config, _) = masked_site();
+        let id = CameraId::new("agentdvr-1").unwrap();
+        let mut index = Index::open(config.database_path()).unwrap();
+        for failure in [None, Some(ImportError::Screen)] {
+            let has_failed = failure.is_some();
+            let mut in_use = None;
+            let result = index
+                .with_busy_timeout(std::time::Duration::from_millis(5), |index| {
+                    around_move(index, &id, |_| {
+                        let path = config.database_path();
+                        in_use = Some(wardenlens_index::WriteLockHolder::acquire(path).unwrap());
+                        failure.map_or(Ok(()), Err)
+                    })
+                })
+                .unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            let text = super::super::error_chain(&error);
+            assert!(text.contains("`wardenlens camera learn-again agentdvr-1`"));
+            assert_eq!(text.contains("login screen"), has_failed, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_busy_index_gets_one_more_try_and_nothing_else_does() {
+        let busy = || Err(IndexError::Busy { op: "test" });
+        for (answers, tries, is_done) in [
+            (vec![Ok(1)], 1, true),
+            (vec![busy(), Ok(1)], 2, true),
+            (vec![busy(), busy(), Ok(1)], 2, false),
+            (vec![Err(IndexError::Damaged), Ok(1)], 1, false),
+        ] {
+            let (mut calls, mut answers) = (0, answers.into_iter());
+            let result = again_if_busy(|| {
+                calls += 1;
+                answers.next().unwrap()
+            });
+            assert_eq!((calls, result.is_ok()), (tries, is_done));
+        }
+    }
+
+    /// A camera that had no mask is not told to have lost one.
+    #[test]
+    fn a_changed_camera_without_a_mask_is_just_updated() {
+        let (_dir, config, _) = masked_site();
+        for at in ["192.0.2.6:554/stream1", "192.0.2.7:554/stream1"] {
+            let d = camera_at(at, "First", "pass-one-1");
+            let status = import_one(&config, &d, default_model().unwrap()).unwrap();
+            let had_mask = at.contains("2.6");
+            assert_eq!(status == Status::UpdatedWithoutMask, had_mask, "{at}");
+        }
     }
 
     /// Every vault value of one camera, for a byte comparison.

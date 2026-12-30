@@ -45,7 +45,7 @@
         "description": "The body of `POST` and `GET /api/v1/session` (ADR 0009 section 6.4).",
         "properties": {
           "absolute_expires_at_ms": {
-            "description": "When the session ends whatever happens, Unix milliseconds.",
+            "description": "When the session ends whatever happens, Unix milliseconds. Without an absolute limit it\nrepeats `idle_expires_at_ms`.",
             "format": "int64",
             "type": "integer"
           },
@@ -58,7 +58,7 @@
             "type": "string"
           },
           "idle_expires_at_ms": {
-            "description": "When the session goes idle-expired if unused, Unix milliseconds.",
+            "description": "When the session ends unless it is used before, Unix milliseconds.",
             "format": "int64",
             "type": "integer"
           },
@@ -263,6 +263,19 @@
               "null"
             ]
           },
+          "filter_reason": {
+            "description": "Why it is a false alarm; `null` unless `verdict` is `filtered`.",
+            "enum": [
+              null,
+              "usual_motion",
+              "streak",
+              "light_change"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "The event id.",
             "format": "int64",
@@ -305,6 +318,16 @@
           "truncated": {
             "description": "True when `ended_at` is not the end of the activity (any reason but `stopped`).",
             "type": "boolean"
+          },
+          "verdict": {
+            "description": "What the video analysis, or a user, thinks of the event: `none` (not judged, or in doubt), `pending` (being judged), `real` or `filtered` (a false alarm). It can change, also after the event has closed.",
+            "enum": [
+              "none",
+              "pending",
+              "real",
+              "filtered"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -315,7 +338,9 @@
           "started_at",
           "ended_at",
           "end_reason",
-          "truncated"
+          "truncated",
+          "verdict",
+          "filter_reason"
         ],
         "type": "object"
       },
@@ -1626,6 +1651,15 @@
             }
           },
           {
+            "description": "Which verdicts: `shown` (the default: every event but the filtered ones), `filtered` or `all`; anything else is 400.",
+            "in": "query",
+            "name": "show",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Opaque cursor from a previous page; bound to the other parameters that page was listed with.",
             "in": "query",
             "name": "cursor",
@@ -2300,7 +2334,7 @@
                 }
               }
             },
-            "description": "The session bootstrap"
+            "description": "The session bootstrap; `Set-Cookie` renews the cookie (same value)"
           },
           "401": {
             "content": {
@@ -2338,7 +2372,7 @@
             "session_cookie": []
           }
         ],
-        "summary": "The session of the caller: user, role, environment and the CSRF token."
+        "summary": "The session of the caller: user, role, environment and the CSRF token. Sends the cookie again\nwith a new `Max-Age`; no other route does (ADR 0020 section 1)."
       },
       "post": {
         "operationId": "login",

@@ -6,7 +6,7 @@
 - Amends: ADR 0002 "Consequences" (connection budget: section 1 here), ADR 0003 "Decision" (decoding starts on the CPU, H.265 is not analysed: sections 1 and 2),
   ADR 0004 section 8 (new crate `decode`: section 2 here), ADR 0013 section 8 (the image gains the decoder: section 2 here),
   ADR 0007 sections 1, 4, 5, 8, 9 and 12 (the verdict: sections 6 to 8 here), ADR 0014 section 4.7 (one more pinned child process: section 2 here),
-  ADR 0008 sections 1 and 10 (the sub session is permanent for an analysed camera; no recap of a filtered event: sections 1 and 7 here)
+  ADR 0008 sections 1 and 10 (the sub session of an analysed camera is held whenever the camera serves it; no recap of a filtered event: sections 1 and 7 here)
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
 - Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
 
@@ -53,6 +53,25 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
   subscriber takes no permit of ADR 0008 section 7.
 - **Connections per analysed camera: two RTSP sessions (main and sub), always, plus the event channel if the camera has one.** Before: one, and the second on demand. ADR 0002
   measured two clients per camera; a second session held for days is not measured (risk 1).
+- **The other users of the camera come first** (#822). So the lease is not held at every moment:
+  - The analysis asks for the sub stream only when the main stream has run for 10 s, and gives its lease back when the main stream is lost: a camera with room for one session
+    gives it to the recording. It then rests 1 minute, doubling to 15 with each loss of the main stream. Only an hour with both streams makes that rest 1 minute again: if the
+    second session is what makes the camera drop the main one, the gaps in the recording become rare.
+  - No video in 30 s, a refused session, or the third break without 5 minutes of video in between ends the lease too. The rest is 1 minute, doubling to 15, and 1 again after 5
+    minutes of video without a break.
+  - A refused login or session ends the lease **whenever it comes**, also long after the start and while the decoder waits: one attempt, not a row of them. A refused login, a wrong
+    codec, B-frames and a refused sandbox rest 15 minutes at once. A decoder that does not exist gives the lease back as well.
+  - Two failed connections in a row end the lease as well, also if the camera closes them without an answer or does not answer: some cameras do that after a wrong password. The
+    event sources have the same limit (ADR 0012 section 5.4). The growing rest follows. A connection that opens sets the count back. That is at most 14 attempts in the first hour
+    and 8 in each later one.
+  - When only the decoder restarts, the lease is kept.
+  - **The login guard of the event sources (ADR 0012 section 5.4) is not used**; it is part of the vendor drivers. The event source and the sub stream of a camera therefore count
+    refused logins apart. The sub stream adds one at once and then at most 4 an hour, and none if the password is wrong from the start, because then the main stream does not run.
+- **A viewer gets what he would get without the analysis** (#822). He never waits for a rest. If he is the first one since the linger time and the session of the analysis has no
+  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. This is one new
+  session per linger time at most, as many as viewers alone can start. After a refused login his session also tries again every few seconds until the linger time after him is
+  over, as before this ADR. **One limit:** a connection that has gone silent without an error counts as one with video until the idle timeout of 10 s, and who comes in that time
+  joins it: he sees the last pictures, and the new connection comes up to about 12 s later.
 - **No verdict, so every event is shown:** no sub stream configured, a codec other than H.264 (H.265 included), B-frames, or a camera whose sub session is down. The analysis
   state names the cause (section 9).
 - A camera without an event channel gets no events from this ADR. The analysis judges events, it does not raise them.
@@ -183,12 +202,12 @@ through it, until it rests once: his way belongs to its track. Their events stay
 
 | traffic, repeated in 3 slots of 7 hours over 30 hours (`learn_check.py`) | learned |
 |---|---|
-| crossing, also when the walker is seen in only 3 to 6 of 10 frames, in a fixed rhythm or not, up to 8 times per slot; persons 2 to 4 cells wide behind a row of posts that hide 1 to 4 cells, 5 times | no |
+| crossing, also when the walker is seen in only 3 to 6 of 10 frames, in a fixed rhythm or not, up to 8 times per slot; persons 2 to 4 cells wide behind a row of posts that hide 1 to 4 cells, 5 times, except when hidden for over 3 s or seen through slits of 1 cell | no |
 | approaches that were tested: from 1x2 to 4x11 cells in 15 s, 1 to 4 per slot, also back again; one of 45 s; the whole way from 18 to 4 m, 4 per slot | no |
 | end-on paths that were tested: persons growing from 2x3 to 3x5 or 2x4 to 3x6 cells, up to 4 per slot; a near person (5x14, 4x12 cells) on a visible path of 10 to 12 cells; a 5-cell doorway | no |
 | a visitor who stands at the door for 10 to 40 s; who walks in and stays 23 minutes, moving all the time | no |
 | cloth beside a path that is crossed in every slot | yes, without the crossed cells |
-| **a gap of 3 cells, 4 times per slot; a row of posts that hide 5 cells or more, 5 equal walkers; somebody at 0.2 cells per frame who is lost for over 3 s at a time, 8 times; only the stretch from 9 to 5 m, straight to the camera, from 3 times; somebody working in one place; far away and end-on, 1x3 to 2x4 cells** | **yes**, residual risk 3. Not after one hour or one day of it |
+| **a gap of 3 cells, 4 times per slot; a row of posts that hide 5 cells or more, 5 equal walkers; boards with slits of 1 cell that hide 3, 5 equal or 8 different walkers; equal walkers on a full diagonal behind posts that show 3 cells and hide 4; somebody at 0.2 cells per frame who is lost for over 3 s at a time, 8 times; only the stretch from 9 to 5 m, straight to the camera, from 3 times; somebody working in one place; far away and end-on, 1x3 to 2x4 cells** | **yes**, residual risk 3. Not after one hour or one day of it |
 
 **How far a chain reaches** (#818, the tests of `core::motion::mask` and an experiment with them; walkers at 0.3 to 1.2 cells per frame, 4 or 8 per slot, all with the same rhythm;
 *hidden*: all of the next 6 persons stay inside the grown mask).
@@ -213,9 +232,12 @@ post is in the next gap before he has left this one, which this rule does not se
 | **both, 5 cells ahead** | **2** | **0** | **0, 0** | **16, 5** | **8** |
 | both, 6 cells ahead | 2 | 0 | 0, 0 | 16, 5 | 9 |
 
+The column of the hedges is one run by chance: it compares the rules and says little about the number of cells. With the chosen rule and 12 slots of a hedge of 12 cells, 8 runs learned
+10 to 27 cells when a branch of 2x2 cells moves every 7 s on average (the kept test), 16 to 25 at every 9 s, and 0 to 6 at every 5 s.
+
 The 2 are slow persons whom a post hides for over 3 s. Cloth among 0.5 and 1.5 insects a second is learned with every rule: 12 and 10 of 12 slots train it with the first, 10 and 10
 with the chosen one. Drawn as pictures and run through the analyser, 18 of 120 equal persons were hidden before and 2 are now, both behind posts that hide 5 cells. **The order of
-the choice:** a person is not hidden, then cloth and the small hedge are learned, then the rest. So plants 7 cells apart and most of a wide hedge are given up; they only stay
+the choice:** a person is not hidden, then cloth and the small hedge are learned, then the rest. So plants 7 cells apart and part of a wide hedge are given up; they only stay
 visible. The rules were not measured on the labelled evening; there chains made no difference (section 10).
 
 Tracks that touch the edge of the picture may train: leaving them out costs 28 of 47 filtered events, because the cloth hangs at the edge.
@@ -231,15 +253,49 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 **Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last motion and the count of the running hour with 8 bits each: 25 bytes, so
 38,400 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switch of
 section 8, a revision, and a bitmap per mode of the learned cells that are *new since an admin last looked*) have a limit of 4 KiB and their own column. Saved at most once per
-slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged,
-oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere.
+slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses what came after the last save: at most one slot of something new, and up to an hour of counted quiet time. Damaged,
+oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere; so does a change of its address or stream (below).
+
+**In the index (#826).** Table `motion_masks`, one row per camera: the learned value and the areas, each with its limit, and a write counter for the areas. The format version is
+inside each value, for the learned one in byte 3; the index reads neither. The counter serves compare-and-swap: whoever writes the areas value, the service or a user, names the
+count it read and is refused if another write came first. **It is not the revision of section 8.** That one is inside the value and changes only with a `PUT`, so a newly learned
+area or `seen` never makes an open page outdated. A stored value out of its bounds does not keep the index from opening; damage to the file itself does, as for every table.
+
+**A mask belongs to one view (#826).** In doubt an event is shown, so the learned value and the areas are deleted when a camera is removed, and also when the **host, the port, or the
+main or sub path** of a camera changes, as an import can do: the id may then stand for another camera or another channel. The camera, its recordings and its events stay. Another
+name, login, model or Basic setting keeps the mask. **The cost:** a camera that only got a new address learns again, often for one to four days, and areas drawn by hand must be drawn
+again; the import says for which cameras (only `updated` if an earlier run was interrupted after it had dropped the mask). `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
+`registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. The host is only in the
+vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. It drops it **once more after**
+that, for a service that started in between with the old host (#827). It does so also when a vault write fails; if the index refuses the second drop twice, the import
+stops and names `camera learn-again`. A host in the vault that cannot be decrypted counts as another one, is replaced, and the import says so. Not covered: a host changed
+by hand in the vault (`vault set`, `vault mv`), an import that dies (not: fails) between the vault and the second drop while a service started after the first, an `index.db` that is
+restored beside a `vault.db` of another time, and a camera that is turned (residual risk 7). The way out of each is `wardenlens camera learn-again <id>`: it deletes what was learned and
+drawn and renews the `registration`, and the camera stays. A running service filters with the old mask until it is restarted, but cannot save it.
+
+**Over a restart (#827).** The judge task of a camera owns its mask. The store works beside it: the judge never waits for a read or a save.
+
+| moment | what happens |
+|---|---|
+| start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy, or no turn within a minute (below): again after 1 s, doubling to 5 minutes, and one warning. If the read itself breaks off, nothing is filtered or saved until the next start |
+| the learned value is damaged or of an unknown version | one line in the log, the camera learns again, the next save replaces the value |
+| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start; learning and saving go on. Until #830 this holds for every stored areas value |
+| end of a slot with `should_save` | one save. It waits until no event waits to be written, and only one camera saves at a time, so an event waits for one mask at most. After a minute it gives up |
+| a save failed | the mask stays in memory, one attempt at the end of each next slot; one warning per hour and camera |
+| `CameraNotRegistered` | the camera is gone or shows another view: one line, no more saves. What was learned since the start goes on filtering, because this service still shows the old view; if it happens at the read, nothing is filtered |
+| clean stop | after the last event is stored: one save, if a slot ended since the last one. A save that is on its way ends first, so an older mask never replaces a newer one. No save starts in the last 3 s before the deadline of the stop |
+
+**The time while the service is off does not count**, whether that is a minute or a year, and the wall clock is not read at all, so a step of it changes nothing. A slot goes on with
+analysed time: the running slot is lost and starts again, the hour, the block and the 30 days after which a cell leaves go on where they were at the last save. A stored mask is
+therefore as good as on the day it was saved. What moved while nobody looked is not known; if the camera was turned meanwhile, `wardenlens camera learn-again <id>`
+deletes the old mask (residual risk 7). A stored mask is used from the first valid frame, but an event needs a complete look-back of 3 s, so nothing is filtered in the first 8 s of video.
 
 ## 5. The rules
 
 > Amended by ADR 0019 (#845): only while an event's sources are exactly `{analysis}`, R4 needs `min(2, s)` cells, `s` = the sensitivity; for every other event 2 cells, as below. For events with source `analysis`, R0 has two more cases: a blob outside `E` that only the raising method sees, and a series of light steps that raised or continued the event (ADR 0019 section 4).
 
-Only kind `motion` is judged. The judge sees the valid frames from 15 frames (3 s) before the event opened until the event closes and any second look is over. It runs at every
-frame, in this order. `E` is the effective mask; cells outside it are *outside*.
+Only kind `motion` is judged. The judge sees the valid frames from 15 frames (3 s) before the **first activity** of the event until 0.4 s after its close and until any second look is over (a frame can be 0.4 s
+older than its arrival). It runs at every frame, in this order. `E` is the effective mask; cells outside it are *outside*.
 
 | # | rule | result |
 |---|---|---|
@@ -262,8 +318,28 @@ R4 and R5 wait.
 - a wide change, unless a light step follows within 2 frames (a lamp that comes on slowly). This is how somebody close to the camera ends a filtered event;
 - in the 55 frames after a light step: any outside cell in any frame, or a plain picture;
 - a light step more than 15 s after the first one of a series (each step starts the second look again; a series ends with a second look that is complete);
-- missing or invalid frames between the open and the verdict.
+- a missing or invalid frame in the look-back or later. The look-back must be complete, so an event in the first 3 s after a warm-up is shown. An event whose newest frame is over 2 s old at
+  its close is doubt too, also while it is `pending` (section 6 refuses a late `filtered` then as well);
+- a mask that covers too much, see below;
+- a track whose centre moved at least 4 cells in the last 10 to 15 s, seen in a frame of the event: as far as a track that never trains (section 4). Somebody who walks along inside a
+  wide area is shown, also when he began before the event. **The way is forgotten**, because whoever goes through a cloth that never rests is one track with it from then on, for hours.
+  10 s are enough for 0.08 cells per frame; the slowest walker of the scenes has 0.2. For tracks that join, the judge unites the ranges of their centres, while the mask computes a common
+  centre again: two parts of one wide cloth, 4 cells apart, can train the mask and still be doubt when they join. In the scenes the rule took nothing from learned hedges 4 to 26 cells
+  wide, nothing from a cloth up to 6 cells wide and 7 of 174 events from one of 8 or 10 cells;
+- an event that started before the frames whose arrival the judge remembers (45 s);
+- two tracks that become one after both had outside cells in the same frame (the judge does not keep the cells of old frames, so it cannot add them up).
 
+- **A mask that covers too much.** When `E` has more than **192 cells, a quarter of the picture**, nothing is filtered in that mode, and the state of the camera says so. It is checked at
+  every frame, so also for a mask from the storage. The two measured masks cover about 3 %, and the widest hedge of the tests less than 10 %, so a normal view has room. Places that move
+  all over the picture taught over 40 %, and a pattern made on purpose all of it. A quarter is also where the UI warns (section 8), so there is one number to explain.
+- **An event that waited for a token.** The engine opens at most 10 events at once and then one per 10 s (ADR 0007 section 4, rule 7), so an event can open up to 40 s after its first
+  activity, and close in the same step. Judged from the open, whoever caused it would not be looked at. The engine therefore gives both times on the monotonic clock, the look-back
+  counts from the start, and the 10 s below count from the open.
+- **Stricter than `rules.py`.** The prototype of section 10 has no limit for large masks and no rule for tracks that travel, accepts an incomplete look-back, and does not know waiting
+  events. The Rust judge therefore filters the same or less.
+- The first verdict comes when a frame has arrived that is at most 0.4 s older than the open. R4 counts only until 10 s after the open, when the engine gives up as well.
+- **Built in steps.** #820 builds R0, R1, R2 and R4. Until #828 adds R3 and R5, every light step, the 15 frames after it and every streak are doubt, so these events are shown. The cases
+  of ADR 0019 (events that the analysis raised) were added by #847.
 - R1 and R2 do not count the 15 frames after a step.
 - **Entering and leaving** are R1: a track that enters or leaves has frames outside. The look-back covers what came in before the camera reported.
 - **A lamp is often switched on by a person.** Two of the three real events in the data began with a light step. With the warm-up frames of their clips admitted (`--set WARM=0`),
@@ -273,7 +349,7 @@ R4 and R5 wait.
 
 ## 6. The verdict on an event
 
-> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 125 s longer (ADR 0019 section 4).
+> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 127 s longer (ADR 0019 section 4).
 
 | code | `verdict` | meaning | shown |
 |---|---|---|---|
@@ -292,8 +368,24 @@ Everything else is ignored and counted.
   kept after its close (below), becomes `none`.
 - `Judged { id, camera, verdict, at }` changes the event and emits one `Updated` with the whole event. An unchanged verdict emits nothing.
 
+**The two clocks of an input belong to the same instant.** The engine counts from one to the other, so `wall` is the time at which `mono` was read, for a frame that arrived
+some time ago too.
+
 **Deadlines** (engine timers on the monotonic clock): `pending` becomes `none` 10 s after the open, or at 30 s if a second look is running (the judge says so by `Judged` with
 `pending`). So no event stays pending because something hangs.
+
+**The way of an event to its verdict (#824).** Each analysed camera has one task with its own mask and judge.
+
+| from | queue | to | when it is full |
+|---|---|---|---|
+| analysis | ring of 10 s | judge | the oldest report goes; the hole in the frame numbers is doubt |
+| engine | 64 per camera: opened (with the first activity and the open on the monotonic clock), closed | judge | the notice is dropped and logged. That takes over 3 minutes in which the judge reads nothing and renews no lease, so the events are `none` already |
+| judges | 256 for all: leases, verdicts | engine | the judge waits, and drops nothing: a lost `real` would leave an event hidden. It renews no lease meanwhile |
+
+The engine reads the messages of the judges after those of the event sources and never waits for them. A verdict counts with the time at which the engine reads it, so one that
+waited does not get past its deadline. The judge reads what the engine tells it before it looks at the next frame. Each judgement is one line in the log with the camera id, the
+event, the verdict and the reason; at most 30 lines per camera in half an hour are at `info`, the others at `debug`, and the next one says how many they were. The counts of section 8
+are kept beside the open events. They count every closed `motion` event once, by its present verdict, and are logged at a clean stop.
 
 **After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps **every** closed `motion` event for 30 s after its
 close, with its `pending` deadline; at most 14 per camera (the open limit gives 10 + 3 in 30 s, and one was open before). A verdict for a kept event emits `Updated` with the end
@@ -304,25 +396,41 @@ look still changes it.
 **At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources
 that are still active open a **new** event at once: it costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old event becomes later does
 not matter to it. **It starts at the instant of the close on the clock of the input that triggers it** (that input's wall time minus the monotonic time since the close), never
-after that input: where the old one ends, unless the wall clock was stepped meanwhile. Then the step heals with this event, and after a step back it may start before the stored
-end of the old one. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
+after that input: where the old one ends, unless the wall clock was stepped meanwhile or the old event was opened by a late signal. Then the step heals with this event, and after a step back it may start before the stored
+end of the old one. If the wall time of that input is exactly the smallest or the largest one there is (the clamp values of a clock outside 2000 to 2099), it says nothing, and the
+new event starts at the stored end of the old one; it would start in 2000 otherwise and be pruned (#824). `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
 count as active from that verdict on, but not from before the stored end of the old event.
+
+**A doubtful event in wind that never stops still latches.** If somebody walks through such a cloth and the next event opens within about 18 s (15 s and the look-back), it is `none`, or `real` if he is seen
+outside. When the camera reports motion without a break until `max_open`, the source is latched, and somebody who comes then has no event until the source reports `Inactive` or is lost.
+That can last as long as the wind. It is no worse than without a filter, where every event is `none` and the first `max_open` latches in the same way (ADR 0007, open risk 4). The
+recording goes on, and the health report counts the latch.
 
 **Store.** Next free migration: `verdict INTEGER NOT NULL DEFAULT 0` and `filter_reason INTEGER`, with CHECKs (a verdict other than 0 only for kind 1, a reason exactly for code
 3), and the partial indexes `events_filtered (camera_id, started_at_ms, id) WHERE verdict = 3` and `events_pending (id) WHERE verdict = 1`. Old rows get 0 and stay visible. The
 upsert also writes the verdict while the row is open and never replaces a 2. For a closed row a second statement changes only the two new columns: **from 1 to any code, from 0 to
 2, and from 3 to 2 or 0**. The end time and end reason never change.
 
-**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. `Shutdown` treats the events the engine
-holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered` rows whose `ended_at` (when the motion
-stopped; the close comes `hold` later) lies less than 30 s plus `hold` before the **newest stored time** (the latest
-end of any segment or filtered event, read once before the first statement) become `none` too. Unless the clock was set back, that time is never later than the crash, so none is
-missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
+**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. The orphan sweep does the same
+with a row it closes (#819). `Shutdown` treats the events the engine holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered`
+rows whose `ended_at` (when the motion stopped; the close comes `hold` later) lies less than 30 s plus the longest `hold` allowed, so 90 s, before the **newest stored time**
+(the latest end of any segment or filtered event) become `none` too. Start-up knows only the present `hold`, not that of the run that crashed, and an event that waited for the
+open limit closes up to 40 s after its end with any `hold` (corrected by #819). What ended after the start of this run is left out, because the recorders do not wait for the
+event store; if nothing is left, every `filtered` row becomes `none`. Unless the clock was set back or forward before the crash, however long before, the newest stored time is never later
+than the crash, so none is missed; some that closed up to a segment length earlier are shown again as well. After such a step a finished recovery time (below), or recordings from a clock that was ahead, can keep
+one hidden until the clock has passed that time. All these events may have turned real in the part nobody saw.
+
+**Dying between two of these steps is safe (#819).** The newest stored time is itself stored (table `event_recovery`, one row) before the first reset, as unfinished, and the
+last reset marks it finished in its own transaction. A start that finds an unfinished one uses it, so a run that records but dies before its recovery is done does not move the
+window past the first crash. A finished one opens no window. It only counts as one more stored time, so that repeated starts without newer recordings do not go back through
+older and older events. A damaged row, or an unfinished time later than the start, shows every filtered event. Not covered: a run that records but cannot write even this row.
 
 **Retention, rule 0 of ADR 0007 section 8.** Per camera, closed filtered events beyond the 20 newest by `(started_at_ms, id)` are deleted: same writer, same 300 s timer, at most
 250 rows per statement, before rules 1 to 3. **Overshoot between two runs:** 20 kept, plus what was filtered since: events opened in the last 330 s (a pending one can be 30 s old
 at the earlier run), at most 10 + 33 by the open limit, plus one that was open before. So at most **64** closed filtered rows per camera. Open events and segments are never
 touched. `event_counts` counts filtered rows like others.
+**After the clock was set back** (#819), new events start before the ones already kept. The order stays `(started_at_ms, id)`, as the UI sorts, so with 20 kept a newly filtered
+event is deleted at the next run until the clock has caught up. Only filtered events are affected.
 
 **R7.** The event is stored and broadcast in the step that opens it, as today. The engine never waits for the analysis.
 
@@ -349,6 +457,12 @@ So only a filtered light change shows up and goes away. The alternative, hiding 
 wait acts at once, for an open or a closed event: `filtered` removes the card; `real` and `none` put it back at the place of its start time. A page that loads later shows a
 pending event without waiting. A client that ignores the new fields shows every event the socket sends and gets the default list without filtered ones.
 
+**The live grid after a gap (#829).** What changed while the socket was away is learnt from the events listing. Every snapshot counts as the end of a gap, also the first after the
+page has loaded, so the listing is read again after it, and once more 5 s later, because the server tells the socket before it writes the store. The listing leaves false alarms out,
+but an event can also be missing because it was deleted or is not stored yet. So a closed event that was being judged before the listing was asked for, and that a complete listing
+does not have, stays; one more read with `show=filtered` looks for it, and it leaves the tile only if its verdict there is `filtered`. Because the store can be behind, a tile also asks for a
+recap 1 s after the live message that made the event eligible (its close, or a later verdict).
+
 **A new learned area is announced.** When learned cells come into `E`, Recent and the Cameras page show "New ignored area on <camera>: check" until an admin has opened the mask page,
 where the area can be locked or removed. A viewer sees the text without the link. The notice never delays or blocks the filtering; with `filter` off there is none.
 
@@ -360,15 +474,15 @@ for a deleted event.
 
 | route | role | rule |
 |---|---|---|
-| `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (new cursor version); a cursor of another choice is 400 |
+| `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (a new cursor version for `shown` and `filtered`; `all` keeps the old one, #819); a cursor of another choice is 400 |
 | `GET /api/v1/events/ws` | viewer, admin | `verdict` and `filter_reason` (or null) in every event. A change is `updated`, also for a closed event: `ended_at` tells. The snapshot holds the open events with their current verdict, filtered ones too, so a `resync` needs nothing new |
 | `POST /api/v1/events/{id}/verdict` | admin | body `{"verdict":"real"}` only; through the engine for an event it holds, else by the store statement (from any code to 2); 404 if unknown, 409 for a kind other than `motion` |
-| `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `off`, or not analysed with cause); counts since start of real, none and filtered by reason; revision |
+| `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `too_large` when the mask covers over a quarter of the picture and so filters nothing (section 5), `off`, or not analysed with cause); counts since start of real, none and filtered by reason; revision |
 | `PUT /api/v1/cameras/{id}/motion-mask` | admin | replaces the user areas and the switch `filter` (on or off); body at most 16 KiB; a cell outside the grid, listed twice or with two marks is 400; an old revision is 409. Works on the next frame, without a restart. With `filter` off no event is filtered; learning goes on |
 | `POST /api/v1/cameras/{id}/motion-mask/seen` | admin | sent by the mask page with the new cells it has drawn (at most 16 KiB); only these stop being new |
 
 - Writes follow ADR 0009 (CSRF, `Origin`). A mask write is logged with user id, camera id and the numbers of cells, since a large added area can blind a camera.
-- The UI warns when `E` covers more than 25 % of the picture. In the data it covered about 3 %.
+- The UI warns when `E` covers more than 25 % of the picture, because nothing is filtered then (section 5). In the data it covered about 3 %.
 - The mask is drawn over the live player that exists; the server makes no picture. Kinds of cells differ by pattern as well as colour, with a legend and a text summary. Every
   edit works by keyboard, and the switches have a name and a state for screen readers.
 
@@ -383,11 +497,12 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 |---|---|
 | decoder missing, sandbox refused, crash, hang, flood, bad bytes | the lease ends, open events become `none`; restart with delay; recording, live view and events go on |
 | sub session down, gap, warm-up | the same for that camera |
-| store busy | the mask stays in memory and is saved later; the verdict uses the event write queue |
+| store busy | the mask stays in memory and is saved later (section 4, over a restart); the verdict uses the event write queue |
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names
-camera id and cause once per change, never an address.
+camera id and cause once per change, never an address; a new reason for the same cause is a line too. The same line comes at most every 15 minutes for one camera, and
+`warming_up` only when it lasts over a minute (#822).
 
 ## 10. Evaluation
 
@@ -402,6 +517,7 @@ camera id and cause once per change, never an address.
 4. Report by label and reason, as counts. A constant changed after looking at the result needs new video for the next claim.
 
 The replay command is `wardenlens analysis replay` in `cli`: it uses the product's own crates and opens its input read-only.
+What is learned from continuous video, and what keeps places from being learned, is measured without labels by `wardenlens analysis measure` (#866).
 
 **Result of the prototype.** 63 events of one evening: 3 real, 60 not real. The 60 are 52 wind or streak (among them 1 with nothing visible and 2 without usable frames) and 8
 light.
@@ -454,12 +570,13 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 
 ## Residual risks
 
-1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, `analysis.enabled = false` ends
-   it; the wiring task checks this on the live system.
+1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, the rests of section 1 make that rare, and
+   `analysis.enabled = false` ends it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
-   whole event and not larger than R2 allows. Locking the area prevents it.
+   whole event, is not larger than R2 allows and moves less than 4 cells. Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
+   seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.
 3. **A place where people move without passing can be learned**: somebody working on one spot, or **a stretch between two hidden places on which the centre moves less than 4
-   cells**. That can be a gap, a row of such gaps if a post hides 5 cells or more, or hides somebody for over 3 s, and all persons are alike, or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with
+   cells**. That can be a gap, a row of such gaps if a post hides 5 cells or more, or hides somebody for over 3 s, and all persons are alike, or a row of slits of 1 cell with 3 hidden (there also different persons), or a full diagonal behind posts that show 3 cells and hide 4 (equal persons), or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with
    persons of up to about 20 cells. It takes 4 windows in each of 3 slots of 6 hours within 14 days, over at least 17 hours. For the way at 5 to 9 m that was at least 3 passes
    per slot, so 54 passes. Measured with 4 slots per hour, of 24 later persons 0 to 6 were filtered at 3 per slot, 14 to 22 at 4, none at 2. Then the same movement there is filtered until 30 days without it.
    Somebody faint who is seen for 1 s and lost
@@ -472,8 +589,8 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
    frame) can look like a light change, by day too.
 6. **The lamp shows a person who then stands still** for the whole second look: he is part of the new background, and the event is filtered as a light change. When he moves, the
    camera reports again. A lens covered by something with a pattern is not a plain picture and can be filtered the same way.
-7. After a camera is turned, the old mask stays for 30 days. The user can remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
-   over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore refuses to filter above a share (#820).
+7. After a camera is turned, the old mask stays for 30 days, over restarts too. `wardenlens camera learn-again <id>` and a restart remove it all, the areas drawn by hand included. **Nothing in the mask limits the share of the picture that is learned:** small places all
+   over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore filters nothing above a quarter (section 5).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
    decoders), and 512 MiB per decoder and 256 threads for all that start together. Decoders
    that are taken over one after another hold up to 256 more each, because each start counts the tasks that exist: about six of them can use up the `pids_limit` of 2048, and

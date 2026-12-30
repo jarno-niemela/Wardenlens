@@ -1,0 +1,321 @@
+//! What the frames show against the mask, one frame at a time (rules R0, R1, R2
+//! and R4 of ADR 0017 section 5).
+
+use super::super::activity::{Activity, Report, ValidFrame};
+use super::super::grid::CellSet;
+use super::super::mask::{CENTRE_PARTS, MotionMask};
+use super::super::picture::Mode;
+use super::super::rules::{Sensitivity, is_further_step, moving_blobs};
+use super::super::track::{JoinedTracks, MOST_TRACKS, TrackId};
+use super::constants::{
+    DOUBT_CELLS, DOUBT_FRAMES, DOUBT_FRAMES_OF_EVENT, DOUBT_WINDOW, INSIDE_CELLS, LARGER_CELLS,
+    LARGER_TIMES, OUTSIDE_CELLS, TRACK_FRAMES,
+};
+use super::finding::{Finding, Findings};
+use super::latest::Latest;
+use super::way::Way;
+use super::{MaskUse, RaisedBy};
+
+/// The cells of a track in one frame, as sums.
+#[derive(Debug, Clone, Copy, Default)]
+struct Current {
+    frame: u64,
+    outside: u32,
+    inside: u32,
+    columns: u32,
+    rows: u32,
+}
+
+/// What a track showed, by frame.
+#[derive(Debug, Clone, Copy)]
+struct TrackEvidence {
+    id: TrackId,
+    /// The frame whose blobs are being added.
+    current: Current,
+    way: Way,
+    /// Frames with any cell outside.
+    seen_outside: Latest<4>,
+    /// Frames that count for R1.
+    outside: Latest<TRACK_FRAMES>,
+    /// Frames that count for R2.
+    larger: Latest<TRACK_FRAMES>,
+    /// Frames that count for R4.
+    inside: Latest<TRACK_FRAMES>,
+    /// The same if one cell is enough.
+    any_inside: Latest<TRACK_FRAMES>,
+}
+
+impl TrackEvidence {
+    const fn new(id: TrackId) -> Self {
+        Self {
+            id,
+            current: Current {
+                frame: 0,
+                outside: 0,
+                inside: 0,
+                columns: 0,
+                rows: 0,
+            },
+            way: Way::NONE,
+            seen_outside: Latest::NONE,
+            outside: Latest::NONE,
+            larger: Latest::NONE,
+            inside: Latest::NONE,
+            any_inside: Latest::NONE,
+        }
+    }
+
+    /// Adds one of its blobs in frame `frame`.
+    fn add_blob(&mut self, frame: u64, blob: &CellSet, area: &CellSet, is_larger: bool) {
+        if self.current.frame != frame {
+            self.current = Current {
+                frame,
+                ..Current::default()
+            };
+        }
+        let current = &mut self.current;
+        let inside = blob.count_in(area);
+        current.inside = current.inside.saturating_add(inside);
+        let outside = blob.len().saturating_sub(inside);
+        current.outside = current.outside.saturating_add(outside);
+        for cell in blob.iter() {
+            current.columns = current.columns.saturating_add(cell.column().into());
+            current.rows = current.rows.saturating_add(cell.row().into());
+        }
+        if is_larger {
+            self.larger.add(frame);
+        }
+    }
+
+    /// Counts the frame, once all its blobs are added.
+    fn finish_frame(&mut self) {
+        let current = self.current;
+        if current.outside > 0 {
+            self.seen_outside.add(current.frame);
+        }
+        if current.outside >= OUTSIDE_CELLS {
+            self.outside.add(current.frame);
+        }
+        if current.inside >= INSIDE_CELLS {
+            self.inside.add(current.frame);
+        }
+        if current.inside > 0 {
+            self.any_inside.add(current.frame);
+        }
+        let cells = current.inside.saturating_add(current.outside);
+        let centres = [current.columns, current.rows].map(|sum| {
+            let parts = sum.saturating_mul(u32::from(CENTRE_PARTS));
+            parts.checked_div(cells).unwrap_or(0)
+        });
+        self.way.add(current.frame, centres);
+    }
+}
+
+/// Collects the findings from the reports. Its memory is fixed: the analyser has
+/// at most [`MOST_TRACKS`] tracks at a time, and only these are kept.
+#[derive(Debug, Clone)]
+pub(super) struct Evidence {
+    /// Frames so far, which is also the number of the last one. Counted here,
+    /// because a new analyser counts from 0 again.
+    frame: u64,
+    /// The number of the last report.
+    last_report: Option<u64>,
+    /// The tracks that go on, by rising id.
+    tracks: Vec<TrackEvidence>,
+    /// Frames with cells outside, of any track.
+    outside: Latest<DOUBT_FRAMES>,
+    outside_of_event: Latest<DOUBT_FRAMES_OF_EVENT>,
+    findings: Findings,
+    /// [`Finding::UsualMotion`] if one cell is enough. Not one of the findings,
+    /// because it does not hold for every event.
+    any_usual: Option<u64>,
+}
+
+impl Evidence {
+    pub(super) fn new() -> Self {
+        Self {
+            frame: 0,
+            last_report: None,
+            tracks: Vec::with_capacity(MOST_TRACKS),
+            outside: Latest::NONE,
+            outside_of_event: Latest::NONE,
+            findings: Findings::NONE,
+            any_usual: None,
+        }
+    }
+
+    /// The number of the last frame; the first one is 1.
+    pub(super) const fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// The tracks that are kept, and for how many there is room.
+    #[cfg(test)]
+    pub(super) fn tracks(&self) -> (usize, usize) {
+        (self.tracks.len(), self.tracks.capacity())
+    }
+
+    /// What decides an event of these sources whose frames begin with `first`.
+    pub(super) fn since(&self, first: u64, raised_by: RaisedBy) -> Option<Finding> {
+        let is_usual = raised_by.inside_cells() < INSIDE_CELLS && self.any_usual >= Some(first);
+        // The usual motion comes after everything else that can be found.
+        let found = self.findings.since(first, raised_by.is_ours());
+        found.or_else(|| is_usual.then_some(Finding::UsualMotion))
+    }
+
+    /// Looks at what the raising method says about the frame that
+    /// [`observe`](Self::observe) got last.
+    pub(super) fn observe_detector(
+        &mut self,
+        report: &Report<'_>,
+        sensitivity: Sensitivity,
+        mask: &MotionMask,
+    ) {
+        if is_further_step(report) {
+            self.found(Finding::LightSeries);
+        }
+        let Activity::Valid(frame) = report.activity else {
+            return;
+        };
+        let area = mask.area(report.mode);
+        let is_outside = |blob: CellSet| blob.count_in(&area) < blob.len();
+        if frame.is_wide_change() || moving_blobs(&frame, sensitivity).any(is_outside) {
+            self.found(Finding::OnlyDetector);
+        }
+    }
+
+    pub(super) fn observe(&mut self, report: &Report<'_>, mask: &MotionMask) {
+        self.frame = self.frame.saturating_add(1);
+        let expected = self.last_report.and_then(|last| last.checked_add(1));
+        if expected != Some(report.frame) {
+            // A report was left out, or the ids belong to a new analyser.
+            self.tracks.clear();
+            self.found(Finding::MissingFrames);
+        }
+        self.last_report = Some(report.frame);
+        if MaskUse::of(mask, report.mode) == MaskUse::TooLarge {
+            self.found(Finding::MaskTooLarge);
+        }
+
+        if is_further_step(report) {
+            self.found(Finding::LightSeries);
+        }
+        match report.activity {
+            Activity::WarmingUp => self.found(Finding::MissingFrames),
+            Activity::LightStep(_) => self.found(Finding::LightChange),
+            // Its cells may belong to the light. The doubt lasts as long, so they
+            // need not be looked at.
+            Activity::Valid(frame) if frame.is_settling() => self.found(Finding::LightChange),
+            Activity::Valid(frame) => self.compare(&frame, mask, report.mode),
+        }
+        for ended in report.ended {
+            if let Ok(at) = self.position(ended.id) {
+                self.tracks.remove(at);
+            }
+        }
+    }
+
+    /// Adds a finding that needs only the current frame.
+    fn found(&mut self, finding: Finding) {
+        self.findings.add(finding, Some(self.frame));
+    }
+
+    fn compare(&mut self, frame: &ValidFrame<'_>, mask: &MotionMask, mode: Mode) {
+        if frame.is_wide_change() {
+            self.found(Finding::WideChange);
+        }
+        for joined in frame.joined() {
+            self.join(*joined);
+        }
+        let area = mask.area(mode);
+        for blob in frame.blobs() {
+            let is_larger = is_much_larger(blob.cells(), mask, mode);
+            let number = self.frame;
+            if let Some(track) = self.track(blob.track()) {
+                track.add_blob(number, blob.cells(), &area, is_larger);
+            }
+        }
+
+        let (findings, frame) = (&mut self.findings, self.frame);
+        let mut is_outside = false;
+        let seen = self.tracks.iter_mut();
+        for track in seen.filter(|track| track.current.frame == frame) {
+            track.finish_frame();
+            is_outside |= track.current.outside > 0;
+            findings.add(Finding::MovedOutside, track.outside.oldest());
+            findings.add(Finding::MuchLarger, track.larger.oldest());
+            findings.add(Finding::UsualMotion, track.inside.oldest());
+            self.any_usual = self.any_usual.max(track.any_inside.oldest());
+            if track.current.outside >= DOUBT_CELLS {
+                findings.add(Finding::SeenOutside, Some(frame));
+            }
+            if track.way.is_long() {
+                findings.add(Finding::Travelled, Some(frame));
+            }
+        }
+        if is_outside {
+            self.see_outside();
+        }
+    }
+
+    /// The current frame has a cell outside the mask.
+    fn see_outside(&mut self) {
+        self.outside.add(self.frame);
+        self.outside_of_event.add(self.frame);
+        let first = self.outside.oldest();
+        let is_dense = |first: &u64| self.frame.saturating_sub(*first) < DOUBT_WINDOW;
+        self.findings
+            .add(Finding::SeenOutside, first.filter(is_dense));
+        self.findings
+            .add(Finding::SeenOutside, self.outside_of_event.oldest());
+    }
+
+    /// Makes two tracks one. What they showed is added up frame by frame.
+    ///
+    /// Only the cells outside of a frame in which both were seen are not added
+    /// up. Such a frame is doubt instead, so that nothing is hidden by it. Four
+    /// frames are enough to find it: with an earlier one there were cells
+    /// outside in 5 frames, which is doubt as well.
+    fn join(&mut self, joined: JoinedTracks) {
+        let Ok(at) = self.position(joined.from) else {
+            return;
+        };
+        let from = self.tracks.remove(at);
+        let Some(into) = self.track(joined.into) else {
+            return;
+        };
+        let seen = from.seen_outside.iter();
+        let common = seen.filter(|frame| into.seen_outside.contains(*frame));
+        let common = common.max();
+        into.way.join(from.way);
+        into.seen_outside.add_all(&from.seen_outside);
+        into.outside.add_all(&from.outside);
+        into.larger.add_all(&from.larger);
+        into.inside.add_all(&from.inside);
+        into.any_inside.add_all(&from.any_inside);
+        self.findings.add(Finding::SeenOutside, common);
+    }
+
+    /// The track with this id, a new one if need be. Never `None`.
+    fn track(&mut self, id: TrackId) -> Option<&mut TrackEvidence> {
+        let at = self.position(id).unwrap_or_else(|at| {
+            self.tracks.insert(at, TrackEvidence::new(id));
+            at
+        });
+        self.tracks.get_mut(at)
+    }
+
+    fn position(&self, id: TrackId) -> Result<usize, usize> {
+        self.tracks.binary_search_by_key(&id, |track| track.id)
+    }
+}
+
+/// Whether a blob has more cells than what usually moves there explains (R2).
+/// One that is wholly outside the area is compared as well: it has more than 6
+/// cells then, which R1 counts in the same frames.
+fn is_much_larger(blob: &CellSet, mask: &MotionMask, mode: Mode) -> bool {
+    let near = blob.grown();
+    let sizes = near.iter().filter_map(|cell| mask.usual_size(mode, cell));
+    let usual = sizes.fold(0.0, |largest, size| f64::max(largest, size.into()));
+    f64::from(blob.len()) > f64::max(LARGER_TIMES * usual, usual + LARGER_CELLS)
+}

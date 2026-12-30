@@ -28,6 +28,7 @@ pub(super) const ROOT: SectionKeys = SectionKeys {
         "clip",
         "recap",
         "mode",
+        "analysis",
     ],
 };
 
@@ -118,9 +119,14 @@ pub(super) const MODE: SectionKeys = SectionKeys {
     keys: &["max"],
 };
 
+pub(super) const ANALYSIS: SectionKeys = SectionKeys {
+    name: "analysis",
+    keys: &["enabled"],
+};
+
 /// Every section the walker checks, the root excluded.
 #[cfg(test)]
 pub(super) const SECTIONS: &[&SectionKeys] = &[
     &API, &STORAGE, &RECORDING, &CLIP, &RECAP, &DATABASE, &SECRETS, &AUTH, &UI, &SERVICE, &LIVE,
-    &MODE,
+    &MODE, &ANALYSIS,
 ];

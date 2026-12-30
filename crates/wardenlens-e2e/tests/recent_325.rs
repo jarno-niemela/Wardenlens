@@ -161,10 +161,10 @@ async fn open_recent(f: &Fixture) {
     .unwrap();
 }
 
-/// Waits until the first snapshot's requery has been merged into a list of `paged_world`: it counts from a minute before the
-/// newest card (`REQUERY_SLACK_MS`), and the events are a second apart, so it adds the events up to 61 s older than the
-/// newest: the list settles at 61 cards, not at the first page's 50. Asserting the count before this holds only while the
-/// requery is still in flight.
+/// Waits until the first snapshot's requery has been merged into a list of `paged_world`: it counts from 130 s before the
+/// newest card (`REQUERY_SLACK_MS`), and the events are 2.15 s apart ([`APART_MS`]), so it adds the events up to the 61st:
+/// the list settles at 61 cards, not at the first page's 50. Asserting the count before this holds only while the requery is
+/// still in flight.
 async fn settle_first_requery(f: &Fixture) {
     f.wait_for(&format!("{PAGE}.dataset.count === '61'"))
         .await
@@ -510,10 +510,13 @@ async fn clicking_a_card_plays_the_clip_from_two_seconds_before_the_start() {
     .expect("the test hung");
 }
 
+/// Between the starts of two events of [`paged_world`], each half a second long: 61 of them end within the requery's 130 s.
+const APART_MS: i64 = 2_150;
+
 fn paged_world(count: u64) -> World {
     let mut world = base_world().with_events();
     for i in 0..count {
-        let start = T0 - 1_000 * i64::try_from(i + 1).unwrap();
+        let start = T0 - APART_MS * i64::try_from(i + 1).unwrap();
         let kind = ["motion", "person", "vehicle"][usize::try_from(i % 3).unwrap()];
         world = world
             .with_event(&seed(i + 1, "cam-sub", kind, start, Some(start + 500)))

@@ -4,6 +4,7 @@
 - Date: 2026-11-23
 - Ticket: #41 (epic #16)
 - Referred to by ADR 0008 (#274): clips and recaps copy the whole fragments of section 3's segment layout, rebasing `mfhd` and `tfdt` only; the layout must stay readable by that cutter.
+- Amended by ADR 0020 (#876): section 5 (`api_tokens` gains owner and rights, and rows can be deleted; new tables for passkeys, cameras of a key and the change log).
 - Amended by ADR 0013 (#279): sections 6, 8 and 11 (`storage.archive_root` becomes optional: no archive means no archive tier, status `disabled`; two new hot-tier rules, `storage.hot_max_bytes` and `storage.hot_retention_secs`, valid only without an archive, applied after the floor rules; ADR 0013 section 7).
 - Amended by ADR 0021 (#888): section 5 (tables `settings` and `settings_revision`), section 6 (an optional maximum space for recordings per disk beside the floor, with or without an archive; the order of planner steps; quarantined files are counted) and section 9 (the quarantine is sized at start); ADR 0021 sections 3 and 9.
 
@@ -576,6 +577,7 @@ characters of lowercase base32), `digest BLOB NOT NULL CHECK (length(digest) = 3
 `name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64)`, `created_at_ms INTEGER NOT NULL`, `last_used_at_ms INTEGER` (nullable; written at most once a
 minute per token, enforced by the store's conditional `UPDATE ... WHERE last_used_at_ms IS NULL OR last_used_at_ms <= now - 60000`, #65) (Amended by ADR 0009 section 7, #404: a request no longer writes it; the one background flusher does, with the NULL-safe `CASE` update keyed by `id`, so this conditional `UPDATE` is replaced), `revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1))`, `STRICT`. The `id` is the primary
 lookup key, so the unique constraint creates its index. Rows are never deleted (revoked ids are never reused).
+**Amended by ADR 0020 (#876, sections 6 and 11):** from #882 on the table also holds owner, permissions, cameras and end date; a user's ended keys past the newest 50 and the keys of a deleted user are deleted, and why a reused id is harmless is said there.
 No roles in v1. The table holds hashes only, so it needs no ADR 0006 encryption.
 
 The index holds nothing that cannot be rebuilt except `cameras` (re-importable) and `api_tokens`; `segments` can be

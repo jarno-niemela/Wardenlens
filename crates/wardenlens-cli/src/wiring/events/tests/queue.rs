@@ -166,3 +166,35 @@ fn new_drops_are_reported_once_per_increase() {
     assert_eq!(new_drops(c(2, 1), &mut seen), (false, true));
     assert_eq!(new_drops(c(3, 2), &mut seen), (true, true));
 }
+
+/// A late verdict is an `Updated`, but of a closed event: the soft limit never drops it, whether it
+/// is new to the queue or has replaced the event's queued close.
+#[test]
+fn a_late_verdict_is_never_dropped_at_the_soft_limit() {
+    let full = u64::try_from(SOFT_LIMIT).unwrap();
+    let mut q = WriteQueue::default();
+    for i in 1..=full {
+        q.submit(updated(1, i));
+    }
+    q.submit(late(2, full + 1));
+    q.submit(closed(2, full + 2));
+    q.submit(late(3, full + 2));
+    assert_eq!(q.counters().write_overflow, 0);
+    let queued = q.take_batch(SOFT_LIMIT + 10);
+    assert_eq!(queued[SOFT_LIMIT..], [late(2, full + 1), late(3, full + 2)]);
+}
+
+/// At the ceiling a late verdict makes room like a close, and is the one to go when it is oldest:
+/// it may have replaced a close, so it counts as one.
+#[test]
+fn the_hard_ceiling_treats_a_late_verdict_like_a_close() {
+    let full = u64::try_from(HARD_LIMIT).unwrap();
+    let mut q = WriteQueue::default();
+    q.submit(opened(1, 1));
+    for i in 2..=full {
+        q.submit(late(1, i));
+    }
+    q.submit(late(1, full + 1));
+    assert_eq!((q.len(), q.counters().lost_closed), (HARD_LIMIT, 1));
+    assert_eq!(ids(&q.take_batch(2)), [1, 3], "id 2 went, not the open one");
+}

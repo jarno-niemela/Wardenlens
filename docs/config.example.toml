@@ -54,9 +54,12 @@ allow_cgnat_bind = false
 # max_transfer_secs = 3600
 
 [auth]
-# Session lifetimes, seconds. Idle 600-604800, absolute 3600-2592000, idle must not exceed absolute.
-# session_idle_secs = 43200
-# session_absolute_secs = 604800
+# How long a login lasts, in seconds. A session ends when nobody uses it for the idle time (600 to
+# 34560000, default 400 days) and at the latest after the absolute time (3600 to 34560000, or 0 for no
+# such limit, the default). Idle must not exceed a non-zero absolute. When only the absolute time is
+# set, it also caps the idle default. See "How long a login lasts" in docs/deploy.md.
+# session_idle_secs = 34560000
+# session_absolute_secs = 0
 
 [ui]
 # Absolute, canonical directory of the web UI bundle. Must not be, or lie inside, a storage root,
@@ -74,6 +77,14 @@ environment = "production"
 # One budget per HTTP/2 connection for live, clip, recap and download streams together, 3-12.
 # The (N+1)th media request on a connection is refused with 503 connection_busy.
 # max_media_streams_per_connection = 12
+
+[analysis]
+# The video analysis (ADR 0017): the small sub stream of each camera is decoded all the time, so that
+# false alarms can be told from real ones. It keeps one more connection open per camera, and needs the
+# decoder of the container image (/usr/local/libexec/wardenlens/ffmpeg) and Linux 6.12 or later. Without
+# them, or with false, nothing is filtered, and recording, live view and events work as before.
+# Set it to false in staging, where each analysed camera would hold one more live stream of production.
+# enabled = true
 
 [clip]
 # Clips and recaps (ADR 0008 section 10). Most streaming at once, 1-8, and most one principal may

@@ -10,11 +10,15 @@
 //!
 //! The events table of ADR 0007 section 8 (migration 5) has its synchronous store and lister methods
 //! in `events` (apply, touch, recovery, the orphan sweep, list, get, the start-up count repair) and
-//! its retention in `prune`; the cli wraps them in the async core ports.
+//! its retention in `prune`; the cli wraps them in the async core ports. The verdicts of ADR 0017
+//! section 6 (migration 7) are written and listed there too; `crash` resets those that a crash cut off.
+//! The motion mask of each camera (ADR 0017 section 4, migration 8) is in `masks`, and how motion is
+//! detected in its video (ADR 0019 section 6, migration 9) is in `motion`.
 //!
 //! The users, sessions, `auth_keys` and `auth_generation` tables and the token role of ADR 0009
 //! section 2.7 (migration 6) are in `auth` and `tokens`: plain data access, no secret is hashed or
-//! compared here. [`TokenIndex`] implements the core token, user and session ports.
+//! compared here. [`TokenIndex`] implements the core token, user and session ports. What a start
+//! of the service does to stored sessions (ADR 0020 section 1) is in `session_start`.
 //!
 //! The API is synchronous. Async callers wrap it in `spawn_blocking`. One process owns the file
 //! (ADR 0005 section 7: an exclusive lock held by the cli).
@@ -24,10 +28,13 @@
 
 mod auth;
 mod cameras;
+mod crash;
 mod cursor;
 mod error;
 mod events;
+mod masks;
 mod migrate;
+mod motion;
 mod open;
 mod ops;
 mod prune;
@@ -35,6 +42,7 @@ mod reader;
 mod readonly;
 mod registry;
 mod rows;
+mod session_start;
 mod sql;
 mod tokens;
 
@@ -47,14 +55,18 @@ use crate::registry::Held;
 use crate::sql::Db;
 use wardenlens_fsutil::FileLock;
 
-pub use auth::store_error;
-pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
+pub use auth::{RoleChange, store_error};
+pub use cameras::{CameraRecord, MAX_CAMERAS, MaskFate, Registration, StoredCamera};
+pub use crash::CrashWindow;
 pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
+pub use masks::{AreasRevision, MAX_AREAS_BYTES, MAX_LEARNED_BYTES, MaskAreas};
+pub use motion::{ChangedSetting, MotionSettingsChange, StoredMotionSettings};
 pub use open::BUSY_TIMEOUT;
 pub use prune::{PrunePlan, PruneRun, STEP_READS};
 pub use reader::{CsrfKey, IndexReader};
 pub use readonly::ReadOnlyIndex;
+pub use session_start::OldSessions;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 
 /// An open index. Holds the connection and, until it is dropped, the descriptor whose identity

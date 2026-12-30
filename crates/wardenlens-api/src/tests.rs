@@ -845,6 +845,7 @@ mod clips;
 pub(crate) mod events;
 mod events_adversary_313;
 pub(crate) mod events_fake;
+mod events_verdict;
 mod headers_288;
 mod health_remote_377;
 pub(crate) mod live;

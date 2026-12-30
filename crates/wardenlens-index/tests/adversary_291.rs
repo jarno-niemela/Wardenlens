@@ -25,6 +25,7 @@ use rusqlite::Connection;
 use wardenlens_core::auth_store::{AddUserError, NewUser, UserAdmin, UserStore};
 use wardenlens_core::session::{
     InsertOutcome, LoginInsert, MAX_SESSIONS_PER_USER, SessionDigest, SessionLimits, SessionRecord,
+    SessionUse,
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{MAX_USERS, PasswordHash, Role, UserId, Username};
@@ -83,11 +84,7 @@ fn login(user: UserId, digest: u16, now: i64, pca: i64, revoke: Option<u16>) -> 
 
 fn sign_in(idx: &mut Index, user: UserId, digest: u16, now: i64, pca: i64, revoke: Option<u16>) {
     let r = idx
-        .insert_session_for_login(
-            &login(user, digest, now, pca, revoke),
-            at(now),
-            &SessionLimits::DEFAULT,
-        )
+        .insert_session_for_login(&login(user, digest, now, pca, revoke), at(now))
         .unwrap();
     assert_eq!(r, InsertOutcome::Inserted, "digest {digest}");
 }
@@ -193,11 +190,18 @@ fn the_prune_runs_before_the_eviction_so_no_live_session_is_lost() {
     for d in 1..=per {
         sign_in(&mut idx, u, d, T0 + i64::from(d), T0, None);
     }
-    // Keep sessions 1..per alive except the newest (per), which goes idle.
-    let later = T0 + idle + 1000;
-    let seen: Vec<_> = (1..per).map(|d| (dg(d), at(later))).collect();
+    // Keep sessions 1..per alive except the newest (per), which goes idle. The use comes before
+    // the first of them ends: an ended session stays ended (ADR 0020 section 1).
+    let used = T0 + idle;
+    let seen: Vec<_> = (1..per)
+        .map(|d| SessionUse {
+            digest: dg(d),
+            at: at(used),
+            ends_at: at(used + idle),
+        })
+        .collect();
     idx.flush_sessions_last_seen(&seen).unwrap();
-    sign_in(&mut idx, u, 77, later + 1, T0, None);
+    sign_in(&mut idx, u, 77, used + i64::from(per), T0, None);
     assert!(!has(&idx, per), "the idle session was not pruned");
     for d in 1..per {
         assert!(
@@ -291,11 +295,7 @@ fn a_busy_login_insert_writes_nothing() {
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let r = idx
         .with_busy_timeout(Duration::from_millis(50), |i| {
-            i.insert_session_for_login(
-                &login(u, 2, T0 + 10, T0, Some(1)),
-                at(T0 + 10),
-                &SessionLimits::DEFAULT,
-            )
+            i.insert_session_for_login(&login(u, 2, T0 + 10, T0, Some(1)), at(T0 + 10))
         })
         .unwrap();
     assert!(matches!(r, Err(IndexError::Busy { .. })), "{r:?}");
@@ -319,11 +319,7 @@ fn a_duplicate_digest_login_rolls_back_the_revoke() {
     let bob = idx.add_user(&new_user("bob", T0)).unwrap();
     sign_in(&mut idx, alice, 1, T0, T0, None);
     sign_in(&mut idx, bob, 2, T0, T0, None);
-    let r = idx.insert_session_for_login(
-        &login(alice, 2, T0 + 5, T0, Some(1)),
-        at(T0 + 5),
-        &SessionLimits::DEFAULT,
-    );
+    let r = idx.insert_session_for_login(&login(alice, 2, T0 + 5, T0, Some(1)), at(T0 + 5));
     assert!(r.is_err(), "{r:?}");
     assert!(has(&idx, 1), "revoke survived a failed insert");
     let s = idx.find_session(&dg(2)).unwrap().unwrap();
@@ -400,6 +396,9 @@ fn a_failing_migration_6_leaves_version_5_and_no_role_column() {
              DROP TABLE auth_generation; \
              DROP TRIGGER tokens_auth_ins; DROP TRIGGER tokens_auth_del; \
              DROP TRIGGER tokens_auth_upd; ALTER TABLE api_tokens DROP COLUMN role; \
+             ALTER TABLE cameras DROP COLUMN motion_detect; ALTER TABLE cameras DROP COLUMN motion_method; ALTER TABLE cameras DROP COLUMN motion_sensitivity; ALTER TABLE cameras DROP COLUMN motion_device; \
+             DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration; DROP TABLE event_recovery; DROP INDEX events_filtered; DROP INDEX events_pending; \
+             ALTER TABLE events DROP COLUMN filter_reason; ALTER TABLE events DROP COLUMN verdict; \
              PRAGMA user_version = 5; \
              INSERT INTO api_tokens (id, digest, name, created_at_ms) \
              VALUES ('aaaaaaaa', zeroblob(32), 'one', 1700000000000);",
@@ -468,11 +467,7 @@ fn a_password_change_does_not_re_enable_a_disabled_user() {
     assert!(rec.disabled);
     let pca = rec.password_changed_at.as_i64();
     let r = idx
-        .insert_session_for_login(
-            &login(u, 1, T0 + 6, pca, None),
-            at(T0 + 6),
-            &SessionLimits::DEFAULT,
-        )
+        .insert_session_for_login(&login(u, 1, T0 + 6, pca, None), at(T0 + 6))
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
     assert!(!has(&idx, 1));

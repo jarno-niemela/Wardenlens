@@ -35,6 +35,8 @@ fn closed(id: u64, camera: &str, started: i64, ended: i64) -> EventDto {
         ended_at: Some(ended),
         end_reason: Some("stopped".to_owned()),
         truncated: false,
+        verdict: None,
+        filter_reason: None,
     }
 }
 

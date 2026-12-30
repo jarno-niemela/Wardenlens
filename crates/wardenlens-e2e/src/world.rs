@@ -15,12 +15,12 @@ use wardenlens_core::camera::{
     Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, DisplayName, Host, LinkStatus,
     ModelRef, RtspPath, StreamSet,
 };
-use wardenlens_core::events::EventSource;
+use wardenlens_core::events::{EventSource, Verdict};
 use wardenlens_core::live::ClipLimits;
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::remote::{MemoryRemoteStatus, RemoteState};
 use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+    InsertOutcome, LoginInsert, SessionDigest, SessionRecord, SessionUse,
 };
 use wardenlens_core::storage::{
     SegmentCursor, SegmentListError, SegmentLister, SegmentPage, StorageSnapshot, StorageStatus,
@@ -356,7 +356,16 @@ impl World {
     ///
     /// [`Error::World`] when the id, camera or kind is not valid, a time is out of range, or the id is already seeded.
     pub fn with_event(self, seed: &EventSeed<'_>) -> Result<Self, Error> {
-        self.events.store(seed)?;
+        self.with_judged_event(seed, Verdict::None)
+    }
+
+    /// [`World::with_event`] with a verdict (task #823); only a `motion` event takes one other than `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] as for [`World::with_event`], and when the kind takes no verdict.
+    pub fn with_judged_event(self, seed: &EventSeed<'_>, verdict: Verdict) -> Result<Self, Error> {
+        self.events.store(seed, verdict)?;
         Ok(self.with_events())
     }
 
@@ -366,7 +375,31 @@ impl World {
     ///
     /// [`Error::World`] when the seed has an end, is not valid, or its id exists.
     pub fn open_event(&self, seed: &EventSeed<'_>) -> Result<u64, Error> {
-        self.events.open(seed)
+        self.open_judged_event(seed, Verdict::None)
+    }
+
+    /// [`World::open_event`] with a verdict (task #823), such as `Pending` for one that is being judged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] as for [`World::open_event`], and when the kind takes no verdict.
+    pub fn open_judged_event(&self, seed: &EventSeed<'_>, verdict: Verdict) -> Result<u64, Error> {
+        self.events.open(seed, verdict)
+    }
+
+    /// Changes the verdict on an event, open or closed: it is stored and an `updated` message goes to every event socket. Returns
+    /// the message's `seq`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when the event is unknown or the change is not one the service makes (`Verdict::may_become`).
+    pub fn judge_event(&self, id: u64, verdict: Verdict) -> Result<u64, Error> {
+        self.events.judge(id, verdict)
+    }
+
+    /// Takes an event out of the store without a message, as the retention of the filtered events does.
+    pub fn delete_event(&self, id: u64) {
+        self.events.delete(id);
     }
 
     /// Closes an open event at `at_ms`: it is stored closed and a `closed` message goes to every event socket. Returns the
@@ -798,7 +831,6 @@ impl SessionStore for World {
         &self,
         login: &LoginInsert,
         _now: UnixMs,
-        _limits: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
         let mut db = lock(&self.db);
         let unchanged = db.users.iter().any(|u| {
@@ -824,26 +856,19 @@ impl SessionStore for World {
     }
 
     /// `last_seen` moves forward, never back.
-    async fn flush_last_seen(
-        &self,
-        seen: &[(SessionDigest, UnixMs)],
-    ) -> Result<(), AuthStoreError> {
+    async fn flush_last_seen(&self, seen: &[SessionUse]) -> Result<(), AuthStoreError> {
         let mut db = lock(&self.db);
-        for (digest, at) in seen {
+        for usage in seen {
             for s in &mut db.sessions {
-                if s.digest.ct_eq(digest) && at.as_i64() > s.last_seen.as_i64() {
-                    s.touch(*at);
+                if s.digest.ct_eq(&usage.digest) && usage.at.as_i64() > s.last_seen.as_i64() {
+                    s.touch(usage);
                 }
             }
         }
         Ok(())
     }
 
-    async fn prune_expired(
-        &self,
-        _now: UnixMs,
-        _limits: &SessionLimits,
-    ) -> Result<u64, AuthStoreError> {
+    async fn prune_expired(&self, _now: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
 }

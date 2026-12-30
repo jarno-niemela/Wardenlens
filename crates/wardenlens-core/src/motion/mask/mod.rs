@@ -22,6 +22,7 @@
 //!   them, from [`SlotEnd::newly_learned`].
 
 mod bytes;
+mod cause;
 mod constants;
 mod history;
 mod slot;
@@ -32,11 +33,17 @@ mod adversary_tests;
 #[cfg(test)]
 mod bytes_tests;
 #[cfg(test)]
+mod cause_oracle_tests;
+#[cfg(test)]
+mod cause_tests;
+#[cfg(test)]
 mod people_tests;
 #[cfg(test)]
 mod plant_tests;
 #[cfg(test)]
-mod scenes;
+pub(super) mod scenes;
+#[cfg(test)]
+mod slit_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
@@ -45,14 +52,16 @@ mod time_tests;
 mod way_tests;
 
 pub use bytes::{MASK_BYTES, MaskBytesError};
+pub use cause::{Blocked, Passing, Untrained};
 
 use super::activity::{Activity, Report};
 use super::constants::COLUMNS;
 use super::grid::{Cell, CellSet};
 use super::picture::Mode;
+pub(super) use constants::{CENTRE_PARTS, PASSING_WAY};
 use constants::{SLOT_FRAMES, WINDOW_FRAMES};
 use history::{History, SIZE_PARTS};
-use slot::Slot;
+use slot::{Finished, Slot};
 
 /// Learns where the picture of one camera usually moves.
 ///
@@ -92,6 +101,18 @@ pub struct SlotEnd {
     /// Whether [`MotionMask::to_bytes`] is worth storing: a cell was hit or an
     /// hour ended.
     pub should_save: bool,
+    /// Whether the slot was the last one of an hour of analysed time.
+    pub is_hour_end: bool,
+    /// How many cells the slot taught.
+    pub hit_cells: u32,
+    /// For how many cells it made the hour one with motion (their third slot).
+    pub hour_cells: u32,
+    /// The cells that moved often enough, but something that passed kept them
+    /// from training. A slot can train elsewhere all the same. `None` after a change
+    /// of the mode, which kept everything from training.
+    pub blocked: Option<Blocked>,
+    /// Why the slot taught nothing; `None` when it did.
+    pub untrained: Option<Untrained>,
 }
 
 impl Default for MotionMask {
@@ -148,19 +169,44 @@ impl MotionMask {
 
     fn finish_slot(&mut self, mode: Mode) -> SlotEnd {
         self.frames = 0;
-        let hits = self.slot.finish();
+        let Finished {
+            hits,
+            is_crowded,
+            blocked,
+        } = self.slot.finish();
         let is_mixed = core::mem::take(&mut self.is_mixed);
-        let has_hits = !is_mixed && hits.as_flattened().iter().any(|&peak| peak > 0);
-        let newly_learned = if has_hits {
-            self.history.train(mode, &hits)
+        let hits_seen = hits.as_flattened().iter().filter(|&&peak| peak > 0);
+        let hit_cells = if is_mixed {
+            0
         } else {
-            CellSet::EMPTY
+            u32::try_from(hits_seen.count()).unwrap_or(u32::MAX)
+        };
+        let has_hits = hit_cells > 0;
+        let (newly_learned, hour_cells) = if has_hits {
+            let learned = self.history.train(mode, &hits);
+            (learned, self.history.new_hours(mode, &hits))
+        } else {
+            (CellSet::EMPTY, 0)
+        };
+        let untrained = if has_hits {
+            None
+        } else if is_mixed {
+            Some(Untrained::ModeChange)
+        } else if is_crowded {
+            Some(Untrained::TooManyTracks)
+        } else {
+            Some(blocked.map_or(Untrained::TooLittleMotion, |b| Untrained::Passing(b.by)))
         };
         let is_hour_end = self.history.next_slot();
         SlotEnd {
             mode,
             newly_learned,
             should_save: has_hits || is_hour_end,
+            is_hour_end,
+            hit_cells,
+            hour_cells,
+            blocked: blocked.filter(|_| !is_mixed),
+            untrained,
         }
     }
 

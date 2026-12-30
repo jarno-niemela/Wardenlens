@@ -79,6 +79,56 @@ pub(crate) enum Command {
     /// Find, add, list and remove cameras.
     #[command(subcommand)]
     Camera(CameraCommand),
+    /// Measure the video analysis on recorded files (ADR 0017 section 10).
+    #[command(subcommand)]
+    Analysis(AnalysisCommand),
+}
+
+/// `wardenlens analysis ...`
+#[derive(Debug, Subcommand)]
+pub(crate) enum AnalysisCommand {
+    /// Run recorded files through the decoder and the learned mask of the service, as fast as they go, and print what
+    /// was learned and what kept places from being learned. Recordings are only read, and nothing is written.
+    ///
+    /// Progress and warnings go to stderr. Ctrl-C ends the run and prints the report so far. Exits 0 when all files
+    /// were gone through, 1 when it was stopped or could not run, 2 for wrong arguments. Video that could not be played
+    /// is in the report under `not_played` and does not change the exit code.
+    ///
+    /// `time ms` says where all the time went, from the start of the first file to the end of the last one. `files late`,
+    /// `files early`, `decoder short` and `decoder over` are the sums of differences of at most a second each, at the borders of files
+    /// and the ends of decoders. Video that two files have is measured once and is under `shown twice`.
+    ///
+    /// A movement can be `size`, `centre movement` and `swelling` at once; the report names the first of these that is
+    /// true. The lengths of movements are what was seen at least: `cut by unknown frames` counts those that had damaged
+    /// frames, a warm-up or the end of the video right before or after them, and `longest bridged s` is the longest one if movement went on in
+    /// up to 10 s of such frames. A high number of `waits for the decoder` means that this computer was too busy, which
+    /// can add warm-ups.
+    ///
+    /// Cameras are measured one after another, and all decoders of a process share the last CPU it may use. To measure several at
+    /// once, give each camera its own list and run one process per CPU:
+    /// `taskset -c 2 wardenlens analysis measure --files camera-1.list --json > camera-1.json`
+    #[command(verbatim_doc_comment)]
+    Measure(MeasureArgs),
+}
+
+/// Arguments of `analysis measure`.
+#[derive(Debug, Args)]
+pub(crate) struct MeasureArgs {
+    /// The recorded files, one per line: `CAMERA START PATH`, each camera's in the order of time. CAMERA is a name of
+    /// your choice (letters, digits, `-` and `_`); it is what the report shows. START is in Unix milliseconds, or `-`
+    /// for a file the recorder named (`.../2026-01-31/134507-042.mp4`).
+    #[arg(long, value_name = "LIST")]
+    pub(crate) files: PathBuf,
+    /// The decoder: the static ffmpeg of the image. It runs in the sandbox of the service.
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/usr/local/libexec/wardenlens/ffmpeg"
+    )]
+    pub(crate) decoder: PathBuf,
+    /// Print the report as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// `wardenlens token ...`
@@ -154,7 +204,7 @@ pub(crate) enum UserCommand {
         /// The user.
         name: String,
     },
-    /// Change a user's role. Their sessions stay; the change takes effect within the service's cache refresh (ADR 0009 sections 1 and 7).
+    /// Change a user's role. A change to another role ends their sessions (ADR 0020 section 2).
     Role {
         /// The user.
         name: String,
@@ -453,6 +503,21 @@ pub(crate) enum CameraCommand {
     /// for a camera that offers nothing better, on a network you trust. Takes effect when the
     /// service next starts.
     Set(CameraSetArgs),
+    /// Show or change how motion is detected in the video of a camera.
+    ///
+    /// Without options the settings are shown. A change is stored in the registry and logged; a value
+    /// that this version cannot use yet is stored too, and the output says what is used instead. This
+    /// version only stores the settings: the service does not detect motion itself yet. Exits 1 for an
+    /// unknown camera or value.
+    Motion(CameraMotionArgs),
+    /// Forget what was learned of the usual motion of a camera, for example after it was turned.
+    ///
+    /// Areas drawn by hand are deleted too. The camera, its login and its recordings stay. Restart the
+    /// service afterwards: until then it filters with what it knew.
+    LearnAgain {
+        /// The camera id.
+        id: String,
+    },
     /// Remove a camera from the registry and its entries from the vault. Recordings are kept.
     Remove {
         /// The camera id.
@@ -479,6 +544,26 @@ pub(crate) struct CameraSetArgs {
     /// Allow (`true`) or refuse (`false`) answering a Basic-only authentication challenge.
     #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
     pub(crate) allow_basic_auth: bool,
+}
+
+/// Arguments of `camera motion`. The values are text here, because an error of clap would not list the
+/// valid ones (`main` hides what it says about values).
+#[derive(Debug, Args)]
+pub(crate) struct CameraMotionArgs {
+    /// The camera id.
+    pub(crate) id: String,
+    /// Detect motion in the video: `auto` does so if the camera sends no motion events itself.
+    #[arg(long, value_name = "auto|on|off")]
+    pub(crate) detect: Option<String>,
+    /// How movement is found. `average` is the default.
+    #[arg(long, value_name = "difference|average|mixture|census|flow")]
+    pub(crate) method: Option<String>,
+    /// How large something must be to count: `high` finds the smallest. `medium` is the default.
+    #[arg(long, value_name = "low|medium|high")]
+    pub(crate) sensitivity: Option<String>,
+    /// Where it is computed. `auto` is the default, and the CPU for now.
+    #[arg(long, value_name = "auto|cpu|gpu")]
+    pub(crate) device: Option<String>,
 }
 
 /// Arguments of `camera add`.

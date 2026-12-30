@@ -68,6 +68,8 @@ pub const NO_EGRESS_KEYS: &[&str] = &[
     "clip.max_fragments",
     "recap.max_secs",
     "recap.window_secs",
+    // A second stream of a camera that is recorded anyway: no host that is not contacted without it.
+    "analysis.enabled",
     "storage.hot_root",
     "storage.archive_root",
     "storage.hot_min_free_percent",

@@ -54,13 +54,14 @@ mod adversary_344_r3;
 mod adversary_344_r4;
 mod adversary_r2;
 mod adversary_r3;
+mod analysis_822;
 mod baichuan_783;
 mod bounds;
 mod bounds_paused;
 mod cgi_784;
 mod close_601;
 mod events_315;
-mod events_ws_300;
+pub(super) mod events_ws_300;
 mod keepalive_704;
 mod lease_302;
 mod limits_598;
@@ -163,6 +164,8 @@ fn private_dir(p: &Path) {
 struct Site {
     dir: TempDir,
     config: Config,
+    /// The text of `config` without its `[analysis]` section.
+    text: String,
     token: String,
 }
 
@@ -196,12 +199,14 @@ impl Site {
             private_dir(&dir.path().join(d));
         }
         fs::write(dir.path().join("archive").join(ARCHIVE_MARKER), b"").unwrap();
-        let config = Config::from_toml_str(&format!(
+        let text = format!(
             "[api]\nlisten = \"127.0.0.1:8080\"\n{api_extra}\n[storage]\nhot_root = \"{t}/hot\"\n\
              archive_root = \"{t}/archive\"\n[recording]\nsegment_target_secs = 10\n\
              [database]\npath = \"{t}/state/index.db\"\n[secrets]\nkey_file = \"{t}/keys/k\"\n{ui}{live}"
-        ))
-        .unwrap();
+        );
+        // Off, as for any site before #822: nothing opens the sub stream but a viewer.
+        let config =
+            Config::from_toml_str(&format!("{text}\n[analysis]\nenabled = false\n")).unwrap();
         let mut index = Index::open(config.database_path()).unwrap();
         let token = Token::generate().unwrap();
         index
@@ -217,6 +222,7 @@ impl Site {
         Self {
             dir,
             config,
+            text,
             token: token.expose(),
         }
     }
@@ -417,11 +423,13 @@ async fn e2e_recordings_are_listed_both_tiers_are_shown_and_a_failing_camera_is_
         .start(
             vec![
                 CameraInput {
+                    registration: None,
                     camera: camera("cam-bad", "192.0.2.20"),
                     source: Fake::Fails,
                     sub: None,
                 },
                 CameraInput {
+                    registration: None,
                     camera: camera("cam-ok", "192.0.2.10"),
                     source: Fake::Live(Some(rx)),
                     sub: None,
@@ -491,6 +499,7 @@ async fn shutdown_flushes_and_indexes_the_open_segment_within_the_deadline() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,

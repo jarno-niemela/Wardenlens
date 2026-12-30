@@ -48,7 +48,7 @@ fn invalid(what: &str, why: impl std::fmt::Display) -> Error {
 }
 
 impl EventSeed<'_> {
-    fn event(&self) -> Result<Event, Error> {
+    fn event(&self, verdict: Verdict) -> Result<Event, Error> {
         let started = UnixMs::new(self.started_at_ms).map_err(|e| invalid("an event start", e))?;
         let end = match self.ended_at_ms {
             None => EventEnd::Open,
@@ -65,7 +65,7 @@ impl EventSeed<'_> {
             started_at: started,
             end,
             updated_at: started,
-            verdict: Verdict::None,
+            verdict,
         })
         .map_err(|e| invalid("an event", e))
     }
@@ -139,8 +139,8 @@ impl FakeEvents {
     }
 
     /// Puts an event in the store without a transition (history).
-    pub(crate) fn store(&self, seed: &EventSeed<'_>) -> Result<(), Error> {
-        let e = seed.event()?;
+    pub(crate) fn store(&self, seed: &EventSeed<'_>, verdict: Verdict) -> Result<(), Error> {
+        let e = seed.event(verdict)?;
         let mut s = lock(&self.0.state);
         if s.rows.contains_key(&seed.id) {
             return Err(Error::World(format!(
@@ -169,11 +169,11 @@ impl FakeEvents {
     }
 
     /// An event opens now: stored and announced. Returns its `seq`.
-    pub(crate) fn open(&self, seed: &EventSeed<'_>) -> Result<u64, Error> {
+    pub(crate) fn open(&self, seed: &EventSeed<'_>, verdict: Verdict) -> Result<u64, Error> {
         if seed.ended_at_ms.is_some() {
             return Err(invalid("opening an event", "it has an end"));
         }
-        let e = seed.event()?;
+        let e = seed.event(verdict)?;
         if lock(&self.0.state).rows.contains_key(&seed.id) {
             return Err(Error::World(format!(
                 "the event {} exists already",
@@ -181,6 +181,29 @@ impl FakeEvents {
             )));
         }
         Ok(self.publish(Change::Opened, e))
+    }
+
+    /// The verdict on a stored event, open or closed, changes: stored and announced as `updated`. Returns its `seq`.
+    pub(crate) fn judge(&self, id: u64, verdict: Verdict) -> Result<u64, Error> {
+        let held = lock(&self.0.state).rows.get(&id).cloned();
+        let Some(held) = held else {
+            return Err(Error::World(format!("the event {id} is not stored")));
+        };
+        let mut parts = held.into_parts();
+        if !parts.verdict.may_become(verdict) {
+            return Err(Error::World(format!(
+                "the event {id} cannot become {}",
+                verdict.as_str()
+            )));
+        }
+        parts.verdict = verdict;
+        let judged = Event::new(parts).map_err(|e| invalid("a judged event", e))?;
+        Ok(self.publish(Change::Updated, judged))
+    }
+
+    /// Takes an event out of the store without a message, as the retention of the filtered events does.
+    pub(crate) fn delete(&self, id: u64) {
+        lock(&self.0.state).rows.remove(&id);
     }
 
     /// An open event closes at `at_ms`: stored and announced. Returns its `seq`.
@@ -293,6 +316,8 @@ pub struct EventQuery {
     pub to: Option<String>,
     /// `limit`.
     pub limit: Option<String>,
+    /// `show`.
+    pub show: Option<String>,
     /// `cursor`.
     pub cursor: Option<String>,
 }
@@ -318,6 +343,7 @@ impl EventQuery {
                 "from" => &mut out.from,
                 "to" => &mut out.to,
                 "limit" => &mut out.limit,
+                "show" => &mut out.show,
                 "cursor" => &mut out.cursor,
                 _ => return None,
             };

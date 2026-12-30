@@ -18,6 +18,22 @@ pub struct Report<'a> {
     pub mode: Mode,
     /// Whether the picture is nearly uniform or dark, as from a covered lens.
     pub is_plain: bool,
+    /// How far the brightness of the 768 cells spreads, in hundredths of a grey
+    /// level: 500 is 5 levels, and 25,500 the most.
+    ///
+    /// The mean of the 730th cell less that of the 39th, in rising order. These
+    /// are the 95th and the 5th percentile by nearest rank, without
+    /// interpolation: 38 cells at each end do not count, so a clock text in a
+    /// dark picture does not. Every frame has it, whatever its [`Activity`].
+    pub spread: u16,
+    /// Whether the frame is a [`LightStep`] and the picture still settled from
+    /// another one, because it is one of the 15 frames after that. Both can
+    /// have either [`StepCause`]. Never in a warm-up.
+    pub is_step_while_settling: bool,
+    /// Whether the brightness of every pixel is that of the frame before, over
+    /// a gap too. Noise and the encoder change some pixels all the time, so
+    /// many repeats in a row are a stream that is stuck, not a calm view.
+    pub is_repeat: bool,
     /// The tracks that end here. After a light step, gap or restart these are
     /// all that were left.
     pub ended: &'a [EndedTrack],
@@ -99,6 +115,89 @@ impl<'a> ValidFrame<'a> {
     /// this frame already carry the id that stays.
     pub const fn joined(&self) -> &'a [JoinedTracks] {
         self.joined
+    }
+}
+
+/// A [`Report`] that can be kept or sent to another task.
+///
+/// Its size is bounded like that of the report: at most about 32 KB, with the
+/// most blobs and tracks there can be, and a few hundred bytes for a usual one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptReport {
+    frame: u64,
+    mode: Mode,
+    is_plain: bool,
+    spread: u16,
+    is_step_while_settling: bool,
+    is_repeat: bool,
+    ended: Box<[EndedTrack]>,
+    activity: KeptActivity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeptActivity {
+    WarmingUp,
+    LightStep(LightStep),
+    Valid {
+        cells: CellSet,
+        is_settling: bool,
+        blobs: Box<[Blob]>,
+        joined: Box<[JoinedTracks]>,
+    },
+}
+
+impl From<Report<'_>> for KeptReport {
+    fn from(report: Report<'_>) -> Self {
+        Self {
+            frame: report.frame,
+            mode: report.mode,
+            is_plain: report.is_plain,
+            spread: report.spread,
+            is_step_while_settling: report.is_step_while_settling,
+            is_repeat: report.is_repeat,
+            ended: report.ended.into(),
+            activity: match report.activity {
+                Activity::WarmingUp => KeptActivity::WarmingUp,
+                Activity::LightStep(step) => KeptActivity::LightStep(step),
+                Activity::Valid(valid) => KeptActivity::Valid {
+                    cells: valid.cells,
+                    is_settling: valid.is_settling,
+                    blobs: valid.blobs.into(),
+                    joined: valid.joined.into(),
+                },
+            },
+        }
+    }
+}
+
+impl KeptReport {
+    /// The report as the analyser gave it.
+    #[must_use]
+    pub fn report(&self) -> Report<'_> {
+        Report {
+            frame: self.frame,
+            mode: self.mode,
+            is_plain: self.is_plain,
+            spread: self.spread,
+            is_step_while_settling: self.is_step_while_settling,
+            is_repeat: self.is_repeat,
+            ended: &self.ended,
+            activity: match &self.activity {
+                KeptActivity::WarmingUp => Activity::WarmingUp,
+                KeptActivity::LightStep(step) => Activity::LightStep(*step),
+                KeptActivity::Valid {
+                    cells,
+                    is_settling,
+                    blobs,
+                    joined,
+                } => Activity::Valid(ValidFrame {
+                    cells: *cells,
+                    is_settling: *is_settling,
+                    blobs,
+                    joined,
+                }),
+            },
+        }
     }
 }
 

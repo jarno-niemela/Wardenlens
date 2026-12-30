@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use super::constants::{FRAME_WIDTH, NEGLIGIBLE_LEVEL, PIXEL_CHANGE, PIXELS};
+use super::constants::{NEGLIGIBLE_LEVEL, PIXEL_CHANGE, PIXELS};
 use super::grid::{CellSet, per_cell};
 
 /// The running average of the pictures of one camera.
@@ -11,10 +11,8 @@ use super::grid::{CellSet, per_cell};
 /// never NaN or infinite.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Background {
-    /// Whether `average` holds pictures of the running stream.
+    /// Whether `average` holds a picture yet.
     is_filled: bool,
-    /// The current frame after the 3x3 mean.
-    smooth: Box<[f32]>,
     average: Box<[f32]>,
     difference: Box<[f32]>,
     /// A copy of `difference` that finding the median may reorder.
@@ -36,32 +34,25 @@ impl Background {
         let plane = || vec![0.0; PIXELS].into_boxed_slice();
         Self {
             is_filled: false,
-            smooth: plane(),
             average: plane(),
             difference: plane(),
             ordered: plane(),
         }
     }
 
-    /// Forgets everything: the next frame becomes the background.
-    pub(super) fn clear(&mut self) {
-        self.is_filled = false;
-    }
-
-    /// The last frame becomes the background.
-    pub(super) fn replace(&mut self) {
-        self.average.copy_from_slice(&self.smooth);
+    /// `levels` become the background; nothing of the old one is left.
+    pub(super) fn replace(&mut self, levels: &[f32]) {
+        self.average.copy_from_slice(levels);
         self.is_filled = true;
     }
 
     /// Compares a frame with the background, then moves the background by the
     /// share `rate` towards it. Returns the active cells.
-    pub(super) fn update(&mut self, luma: &[u8], rate: f32) -> CellSet {
-        smooth(luma, &mut self.smooth);
+    pub(super) fn update(&mut self, levels: &[f32], rate: f32) -> CellSet {
         if !self.is_filled {
-            self.replace();
+            self.replace(levels);
         }
-        let pixels = self.average.iter_mut().zip(&self.smooth);
+        let pixels = self.average.iter_mut().zip(levels);
         for (difference, (average, now)) in self.difference.iter_mut().zip(pixels) {
             *difference = now - *average;
             let level = *average + rate * *difference;
@@ -79,67 +70,24 @@ impl Background {
     }
 }
 
-/// The mean of each pixel and its neighbours inside the picture.
-fn smooth(luma: &[u8], out: &mut [f32]) {
-    let (luma, _) = luma.as_chunks::<FRAME_WIDTH>();
-    let (out, _) = out.as_chunks_mut::<FRAME_WIDTH>();
-    for (y, out) in out.iter_mut().enumerate() {
-        // Sums of up to 3 pixels above each other, with a 0 on both sides.
-        let mut columns = [0_u16; FRAME_WIDTH + 2];
-        let mut lines = 0_u16;
-        let near = [y.checked_sub(1), Some(y), y.checked_add(1)];
-        for line in near.into_iter().filter_map(|y| luma.get(y?)) {
-            lines = lines.saturating_add(1);
-            for (column, &value) in columns.iter_mut().skip(1).zip(line) {
-                *column = column.saturating_add(u16::from(value));
-            }
-        }
-        for (x, (out, sums)) in out.iter_mut().zip(columns.windows(3)).enumerate() {
-            let across = if x == 0 || x == FRAME_WIDTH - 1 { 2 } else { 3 };
-            let sum: u16 = sums.iter().sum();
-            *out = f32::from(sum) / f32::from(lines.saturating_mul(across));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::motion::constants::{SETTLING_RATE, STEADY_RATE};
     use crate::motion::scene::{Picture, block};
+    use crate::motion::smooth::Smooth;
+
+    /// The picture as the analyser gives it to a method.
+    fn levels(picture: &Picture) -> Box<[f32]> {
+        let mut smooth = Smooth::new();
+        smooth.advance(picture.frame().luma());
+        smooth.levels().into()
+    }
 
     fn after(background: &Picture, now: &Picture) -> CellSet {
         let mut model = Background::new();
-        assert!(
-            model
-                .update(background.frame().luma(), STEADY_RATE)
-                .is_empty()
-        );
-        model.update(now.frame().luma(), STEADY_RATE)
-    }
-
-    #[test]
-    fn the_mean_uses_only_neighbours_inside_the_picture() {
-        let mut picture = Picture::flat(0);
-        for (x, y, value) in [(0, 0, 90), (1, 0, 30), (319, 239, 60), (100, 100, 45)] {
-            picture.fill(x, y, 1, 1, value);
-        }
-        let mut out = vec![0.0; PIXELS];
-        smooth(picture.frame().luma(), &mut out);
-        for (x, y, mean) in [
-            (0, 0, 30.0),   // 120 / 4
-            (1, 0, 20.0),   // 120 / 6
-            (0, 1, 20.0),   // 120 / 6
-            (1, 1, 13.333), // 120 / 9
-            (2, 0, 5.0),    // 30 / 6
-            (319, 239, 15.0),
-            (318, 239, 10.0),
-            (101, 99, 5.0),
-            (102, 100, 0.0),
-        ] {
-            let got: f32 = out[y * 320 + x];
-            assert!((got - mean).abs() < 0.001, "{x},{y}: {got}");
-        }
+        assert!(model.update(&levels(background), STEADY_RATE).is_empty());
+        model.update(&levels(now), STEADY_RATE)
     }
 
     #[test]
@@ -191,9 +139,9 @@ mod tests {
             let mut now = Picture::flat(100);
             now.fill(30, 40, 30, 30, 113);
             let mut model = Background::new();
-            model.update(Picture::flat(100).frame().luma(), rate);
+            model.update(&levels(&Picture::flat(100)), rate);
             let seen = (0..15)
-                .take_while(|_| !model.update(now.frame().luma(), rate).is_empty())
+                .take_while(|_| !model.update(&levels(&now), rate).is_empty())
                 .count();
             assert_eq!(seen, active_frames, "{rate}");
         }
@@ -203,10 +151,10 @@ mod tests {
     fn a_background_that_fades_to_black_becomes_exactly_black() {
         let mut model = Background::new();
         let black = Picture::flat(0);
-        model.update(black.frame().luma(), STEADY_RATE);
+        model.update(&levels(&black), STEADY_RATE);
         for (before, is_black) in [(1.05e-30, false), (1.02e-30, true)] {
             model.average.fill(before);
-            model.update(black.frame().luma(), STEADY_RATE);
+            model.update(&levels(&black), STEADY_RATE);
             assert_eq!(model.average.iter().all(|&v| v == 0.0), is_black);
         }
     }
@@ -220,19 +168,14 @@ mod tests {
     }
 
     #[test]
-    fn replaced_and_cleared_backgrounds_are_the_current_frame() {
+    fn a_replaced_background_is_the_given_frame() {
         let mut now = Picture::flat(100);
         now.fill(30, 40, 30, 30, 200);
         let mut model = Background::new();
-        model.update(Picture::flat(100).frame().luma(), STEADY_RATE);
-        assert!(!model.update(now.frame().luma(), STEADY_RATE).is_empty());
-        assert!(!model.update(now.frame().luma(), STEADY_RATE).is_empty());
-        model.replace();
-        assert!(model.update(now.frame().luma(), STEADY_RATE).is_empty());
-
-        let old = Picture::flat(100);
-        assert!(!model.update(old.frame().luma(), STEADY_RATE).is_empty());
-        model.clear();
-        assert!(model.update(old.frame().luma(), STEADY_RATE).is_empty());
+        model.update(&levels(&Picture::flat(100)), STEADY_RATE);
+        assert!(!model.update(&levels(&now), STEADY_RATE).is_empty());
+        assert!(!model.update(&levels(&now), STEADY_RATE).is_empty());
+        model.replace(&levels(&now));
+        assert!(model.update(&levels(&now), STEADY_RATE).is_empty());
     }
 }
