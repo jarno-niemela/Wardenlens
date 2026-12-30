@@ -16,7 +16,7 @@ use super::super::{Activity, Report, ValidFrame};
 use super::MotionMask;
 use super::constants::{HOUR_SLOTS, SLOT_FRAMES};
 use super::history::History;
-use super::slot::{Hits, Slot};
+use super::slot::{Finished, Hits, Slot};
 
 /// What moves in each frame.
 pub(in crate::motion) type Clip = Vec<CellSet>;
@@ -105,7 +105,7 @@ pub(super) fn teach(history: &mut History, slots: &[Hits], hours: &[u32], per_ho
             if slot < per_hour && hours.contains(&hour) {
                 history.train(Mode::Day, supply.next().unwrap());
             }
-            history.next_slot();
+            history.next_slot(&CellSet::EMPTY);
         }
     }
 }
@@ -119,6 +119,18 @@ pub(in crate::motion) fn mask_from(slots: &[Hits], hours: &[u32], per_hour: u8) 
     let mut history = History::new();
     teach(&mut history, slots, hours, per_hour);
     MotionMask::with_history(history)
+}
+
+/// Slots by day with these hits, for a mask that already has areas. 96 are a block.
+pub(in crate::motion) fn live(mask: &mut MotionMask, slots: &[Hits]) {
+    for hits in slots {
+        let finished = Finished {
+            hits: *hits,
+            is_crowded: false,
+            blocked: None,
+        };
+        let _ = mask.learn(Mode::Day, &finished, false);
+    }
 }
 
 /// A mask that has learned exactly `cells` by day, with one usual size.
