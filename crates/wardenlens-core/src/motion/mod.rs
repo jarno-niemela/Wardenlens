@@ -42,6 +42,9 @@
 //! second. It compares the frames around an event with the mask and says whether
 //! the event is a false alarm (section 5).
 //!
+//! [`UserAreas`] are what a user adds to the mask, removes from it or locks. The mask
+//! keeps them, so all that use it obey them.
+//!
 //! [`MotionRules`] raise events instead of judging them: for a camera that has no
 //! motion events of its own, they say when a movement starts and ends (ADR 0019
 //! section 3).
@@ -50,8 +53,10 @@
 
 mod activity;
 mod analyser;
+mod areas;
 mod average;
 mod background;
+mod check_sum;
 mod constants;
 mod frame;
 mod grid;
@@ -83,6 +88,9 @@ mod track_tests;
 
 pub use activity::{Activity, KeptReport, LightStep, Report, StepCause, ValidFrame};
 pub use analyser::{Analyser, Detector, MotionAnalyser, Pending};
+pub use areas::{
+    AREAS_BYTES, AreaMark, AreasBytesError, AreasEdit, AreasEditError, FilterSwitch, UserAreas,
+};
 pub use average::Average;
 pub use constants::{CELLS, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 pub use frame::{Frame, FrameSizeError, FrameTime};

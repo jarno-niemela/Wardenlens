@@ -117,8 +117,8 @@ impl ModeHistory {
 pub(super) struct History {
     pub(super) day: ModeHistory,
     pub(super) infrared: ModeHistory,
-    /// Whole blocks since the learning began. The cells do not need it; it can
-    /// date the marks a user makes.
+    /// Whole blocks since the learning began. The cells do not need it; it
+    /// dates what a user removes.
     pub(super) block: u32,
     /// Whole hours of the running block.
     pub(super) hour: u8,
@@ -141,6 +141,18 @@ impl History {
         match mode {
             Mode::Day => &self.day,
             Mode::Infrared => &self.infrared,
+        }
+    }
+
+    /// Forgets everything about these cells, in both modes.
+    pub(super) fn forget(&mut self, cells: &CellSet) {
+        for mode in [&mut self.day, &mut self.infrared] {
+            for (cell, history) in Cell::all().zip(&mut mode.cells) {
+                if cells.contains(cell) {
+                    *history = CellHistory::EMPTY;
+                }
+            }
+            mode.learned = mode.learned.difference(cells);
         }
     }
 

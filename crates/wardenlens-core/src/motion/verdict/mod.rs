@@ -3,7 +3,7 @@
 //!
 //! One [`MotionJudge`] per camera follows the reports of its analyser and the
 //! events the engine opens. For each event it gives [`Judgement`]s: `Real` when
-//! something moved outside the learned mask or was much larger than usual,
+//! something moved outside the mask or was much larger than usual,
 //! `Filtered` when only the usual motion was seen, and `None` in any doubt. Only
 //! `Filtered` hides an event, so every rule here errs towards the other two.
 //!
@@ -89,7 +89,7 @@ const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MaskUse {
-    /// Nothing is learned yet, so nothing is filtered.
+    /// The mask is empty, so nothing is filtered. Mostly because nothing is learned yet.
     Learning,
     /// Usual motion inside the mask is filtered.
     Active,
