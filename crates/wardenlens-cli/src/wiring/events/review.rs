@@ -19,43 +19,31 @@ use wardenlens_core::events::{Event, EventId, EventReview, ReviewError, Verdict}
 
 use super::judges::FromJudge;
 use super::{Hub, Ports, after};
-use crate::wiring::index::{EventStoreError, SharedIndex};
+use crate::wiring::index::EventStoreError;
 
 /// The longest a user waits for an answer (ADR 0017 section 8).
 pub(super) const LIMIT: Duration = Duration::from_secs(5);
 
-/// The one statement of the store that this needs.
-pub(super) trait MakeReal {
-    /// Makes a `motion` event real. The event as it is stored then; `None` if there is none with this id.
-    fn make_event_real(
-        &self,
-        id: EventId,
-    ) -> impl Future<Output = Result<Option<Event>, EventStoreError>> + Send;
-}
-
-impl MakeReal for SharedIndex {
-    fn make_event_real(
-        &self,
-        id: EventId,
-    ) -> impl Future<Output = Result<Option<Event>, EventStoreError>> + Send {
-        Self::make_event_real(self, id)
-    }
-}
-
 impl EventReview for Ports {
     async fn make_real(&self, id: EventId) -> Result<Event, ReviewError> {
-        let (store, hub) = (self.lister.clone(), Arc::clone(&self.hub));
-        make_real(store, hub, self.engine.clone(), id).await
+        let index = self.lister.clone();
+        let statement = move || async move { index.make_event_real(id).await };
+        make_real(statement, Arc::clone(&self.hub), self.engine.clone(), id).await
     }
 }
 
-/// See the module documentation.
-pub(super) async fn make_real<S: MakeReal + Send + Sync + 'static>(
-    store: S,
+/// See the module documentation. `statement` makes the event `id` real in the store, if it is of a kind that is judged, and gives it
+/// as it is stored then; `None` if there is none with this id.
+pub(super) async fn make_real<F, S>(
+    statement: S,
     hub: Arc<Hub>,
     engine: mpsc::Sender<FromJudge>,
     id: EventId,
-) -> Result<Event, ReviewError> {
+) -> Result<Event, ReviewError>
+where
+    S: FnOnce() -> F + Send + 'static,
+    F: Future<Output = Result<Option<Event>, EventStoreError>> + Send,
+{
     let until = after(LIMIT);
     let (begins, begun) = oneshot::channel();
     let (reply, answer) = oneshot::channel();
@@ -66,9 +54,8 @@ pub(super) async fn make_real<S: MakeReal + Send + Sync + 'static>(
         if !is_written {
             return;
         }
-        let stored = in_store(&store, &hub, id).await;
-        // The engine may be long in coming, and the index must be free at the stop.
-        drop(store);
+        // The statement has let go of the index then: the engine may be long in coming, and the index must be free at the stop.
+        let stored = outcome(statement().await, &hub, id);
         let event = stored.clone().ok();
         // Nobody waits any more: the engine must hear of it all the same.
         let _ = reply.send(stored);
@@ -90,8 +77,13 @@ pub(super) async fn make_real<S: MakeReal + Send + Sync + 'static>(
     }
 }
 
-async fn in_store<S: MakeReal>(store: &S, hub: &Hub, id: EventId) -> Result<Event, ReviewError> {
-    match store.make_event_real(id).await {
+/// What the result of the statement means.
+fn outcome(
+    result: Result<Option<Event>, EventStoreError>,
+    hub: &Hub,
+    id: EventId,
+) -> Result<Event, ReviewError> {
+    match result {
         Ok(Some(event)) if Verdict::applies_to(event.kind()) => Ok(event),
         Ok(Some(_)) => Err(ReviewError::WrongKind),
         // The queue was too full for it: its row comes with its close.

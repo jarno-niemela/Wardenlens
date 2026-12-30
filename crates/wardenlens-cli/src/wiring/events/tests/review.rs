@@ -10,7 +10,7 @@ use wardenlens_core::storage::StorageSnapshot;
 use wardenlens_core::time::MonotonicClock as _;
 
 use super::super::hub::Hub;
-use super::super::review::{LIMIT, MakeReal, make_real};
+use super::super::review::{LIMIT, make_real};
 use super::*;
 use crate::wiring::index::EventStoreError;
 
@@ -22,8 +22,8 @@ struct Statement {
     delay: Duration,
 }
 
-impl MakeReal for Statement {
-    async fn make_event_real(&self, id: EventId) -> Result<Option<Event>, EventStoreError> {
+impl Statement {
+    async fn run(self, id: EventId) -> Result<Option<Event>, EventStoreError> {
         let answer = self.store.state(|s| {
             s.log.push(format!("real {}", id.get()));
             if s.mode == Some(Mode::Down) {
@@ -127,7 +127,12 @@ impl Rig {
             delay: self.delay,
         };
         let engine = self.service.judges().clone();
-        make_real(statement, Arc::clone(&self.hub), engine, eid(id))
+        make_real(
+            move || statement.run(eid(id)),
+            Arc::clone(&self.hub),
+            engine,
+            eid(id),
+        )
     }
 
     async fn signal(&self, kind: EventKind, state: SignalState) {
@@ -443,7 +448,7 @@ async fn only_its_own_writes_are_waited_for_and_the_limit_is_for_everything() {
         let store = Arc::clone(&store);
         let statement = Statement { store, delay };
         tokio::spawn(make_real(
-            statement,
+            move || statement.run(eid(id)),
             Arc::clone(&hub),
             engine.clone(),
             eid(id),

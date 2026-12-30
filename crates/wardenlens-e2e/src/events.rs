@@ -97,6 +97,8 @@ struct Inner {
     stop_signal: ShutdownSignal,
     /// Whether a correction waits before it is stored.
     corrections_wait: watch::Sender<bool>,
+    /// Whether the sockets do not hear of a correction.
+    corrections_silent: AtomicBool,
 }
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -120,6 +122,7 @@ impl FakeEvents {
             }),
             enabled: AtomicBool::new(false),
             corrections_wait: watch::Sender::new(false),
+            corrections_silent: AtomicBool::new(false),
         }))
     }
 
@@ -202,6 +205,11 @@ impl FakeEvents {
         parts.verdict = verdict;
         let judged = Event::new(parts).map_err(|e| invalid("a judged event", e))?;
         Ok(self.publish(Change::Updated, judged))
+    }
+
+    /// From now on no socket hears of a correction.
+    pub(crate) fn silence_corrections(&self) {
+        self.0.corrections_silent.store(true, Ordering::SeqCst);
     }
 
     /// Lets the corrections of the users wait, or go on.
@@ -329,7 +337,11 @@ impl EventReview for FakeEvents {
         let mut parts = held.into_parts();
         parts.verdict = Verdict::Real;
         let real = Event::new(parts).map_err(|_| ReviewError::Failed)?;
-        self.publish(Change::Updated, real.clone());
+        if self.0.corrections_silent.load(Ordering::SeqCst) {
+            lock(&self.0.state).rows.insert(id.get(), real.clone());
+        } else {
+            self.publish(Change::Updated, real.clone());
+        }
         Ok(real)
     }
 }

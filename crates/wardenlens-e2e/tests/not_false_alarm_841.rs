@@ -339,3 +339,16 @@ async fn a_second_click_does_nothing_and_the_socket_can_be_faster_than_the_answe
     })
     .await;
 }
+
+/// The answer is enough: the card does not depend on a socket that says nothing.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_answer_alone_changes_the_card() {
+    on_recent("admin-1", 360, async |f| {
+        f.world().silence_corrections();
+        eval(f, &format!("{}.click()", button(3))).await;
+        wait(f, &says(3, SAVED, false)).await;
+        assert_eq!(eval(f, OFFERED).await, "4,2");
+    })
+    .await;
+}
