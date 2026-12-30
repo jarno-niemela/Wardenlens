@@ -211,3 +211,16 @@ fn a_removal_that_has_ended_has_the_highest_bit_and_needs_a_block() {
     let read = UserAreas::from_bytes(&bytes);
     assert_eq!(read, Err(AreasBytesError::ImpossibleValue));
 }
+
+/// No camera gets there. The highest bit must not turn such a removal into one that has ended.
+#[test]
+fn a_removal_in_a_block_beyond_the_last_one_is_still_one() {
+    let cell = Cell::new(3, 4).unwrap();
+    for block in [(1 << 31) - 2, (1 << 31) - 1, u32::MAX] {
+        let mut areas = UserAreas::default();
+        areas.set_removed([(cell, block)].into_iter());
+        let back = UserAreas::from_bytes(&areas.to_bytes()).unwrap();
+        assert!(back.cells(AreaMark::Removed).contains(cell));
+        assert!(back.ended.is_empty());
+    }
+}

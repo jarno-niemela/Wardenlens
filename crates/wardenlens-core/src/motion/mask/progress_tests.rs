@@ -97,13 +97,14 @@ fn hours_expire_after_42_blocks_and_more_than_a_byte_of_them_is_counted() {
 fn removed_and_locked_cells_are_not_expected_to_be_learned() {
     let (removed, locked, added) = (block(3, 3, 1, 1), block(9, 3, 1, 1), block(15, 3, 1, 1));
     let mut mask = MotionMask::new();
-    hour(&mut mask, Mode::Day, &union(&[locked, added]));
+    let all = union(&[removed, locked, added]);
+    hour(&mut mask, Mode::Day, &all);
     mask.edit_areas(&edit(&[
         (Removed, removed),
         (Locked, locked),
         (Added, added),
     ]));
-    hour(&mut mask, Mode::Day, &union(&[locked, added]));
+    hour(&mut mask, Mode::Day, &all);
     assert_eq!(numbers(mask.progress().day), (0, 1, 2));
 }
 

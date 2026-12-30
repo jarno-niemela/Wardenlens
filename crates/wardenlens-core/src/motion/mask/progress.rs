@@ -70,10 +70,9 @@ impl MotionMask {
     }
 
     fn progress_of(&self, mode: Mode) -> ModeProgress {
-        let [removed, locked] =
-            [AreaMark::Removed, AreaMark::Locked].map(|mark| self.areas.cells(mark));
         let learned = self.learned(mode);
-        let left_out = learned.union(removed).union(locked);
+        // Of a removed cell no hour is kept.
+        let left_out = learned.union(self.areas.cells(AreaMark::Locked));
         let hours = self.history.mode(mode).hours_of_cells();
         let moved = hours.filter(|(cell, hours)| *hours > 0 && !left_out.contains(*cell));
         let mut progress = ModeProgress {
