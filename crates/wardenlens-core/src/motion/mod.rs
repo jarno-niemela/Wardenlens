@@ -95,7 +95,10 @@ pub use average::Average;
 pub use constants::{CELLS, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 pub use frame::{Frame, FrameSizeError, FrameTime};
 pub use grid::{Cell, CellSet};
-pub use mask::{Blocked, MASK_BYTES, MaskBytesError, MotionMask, Passing, SlotEnd, Untrained};
+pub use mask::{
+    Blocked, LearnedArea, LearningProgress, MASK_BYTES, MaskBytesError, ModeProgress, MotionMask,
+    Passing, SlotEnd, Untrained,
+};
 pub use method::{Method, Order};
 pub use picture::Mode;
 pub use rules::{MotionRules, MotionSignal, NotWatching, Reports, Sensitivity, Watch};

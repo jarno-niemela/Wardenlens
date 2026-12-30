@@ -15,6 +15,8 @@
 //!
 //! * **Rules (section 5):** [`MotionMask::area`] and
 //!   [`MotionMask::usual_size`].
+//! * **The page of the camera (section 8):** [`MotionMask::learned_areas`] and
+//!   [`MotionMask::progress`].
 //! * **Storage:** [`MotionMask::to_bytes`], [`MotionMask::from_bytes`], and
 //!   [`SlotEnd::should_save`], which says when.
 //! * **User areas ([`UserAreas`]):** they are part of the mask, but stored apart from
@@ -27,6 +29,7 @@ mod bytes;
 mod cause;
 mod constants;
 mod history;
+mod progress;
 mod slot;
 mod way;
 
@@ -47,6 +50,8 @@ mod people_tests;
 #[cfg(test)]
 mod plant_tests;
 #[cfg(test)]
+mod progress_tests;
+#[cfg(test)]
 pub(super) mod scenes;
 #[cfg(test)]
 mod slit_tests;
@@ -59,6 +64,7 @@ mod way_tests;
 
 pub use bytes::{MASK_BYTES, MaskBytesError};
 pub use cause::{Blocked, Passing, Untrained};
+pub use progress::{LearnedArea, LearningProgress, ModeProgress};
 
 use super::activity::{Activity, Report};
 use super::areas::{AddedSizes, AreaMark, AreasEdit, UserAreas};

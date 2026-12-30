@@ -12,7 +12,7 @@
 //! | 116..212 | locked cells |
 //! | 212..308 | cells that are new by day |
 //! | 308..404 | cells that are new in infrared |
-//! | 404.. | 4 bytes per cell in reading order: 0, or 1 more than the block in which it was removed |
+//! | 404.. | 4 bytes per cell in reading order: 0, or 1 more than the block in which it was removed; with the highest bit if that removal has ended since the last edit |
 //!
 //! A set of cells has 4 bytes per row, and bit `n` is column `n`. All numbers are little
 //! endian. Another version keeps the first 8 bytes and gets its own function beside
@@ -30,6 +30,8 @@ pub const AREAS_BYTES: usize = 3_476;
 
 const NAME: [u8; 3] = *b"WMA";
 const VERSION: u8 = 1;
+/// Marks the block of a removal that has ended. No camera is analysed for so many blocks.
+const ENDED: u32 = 1 << 31;
 
 /// Why bytes are not stored areas. **Each of them can hide a lock**, so it is not the
 /// same as no areas.
@@ -69,9 +71,15 @@ impl UserAreas {
             body.extend(cells.to_bytes());
         }
         for cell in Cell::all() {
-            let is_removed = self.removed.contains(cell);
-            let block = at(&self.removed_in, cell).saturating_add(u32::from(is_removed));
-            body.extend(block.to_le_bytes());
+            let block = at(&self.removed_in, cell).saturating_add(1).min(!ENDED);
+            let value = if self.removed.contains(cell) {
+                block
+            } else if self.ended.contains(cell) {
+                block | ENDED
+            } else {
+                0
+            };
+            body.extend(value.to_le_bytes());
         }
         let [a, b, c] = NAME;
         let head = [a, b, c, VERSION];
@@ -137,8 +145,14 @@ fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
         ..UserAreas::default()
     };
     let blocks = blocks.iter().map(|block| u32::from_le_bytes(*block));
-    let removed = Cell::all().zip(blocks);
-    areas.set_removed(removed.filter_map(|(cell, block)| Some((cell, block.checked_sub(1)?))));
+    let dated = Cell::all().zip(blocks).filter(|(_, value)| *value > 0);
+    let (ended, removed): (Vec<_>, Vec<_>) = dated.partition(|(_, value)| value & ENDED != 0);
+    let block = |(cell, value): (Cell, u32)| Some((cell, (value & !ENDED).checked_sub(1)?));
+    areas.set_removed(removed.into_iter().filter_map(block));
+    if ended.iter().any(|(_, value)| *value == ENDED) {
+        return Err(AreasBytesError::ImpossibleValue);
+    }
+    areas.set_ended(ended.into_iter().filter_map(block));
     if has_two_marks([&areas.added, &areas.removed, &areas.locked]) {
         return Err(AreasBytesError::ImpossibleValue);
     }

@@ -144,7 +144,7 @@ proptest! {
     #[test]
     fn areas_survive_storing(
         marks in proptest::collection::vec(0_u8..4, 768),
-        first in 0..u32::MAX - 768,
+        first in 0..(1_u32 << 31) - 1 - 768,
         (by_day, in_infrared) in (cells(), cells()),
         revision: u64,
         is_off: bool,
@@ -194,4 +194,20 @@ fn each_mode_keeps_its_own_new_cells() {
     let back = UserAreas::from_bytes(&areas.to_bytes()).unwrap();
     assert_eq!(back.new_cells(Mode::Day), block(3, 2, 2, 1));
     assert_eq!(back.new_cells(Mode::Infrared), block(20, 2, 2, 1));
+}
+
+#[test]
+fn a_removal_that_has_ended_has_the_highest_bit_and_needs_a_block() {
+    let cell = Cell::new(31, 23).unwrap();
+    let mut areas = UserAreas::default();
+    areas.set_ended([(cell, 0x0102_0304)].into_iter());
+    let mut bytes = areas.to_bytes();
+    assert_eq!(bytes[404 + 4 * 767..], [0x05, 0x03, 0x02, 0x81]);
+    let back = UserAreas::from_bytes(&bytes).unwrap();
+    assert_eq!(back, areas);
+    assert!(back.cells(AreaMark::Removed).is_empty());
+    bytes[404 + 4 * 767..].copy_from_slice(&[0, 0, 0, 0x80]);
+    seal(&mut bytes);
+    let read = UserAreas::from_bytes(&bytes);
+    assert_eq!(read, Err(AreasBytesError::ImpossibleValue));
 }

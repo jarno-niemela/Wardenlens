@@ -29,6 +29,7 @@ fn cells_are_accepted_up_to_the_edges_and_each_mark_goes_to_its_own() {
         removed: cell(31, 0),
         locked: cell(31, 23),
         filter: FilterSwitch::Off,
+        read_in: None,
     };
     assert_eq!(edit, expected);
     let none = AreasEdit::new([], FilterSwitch::On).unwrap();

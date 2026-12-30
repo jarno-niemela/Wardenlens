@@ -69,6 +69,8 @@ pub struct AreasEdit {
     pub(super) removed: CellSet,
     pub(super) locked: CellSet,
     pub(super) filter: FilterSwitch,
+    /// See [`read_in`](Self::read_in).
+    pub(super) read_in: Option<u32>,
 }
 
 impl AreasEdit {
@@ -87,6 +89,7 @@ impl AreasEdit {
             removed: CellSet::EMPTY,
             locked: CellSet::EMPTY,
             filter,
+            read_in: None,
         };
         for (mark, column, row) in marks {
             let cell = u8::try_from(column).ok().zip(u8::try_from(row).ok());
@@ -107,6 +110,16 @@ impl AreasEdit {
             }
         }
         Ok(edit)
+    }
+
+    /// The user saw the areas in this block of analysed time
+    /// ([`LearningProgress::blocks`](super::super::LearningProgress::blocks)). A removal
+    /// that ended since then is dropped from the edit: it is there because the page was
+    /// left open, not because the user wants another 14 days.
+    #[must_use]
+    pub fn read_in(mut self, block: u32) -> Self {
+        self.read_in = Some(block);
+        self
     }
 }
 
