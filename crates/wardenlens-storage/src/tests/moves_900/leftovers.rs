@@ -318,3 +318,240 @@ fn every_other_segment_moves_soon_while_the_archive_or_the_index_refuses_one() {
     }
     assert!(late.is_empty(), "held back: {late:?}");
 }
+
+/// Other files take `bytes` more of the archive's disk, or give them back.
+fn archive_files(w: &World, bytes: i64) {
+    let other = w.env.arch.join("other");
+    let len = std::fs::metadata(&other).unwrap().len();
+    let file = std::fs::OpenOptions::new().write(true).open(&other);
+    file.unwrap()
+        .set_len(len.checked_add_signed(bytes).unwrap())
+        .unwrap();
+}
+
+/// `refusing` old segments in the archive that refuse and `good` newer ones, a floor of 25 %, and
+/// nothing to do on the main disk.
+fn refusing_video(refusing: i64, good: i64, arch_free: u64, actions: usize) -> World {
+    let env = Env::new();
+    for n in 0..refusing + good {
+        let cam = if n < refusing { "cam-9" } else { "cam-1" };
+        env.add(cam, n, SEG, Tier::Archive);
+    }
+    let start = Start {
+        hot_free: 50_000,
+        arch_free,
+        actions,
+        ..SMALL
+    };
+    let w = World::over(env, &start, refusing + good);
+    w.state.lock().unwrap().pinned = vec![(Tier::Archive, "cam-9")];
+    w
+}
+
+/// The security review's example, 1:100.
+#[test]
+fn a_retry_of_video_costs_no_quarantined_file_for_a_floor_out_of_reach() {
+    for actions in [1, 3, 8, 64] {
+        let mut w = refusing_video(7, 13, 5_096, actions);
+        for _ in 0..8 {
+            assert_eq!(w.tick().deleted, 0);
+        }
+        quarantine(&w.env.arch, 1);
+        let mut failed = 0;
+        for t in 0..60 {
+            let r = w.tick();
+            failed += r.delete_failed;
+            assert_eq!(
+                (r.quarantine_evicted, r.deleted),
+                (0, 0),
+                "{actions} actions, tick {t}: {r:?}"
+            );
+        }
+        assert!(failed >= 3, "{actions} actions: {failed} tries");
+    }
+}
+
+#[test]
+fn a_quarantined_file_that_refuses_costs_no_other_for_a_floor_out_of_reach() {
+    for tier in [Tier::Hot, Tier::Archive] {
+        for actions in [1, 3, 8, 64] {
+            // All ten are needed for the floor, and the oldest refuses.
+            let env = Env::new();
+            let on_hot = tier == Tier::Hot;
+            let root = if on_hot { &env.hot } else { &env.arch };
+            quarantine(root, 10);
+            let (low, high) = ((4_040, 45), (90_000, 10));
+            let (hot, arch) = if on_hot { (low, high) } else { (high, low) };
+            let start = Start {
+                hot_cap: 100_000,
+                hot_free: hot.0.min(50_000),
+                hot_floor: hot.1,
+                arch_free: arch.0.min(50_000),
+                arch_floor: arch.1,
+                actions,
+                ..SMALL
+            };
+            let mut w = World::over(env, &start, 0);
+            let oldest = (tier, "000000-000.mp4".to_owned());
+            w.state.lock().unwrap().pinned_files = [oldest].into();
+            for t in 0..60 {
+                let r = w.tick();
+                let what = format!("{tier:?}, {actions} actions, tick {t}");
+                assert_eq!(r.quarantine_evicted, 0, "{what}: {r:?}");
+            }
+            let tries = count(&w.state, Op::Unlink(tier));
+            assert!((3..=6).contains(&tries), "{tier:?}: {tries} tries");
+            // It can go: so do all, the floor being in reach.
+            w.state.lock().unwrap().pinned_files.clear();
+            for _ in 0..40 {
+                w.tick();
+            }
+            let root = if on_hot { &w.env.hot } else { &w.env.arch };
+            assert_eq!(Env::quarantined(root).len(), 0, "{tier:?}, {actions}");
+        }
+    }
+}
+
+#[test]
+fn only_as_much_refused_video_as_the_floor_needs_goes_before_the_quarantine() {
+    // 15,000 are missing, or 16,000 with the headroom, and the quarantine holds 8,192.
+    let mut w = refusing_video(9, 0, 18_192, 64);
+    for _ in 0..16 {
+        assert_eq!(w.tick().deleted, 0);
+    }
+    w.state.lock().unwrap().pinned.clear();
+    quarantine(&w.env.arch, 2);
+    assert_eq!(w.arch_free(), 10_000);
+    let r = w.tick();
+    assert_eq!((r.quarantine_evicted, r.deleted), (2, 8), "{r:?}");
+}
+
+#[test]
+fn a_retry_costs_no_quarantined_file_for_a_move_there_is_no_room_for() {
+    // The archive is at its floor. The move needs 6,000, and the quarantine holds 4,096.
+    let mut w = refusing_video(8, 0, 24_900, 64);
+    assert_eq!(w.tick().delete_failed, 8);
+    quarantine(&w.env.arch, 1);
+    archive_files(&w, -4_196);
+    assert_eq!(w.arch_free(), 25_000);
+    for _ in 0..16 {
+        w.tick();
+    }
+    w.record(6 * SEG);
+    other_files(&w, i64::try_from(w.hot_free()).unwrap() - 4_500);
+    let r = w.tick();
+    assert!(r.delete_failed > 0, "no retry: {r:?}");
+    assert_eq!(r.quarantine_evicted, 0, "{r:?}");
+    assert!(w.hot_free() >= 5_000, "{r:?}");
+}
+
+#[test]
+fn probes_of_a_given_up_archive_cost_no_quarantined_file_for_a_floor_out_of_reach() {
+    // One action a tick: ten of the 40 were tried when it is given up.
+    let mut w = refusing_video(40, 0, 6_000, 1);
+    for _ in 0..11 {
+        assert_eq!(w.tick().deleted, 0);
+    }
+    quarantine(&w.env.arch, 1);
+    archive_files(&w, -4_096);
+    let mut failed = 0;
+    for t in 0..80 {
+        let r = w.tick();
+        failed += r.delete_failed;
+        assert_eq!(r.quarantine_evicted, 0, "tick {t}: {r:?}");
+    }
+    assert!(failed >= 10, "{failed} tries");
+}
+
+#[test]
+fn after_a_refusal_the_main_disk_gives_up_no_more_of_its_quarantine_than_is_needed() {
+    // 4,096 are missing, and 1,000 for the headroom: two files. The second refuses, and what is deleted stays open somewhere,
+    // so that its space comes back late.
+    let env = Env::new();
+    quarantine(&env.hot, 5);
+    let start = Start {
+        hot_free: 5_904,
+        hot_floor: 10,
+        arch_free: 90_000,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 0);
+    let other = w.env.hot.join("other");
+    {
+        let mut s = w.state.lock().unwrap();
+        s.pinned_files = [(Tier::Hot, "000000-001.mp4".to_owned())].into();
+        s.after_unlink = Some(Box::new(move |_| {
+            let len = std::fs::metadata(&other).unwrap().len();
+            let file = std::fs::OpenOptions::new().write(true).open(&other);
+            file.unwrap().set_len(len + 4_096).unwrap();
+        }));
+    }
+    assert_eq!(w.tick().quarantine_evicted, 2);
+}
+
+#[test]
+fn a_file_that_may_refuse_does_not_go_first_when_the_quarantine_is_just_enough() {
+    // The archive is at its floor, and the move needs exactly the one quarantined file. The two
+    // actions are enough only without a try before that.
+    let mut w = refusing_video(1, 0, 24_900, 2);
+    assert_eq!(w.tick().delete_failed, 1);
+    for _ in 0..15 {
+        w.tick();
+    }
+    quarantine(&w.env.arch, 1);
+    archive_files(&w, -4_196);
+    assert_eq!(w.arch_free(), 25_000);
+    w.record(4_096);
+    other_files(&w, i64::try_from(w.hot_free()).unwrap() - 4_900);
+    let r = w.tick();
+    assert_eq!((r.moved, r.quarantine_evicted), (1, 1), "{r:?}");
+}
+
+#[test]
+fn a_quarantined_file_that_refused_is_not_tried_for_a_floor_that_needs_more_than_it() {
+    let env = Env::new();
+    quarantine(&env.hot, 10);
+    let start = Start {
+        hot_free: 4_040,
+        hot_floor: 45,
+        arch_free: 50_000,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 0);
+    w.state.lock().unwrap().pinned = vec![(Tier::Hot, "_quarantine")];
+    w.tick();
+    let tried = count(&w.state, Op::Unlink(Tier::Hot));
+    assert_eq!(tried, 1);
+    w.state.lock().unwrap().pinned.clear();
+    other_files(&w, 1_000);
+    for _ in 0..40 {
+        w.tick();
+    }
+    assert_eq!(count(&w.state, Op::Unlink(Tier::Hot)), tried);
+}
+
+#[test]
+fn a_quarantined_file_that_refuses_is_passed_over_when_video_has_to_go_anyway() {
+    // No archive, and other files keep the main disk below its floor for ever.
+    let env = Env::new();
+    for n in 0..20 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    quarantine(&env.hot, 3);
+    std::fs::remove_file(env.arch.join(crate::ARCHIVE_MARKER)).unwrap();
+    let start = Start {
+        hot_free: 9_000,
+        hot_floor: 60,
+        arch_free: 50_000,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 20);
+    let oldest = (Tier::Hot, "000000-000.mp4".to_owned());
+    w.state.lock().unwrap().pinned_files = [oldest].into();
+    assert_eq!(w.tick().quarantine_evicted, 0);
+    for _ in 0..5 {
+        w.record(SEG);
+    }
+    let r = w.tick();
+    assert_eq!(r.quarantine_evicted, 1, "{r:?}");
+}

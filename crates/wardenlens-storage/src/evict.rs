@@ -134,8 +134,12 @@ pub(crate) fn prefix(files: &[(Candidate, u64)], need: u64) -> Vec<Candidate> {
 /// of the indexed segments. Nothing is selected only when even that total cannot reach the
 /// floor (P2). Otherwise the selection is the shortest oldest-first prefix that reaches the goal,
 /// or the whole quarantine when it does not.
+///
+/// Files that `refused` before are chosen only when the others are not enough for the floor, and
+/// then alone: when they refuse again, nothing else went in vain.
 pub(crate) fn select(
     sized: &SizedQuarantine,
+    refused: impl Fn(&Candidate) -> bool,
     space: &VolumeSpace,
     policy: &Policy,
     hot_video: u64,
@@ -143,15 +147,27 @@ pub(crate) fn select(
     // The floor is judged by the same figures as in the planner and the status (free space plus
     // the indexed video); the quarantine only counts toward what the eviction can restore.
     let (floor, target) = tier_floor(Tier::Hot, space, policy, hot_video)?;
-    let reachable = space
+    let (doubtful, sure): (Vec<_>, Vec<_>) =
+        sized.files.iter().cloned().partition(|(c, _)| refused(c));
+    let others = sure
+        .iter()
+        .fold(hot_video, |sum, (_, len)| sum.saturating_add(*len));
+    let reachable = space.free_bytes.saturating_add(others);
+    let (files, goal) = if reachable >= target {
+        (sure, target)
+    } else if reachable >= floor {
+        (sure, floor)
+    } else if space
         .free_bytes
         .saturating_add(sized.total)
-        .saturating_add(hot_video);
-    if reachable < floor {
+        .saturating_add(hot_video)
+        >= floor
+    {
+        (doubtful, floor)
+    } else {
         return None;
-    }
-    let goal = if reachable >= target { target } else { floor };
-    let files = prefix(&sized.files, goal.saturating_sub(space.free_bytes));
+    };
+    let files = prefix(&files, goal.saturating_sub(space.free_bytes));
     if files.is_empty() {
         None
     } else {

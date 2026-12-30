@@ -211,8 +211,17 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             report.archive_full = planned.archive == ArchiveStatus::Full;
             let failed = &tick.failed;
             let excluded = |id| carried.undeletable.contains(&id) || failed.contains(&(id, false));
-            let tries = |id| self.stuck.archive.tries(&id);
-            let candidates = Candidates::new(&todo, &plan_segments, &subjects, excluded, tries);
+            let listed = tick.archive_quarantine.as_deref().unwrap_or_default();
+            let tries = |id| match subjects.get(&id) {
+                Some((Place::Quarantine(at), _)) => {
+                    let file = listed.get(*at).and_then(Option::as_ref);
+                    file.map_or(0, |(c, _)| self.stuck.archive_quarantine.tries(c))
+                }
+                _ => self.stuck.archive.tries(&id),
+            };
+            let frozen = self.stuck.archive.frozen();
+            let candidates =
+                Candidates::new(&todo, &plan_segments, &subjects, excluded, tries, frozen);
             let mut run = Run {
                 account,
                 candidates,

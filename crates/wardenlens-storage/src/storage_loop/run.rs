@@ -92,7 +92,10 @@ impl Run<'_> {
         !self.tick.archive_closed
             && match reason {
                 Reason::Move(id, bytes) => {
-                    !self.tick.failed.contains(&(id, true)) && self.shortfall(bytes) > 0
+                    // Without enough to delete there will be no room: then nothing goes for it.
+                    let room = self.shortfall(bytes);
+                    let failed = self.tick.failed.contains(&(id, true));
+                    !failed && room > 0 && room <= self.candidates.bytes()
                 }
                 Reason::WaitingMoves => true,
                 Reason::OwnFloor => {
@@ -100,6 +103,17 @@ impl Run<'_> {
                     self.account.is_some_and(|a| a.own_excess_due(left))
                 }
             }
+    }
+
+    /// Whether what nothing speaks against is not enough for `reason`. Then a file that may refuse
+    /// goes first: when it does refuse, nothing else was deleted in vain.
+    pub(super) fn relies_on_doubtful(&self, reason: Reason) -> bool {
+        let sure = self.candidates.sure_bytes();
+        match reason {
+            Reason::Move(_, bytes) => self.shortfall(bytes) > sure,
+            Reason::WaitingMoves => false,
+            Reason::OwnFloor => self.account.is_some_and(|a| !a.own_excess_due(sure)),
+        }
     }
 
     /// Whether the archive cannot take a segment of `bytes`, whatever is deleted there.

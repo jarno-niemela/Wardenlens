@@ -634,6 +634,10 @@ actions, and the hot volume would fill meanwhile.
   lasts until a tick in which something refuses, however long nothing is needed, so no file is left out for ever. When a
   file that refused goes, all count again. An archive that comes or goes frees what refused there, not what refused on
   the hot volume. A tick plans again at most twice for this.
+- *What may refuse goes first when it decides (#906).* When the files that never refused are not enough for a floor, or
+  for the room of a move, one that did refuse is tried before them, quarantined or video (on the archive only until the
+  others are enough). So a retry deletes no good file, quarantined ones included, for a floor that stays out of reach. All video of an archive that
+  deletes nothing (below) counts as such a file. For a move without enough to delete, nothing is deleted there.
 - *A floor of the archive that refusals put out of reach.* Its own deletions stop as soon as its free space plus the
   files that can still go no longer reach the floor: they would lose recordings for nothing (case 4 below). When only
   the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.
@@ -654,7 +658,10 @@ actions, and the hot volume would fill meanwhile.
   the index too, so that in a later retry the others have their turn.
 - *Known limits.* The counts are in memory: restarts every few ticks, for hours, keep an archive that deletes nothing
   from being given up. When quarantine and video there both refuse, they are given up one after the other, so the hot
-  volume gets free after about 21 ticks instead of 10.
+  volume gets free after about 21 ticks instead of 10. Whether quarantined files of the hot volume can restore its floor
+  is judged with all its video, because what refuses to be deleted can still move. If it can do neither, quarantined files
+  (never video) can go for a floor out of reach. A file that refuses for the first time is not known before: good
+  quarantined files may have gone by then.
 - *Skipped.* After a deletion on the archive was skipped (it went away, or the index failed), nothing more is deleted
   there in that tick.
 

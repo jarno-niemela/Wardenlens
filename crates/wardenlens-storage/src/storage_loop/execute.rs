@@ -100,10 +100,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         run: &mut Run<'_>,
     ) -> Result<(), Ended> {
         while run.still_due(reason)
-            && let Some(oldest) = run.candidates.take_oldest()
+            && let Some(next) = run.candidates.take_next(run.relies_on_doubtful(reason))
         {
-            self.announce(rest, &oldest, run);
-            let effect = self.take_step(&Step { reason, ..oldest }, run)?;
+            self.announce(rest, &next, run);
+            let effect = self.take_step(&Step { reason, ..next }, run)?;
             if effect == Effect::Undeletable && run.tick.probes_left > 0 {
                 run.tick.probes_left = run.tick.probes_left.saturating_sub(1);
                 if run.tick.probes_left == 0 {
