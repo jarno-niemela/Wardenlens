@@ -98,6 +98,17 @@ impl SharedIndex {
     }
 }
 
+impl SharedIndex {
+    /// Makes a `motion` event real, whatever its verdict was. The event as it is stored then; `None` for an unknown id.
+    pub(crate) async fn make_event_real(
+        &self,
+        id: EventId,
+    ) -> Result<Option<Event>, EventStoreError> {
+        self.event_write(move |index| index.make_event_real(id))
+            .await
+    }
+}
+
 impl EventStore for SharedIndex {
     type Error = EventStoreError;
 

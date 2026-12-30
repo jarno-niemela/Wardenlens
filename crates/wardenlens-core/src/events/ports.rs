@@ -250,12 +250,13 @@ pub enum ReviewError {
 /// What a user says about an event (ADR 0017 sections 7 and 8).
 pub trait EventReview {
     /// The event is no false alarm: [`Verdict::Real`](super::Verdict::Real), for good. When this returns
-    /// `Ok`, no later verdict, late write, retention rule for false alarms or restart hides the event
-    /// again, and every subscriber has been told or will be. Saying it twice is no error.
+    /// `Ok`, this is stored: no later verdict, late write, retention rule for false alarms or restart hides
+    /// the event again, and every subscriber has been told or will be. The event as it is stored now.
+    /// Saying it twice is no error.
     ///
     /// # Errors
     /// [`ReviewError`]. After [`ReviewError::Unavailable`] the event may have been changed all the same.
-    fn make_real(&self, id: EventId) -> impl Future<Output = Result<(), ReviewError>> + Send;
+    fn make_real(&self, id: EventId) -> impl Future<Output = Result<Event, ReviewError>> + Send;
 }
 
 /// Why a feed ended or skipped (ADR 0007 section 2).

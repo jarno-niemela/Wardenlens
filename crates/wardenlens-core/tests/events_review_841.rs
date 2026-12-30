@@ -1,4 +1,5 @@
-//! A user says that an event is no false alarm (ticket #841, ADR 0017 sections 6 to 8): the engine's part. Whatever comes
+//! A user says that an event is no false alarm (ticket #841, ADR 0017 sections 6 to 8 and 12): the engine's part. It hears of
+//! it when it is stored. Whatever comes
 //! after his word, the event stays real. Synthetic ids and cameras, times by hand.
 
 #![expect(
@@ -10,7 +11,7 @@
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Arrival, Change, EndReason, Engine, EngineInput, EnginePolicy, Event, EventEnd, EventId,
-    EventKind, EventParts, EventSource, EventSources, FilterReason, RawSignal, Review, SignalState,
+    EventKind, EventParts, EventSource, EventSources, FilterReason, RawSignal, SignalState,
     Transition, Verdict,
 };
 use wardenlens_core::time::{DurationMs, MonoMs, UnixMs};
@@ -32,6 +33,28 @@ fn at(ms: u64) -> Arrival {
         wall: UnixMs::new(T0 + i64::try_from(ms).unwrap()).unwrap(),
         mono: MonoMs::from_millis(ms),
     }
+}
+
+/// A real `motion` event as the store has it.
+fn stored(camera: &str, n: u64, open: bool) -> Event {
+    Event::new(EventParts {
+        id: id(n),
+        camera: cam(camera),
+        kind: MOTION,
+        sources: EventSources::of(EventSource::Onvif),
+        started_at: at(0).wall,
+        end: if open {
+            EventEnd::Open
+        } else {
+            EventEnd::Closed {
+                at: at(5).wall,
+                reason: EndReason::Stopped,
+            }
+        },
+        updated_at: at(5).wall,
+        verdict: Verdict::Real,
+    })
+    .unwrap()
 }
 
 /// `(id, change, verdict)`.
@@ -81,10 +104,15 @@ impl Run {
         })
     }
 
-    fn click(&mut self, n: u64, ms: u64) -> (Review, Vec<Got>) {
+    /// The engine hears of a click on event `n` of camera a: whether it held the event, and what it did.
+    fn click(&mut self, n: u64, ms: u64) -> (bool, Vec<Got>) {
+        self.click_on("a", n, ms)
+    }
+
+    fn click_on(&mut self, camera: &str, n: u64, ms: u64) -> (bool, Vec<Got>) {
         let mut out = Vec::new();
-        let review = self.0.make_real(id(n), at(ms), &mut out);
-        (review, got(&out))
+        let told = self.0.made_real(stored(camera, n, false), at(ms), &mut out);
+        (told.is_none(), got(&out))
     }
 
     /// Event 1 of camera a, filtered, with the newest frame at 1,000; closed at 1,000 unless `open`.
@@ -113,8 +141,8 @@ const REAL_1: Got = (1, Change::Updated, Verdict::Real);
 fn a_filtered_event_becomes_real_with_one_update_open_or_closed() {
     for open in [true, false] {
         let mut r = Run::filtered(open);
-        assert_eq!(r.click(1, 1_500), (Review::Real, vec![REAL_1]), "{open}");
-        assert_eq!(r.click(1, 1_600), (Review::Real, vec![]), "a second click");
+        assert_eq!(r.click(1, 1_500), (true, vec![REAL_1]), "{open}");
+        assert_eq!(r.click(1, 1_600), (true, vec![]), "a second click");
         let c = r.0.counters();
         let ignored = (
             c.verdicts_unknown_event,
@@ -129,11 +157,11 @@ fn a_filtered_event_becomes_real_with_one_update_open_or_closed() {
 fn an_event_that_nobody_filtered_can_be_said_to_be_real_too() {
     let mut r = Run::new();
     r.on(0);
-    assert_eq!(r.click(1, 10), (Review::Real, vec![REAL_1]), "not judged");
+    assert_eq!(r.click(1, 10), (true, vec![REAL_1]), "not judged");
     let mut r = Run::new();
     r.frame(0);
     r.on(0);
-    assert_eq!(r.click(1, 10), (Review::Real, vec![REAL_1]), "pending");
+    assert_eq!(r.click(1, 10), (true, vec![REAL_1]), "pending");
 }
 
 /// Whatever the judge says after the click, an end of the lease, the close and a stop: the event is real in every
@@ -175,8 +203,8 @@ fn what_is_due_before_the_click_happens_before_it() {
     let mut r = Run::filtered(true);
     r.frame(59_500);
     // The motion never stops, so the event closes at 60,000, as filtered, and the next one opens at once.
-    let (review, got) = r.click(1, 60_000);
-    assert_eq!(review, Review::Real);
+    let (held, got) = r.click(1, 60_000);
+    assert!(held);
     assert_eq!(
         got.first(),
         Some(&(1, Change::Closed, Verdict::None)),
@@ -206,29 +234,26 @@ fn a_closed_event_is_held_for_30_seconds_and_no_longer() {
         for s in 2..=30 {
             r.frame(s * 1_000);
         }
-        let (review, got) = r.click(1, ms);
+        let (is_held, got) = r.click(1, ms);
         if held {
-            assert_eq!((review, got), (Review::Real, vec![REAL_1]), "{ms}");
+            assert_eq!((is_held, got), (true, vec![REAL_1]), "{ms}");
         } else {
-            assert_eq!((review, got), (Review::NotHeld, vec![]), "{ms}");
+            assert_eq!((is_held, got), (false, vec![]), "{ms}");
         }
         assert_eq!(r.0.counters().verdicts_unknown_event, 0);
     }
 }
 
 #[test]
-fn the_event_is_found_whatever_its_camera_and_only_motion_is_judged() {
+fn only_the_event_of_that_camera_and_number_is_meant() {
     let mut r = Run::new();
     r.on(0);
     r.signal("b", MOTION, SignalState::Active, 0);
-    r.signal("b", EventKind::Person, SignalState::Active, 0);
-    assert_eq!(
-        r.click(2, 10),
-        (Review::Real, vec![(2, Change::Updated, Verdict::Real)])
-    );
-    assert_eq!(r.click(3, 10), (Review::WrongKind, vec![]));
-    assert_eq!(r.click(4, 10), (Review::NotHeld, vec![]));
-    assert_eq!(Run::new().click(1, 0), (Review::NotHeld, vec![]));
+    assert_eq!(r.click_on("a", 2, 10), (false, vec![]), "of camera b");
+    assert_eq!(r.click_on("c", 1, 10), (false, vec![]), "of camera a");
+    let real_2 = (2, Change::Updated, Verdict::Real);
+    assert_eq!(r.click_on("b", 2, 10), (true, vec![real_2]));
+    assert_eq!(r.click(1, 10), (true, vec![REAL_1]));
 }
 
 /// At `max_open` an event that a user made real latches its source, as every shown event does.
@@ -254,38 +279,28 @@ fn an_open_event_made_real_latches_as_a_shown_event() {
     );
 }
 
-/// What the store changed is told in the order of the engine's own transitions.
+/// What only the store knows is told in the order of the engine's own transitions, and not twice.
 #[test]
-fn a_stored_event_is_announced_with_the_next_number() {
-    let stored = Event::new(EventParts {
-        id: id(77),
-        camera: cam("z"),
-        kind: MOTION,
-        sources: EventSources::of(EventSource::Onvif),
-        started_at: at(0).wall,
-        end: EventEnd::Closed {
-            at: at(5).wall,
-            reason: EndReason::Stopped,
-        },
-        updated_at: at(5).wall,
-        verdict: Verdict::Real,
-    })
-    .unwrap();
+fn an_event_that_the_engine_does_not_hold_is_told_with_the_next_number() {
     let mut r = Run::new();
     let mut out = Vec::new();
-    r.0.step(
-        EngineInput::Signal(RawSignal::new(
-            cam("a"),
-            MOTION,
-            EventSource::Onvif,
-            SignalState::Active,
-            at(0),
-        )),
-        &mut out,
-    );
-    out.push(r.0.announce(stored.clone()));
+    let signal = |state| RawSignal::new(cam("a"), MOTION, EventSource::Onvif, state, at(0));
+    r.0.step(EngineInput::Signal(signal(SignalState::Active)), &mut out);
+    let old = stored("a", 77, false);
+    let told = r.0.made_real(old.clone(), at(1), &mut out);
+    assert_eq!(out.len(), 1, "it is not among those to be stored");
+    out.extend(told);
     r.0.step(EngineInput::Shutdown(at(9)), &mut out);
     let seqs: Vec<u64> = out.iter().map(|t| t.seq).collect();
     assert_eq!(seqs, [1, 2, 3]);
-    assert_eq!((out[1].change, &out[1].event), (Change::Updated, &stored));
+    assert_eq!((out[1].change, &out[1].event), (Change::Updated, &old));
+}
+
+#[test]
+fn an_event_that_is_open_only_in_the_store_is_not_told() {
+    let mut out = Vec::new();
+    let told = Run::new()
+        .0
+        .made_real(stored("a", 77, true), at(1), &mut out);
+    assert_eq!((told, out), (None, vec![]));
 }

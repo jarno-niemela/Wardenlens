@@ -1,5 +1,6 @@
 //! The engine's side of the judges of `motion` events (ADR 0017 section 6): what a judge sends the engine,
-//! what the engine tells it, and the two queues between them.
+//! what the engine tells it, and the two queues between them. A user's word on an event ([`super::review`]) comes in the
+//! same queue, so that the engine sees one order of verdicts.
 //!
 //! **The engine never waits for a judge.** When one of the queues is full:
 //!
@@ -18,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
-    Change, Engine, EventId, EventSources, OpenTimes, Transition, Verdict,
+    Change, Engine, Event, EventId, EventSources, OpenTimes, Transition, Verdict,
 };
 use wardenlens_core::time::MonoMs;
 
@@ -43,6 +44,8 @@ pub(crate) enum FromJudge {
         id: EventId,
         verdict: Verdict,
     },
+    /// Not from a judge: a user said that this event is no false alarm, and this is how it is stored now.
+    MadeReal(Event),
 }
 
 /// What the engine tells the judge of a camera about its `motion` events.

@@ -29,7 +29,7 @@ use super::{LIMITS, Limits, build, with_layers};
 use crate::token::Token;
 
 #[derive(Default)]
-struct FakeStore {
+pub(crate) struct FakeStore {
     records: Mutex<HashMap<String, TokenRecord>>,
     fail: bool,
     /// The store did not answer within the request's deadline.
@@ -63,10 +63,19 @@ impl FakeStore {
     }
 
     fn add(&self, token: &Token, revoked: bool) {
+        self.insert(token, revoked, Role::Viewer);
+    }
+
+    /// A good token of this role.
+    pub(crate) fn add_role(&self, token: &Token, role: Role) {
+        self.insert(token, false, role);
+    }
+
+    fn insert(&self, token: &Token, revoked: bool, role: Role) {
         let rec = TokenRecord {
             digest: token.secret().digest(),
             revoked,
-            role: Role::Viewer,
+            role,
         };
         if let Ok(mut m) = self.records.lock() {
             m.insert(token.id().to_string(), rec);
@@ -245,7 +254,7 @@ fn get_req(path: &str, auth: Option<&str>) -> Request<Body> {
     b.body(Body::empty()).unwrap()
 }
 
-async fn body_string(resp: Response<Body>) -> String {
+pub(crate) async fn body_string(resp: Response<Body>) -> String {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
@@ -308,6 +317,7 @@ async fn openapi_lists_every_route_and_declares_bearer_scheme() {
             "/api/v1/cameras/{id}/recap",
             "/api/v1/events",
             "/api/v1/events/ws",
+            "/api/v1/events/{id}/verdict",
             "/api/v1/health",
             "/api/v1/live/capabilities",
             "/api/v1/openapi.json",
