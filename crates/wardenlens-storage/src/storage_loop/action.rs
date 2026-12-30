@@ -119,7 +119,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                         Effect::Unreadable
                     }
                     _ if outcome.succeeded() => Effect::Done,
-                    _ => Effect::None,
+                    _ => {
+                        self.stuck.retried_in_vain(step.id);
+                        Effect::None
+                    }
                 }
             }
             Kind::DeleteHot | Kind::DeleteArchived { .. } => {

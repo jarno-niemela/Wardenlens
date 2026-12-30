@@ -23,7 +23,9 @@ const UNREAD_TRIES: u32 = 2;
 ///
 /// `failing_ticks` only decides whether all of the kind is held back (frozen). The wait of `retry`
 /// runs while anything is held back, and a retry that is due lets in everything, frozen or not, so
-/// nothing is held back for ever. Rows are asked for with [`held_back`](Self::held_back) (for the
+/// nothing is held back for ever. Failed moves are the exception: their retry lets in only those
+/// with the fewest failures ([`failed_among`](Self::failed_among)), and as every failure in it
+/// counts, the others have their turn in a later one. Rows are asked for with [`held_back`](Self::held_back) (for the
 /// archive's the loop itself adds the freeze), quarantined files with [`excluded`](Self::excluded).
 #[derive(Debug)]
 pub(crate) struct Stuck<K> {
@@ -44,7 +46,7 @@ pub(crate) struct Stuck<K> {
 enum Retry {
     /// Ticks since the last retry in which anything was held back.
     Waited(u32),
-    /// Until a tick in which something refuses. One that only deletes may not have come to the
+    /// Until a tick in which something refuses (a move: fails, whatever the cause). One that only deletes may not have come to the
     /// files that refused before.
     Due,
 }
@@ -242,6 +244,14 @@ impl StuckFiles {
         }
     }
 
+    /// The move of `id` failed, and not for a reason of its own. When it was let in by a retry that
+    /// counts too: the next one lets in others, however long the archive or the index refuses `id`.
+    pub(crate) fn retried_in_vain(&mut self, id: SegmentId) {
+        if self.moves.tries(&id) > self.moves.forgiven {
+            self.not_moved(id, false);
+        }
+    }
+
     /// Whether the file of `id` could not be read twice: the first time may be chance.
     pub(crate) fn often_unread(&self, id: SegmentId) -> bool {
         self.unread.get(&id).is_some_and(|n| *n >= UNREAD_TRIES)
@@ -421,6 +431,42 @@ mod tests {
         }
         assert_eq!(held_back(&mut s, id, &file), [0; 4]);
         assert_eq!(s.unmovable([id].iter(), true).len(), 0);
+    }
+
+    #[test]
+    fn a_retried_move_that_fails_for_any_cause_gives_the_others_their_turn() {
+        let [one, two] = [1, 2].map(SegmentId::new);
+        let mut s = StuckFiles::default();
+        for (id, times) in [(one, 3), (two, 2)] {
+            for _ in 0..times {
+                s.not_moved(id, true);
+            }
+        }
+        let held = |s: &mut StuckFiles| s.unmovable([one, two].iter(), true);
+        let wait = |s: &mut StuckFiles| (0..RETRY_TICKS).for_each(|_| s.end_tick());
+        s.end_tick();
+        wait(&mut s);
+        assert_eq!(held(&mut s), HashSet::from([one]));
+        s.retried_in_vain(two);
+        s.end_tick();
+        assert_eq!(held(&mut s), HashSet::from([one, two]), "the retry is over");
+        wait(&mut s);
+        assert_eq!(held(&mut s), HashSet::new(), "both failed three times");
+        // It is no failed read.
+        assert_eq!(s.unread[&two], 2);
+    }
+
+    #[test]
+    fn a_failure_of_the_archive_says_nothing_about_a_segment_that_is_not_held_back() {
+        let [new, once] = [1, 2].map(SegmentId::new);
+        let mut s = StuckFiles::default();
+        s.not_moved(once, false);
+        for id in [new, once] {
+            for _ in 0..3 {
+                s.retried_in_vain(id);
+            }
+        }
+        assert_eq!([new, once].map(|id| s.moves.tries(&id)), [0, 1]);
     }
 
     #[test]

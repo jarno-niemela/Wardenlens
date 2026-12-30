@@ -639,8 +639,8 @@ actions, and the hot volume would fill meanwhile.
   the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.
 - *An archive that deletes nothing.* After 10 ticks in which deletions of a kind (video or quarantine) only failed,
   nothing of that kind counts as deletable, so the hot volume falls back to case 3 below in time. For archive video half
-  of the actions (with one action: every second tick that needs space) then still go to files never tried, oldest first, so that a long
-  run of such files ends. The hot volume's own video never stops being tried.
+  of the actions (with one action: every second tick that needs space) then still go to files never tried, oldest first,
+  so that a long run of such files ends. The hot volume's own video never stops being tried.
 - *The hot volume never waits for the archive.* While deletions there only fail, a hot segment is deleted without looking
   for its copy on the archive; if that look fails, only the hot file goes. When the archive's writes have failed until it
   counted as unavailable, one hot segment is deleted before each further try, until a move works.
@@ -650,6 +650,8 @@ actions, and the hot volume would fill meanwhile.
   after a second failure is the segment deleted. Only when the hot volume is below its emergency reserve and the
   moves of the tick do not change that, the oldest that failed twice because the file cannot be read are deleted, until
   the reserve is free again.
+  Every 16 ticks those with the fewest failures may move again. Any failure in such a retry counts, one of the archive or
+  the index too, so that in a later retry the others have their turn.
 - *Known limits.* The counts are in memory: restarts every few ticks, for hours, keep an archive that deletes nothing
   from being given up. When quarantine and video there both refuse, they are given up one after the other, so the hot
   volume gets free after about 21 ticks instead of 10.

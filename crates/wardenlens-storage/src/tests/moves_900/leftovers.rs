@@ -1,5 +1,7 @@
 //! Ticket #906: what the reviews of #900 left, all about files that refuse for a time.
 
+use wardenlens_core::storage::SegmentId;
+
 use super::super::fault::count;
 use super::refusals::other_files;
 use super::*;
@@ -219,4 +221,100 @@ fn refusals_that_change_in_the_middle_of_a_tick_cost_no_recording_and_end() {
         }
     }
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// What goes on standing in the way of one segment's moves: nothing about its own file.
+#[derive(Debug, Clone, Copy)]
+enum Blocker {
+    /// The folder of its camera in the archive.
+    Archive,
+    /// The index refuses to change its row.
+    Index,
+}
+
+/// The number of the segment on the main disk that never moves.
+const BLOCKED: i64 = 9;
+
+/// 20 segments that all have to leave the main disk, in an archive that can keep them.
+fn all_have_to_move(actions: usize) -> (World, SegmentId) {
+    let env = Env::new();
+    let mut blocked = None;
+    for n in 0..20 {
+        let cam = if n == BLOCKED { "cam-2" } else { "cam-1" };
+        let id = env.add(cam, n, SEG, Tier::Hot);
+        if n == BLOCKED {
+            blocked = Some(id);
+        }
+    }
+    let start = Start {
+        hot_floor: 25,
+        arch_free: 50_000,
+        arch_floor: 0,
+        actions,
+        ..SMALL
+    };
+    (World::over(env, &start, 20), blocked.unwrap())
+}
+
+fn set_mode(w: &World, n: i64, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let cam = if n == BLOCKED { "cam-2" } else { "cam-1" };
+    let file = w.env.hot_file(cam, n);
+    if file.exists() {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+/// The property of `every_file_that_a_floor_needs_...` (retries) for moves: files that cannot be
+/// read come and go. In the end all can be read, and only the archive or the index refuses one
+/// segment, for ever. The others move; one that failed more often is not held back by it.
+#[test]
+fn every_other_segment_moves_soon_while_the_archive_or_the_index_refuses_one() {
+    let mut late = Vec::new();
+    for blocker in [Blocker::Archive, Blocker::Index] {
+        for number in 0..12_u64 {
+            let mut d = Dice(number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x906);
+            let actions = [1, 3, 8, 64][usize::try_from(number % 4).unwrap()];
+            let (mut w, blocked) = all_have_to_move(actions);
+            for n in 0..20 {
+                set_mode(&w, n, 0);
+            }
+            for _ in 0..40 + d.roll(60) {
+                if d.roll(8) == 0 {
+                    for n in 0..20 {
+                        // Few can be read, and seldom the one that is refused later.
+                        let mode = if d.roll(12) == 0 { 0o600 } else { 0 };
+                        set_mode(&w, n, mode);
+                    }
+                }
+                w.tick();
+            }
+            match blocker {
+                Blocker::Archive => {
+                    w.state.lock().unwrap().locked = vec![(Tier::Archive, "cam-2")];
+                }
+                Blocker::Index => {
+                    w.env.index.faults.lock().unwrap().set_tier_of = Some(blocked);
+                }
+            }
+            for n in 0..20 {
+                set_mode(&w, n, 0o600);
+            }
+            let left = |w: &World| {
+                let rows = w.env.rows_of("cam-1").into_iter();
+                rows.filter(|r| r.tier == Tier::Hot).count()
+            };
+            // One round of retries for each count of failures that differs, and the moves.
+            let most = 8 * 17 + 20;
+            for _ in 0..most {
+                w.tick();
+            }
+            if left(&w) > 0 {
+                late.push((blocker, number, actions, left(&w)));
+            }
+            // All but the refused one, which is of another camera.
+            assert_eq!(w.gone_since(0), 1, "{blocker:?}, world {number}");
+        }
+    }
+    assert!(late.is_empty(), "held back: {late:?}");
 }
