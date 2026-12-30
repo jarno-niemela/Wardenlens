@@ -86,7 +86,7 @@ async fn one_picture_per_second_is_not_marked_for_ever() {
     let after_start: Vec<_> = marked.iter().copied().filter(|&k| k >= 5).collect();
     if let (Some(first), Some(last)) = (after_start.first(), after_start.last()) {
         assert!(last - first < 25, "marked for too long: {marked:?}");
-        assert!(*last < 75, "marked in the steady state: {marked:?}");
+        assert!(*last < 50, "marked in the steady state: {marked:?}");
     }
 }
 
