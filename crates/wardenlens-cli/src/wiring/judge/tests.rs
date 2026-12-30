@@ -34,6 +34,7 @@ use crate::test_support::ThreadLog;
 mod adversary_824;
 mod faults;
 pub(in crate::wiring) mod kept;
+mod lost_video;
 mod parts;
 mod restart;
 mod verdicts;
@@ -425,15 +426,23 @@ impl World {
     }
 
     fn signal(&self, camera: &str, kind: EventKind, state: SignalState) {
+        self.signal_of(EventSource::Onvif, camera, kind, state);
+    }
+
+    fn signal_of(&self, source: EventSource, camera: &str, kind: EventKind, state: SignalState) {
+        let at = self.arrival();
+        let signal = RawSignal::new(cam(camera), kind, source, state, at);
+        self.signals.send(SourceItem::Signal(signal)).unwrap();
+    }
+
+    fn arrival(&self) -> Arrival {
         let wall = T0
             + i64::try_from(self.mono.now().as_millis()).unwrap()
             + self.step.load(std::sync::atomic::Ordering::SeqCst);
-        let at = Arrival {
+        Arrival {
             wall: UnixMs::new(wall).unwrap(),
             mono: self.mono.now(),
-        };
-        let signal = RawSignal::new(cam(camera), kind, EventSource::Onvif, state, at);
-        self.signals.send(SourceItem::Signal(signal)).unwrap();
+        }
     }
 
     fn starts(&self) {

@@ -60,9 +60,6 @@ impl EventId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct EventSources(u8);
 
-/// The bit that ADR 0007 section 1 reserves for the analysis. Its [`EventSource`] comes with #849.
-const ANALYSIS_BIT: u8 = 8;
-
 impl EventSources {
     /// The empty set (not a valid event's set; the start of a union).
     ///
@@ -112,27 +109,13 @@ impl EventSources {
         Self(self.0 | source.source_bit())
     }
 
-    /// True when the analysis of this service is in the set, not only the camera itself. No event
-    /// has it before #849.
-    ///
-    /// ADR 0019 section 3.
-    #[must_use]
-    pub const fn has_analysis(self) -> bool {
-        self.0 & ANALYSIS_BIT != 0
-    }
-
-    /// True when the analysis is the only source.
+    /// True when the analysis of this service is the only source, so that the camera itself reported
+    /// nothing.
     ///
     /// ADR 0019 section 4.
     #[must_use]
     pub const fn is_only_analysis(self) -> bool {
-        self.0 == ANALYSIS_BIT
-    }
-
-    /// This set plus the analysis, as events will have it.
-    #[cfg(test)]
-    pub(crate) const fn with_analysis(self) -> Self {
-        Self(self.0 | ANALYSIS_BIT)
+        self.0 == EventSource::Analysis.source_bit()
     }
 
     /// The union of two sets.

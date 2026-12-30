@@ -37,11 +37,12 @@ pub(crate) enum FromJudge {
     },
     /// The analysis of `camera` works: its newest valid frame arrived at `frame`.
     Analysed { camera: CameraId, frame: MonoMs },
-    /// A verdict on an event of `camera`.
+    /// A verdict on an event of `camera`. `is_complete`: its video is lost, and the evidence up to there is complete.
     Judged {
         camera: CameraId,
         id: EventId,
         verdict: Verdict,
+        is_complete: bool,
     },
 }
 

@@ -13,6 +13,11 @@
 //! hand. No frames, a warm-up, a decoder that hangs, a judge that hangs or has ended: the lease runs out 5 s after the
 //! newest frame, and the engine shows what was filtered or pending. A report the task was too slow for is a hole in the
 //! numbers of the frames, which the judge takes for doubt. A verdict that comes too late is refused by the engine.
+//!
+//! **Lost video** is the exception (ADR 0019 section 4). When no report comes for [`SILENCE`], and there is none for any frame
+//! that the decoder has delivered, the task tells the engine once which events are filtered with complete evidence. Those
+//! that only the analysis reported then stay filtered without a lease. A task that hangs or lags, and an analysis that
+//! does not finish a frame, tell nothing.
 //! [`events::judges`](super::events) says what happens when one of the queues is full.
 //!
 //! **Stop.** The task ends with the reports of its camera, or with the engine, and gives the mask back, which
@@ -25,9 +30,11 @@ mod store;
 #[cfg(test)]
 pub(super) mod tests;
 
+use std::time::Duration;
+
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::motion::{
     Activity, Judgement, Mode, MotionJudge, MotionMask, RaisedBy, Sensitivity,
@@ -46,6 +53,10 @@ use super::within;
 /// The lease is renewed with the first valid frame this long after the last one that did: every second, since the
 /// frame after it would come later than that.
 const RENEW_AFTER: DurationMs = DurationMs::from_millis(800);
+/// Video is lost when no report came for this long. Longer than the longest step between two frames that the analyser
+/// takes for continuous video (1 s), and shorter than the 2 s after which the rules of the analysis end their event: the
+/// engine must know that the evidence is complete before it hears of the loss.
+const SILENCE: Duration = Duration::from_millis(1_500);
 
 /// One camera, as [`start`] gets it.
 pub(super) struct Input {
@@ -136,6 +147,8 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
     let camera = input.camera.clone();
     let mut judge = Judge::new(input);
     let mut out = vec![FromJudge::Join { camera, notices }];
+    // When the video counts as lost, unless that was said already.
+    let mut silent_at = None;
     loop {
         for message in out.drain(..) {
             if engine.send(message).await.is_err() {
@@ -151,10 +164,19 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
             },
             done = judge.kept.job() => judge.kept.take(done),
             read = reports.next() => match read {
-                Some(Read::Report(arrived)) => judge.observe(&arrived, &mut out),
+                Some(Read::Report(arrived)) => {
+                    judge.observe(&arrived, &mut out);
+                    silent_at = Instant::now().checked_add(SILENCE);
+                }
                 Some(Read::Missed(reports)) => judge.missed(reports),
                 None => return judge.kept,
             },
+            () = sleep_until(silent_at.unwrap_or_else(Instant::now)), if silent_at.is_some() => {
+                silent_at = None;
+                if reports.is_at_end() {
+                    judge.lose_video(&mut out);
+                }
+            }
         }
     }
 }
@@ -235,6 +257,15 @@ impl Judge {
         }
     }
 
+    /// No frame comes any more, and every one that came was judged.
+    fn lose_video(&mut self, out: &mut Vec<FromJudge>) {
+        let mut found = Vec::new();
+        self.events.lose_video(&mut found);
+        self.tell(&found, out);
+        // The next valid frame renews the lease whenever it arrived, which ends all this in the engine.
+        self.renewed = None;
+    }
+
     /// The next report shows the hole to the judge and the mask.
     fn missed(&self, reports: u64) {
         tracing::debug!(camera = %self.camera, reports, "the judge of the motion events was too slow for some frames");
@@ -249,6 +280,7 @@ impl Judge {
                 camera: self.camera.clone(),
                 id: judgement.event,
                 verdict: judgement.verdict(),
+                is_complete: judgement.is_complete,
             });
         }
     }

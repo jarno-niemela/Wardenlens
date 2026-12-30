@@ -80,6 +80,7 @@ impl Site {
                             id: judgement.event,
                             camera: name.clone(),
                             verdict: judgement.verdict(),
+                            complete: false,
                             at: at(ms),
                         },
                     );

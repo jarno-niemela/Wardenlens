@@ -90,8 +90,8 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
                     Some(EngineInput::Analysis { camera, at: now().at(frame) })
                 }
                 // Not the time of the evidence: a verdict that waited here must meet its deadline.
-                FromJudge::Judged { camera, id, verdict } => {
-                    Some(EngineInput::Judged { id, camera, verdict, at: now() })
+                FromJudge::Judged { camera, id, verdict, is_complete: complete } => {
+                    Some(EngineInput::Judged { id, camera, verdict, complete, at: now() })
                 }
             },
             _ = ticker.tick() => Some(EngineInput::Tick(now())),

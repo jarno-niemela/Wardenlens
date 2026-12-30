@@ -140,8 +140,8 @@ fn unknown_codes_and_names_have_no_kind() {
 fn source_bits_match_the_adr() {
     assert_eq!(
         EventSource::ALL.map(EventSource::source_bit),
-        [1, 2, 4],
-        "onvif 1, baichuan 2, cgi 4"
+        [1, 2, 4, 8],
+        "onvif 1, baichuan 2, cgi 4, analysis 8"
     );
     for s in EventSource::ALL {
         let text = format!(
@@ -149,7 +149,10 @@ fn source_bits_match_the_adr() {
              [[events]]\nkind = \"motion\"\nsource = \"{}\"\nstatus = \"observed\"\n",
             s.as_str()
         );
-        assert!(CatalogueEntry::from_toml_str(&text).is_ok(), "{s:?}");
+        // The catalogue says what a camera sends, and the analysis is ours.
+        let is_of_a_camera = s != EventSource::Analysis;
+        let entry = CatalogueEntry::from_toml_str(&text);
+        assert_eq!(entry.is_ok(), is_of_a_camera, "{s:?}: {entry:?}");
     }
 }
 
@@ -157,15 +160,16 @@ fn source_bits_match_the_adr() {
 fn sources_set_operations() {
     assert!(EventSources::EMPTY.is_empty());
     assert_eq!(EventSources::from_bits(0), None);
-    assert_eq!(EventSources::from_bits(8), None, "8 is reserved");
-    assert_eq!(EventSources::from_bits(9), None);
+    assert_eq!(EventSources::from_bits(16), None, "no channel has it");
+    assert_eq!(EventSources::from_bits(17), None);
     assert_eq!(EventSources::from_bits(255), None);
-    for bits in 1..=7u8 {
+    for bits in 1..=15u8 {
         let s = EventSources::from_bits(bits).unwrap();
         assert_eq!(s.bits(), bits);
         for src in EventSource::ALL {
             assert_eq!(s.contains(src), bits & src.source_bit() != 0);
         }
+        assert_eq!(s.is_only_analysis(), bits == 8);
         assert_eq!(
             s.iter().count(),
             usize::try_from(bits.count_ones()).unwrap()

@@ -36,7 +36,7 @@ use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::connection::ConnectionState;
 use wardenlens_core::motion::{Activity, Frame, FrameTime, KeptReport, MotionAnalyser};
-use wardenlens_core::time::{DurationMs, MonotonicClock};
+use wardenlens_core::time::{DurationMs, MonoMs, MonotonicClock};
 use wardenlens_decode::{Decoder, DecoderCommand, DecoderEvent, supervise};
 use wardenlens_ingest::CancelToken;
 
@@ -225,20 +225,17 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
             _ => continue,
         };
         let (at, damaged) = (frame.arrival, frame.damaged);
-        // About 2 ms of work: not on a thread that serves connections.
-        let pushed = tokio::task::spawn_blocking(move || {
+        let work = move || {
             let report = push(&mut analyser, &frame)?;
             Some((analyser, report))
-        });
-        let Some((back, report)) = pushed.await.ok().flatten() else {
+        };
+        let Some((back, is_warm_up)) = report_on(at, work, reports).await else {
             // A bug, not something the camera can do. It is not tried again, so it cannot fill the log.
             let why = "the analysis of a frame failed; it is off until the next start";
             status.set(State::DecoderFailed, Reason::Text(why), why);
             return;
         };
         analyser = back;
-        let is_warm_up = matches!(report.report().activity, Activity::WarmingUp);
-        reports.push(Arrived { at, report });
         // The decoder still puts out what it held back when the lease was given up. The state is that of the give-up
         // then, for the whole rest. Nothing can come between this look and the change of the state: both run without
         // a wait, in the task that gives up too.
@@ -260,6 +257,21 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
             status.set(State::WarmingUp, Reason::Text(why), why);
         }
     }
+}
+
+/// Does the `work` for the frame that arrived at `at`, and puts out its report; the second value says whether that is a
+/// warm-up. Until then, and for good if the work fails, every reader knows that a frame has no report.
+async fn report_on<A: Send + 'static>(
+    at: MonoMs,
+    work: impl FnOnce() -> Option<(A, KeptReport)> + Send + 'static,
+    reports: &Writer,
+) -> Option<(A, bool)> {
+    reports.expect();
+    // About 2 ms: not on a thread that serves connections.
+    let (analyser, report) = tokio::task::spawn_blocking(work).await.ok().flatten()?;
+    let is_warm_up = matches!(report.report().activity, Activity::WarmingUp);
+    reports.push(Arrived { at, report });
+    Some((analyser, is_warm_up))
 }
 
 /// `None` only for a picture of the wrong size, which the decoder never gives.

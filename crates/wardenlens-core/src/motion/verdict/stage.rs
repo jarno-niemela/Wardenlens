@@ -28,13 +28,13 @@ pub(super) const CAMERA: RaisedBy =
     RaisedBy::of(EventSources::of(EventSource::Cgi), Sensitivity::High);
 /// One of the camera and the analysis.
 pub(super) const BOTH: RaisedBy = RaisedBy::of(
-    EventSources::of(EventSource::Onvif).with_analysis(),
+    EventSources::of(EventSource::Onvif).with(EventSource::Analysis),
     Sensitivity::High,
 );
 
 /// One that only the analysis raised.
 pub(super) const fn analysis(sensitivity: Sensitivity) -> RaisedBy {
-    RaisedBy::of(EventSources::EMPTY.with_analysis(), sensitivity)
+    RaisedBy::of(EventSources::of(EventSource::Analysis), sensitivity)
 }
 
 /// An event that did not have to wait.

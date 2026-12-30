@@ -302,11 +302,12 @@
               "enum": [
                 "onvif",
                 "baichuan",
-                "cgi"
+                "cgi",
+                "analysis"
               ],
               "type": "string"
             },
-            "maxItems": 3,
+            "maxItems": 4,
             "minItems": 1,
             "type": "array"
           },

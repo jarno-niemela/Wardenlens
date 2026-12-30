@@ -240,6 +240,15 @@ drop-out. An event whose only source is the analysis makes no claim about what c
 - If the event waits for its end and video comes back, R0 to R2 judge every new valid frame and can still show it. The 5 s of warm-up are seen by nobody; the state says so.
 - **Crash window.** ADR 0017 section 6 looks for events that closed just before a crash by their end time and allows 30 s plus `hold`. Here the close can come 5 s + 120 s later still. For rows with source `analysis` the window is **30 s + `hold` + 127 s** (corrected by #819: a blind stretch followed by silence takes 2 s more than 125), with 60 s for `hold` as in ADR 0017. A host that reads frames late finds a loss later by as much. There is room: `Lost` closes without a `hold`, so those 60 s are free then.
 
+**As built (#858).** Where the text above left something open:
+- **Video is lost** when no report has come for **1.5 s** and none is missing: each frame the decoder has delivered has its report, and the judge has read them all. That is before the 2 s after which the rules (section 3) send `Lost`, so the engine has `complete` when the event closes.
+  If it hears of the loss first, with a newest frame over 2 s old, it shows the event. A gap in the video that is noticed without such a silence (damage, a restart of the decoder in less than 1.5 s) is doubt, as before.
+- **The 25 frames** all belong to the event or its look-back of 15, so an event needs 10 frames of its own. They count from the last frame with a cell outside `E` or a blob over the limit of R2; every other doubt shows the event anyway.
+- **When video comes back**, the warm-up right after a loss with complete evidence is no doubt, or it would show every event that waits for its end. A lost report, a second warm-up or any other doubt is, and the 25 frames start anew. The first valid frame renews the lease at once, which clears `complete` in the engine.
+- **Closed events.** The engine keeps an event for 30 s after its close and would show it when the lease ends in that time. So the judge remembers the events it has judged to their end with complete evidence, at most 14, and names them again too.
+- **What still shows such an event:** a stop, and a crash while the engine keeps it (the crash window above). Also another word of the judge without `complete`, a refused one included, and a source that joins: at once if the lease is over, in the message of the join.
+- The event that follows one closed at `max_open` during lost video opens as `none`: nobody judges it.
+
 **Fail open.** If the *judge* fails, the event is shown, as in ADR 0017. If the *detector* fails, the failure itself is shown: the state with its cause (section 6) and "not watching since ..." on the Cameras page and in Recent. The video exists.
 
 ## 5. GPU

@@ -27,6 +27,8 @@ struct Ring {
     kept: VecDeque<Arc<Arrived>>,
     /// The place of the oldest one, counted from the first report ever.
     first: u64,
+    /// The decoder has delivered a frame whose report is still to come.
+    is_waiting: bool,
 }
 
 /// Where the analysis puts its reports.
@@ -38,12 +40,23 @@ impl Writer {
         let (sender, ring) = watch::channel(Ring {
             kept: VecDeque::with_capacity(KEPT_REPORTS),
             first: 0,
+            is_waiting: false,
         });
         (Self(sender), Reports(ring))
     }
 
+    /// The decoder has delivered a frame, whose report comes next. If it never comes, every reader knows that there is
+    /// video it has not seen ([`Reader::is_at_end`]).
+    pub(crate) fn expect(&self) {
+        self.0.send_if_modified(|ring| {
+            ring.is_waiting = true;
+            false // nothing to read yet
+        });
+    }
+
     pub(crate) fn push(&self, arrived: Arrived) {
         self.0.send_modify(|ring| {
+            ring.is_waiting = false;
             if ring.kept.len() >= KEPT_REPORTS {
                 ring.kept.pop_front();
                 ring.first = ring.first.saturating_add(1);
@@ -92,6 +105,13 @@ impl Reader {
             }
             self.ring.changed().await.ok()?;
         }
+    }
+
+    /// Whether this reader has had the report of every frame that the decoder has delivered.
+    pub(crate) fn is_at_end(&self) -> bool {
+        let ring = self.ring.borrow();
+        let written = u64::try_from(ring.kept.len()).unwrap_or(u64::MAX);
+        !ring.is_waiting && self.next == ring.first.saturating_add(written)
     }
 
     fn ready(&mut self) -> Option<Read> {

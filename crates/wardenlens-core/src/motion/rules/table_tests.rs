@@ -961,7 +961,7 @@ fn an_event_of_the_camera_is_never_taken_for_ours() {
     stage.show("mmm");
     stage.follow(Some(1));
     let mut shared = stage.clone();
-    let both = theirs[0].with_analysis();
+    let both = theirs[0].with(EventSource::Analysis);
     let open = [event(2, theirs[1]), event(1, both)];
     shared.rules.follow(open, &mut shared.out);
     assert_eq!(shared.take(), [Active(frame(1))], "joined by the camera");

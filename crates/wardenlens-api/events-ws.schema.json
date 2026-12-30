@@ -22,7 +22,7 @@
         "id": { "type": "integer", "minimum": 1 },
         "camera": { "description": "The camera id: a lowercase slug of at most 32 characters.", "type": "string", "minLength": 1, "maxLength": 32 },
         "kind": { "enum": ["motion", "person", "vehicle", "animal", "intrusion", "line_cross", "tamper", "smart_event"] },
-        "sources": { "description": "The channels that were active at any time in the event.", "type": "array", "minItems": 1, "maxItems": 3, "items": { "enum": ["onvif", "baichuan", "cgi"] } },
+        "sources": { "description": "The channels that were active at any time in the event; analysis is the video analysis of this service, not the camera.", "type": "array", "minItems": 1, "maxItems": 4, "items": { "enum": ["onvif", "baichuan", "cgi", "analysis"] } },
         "started_at": { "description": "UTC Unix milliseconds.", "type": "integer" },
         "ended_at": { "description": "UTC Unix milliseconds; null while open.", "type": ["integer", "null"] },
         "end_reason": { "description": "Null while open.", "enum": [null, "stopped", "max_duration", "source_lost", "restart", "abandoned"] },

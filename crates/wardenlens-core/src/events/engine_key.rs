@@ -35,6 +35,8 @@ pub(super) struct OpenEv {
     pub(super) verdict: Verdict,
     /// The judge said that a second look is running: a pending verdict may take longer.
     pub(super) second_look: bool,
+    /// The last word of the judge was that the evidence is complete, and no lease came after it.
+    pub(super) complete: bool,
 }
 
 /// How a pending open's activity ended before it could open (TYPE-1: a stop and a loss are one enum).

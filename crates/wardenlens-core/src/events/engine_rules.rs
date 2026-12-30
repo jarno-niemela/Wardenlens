@@ -124,6 +124,7 @@ impl Shared {
             hold: None,
             verdict: k.opening_verdict(now),
             second_look: false,
+            complete: false,
         };
         self.emit(out, who, &e, Change::Opened, None, p.started);
         k.ev = Some(e);
@@ -241,11 +242,13 @@ impl Shared {
     ) {
         k.active |= sources.bits();
         let hold = self.hold_ms();
+        let is_analysed = m < k.lease_end();
         if let Some(e) = &mut k.ev {
             e.hold = None;
             let seen = e.seen.union(sources);
             if seen != e.seen {
                 e.seen = seen;
+                e.settle_after_join(is_analysed);
                 let snapshot = e.clone();
                 self.emit(out, who, &snapshot, Change::Updated, None, wall);
             }

@@ -23,6 +23,7 @@ enum Op2 {
         kind: EventKind,
         back: usize,
         verdict: Verdict,
+        complete: bool,
     },
 }
 
@@ -46,6 +47,8 @@ impl Case {
     }
 }
 
+const ANALYSIS_ONLY: EventSources = EventSources::of(EventSource::Analysis);
+
 const VERDICTS: [Verdict; 6] = [
     Verdict::None,
     Verdict::Pending,
@@ -58,9 +61,24 @@ const VERDICTS: [Verdict; 6] = [
 /// `(gap, camera, kind, source, action, back, verdict)`.
 type Raw = (u16, u8, u8, u8, u8, u8, u8);
 
+/// The two sources of a case: those of two cameras, or the analysis, which another source joins now
+/// and then.
+fn pick(src: u8, ours: bool) -> u8 {
+    match (ours, src % 4) {
+        (true, 0..=2) => ANALYSIS,
+        (true, _) => B,
+        (false, src) => src % 2,
+    }
+}
+
 /// Frames come every second on both cameras, except in the outages. With `late` they are reported up
 /// to 900 ms after their arrival, as a decoder does.
-fn build(policy: (u64, u64, u64), raw: &[Raw], outages: &[(u16, u16)], late: bool) -> Case {
+fn build(
+    policy: (u64, u64, u64),
+    raw: &[Raw],
+    outages: &[(u16, u16)],
+    (late, ours): (bool, bool),
+) -> Case {
     let (burst, hold, max) = policy;
     let mut t = 0u64;
     // (when it is fed, the time it carries, what)
@@ -69,7 +87,7 @@ fn build(policy: (u64, u64, u64), raw: &[Raw], outages: &[(u16, u16)], late: boo
         t += u64::from(*gap) % if gap % 7 == 0 { 20_000 } else { 2_000 };
         let cam = if cam % 4 == 0 { 'b' } else { 'a' };
         let kind = if kind % 8 == 0 { PERSON } else { MOTION };
-        let src = src % 2;
+        let src = pick(*src, ours);
         let op = match action % 32 {
             0..=8 => Op2::Base(sig(cam, kind, src, Op::Active)),
             9..=15 => Op2::Base(sig(cam, kind, src, Op::Inactive)),
@@ -85,6 +103,7 @@ fn build(policy: (u64, u64, u64), raw: &[Raw], outages: &[(u16, u16)], late: boo
                     n if n < 6 => n,
                     n => n - 3,
                 }],
+                complete: *verdict >= 64,
             },
         };
         evs.push((t, t, op));
@@ -123,21 +142,23 @@ fn arb_endless() -> impl Strategy<Value = Case> {
         prop::collection::vec(op, 30..70),
         prop::option::weighted(0.3, any::<u16>()),
         any::<bool>(),
+        any::<bool>(),
     )
-        .prop_map(|(burst, hold, raw, outage, queued)| {
+        .prop_map(|(burst, hold, raw, outage, queued, ours)| {
             let mut t = 0u64;
             let mut evs: Vec<(u64, Op2)> = Vec::new();
             if queued {
                 // the last of a full queue opens so late that it may still pend at its maximum
-                let pulse = |t| (t, Op2::Base(sig('a', MOTION, 0, Op::Pulse)));
+                let pulse = |t| (t, Op2::Base(sig('a', MOTION, pick(0, ours), Op::Pulse)));
                 evs.extend((0..burst + 3).map(|n| pulse(n * (hold + 1))));
                 t = (burst + 3) * (hold + 1);
-                evs.push((t, Op2::Base(sig('a', MOTION, 0, Op::Active))));
+                evs.push((t, Op2::Base(sig('a', MOTION, pick(0, ours), Op::Active))));
                 let judge = Op2::Judge {
                     cam: 'a',
                     kind: MOTION,
                     back: 0,
                     verdict: Verdict::Pending,
+                    complete: false,
                 };
                 evs.push((41_000, judge));
                 t += 58_000;
@@ -145,6 +166,7 @@ fn arb_endless() -> impl Strategy<Value = Case> {
             for (n, (gap, src, action, verdict)) in raw.into_iter().enumerate() {
                 // a flood first, which uses the tokens up
                 t += u64::from(gap) % if n < 12 && !queued { 300 } else { 9_000 };
+                let src = pick(src, ours);
                 let op = match action % 16 {
                     0..=3 => Op2::Base(sig('a', MOTION, src, Op::Active)),
                     4..=5 if n < 12 => Op2::Base(sig('a', MOTION, src, Op::Pulse)),
@@ -155,6 +177,7 @@ fn arb_endless() -> impl Strategy<Value = Case> {
                         kind: MOTION,
                         back: usize::from(verdict % 4 == 3),
                         verdict: VERDICTS[[1, 1, 1, 3, 3, 3, 0, 2][usize::from(verdict / 4) % 8]],
+                        complete: verdict >= 64,
                     },
                 };
                 evs.push((t, op));
@@ -178,6 +201,81 @@ fn arb_endless() -> impl Strategy<Value = Case> {
         })
 }
 
+/// Events of the analysis on camera `a` that are filtered, and then its video is lost again and again. The
+/// judge mostly says in time that the evidence is complete; what else happens meanwhile is by chance. With
+/// `late`, some frames are read long after their arrival.
+fn arb_lost(late: bool) -> impl Strategy<Value = Case> {
+    let round = (0u64..12_000, 0u64..14_000, any::<bool>(), 0u8..8);
+    let other = (0u64..20_000, any::<u8>(), any::<u8>());
+    let rounds = prop::collection::vec((round, prop::collection::vec(other, 0..4)), 2..8);
+    let policy = (prop::sample::select(vec![0u64, 1000, 5000]), 1u64..=10);
+    (policy, rounds).prop_map(move |((hold, burst), rounds)| {
+        let judge = |back, verdict, complete| Op2::Judge {
+            cam: 'a',
+            kind: MOTION,
+            back,
+            verdict,
+            complete,
+        };
+        let ours = |op| Op2::Base(sig('a', MOTION, ANALYSIS, op));
+        let usual = VERDICTS[3];
+        let mut t = 0u64;
+        // as in `build`
+        let mut evs: Vec<(u64, u64, Op2)> = Vec::new();
+        for ((run, gap, stops, word), others) in rounds {
+            let last = t + run / 1000 * 1000;
+            let mut add = |at: u64, op| evs.push((at, at, op));
+            add(t + 100, ours(Op::Active));
+            add(t + 500, judge(0, usual, false));
+            if stops {
+                add(last, ours(Op::Inactive));
+            }
+            if word > 0 {
+                add(last + 1500, judge(usize::from(word == 1), usual, true));
+            }
+            if word % 2 == 0 {
+                let loss = In::Lost {
+                    cam: 'a',
+                    src: ANALYSIS,
+                };
+                add(last + 1000 + u64::from(word) * 400, Op2::Base(loss));
+            }
+            for (after, action, verdict) in others {
+                let op = match action % 8 {
+                    0..=1 => Op2::Base(sig('a', MOTION, B, Op::Active)),
+                    2 => Op2::Base(sig('a', MOTION, B, Op::Inactive)),
+                    3 => ours(Op::Pulse),
+                    4 if verdict % 4 == 0 => Op2::Base(In::Shutdown),
+                    _ => {
+                        let word = VERDICTS[usize::from(verdict) % 6];
+                        judge(usize::from(action) / 128, word, verdict >= 128)
+                    }
+                };
+                add(t + after, op);
+            }
+            for s in 0..=(last - t) / 1000 {
+                let at = t + s * 1000;
+                let delay = if late {
+                    s * 377 % 901 + s % 7 / 6 * 6000
+                } else {
+                    0
+                };
+                evs.push((at + delay, at, Op2::Frame { cam: 'a' }));
+            }
+            t = last + 1000 + gap;
+        }
+        evs.sort_by_key(|e| e.0);
+        Case {
+            burst,
+            hold,
+            max: 60_000,
+            evs: evs.into_iter().map(|(_, at, op)| (at, op)).collect(),
+            end: t + 400_000,
+            step: (0, 0),
+        }
+    })
+}
+
 fn arb(late: bool) -> impl Strategy<Value = Case> {
     let raw = (
         any::<u16>(),
@@ -196,8 +294,9 @@ fn arb(late: bool) -> impl Strategy<Value = Case> {
         ),
         prop::collection::vec(raw, 10..60),
         prop::collection::vec(any::<(u16, u16)>(), 0..4),
+        any::<bool>(),
     )
-        .prop_map(move |(policy, raw, outages)| build(policy, &raw, &outages, late))
+        .prop_map(move |(policy, raw, outages, ours)| build(policy, &raw, &outages, (late, ours)))
 }
 
 fn to_input(c: &Case, op: Op2, mono: u64, out: &[Transition]) -> EngineInput {
@@ -213,6 +312,7 @@ fn to_input(c: &Case, op: Op2, mono: u64, out: &[Transition]) -> EngineInput {
             kind,
             back,
             verdict,
+            complete,
         } => {
             let camera = camera(cam);
             let id = out
@@ -226,6 +326,7 @@ fn to_input(c: &Case, op: Op2, mono: u64, out: &[Transition]) -> EngineInput {
                 id,
                 camera,
                 verdict,
+                complete,
                 at,
             }
         }
@@ -249,6 +350,7 @@ struct Watched {
     verdict: Verdict,
     motion: bool,
     cam: char,
+    sources: EventSources,
     /// The time of the step that opened it: at or after the open.
     opened: u64,
     /// The time of the step before the one that closed it (at or before the close, which may be a
@@ -256,8 +358,49 @@ struct Watched {
     closed: Option<(u64, Transition)>,
 }
 
+/// The events that may stay filtered without analysis: only it reported them, and since the judge
+/// said that their evidence is complete it said nothing else and no frame came.
+#[derive(Default)]
+struct Vouched {
+    ids: std::collections::BTreeSet<EventId>,
+    /// How often an event was hidden after a step only because of that.
+    used: u32,
+}
+
+impl Vouched {
+    fn note(&mut self, input: &EngineInput, seen: &BTreeMap<EventId, Watched>) {
+        match input {
+            EngineInput::Judged {
+                id,
+                complete,
+                verdict,
+                ..
+            } => {
+                self.ids.remove(id);
+                let is_so = seen.get(id).is_some_and(|w| w.verdict == *verdict);
+                if *complete && is_so {
+                    self.ids.insert(*id);
+                }
+            }
+            EngineInput::Analysis { camera, .. } => {
+                let cam = camera.as_str().chars().next();
+                self.ids.retain(|id| Some(seen[id].cam) != cam);
+            }
+            EngineInput::Shutdown(_) => self.ids.clear(),
+            _ => {}
+        }
+    }
+}
+
 /// Runs the engine and checks, after every step, what must hold whatever the inputs are.
 fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters) {
+    let (out, counters, _) = run_counted(c, evs);
+    (out, counters)
+}
+
+/// The same, and how often complete evidence was all that hid an event.
+fn run_counted(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters, u32) {
+    let mut vouched = Vouched::default();
     let mut e = engine(policy(c.hold, c.max, c.burst));
     let mut out: Vec<Transition> = Vec::new();
     let mut seen: BTreeMap<EventId, Watched> = BTreeMap::new();
@@ -269,7 +412,7 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
         now = now.max(*mono);
         let from = out.len();
         let input = to_input(c, *op, *mono, &out);
-        e.step(input, &mut out);
+        e.step(input.clone(), &mut out);
         assert!(out.len() - from <= 8 * e.key_count() + 8 + 2 * 22);
         if let Op2::Frame { cam } = op {
             let f = frames.entry(*cam).or_insert(*mono);
@@ -282,6 +425,7 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
             assert_eq!(t.seq, u64::try_from(i).unwrap() + 1);
             watch(&mut seen, t, before, now);
         }
+        vouched.note(&input, &seen);
         for (id, w) in &seen {
             let kept = w.closed.as_ref().is_none_or(|(at, _)| now < at + 30_000);
             let leased = frames.get(&w.cam).is_some_and(|f| now < f + 5000);
@@ -289,7 +433,12 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
                 Verdict::Pending => {
                     assert!(leased && now < w.opened + 30_000, "{id:?} hangs: {c:?}");
                 }
-                Verdict::Filtered(_) => assert!(leased || !kept, "{id:?} hidden: {c:?}"),
+                Verdict::Filtered(_) if leased || !kept => {}
+                Verdict::Filtered(_) => {
+                    let is_ours = w.sources == ANALYSIS_ONLY && vouched.ids.contains(id);
+                    assert!(is_ours, "{id:?} hidden: {c:?}");
+                    vouched.used += 1;
+                }
                 Verdict::None | Verdict::Real => {}
             }
         }
@@ -307,7 +456,7 @@ fn run_checked(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
     let counters = e.counters();
     assert_eq!(counters.invalid_transitions, 0);
     assert_eq!(counters.kept_evicted, 0, "the open limit bounds them");
-    (out, counters)
+    (out, counters, vouched.used)
 }
 
 /// The motion that the cameras report right now, as `(camera, source bit)`.
@@ -365,6 +514,7 @@ fn watch(seen: &mut BTreeMap<EventId, Watched>, t: &Transition, before: u64, now
             verdict: v,
             motion,
             cam: t.event.camera().as_str().chars().next().unwrap(),
+            sources: t.event.sources(),
             opened: now,
             closed: None,
         };
@@ -385,6 +535,7 @@ fn watch(seen: &mut BTreeMap<EventId, Watched>, t: &Transition, before: u64, now
         assert!(t.event.is_open());
     }
     w.verdict = v;
+    w.sources = t.event.sources();
 }
 
 fn run_oracle(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Rec>, [u64; 3]) {
@@ -400,9 +551,10 @@ fn run_oracle(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Rec>, [u64; 3]) {
                 kind,
                 back,
                 verdict,
+                complete,
             } => {
                 let key = (cam, kind.event_code().unwrap());
-                o.judge(key, back, codes(verdict), at, &mut out);
+                o.judge(key, back, (codes(verdict), complete), at, &mut out);
             }
         }
     }
@@ -450,7 +602,7 @@ proptest! {
     /// stays hidden without analysis.
     #[test]
     fn the_engine_with_verdicts_equals_the_naive_oracle(
-        mut c in prop_oneof![arb(false), arb(true), arb_endless()],
+        mut c in prop_oneof![arb(false), arb(true), arb_endless(), arb_lost(false), arb_lost(true)],
         step in (0u64..300_000, prop_oneof![Just(0i64), -5_000i64..5_000, -86_400_000i64..86_400_000]),
     ) {
         c.step = step;
@@ -467,7 +619,7 @@ proptest! {
     /// When a tick runs changes no verdict (a frame reported late is an input older than the engine
     /// clock, so only frames reported at once are compared here).
     #[test]
-    fn verdicts_do_not_depend_on_the_tick_schedule(mut c in prop_oneof![2 => arb(false), 1 => arb_endless()]) {
+    fn verdicts_do_not_depend_on_the_tick_schedule(mut c in prop_oneof![2 => arb(false), 1 => arb_endless(), 2 => arb_lost(false)]) {
         // Which event is the newest is read from the output, so a delayed open that is due must be
         // in it before a verdict is addressed, in every schedule.
         c.evs = c.evs.iter().flat_map(|(at, op)| {
@@ -567,4 +719,31 @@ fn the_endless_motion_reaches_both_ways_out_of_a_latch() {
         seen[3] += u32::from(k.pending_opens > 0);
     }
     assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
+}
+
+/// Lost video reaches both ends of complete evidence, and a join after it.
+#[test]
+fn the_lost_video_reaches_every_way_of_complete_evidence() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let strat = arb_lost(false);
+    let mut seen = BTreeMap::<&str, u32>::new();
+    for _ in 0..150 {
+        let c = strat.new_tree(&mut runner).unwrap().current();
+        let (out, _, vouched) = run_counted(&c, &with_ticks(&c, Some(1000)));
+        *seen.entry("hidden without analysis").or_default() += vouched;
+        for t in out.iter().filter(|t| t.event.verdict() == Verdict::None) {
+            let is_ours = t.event.sources() == ANALYSIS_ONLY;
+            let name = match (t.change, is_ours) {
+                (Change::Closed, true) => "closed none",
+                (Change::Updated, true) => "shown again",
+                (Change::Updated, false) => "shown after a join",
+                _ => continue,
+            };
+            *seen.entry(name).or_default() += 1;
+        }
+    }
+    assert_eq!(seen.len(), 4);
+    assert!(seen.values().all(|n| *n > 30), "{seen:?}");
 }
