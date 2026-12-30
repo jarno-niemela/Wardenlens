@@ -42,7 +42,8 @@
 //!    not observed. What it gives has to reach the engine before the loss itself does.
 //!    The next frame of new video that is no warm-up has to renew the lease at once. If
 //!    it turns out before that frame that some video went unseen, call
-//!    [`doubt_loss`](MotionJudge::doubt_loss).
+//!    [`doubt_loss`](MotionJudge::doubt_loss). A warm-up is taken for video after the loss,
+//!    so also call that when the last video before it gives one.
 //!
 //! # Not here
 //!
@@ -330,8 +331,14 @@ impl MotionJudge {
         }
     }
 
-    /// Video arrived after the loss and was not seen, so what waits for its end is in doubt.
+    /// Some video before or after the loss was not seen. What [`lose_video`](Self::lose_video) named is
+    /// in doubt, also if it has closed.
     pub fn doubt_loss(&mut self, out: &mut Vec<Judgement>) {
+        out.extend(self.settled.drain(..).map(|(event, _)| Judgement {
+            event,
+            finding: Finding::MissingFrames,
+            is_complete: false,
+        }));
         for event in self.events.iter_mut().filter(|event| event.waits()) {
             out.push(event.found(Finding::MissingFrames));
         }

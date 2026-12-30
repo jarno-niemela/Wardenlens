@@ -19,7 +19,7 @@ use crate::end::{DecodeEnd, Ended};
 use crate::frame::{DecoderEvent, FRAME_BYTES, Frame};
 use crate::intake::{Held, Intake, Meter};
 use crate::stderr::{Drained, Stderr};
-use crate::timeline::Timeline;
+use crate::timeline::{Timeline, length};
 use crate::watchdog::{NEXT_FRAME, Verdict, Watchdog};
 
 /// Reads per frame. ffmpeg needs 2 to 3 (the pipe holds 64 KiB) and at most 29 if each brought one page. A child that writes single bytes costs the
@@ -119,7 +119,7 @@ where
         (DecodeEnd::Exited(0), Some(reason)) => DecodeEnd::InputEnded(reason),
         (cause, _) => cause,
     });
-    guard.2.ended(guard.0.held(), cause.as_ref());
+    guard.2.ended(guard.0.is_empty(), cause.as_ref());
     Report {
         ended: cause.map(|cause| Ended {
             cause,
@@ -192,21 +192,23 @@ async fn frames(
         }
         let stamp = {
             let mut guard = shared.lock();
-            guard.1.frame_read();
-            let normal = guard.0.held().normal;
-            let stamp = guard.0.next_frame(complained());
-            let now = guard.0.held().now;
-            guard.2.frame_read(Held { now, normal }, Instant::now());
+            let (line, watchdog, meter) = &mut *guard;
+            watchdog.frame_read();
+            let normal = line.held().normal;
+            let Some(stamp) = line.next_frame(complained()) else {
+                return Stop::Because(DecodeEnd::AheadOfInput);
+            };
+            let now = line.held().now;
+            meter.frame_read(Held { now, normal }, stamp.lost, Instant::now());
             stamp
-        };
-        let Some(stamp) = stamp else {
-            return Stop::Because(DecodeEnd::AheadOfInput);
         };
         let event = DecoderEvent::Frame(Frame::new(picture, stamp));
         if events.send(event).await.is_err() {
             return Stop::Abandoned;
         }
-        shared.lock().1.frame_queued(Instant::now());
+        let mut guard = shared.lock();
+        guard.1.frame_queued(Instant::now());
+        guard.2.frame_queued();
     }
 }
 
@@ -234,18 +236,21 @@ where
                     guard.0.feed(fragment.tfdt, fragment.duration, clock.now());
                     guard.1.write_started(Instant::now());
                     let held = guard.0.held();
-                    guard.2.write_started(held, Instant::now());
+                    guard
+                        .2
+                        .write_started(held, length(fragment.duration), Instant::now());
                 }
                 written = stdin.write_all(&fragment.bytes).await;
             }
-            LiveItem::End(reason) => {
-                shared.lock().1.input_ended(reason, Instant::now());
-                break;
-            }
-            // An item this crate does not know cannot be decoded, and leaving it out would damage the pictures: start again.
-            _ => {
-                let reason = LiveEndReason::Restarted;
-                shared.lock().1.input_ended(reason, Instant::now());
+            end => {
+                let reason = match end {
+                    LiveItem::End(reason) => reason,
+                    // An item this crate does not know cannot be decoded, and leaving it out would damage the pictures: start again.
+                    _ => LiveEndReason::Restarted,
+                };
+                let mut guard = shared.lock();
+                guard.0.input_ended();
+                guard.1.input_ended(reason, Instant::now());
                 break;
             }
         }

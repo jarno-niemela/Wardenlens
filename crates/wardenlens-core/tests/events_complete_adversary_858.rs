@@ -328,3 +328,34 @@ fn the_lease_of_another_camera_does_not_end_complete_evidence() {
         .collect();
     assert_eq!(told, [(2, Verdict::None)]);
 }
+
+/// "Every other event behaves as before", round 2: what is said of the video and of the end of the judge changes
+/// nothing for a camera without our source.
+#[test]
+fn a_camera_without_our_source_never_notices_video_or_the_end_of_the_judge() {
+    let mut dice = Dice(0x0858_0003);
+    let camera = [EventSource::Onvif, EventSource::Cgi, EventSource::Baichuan];
+    let (mut hidden, mut told) = (0, 0);
+    for run in 0..60 {
+        let ops = ops(&mut dice, &camera);
+        let policy = POLICIES[run % 3];
+        let (plain, of_plain) = play(&ops, policy, true);
+        let (mut engine, mut log) = (engine(policy.0, policy.1), vec![]);
+        for (now, op) in &ops {
+            let ids = opened(&log);
+            engine.step(input(*op, *now, &ids), &mut log);
+            let (camera, at) = (cam(), at(*now));
+            match dice.roll(4) {
+                0 => engine.step(EngineInput::VideoArrives { camera, at }, &mut log),
+                1 => engine.step(EngineInput::JudgeEnded { camera, at }, &mut log),
+                _ => continue,
+            }
+            told += 1;
+        }
+        engine.step(EngineInput::Tick(at(700_000)), &mut log);
+        assert_eq!(plain, log, "run {run}");
+        assert_eq!(of_plain.counters(), engine.counters(), "run {run}");
+        hidden += log.iter().filter(|t| t.event.verdict() == USUAL).count();
+    }
+    assert!(hidden > 100 && told > 1_000, "{hidden} {told}");
+}

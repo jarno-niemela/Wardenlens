@@ -10,6 +10,9 @@ const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// The length of a fragment.
+const LENGTH: Duration = ms(200);
+
 struct Bench {
     meter: Meter,
     told: watch::Receiver<Intake>,
@@ -49,13 +52,18 @@ impl Bench {
 
     fn write(&mut self, wait: u64, takes: u64, holds: u64) {
         self.now += ms(wait);
-        self.meter.write_started(self.held(holds), self.now);
+        self.meter.write_started(self.held(holds), LENGTH, self.now);
         self.now += ms(takes);
         self.meter.write_done(self.held(holds), self.now);
     }
 
     fn frame(&mut self, holds: u64) {
-        self.meter.frame_read(self.held(holds), self.now);
+        self.lost_frame(holds, false);
+    }
+
+    fn lost_frame(&mut self, holds: u64, is_lost: bool) {
+        self.meter.frame_read(self.held(holds), is_lost, self.now);
+        self.meter.frame_queued();
     }
 
     fn intake(&self) -> Intake {
@@ -85,7 +93,7 @@ fn the_decoder_counts_as_empty_up_to_its_normal_delay() {
 #[test]
 fn a_write_under_way_is_held() {
     let mut bench = Bench::new(600);
-    bench.meter.write_started(bench.held(0), bench.now);
+    bench.meter.write_started(bench.held(0), LENGTH, bench.now);
     assert!(bench.intake().holds);
     bench.frame(0);
     assert!(bench.intake().holds, "a frame does not end the write");
@@ -124,7 +132,7 @@ fn the_time_of_a_write_counts() {
         assert_eq!(bench.unseen(), want);
 
         let mut bench = Bench::new(600);
-        bench.meter.write_started(bench.held(0), bench.now);
+        bench.meter.write_started(bench.held(0), LENGTH, bench.now);
         bench.now += ms(takes);
         bench.frame(0);
         assert_eq!((bench.unseen(), bench.intake().frames), (want, 11));
@@ -148,22 +156,23 @@ fn a_silence_is_no_video() {
 #[test]
 fn only_the_end_of_the_video_leaves_nothing_unseen() {
     let end = |reason| Some(DecodeEnd::InputEnded(reason));
-    for (cause, holds, want) in [
-        (end(LiveEndReason::SourceLost), 600, None),
-        (end(LiveEndReason::SourceLost), 601, Some(10)),
-        (Some(DecodeEnd::SilentVideo), 600, None),
-        (end(LiveEndReason::Restarted), 0, Some(10)),
-        (end(LiveEndReason::Lagged), 0, Some(10)),
-        (end(LiveEndReason::Auth), 0, Some(10)),
-        (end(LiveEndReason::Shutdown), 0, Some(10)),
-        (Some(DecodeEnd::Stalled), 0, Some(10)),
-        (Some(DecodeEnd::Exited(1)), 0, Some(10)),
-        (None, 0, Some(10)),
+    for (cause, is_empty, want) in [
+        (end(LiveEndReason::SourceLost), true, None),
+        (end(LiveEndReason::SourceLost), false, Some(10)),
+        (Some(DecodeEnd::SilentVideo), true, None),
+        (Some(DecodeEnd::SilentVideo), false, Some(10)),
+        (end(LiveEndReason::Restarted), true, Some(10)),
+        (end(LiveEndReason::Lagged), true, Some(10)),
+        (end(LiveEndReason::Auth), true, Some(10)),
+        (end(LiveEndReason::Shutdown), true, Some(10)),
+        (Some(DecodeEnd::Stalled), true, Some(10)),
+        (Some(DecodeEnd::Exited(1)), true, Some(10)),
+        (None, true, Some(10)),
     ] {
         let mut bench = Bench::new(600);
-        bench.fragment(0, holds);
-        bench.meter.ended(bench.held(holds), cause.as_ref());
-        assert_eq!(bench.unseen(), want, "{cause:?} {holds}");
+        bench.fragment(0, 601);
+        bench.meter.ended(is_empty, cause.as_ref());
+        assert_eq!(bench.unseen(), want, "{cause:?} {is_empty}");
         assert!(!bench.intake().holds, "the next session starts empty");
     }
 }
@@ -173,8 +182,44 @@ fn only_the_end_of_the_video_leaves_nothing_unseen() {
 fn a_new_session_goes_on_with_the_count() {
     let bench = Bench::new(600);
     let mut next = Meter::new(bench.meter.intake.clone());
-    next.write_started(bench.held(0), bench.now);
+    next.write_started(bench.held(0), LENGTH, bench.now);
     next.write_done(bench.held(0), bench.now);
-    next.frame_read(bench.held(0), bench.now);
+    next.frame_read(bench.held(0), false, bench.now);
     assert_eq!((bench.intake().frames, bench.unseen()), (11, None));
+}
+
+/// Five pictures at a time. In a pause over 1 s the decoder could have shown all that came before it.
+#[test]
+fn bursts_count_by_the_length_of_their_video() {
+    for pause in [1000, 1001, 1200, 60_000] {
+        for (bursts, want) in [(1, None), (2, Some(10))] {
+            let mut bench = Bench::new(900);
+            for _ in 0..bursts {
+                (0..5).for_each(|_| bench.fragment(0, 0));
+                // The first picture of the next burst is not in the count yet.
+                bench.now += ms(pause);
+            }
+            bench.fragment(0, 0);
+            assert_eq!(bench.unseen(), want, "{pause} {bursts}");
+        }
+    }
+}
+
+#[test]
+fn a_lost_frame_went_unseen_itself_and_the_next_one_did_not() {
+    let mut bench = Bench::new(600);
+    bench.lost_frame(0, true);
+    assert_eq!((bench.unseen(), bench.intake().frames), (Some(10), 11));
+    bench.frame(0);
+    assert_eq!((bench.unseen(), bench.intake().frames), (Some(10), 12));
+}
+
+#[test]
+fn a_frame_that_still_waits_at_the_end_is_not_counted() {
+    let end = DecodeEnd::InputEnded(LiveEndReason::SourceLost);
+    let mut bench = Bench::new(600);
+    bench.meter.frame_read(bench.held(0), false, bench.now);
+    assert_eq!((bench.unseen(), bench.intake().frames), (None, 11));
+    bench.meter.ended(true, Some(&end));
+    assert_eq!((bench.unseen(), bench.intake().frames), (Some(10), 10));
 }

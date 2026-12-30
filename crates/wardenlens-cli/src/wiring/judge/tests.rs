@@ -285,7 +285,7 @@ impl Base {
     }
 }
 
-struct World {
+pub(in crate::wiring) struct World {
     cameras: Vec<Camera>,
     signals: mpsc::UnboundedSender<SourceItem>,
     ports: Ports,
@@ -323,6 +323,13 @@ impl World {
         Self::on(Base::new(), cameras, policy, None).await
     }
 
+    /// Camera `cam-a`, whose judge knows the plant, with the reports of a real analysis.
+    pub(in crate::wiring) async fn watching(view: View, mono: InstantClock) -> Self {
+        let cameras = vec![("cam-a", learned(), None)];
+        let policy = EnginePolicy::default();
+        Self::on_views(Base::new(), cameras, (policy, None), (mono, Some(view))).await
+    }
+
     /// A service on `base`. A camera with a registration keeps its mask there, or in `store`.
     async fn on(
         base: Base,
@@ -330,7 +337,16 @@ impl World {
         policy: EnginePolicy,
         store: Option<Arc<dyn MaskStore>>,
     ) -> Self {
-        let mono = InstantClock::new();
+        Self::on_views(base, cameras, (policy, store), (InstantClock::new(), None)).await
+    }
+
+    /// The same. With a `view` the reports of every camera are those.
+    async fn on_views(
+        base: Base,
+        cameras: Vec<(&str, MotionMask, Option<Registration>)>,
+        (policy, store): (EnginePolicy, Option<Arc<dyn MaskStore>>),
+        (mono, view): (InstantClock, Option<View>),
+    ) -> Self {
         let step = Arc::<std::sync::atomic::AtomicI64>::default();
         let (signals, source) = mpsc::unbounded_channel();
         let input = EventInput {
@@ -364,10 +380,10 @@ impl World {
             });
             inputs.push(Input {
                 camera: cam(id),
-                view: View {
+                view: view.clone().unwrap_or(View {
                     state: seen,
                     reports,
-                },
+                }),
                 mask,
                 home: of.map(|of| (masks.clone(), of)),
             });
@@ -422,7 +438,7 @@ impl World {
     }
 
     /// Time without a frame.
-    async fn nothing(&mut self, ms: u64) {
+    pub(in crate::wiring) async fn nothing(&mut self, ms: u64) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 
@@ -484,6 +500,10 @@ impl World {
         EventLister::get(&self.ports, id).await.unwrap().unwrap()
     }
 
+    pub(in crate::wiring) async fn stored_verdict(&self, id: u64) -> String {
+        self.stored(id).await.verdict().as_str().to_owned()
+    }
+
     /// The events a client sees as open that connects now.
     async fn open_for_a_new_client(&self) -> usize {
         let mut client = Client::open(&self.server, &self.server.bearers[0]).await;
@@ -496,7 +516,7 @@ impl World {
     }
 
     /// As the service stops: the events are stored before the masks.
-    async fn stop(mut self) {
+    pub(in crate::wiring) async fn stop(mut self) {
         self.stop.cancel();
         for camera in &mut self.cameras {
             camera.reports = None;

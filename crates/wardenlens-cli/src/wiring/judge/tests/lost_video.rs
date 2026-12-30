@@ -5,11 +5,13 @@ use wardenlens_core::events::{EventSources, OpenTimes, Verdict};
 
 use super::*;
 
+mod adversary_858_r2;
+
 const OURS: EventSource = EventSource::Analysis;
 
 impl World {
     /// The sources report motion.
-    fn moves(&self, sources: &[EventSource]) {
+    pub(in crate::wiring) fn moves(&self, sources: &[EventSource]) {
         for source in sources {
             self.signal_of(*source, "cam-a", EventKind::Motion, SignalState::Active);
         }
@@ -24,7 +26,7 @@ impl World {
     }
 
     /// The last verdict on event `id` that the socket told; the store has the same.
-    async fn verdict(&mut self, id: u64) -> String {
+    pub(in crate::wiring) async fn verdict(&mut self, id: u64) -> String {
         let told = self.told().await;
         let last = told.into_iter().rfind(|t| t.1 == id).unwrap();
         let stored = self.stored(id).await.verdict();
@@ -166,18 +168,24 @@ struct Desk {
 impl Desk {
     /// Event 7 of the analysis is filtered, after 40 frames of which the last 20 are its own.
     async fn new() -> Self {
-        Self::with(Writer::new(), None).await
+        Self::with(Writer::new(), None, OURS).await
     }
 
     /// The same with a decoder that the test plays.
     async fn decoding() -> Self {
+        Self::decoding_for(OURS).await
+    }
+
+    /// The same for an event of this source.
+    async fn decoding_for(source: EventSource) -> Self {
         let (sender, video) = watch::channel(Intake::default());
-        Self::with(Writer::new_of(video), Some(sender)).await
+        Self::with(Writer::new_of(video), Some(sender), source).await
     }
 
     async fn with(
         (writer, reports): (Writer, Reports),
         video: Option<watch::Sender<Intake>>,
+        source: EventSource,
     ) -> Self {
         let (engine, mut inbox) = mpsc::channel(256);
         let (state, seen) = watch::channel(State::Analysing);
@@ -210,7 +218,7 @@ impl Desk {
             started: at,
             opened: at,
         };
-        let (id, sources) = (EventId::new(7).unwrap(), EventSources::of(OURS));
+        let (id, sources) = (EventId::new(7).unwrap(), EventSources::of(source));
         let opened = Notice::Opened { id, times, sources };
         desk.notices.try_send(opened).unwrap();
         desk.play(&plant(20)).await;
@@ -523,5 +531,45 @@ async fn a_closed_event_is_not_named_when_the_engine_has_forgotten_it() {
         }
         tokio::time::sleep(ms(1_500)).await;
         assert_eq!(desk.complete(), expected, "{away}");
+    }
+}
+
+/// An event that has closed is judged to its end, but the engine can still show it for 30 s.
+#[tokio::test(start_paused = true)]
+async fn a_closed_event_is_shown_too_when_video_dies_with_the_decoder() {
+    for (wait, expected) in [(10_000, vec![SHOWN]), (31_000, vec![])] {
+        let mut desk = Desk::decoding().await;
+        let (id, at) = (EventId::new(7).unwrap(), desk.now());
+        desk.notices.try_send(Notice::Closed { id, at }).unwrap();
+        desk.play(&plant(3)).await;
+        tokio::time::sleep(ms(wait)).await;
+        assert_eq!(desk.words(), [COMPLETE]);
+        desk.decoder(|video| video.unseen_after = Some(video.frames));
+        tokio::time::sleep(ms(1)).await;
+        assert_eq!(desk.words(), expected, "{wait}");
+    }
+}
+
+/// Before #858 the last frames of the decoder renewed the lease. They still do for an event of the camera.
+#[tokio::test(start_paused = true)]
+async fn the_last_frames_of_the_decoder_renew_the_lease_for_a_camera_with_its_own_detection() {
+    for (source, expected) in [(EventSource::Onvif, 1), (OURS, 0)] {
+        let mut desk = Desk::decoding_for(source).await;
+        let at = desk.now().as_millis();
+        tokio::time::sleep(ms(10_000)).await;
+        desk.told();
+        // A second of video: one of its frames is due.
+        for n in 1..=4 {
+            desk.decoder(|video| video.frames += 1);
+            let report = desk.film.report(Some(&plant(1)[0]));
+            let at = MonoMs::from_millis(at + n * 200);
+            desk.writer.push(Arrived { at, report });
+        }
+        tokio::time::sleep(ms(1)).await;
+        let told = desk.told();
+        let leases = told
+            .iter()
+            .filter(|m| matches!(m, FromJudge::Analysed { .. }));
+        assert_eq!(leases.count(), expected, "{source:?}: {told:?}");
     }
 }

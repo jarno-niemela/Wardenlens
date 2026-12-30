@@ -21,7 +21,8 @@
 //! What the task said ends in three ways:
 //!
 //! * the next valid frame of new video renews the lease;
-//! * the task finds that video went unseen after the loss, and takes it back;
+//! * the task finds that video went unseen, before the loss or after it, and takes it back. It looks at every report, and
+//!   whenever the decoder says something new;
 //! * the engine does so without this task: when it has ended, or 10 s after [`tell_of_video`] said that video arrives
 //!   again, if no valid frame was judged by then.
 //!
@@ -185,6 +186,7 @@ impl Service {
 async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
     let (notices, mut told) = mpsc::channel(NOTICE_CAPACITY);
     let mut reports = input.view.reports.reader();
+    let mut video = input.view.reports.video();
     let camera = input.camera.clone();
     let mut judge = Judge::new(input);
     let mut out = vec![FromJudge::Join { camera, notices }];
@@ -213,6 +215,11 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
                 Some(Read::Missed(reports)) => judge.missed(reports),
                 None => return judge.kept,
             },
+            // The decoder may end with the last video inside, and then no report says so.
+            Ok(()) = video.changed(), if judge.lost.is_some() => {
+                judge.video = *video.borrow_and_update();
+                judge.check_loss(&mut out);
+            }
             () = sleep_until(silent_at.unwrap_or_else(Instant::now)), if silent_at.is_some() => {
                 judge.video = reports.video();
                 silent_at = None;
@@ -240,7 +247,8 @@ struct Judge {
     last: Option<(MonoMs, Instant)>,
     /// The video, as of the last report or silence.
     video: Intake,
-    /// The video at the last loss.
+    /// The video at the last loss, for as long as the engine relies on complete evidence. That is never so for an event
+    /// that the camera reports.
     lost: Option<Intake>,
     lines: Lines,
 }
@@ -284,9 +292,15 @@ impl Judge {
         let (report, at) = (arrived.report.report(), arrived.at);
         self.mode = Some(report.mode);
         self.last = Some((at, Instant::now()));
-        // The first report after the loss is the first to know of it. A silence has checked it by itself.
-        let lost = self.lost.map(|lost| lost.frames);
-        if lost.is_some_and(|frames| self.video.unseen_after >= Some(frames)) {
+        self.check_loss(out);
+        // A warm-up says nothing about the picture. Everything else is a frame that was judged.
+        let is_valid = !matches!(report.activity, Activity::WarmingUp);
+        // The decoder may give its last frames only when it ends. They are judged, but no video has come back.
+        let is_new = self
+            .lost
+            .is_none_or(|lost| lost.newest != self.video.newest);
+        if !is_valid && !is_new {
+            // Damaged, so nobody can judge that video.
             self.doubt_loss(out);
         }
         let mut found = Vec::new();
@@ -305,17 +319,11 @@ impl Judge {
                 "a place with usual motion was learned"
             );
         }
-        // A warm-up says nothing about the picture. Everything else is a frame that was judged.
-        let is_valid = !matches!(report.activity, Activity::WarmingUp);
         let is_due = self
             .renewed
             .is_none_or(|last| at.saturating_duration_since(last) >= RENEW_AFTER);
-        // The decoder may give its last frames only when it ends. They are judged, but no video has come back.
-        let is_new = self
-            .lost
-            .is_none_or(|lost| lost.newest != self.video.newest);
         if is_valid && is_due && is_new {
-            self.renewed = Some(at);
+            (self.renewed, self.lost) = (Some(at), None);
             let camera = self.camera.clone();
             out.push(FromJudge::Analysed { camera, frame: at });
         }
@@ -323,25 +331,44 @@ impl Judge {
 
     /// Nothing comes any more, and everything that came was judged.
     fn lose_video(&mut self, out: &mut Vec<FromJudge>) {
-        self.lost = Some(self.video);
+        self.pass_time();
+        let mut found = Vec::new();
+        self.events.judge_last_frames(&mut found);
+        self.events.lose_video(&mut found);
+        self.lost = None;
+        if found.iter().any(|judgement| judgement.is_complete) {
+            self.lost = Some(self.video);
+            // The next valid frame renews the lease whenever it arrived, which ends all this in the engine.
+            self.renewed = None;
+        }
+        self.tell(&found, out);
+    }
+
+    /// Whatever waits for the end of a loss is shown if video went unseen since then.
+    fn check_loss(&mut self, out: &mut Vec<FromJudge>) {
+        let lost = self.lost.map(|lost| lost.frames);
+        if lost.is_some_and(|frames| self.video.unseen_after >= Some(frames)) {
+            self.doubt_loss(out);
+        }
+    }
+
+    /// Video has arrived that nobody saw. Whatever waited for the end of a loss is shown.
+    fn doubt_loss(&mut self, out: &mut Vec<FromJudge>) {
+        if self.lost.take().is_some() {
+            self.pass_time();
+            let mut found = Vec::new();
+            self.events.doubt_loss(&mut found);
+            self.tell(&found, out);
+        }
+    }
+
+    /// The time goes on though no frame says so.
+    fn pass_time(&mut self) {
         if let Some((at, read)) = self.last {
             let since = u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.events
                 .pass_time(at.saturating_add(DurationMs::from_millis(since)));
         }
-        let mut found = Vec::new();
-        self.events.judge_last_frames(&mut found);
-        self.events.lose_video(&mut found);
-        self.tell(&found, out);
-        // The next valid frame renews the lease whenever it arrived, which ends all this in the engine.
-        self.renewed = None;
-    }
-
-    /// Video has arrived that nobody saw. Whatever waited for the end of a loss is shown.
-    fn doubt_loss(&mut self, out: &mut Vec<FromJudge>) {
-        let mut found = Vec::new();
-        self.events.doubt_loss(&mut found);
-        self.tell(&found, out);
     }
 
     /// The next report shows the hole to the judge and the mask.

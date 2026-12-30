@@ -362,6 +362,21 @@ fn video_that_went_unseen_after_the_loss_is_doubt() {
     assert_eq!(doubt(&mut stage), []);
 }
 
+/// The engine keeps it for 30 s and can still show it.
+#[test]
+fn a_closed_event_that_was_named_is_in_doubt_too() {
+    let mut stage = filtered(30);
+    stage.close(1);
+    stage.play(&[QUIET; 3]);
+    assert!(stage.judge.events.is_empty(), "it is over");
+    assert_eq!(lose(&mut stage), [1]);
+    let mut found = vec![];
+    stage.judge.doubt_loss(&mut found);
+    let told = found.iter().map(|j| (j.event, j.finding, j.is_complete));
+    assert!(told.eq([(id(1), Finding::MissingFrames, false)]));
+    assert_eq!(lose(&mut stage), [0_u64; 0], "it is shown now");
+}
+
 /// No frame says that time goes on while video is lost.
 #[test]
 fn a_closed_event_is_forgotten_30_s_after_its_close_without_a_frame() {
