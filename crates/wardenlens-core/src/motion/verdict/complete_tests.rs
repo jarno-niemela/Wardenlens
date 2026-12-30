@@ -286,6 +286,99 @@ fn a_report_that_is_missing_after_lost_video_is_doubt() {
     }
 }
 
+/// A camera that comes back in night mode, with a mask that is too large there: the event is shown in the warm-up,
+/// and nothing that is shown is named as complete.
+#[test]
+fn an_event_that_is_shown_during_the_warm_up_is_not_named_at_the_next_loss() {
+    let mut stage = filtered(30);
+    assert_eq!(lose(&mut stage), [1]);
+    let _ = stage.judge.events[0].found(Finding::MaskTooLarge);
+    warm_up(&mut stage, 1);
+    assert_eq!(stage.judge.events[0].verdict, NONE);
+    assert_eq!(lose(&mut stage), [0_u64; 0]);
+}
+
+/// The decoder gives its last second only when its input ends, long after the loss.
+#[test]
+fn the_last_frames_of_lost_video_are_judged_and_the_event_with_them() {
+    let word = |stage: &mut Stage| {
+        let mut found = vec![];
+        stage.judge.judge_last_frames(&mut found);
+        stage.judge.lose_video(&mut found);
+        let told = found.iter();
+        told.map(|j| (j.verdict(), j.is_complete))
+            .collect::<Vec<_>>()
+    };
+    let plant = plant(30);
+    for (last, expected) in [
+        (plant[0], vec![(USUAL, true)]),
+        (bird(), vec![(NONE, false)]),
+    ] {
+        for closes in [false, true] {
+            let mut stage = filtered(30);
+            assert_eq!(word(&mut stage), [(USUAL, true)]);
+            stage.play(&[plant[1], last]);
+            assert_eq!(stage.verdict(1), USUAL);
+            if closes {
+                stage.close_at(1, stage.now + 5_000);
+                assert_eq!(stage.verdict(1), USUAL, "it waits for the next word");
+            }
+            assert_eq!(word(&mut stage), expected, "closed {closes}");
+            // What is shown is said once.
+            let expected: Vec<_> = expected.iter().copied().filter(|word| word.1).collect();
+            assert_eq!(word(&mut stage), expected);
+        }
+    }
+    // New video with too few frames is another matter: the engine hears of it by the lease.
+    let mut stage = filtered(30);
+    lose(&mut stage);
+    warm_up(&mut stage, 25);
+    stage.play(&plant[..3]);
+    assert_eq!(word(&mut stage), []);
+}
+
+#[test]
+fn video_that_went_unseen_after_the_loss_is_doubt() {
+    let doubt = |stage: &mut Stage| {
+        let mut found = vec![];
+        stage.judge.doubt_loss(&mut found);
+        found.iter().map(|j| j.verdict()).collect::<Vec<_>>()
+    };
+    for (warm, tail) in [(0, 0), (3, 0), (0, 2)] {
+        let mut stage = filtered(30);
+        assert_eq!(doubt(&mut stage), [], "nothing is lost yet");
+        lose(&mut stage);
+        warm_up(&mut stage, warm);
+        stage.play(&plant(tail));
+        assert_eq!(doubt(&mut stage), [NONE], "{warm} {tail}");
+        assert_eq!(doubt(&mut stage), []);
+        assert_eq!(lose(&mut stage), [0_u64; 0]);
+    }
+    // After the first frame that was judged, the loss is over.
+    let mut stage = filtered(30);
+    lose(&mut stage);
+    warm_up(&mut stage, 25);
+    stage.play(&plant(1));
+    assert_eq!(doubt(&mut stage), []);
+}
+
+/// No frame says that time goes on while video is lost.
+#[test]
+fn a_closed_event_is_forgotten_30_s_after_its_close_without_a_frame() {
+    let mut stage = filtered(30);
+    stage.close(1);
+    let at = stage.now;
+    stage.play(&[QUIET; 3]);
+    for (after, expected) in [(29_999, vec![1]), (30_000, vec![])] {
+        stage.judge.pass_time(MonoMs::from_millis(at + after));
+        assert_eq!(would_lose(&stage), expected, "{after}");
+    }
+    // Time never goes back.
+    stage.judge.pass_time(MonoMs::from_millis(at));
+    assert_eq!(would_lose(&stage), [0_u64; 0]);
+    assert!(stage.judge.settled.is_empty());
+}
+
 /// The 25 frames begin anew after the gap.
 #[test]
 fn lost_video_that_comes_back_needs_25_new_frames() {

@@ -146,6 +146,10 @@ async fn a_camera_that_joins_after_lost_video_shows_the_event() {
 
 // ---- the judge by itself ----
 
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
 /// What the judge of one camera tells the engine, with the time of each message.
 struct Desk {
     writer: Writer,
@@ -153,6 +157,8 @@ struct Desk {
     inbox: mpsc::Receiver<FromJudge>,
     notices: mpsc::Sender<Notice>,
     zero: Instant,
+    /// The video of a decoder that the test plays; `None`: as in `Writer::new`.
+    video: Option<watch::Sender<Intake>>,
     _state: watch::Sender<State>,
     _judges: Service,
 }
@@ -160,8 +166,20 @@ struct Desk {
 impl Desk {
     /// Event 7 of the analysis is filtered, after 40 frames of which the last 20 are its own.
     async fn new() -> Self {
+        Self::with(Writer::new(), None).await
+    }
+
+    /// The same with a decoder that the test plays.
+    async fn decoding() -> Self {
+        let (sender, video) = watch::channel(Intake::default());
+        Self::with(Writer::new_of(video), Some(sender)).await
+    }
+
+    async fn with(
+        (writer, reports): (Writer, Reports),
+        video: Option<watch::Sender<Intake>>,
+    ) -> Self {
         let (engine, mut inbox) = mpsc::channel(256);
-        let (writer, reports) = Writer::new();
         let (state, seen) = watch::channel(State::Analysing);
         let input = Input {
             camera: cam("cam-a"),
@@ -182,6 +200,7 @@ impl Desk {
             inbox,
             notices,
             zero: Instant::now(),
+            video,
             _state: state,
             _judges: judges,
         };
@@ -213,12 +232,44 @@ impl Desk {
     }
 
     async fn show(&mut self, shot: Option<&Shot>) {
+        if self.video.is_some() {
+            self.decoder(|video| {
+                video.newest = Some(Instant::now());
+                video.frames += 1;
+            });
+        }
         let (at, report) = (self.now(), self.film.report(shot));
         self.writer.push(Arrived { at, report });
         tokio::time::sleep(Duration::ZERO).await;
     }
 
+    fn decoder(&self, change: impl FnOnce(&mut Intake)) {
+        self.video.as_ref().unwrap().send_modify(change);
+    }
+
+    /// The verdicts it gives, and whether the evidence is complete.
+    fn words(&mut self) -> Vec<(&'static str, bool)> {
+        let told = self.told().into_iter();
+        let words = told.filter_map(|message| match message {
+            FromJudge::Judged {
+                verdict,
+                is_complete,
+                ..
+            } => Some((verdict.as_str(), is_complete)),
+            _ => None,
+        });
+        words.collect()
+    }
+
+    /// What the judge says.
     fn told(&mut self) -> Vec<FromJudge> {
+        let mut told = self.heard();
+        told.retain(|message| !matches!(message, FromJudge::VideoArrives { .. }));
+        told
+    }
+
+    /// The same, and what is said beside it.
+    fn heard(&mut self) -> Vec<FromJudge> {
         std::iter::from_fn(|| self.inbox.try_recv().ok()).collect()
     }
 
@@ -245,7 +296,6 @@ impl Desk {
 /// 1.5 s after the last report: before the rules of the analysis end the event, at 2 s.
 #[tokio::test(start_paused = true)]
 async fn the_judge_says_once_that_the_evidence_is_complete_when_no_report_comes() {
-    let ms = Duration::from_millis;
     let mut desk = Desk::new().await;
     // Paused time has steps of 1 ms, and each frame was read within one.
     tokio::time::sleep(ms(1_490)).await;
@@ -311,4 +361,165 @@ async fn the_line_of_a_judgement_says_whether_the_evidence_is_complete() {
     assert_eq!(line("complete=true").len(), 1, "{}", log.text());
     assert_eq!(line("complete=false").len(), 1);
     assert_eq!(world.told().await.len(), 2, "nothing new for a client");
+}
+
+// ---- the judge and the decoder ----
+
+const COMPLETE: (&str, bool) = ("filtered", true);
+const SHOWN: (&str, bool) = ("none", false);
+
+/// Video that arrives, or arrived, and that nobody has seen. Each of these is a moment to walk through the picture.
+#[tokio::test(start_paused = true)]
+async fn the_judge_says_nothing_while_the_decoder_has_video_that_it_has_not_shown() {
+    type Change = fn(&mut Intake);
+    let cases: [(&str, Change, usize); 5] = [
+        ("silent", |_| {}, 1),
+        ("holds more than usual", |video| video.holds = true, 0),
+        (
+            "gave nothing for a while",
+            |video| video.unseen_after = Some(video.frames),
+            0,
+        ),
+        (
+            "did so before the last frame",
+            |video| video.unseen_after = Some(video.frames - 1),
+            1,
+        ),
+        ("has a frame under way", |video| video.frames += 1, 0),
+    ];
+    for (name, change, expected) in cases {
+        let mut desk = Desk::decoding().await;
+        desk.decoder(change);
+        tokio::time::sleep(ms(60_000)).await;
+        assert_eq!(desk.complete(), expected, "{name}");
+    }
+}
+
+/// 3 s of video that arrives on time and that the decoder cannot decode, and then the camera is silent.
+#[tokio::test(start_paused = true)]
+async fn video_that_cannot_be_decoded_is_no_lost_video() {
+    let mut desk = Desk::decoding().await;
+    for n in 0..15 {
+        tokio::time::sleep(FRAME).await;
+        desk.decoder(|video| {
+            video.newest = Some(Instant::now());
+            // As the decoder counts: 0.8 s with a normal delay of 0.6 s.
+            video.holds = n >= 3;
+            if n >= 4 {
+                video.unseen_after = Some(video.frames);
+            }
+        });
+    }
+    tokio::time::sleep(ms(60_000)).await;
+    assert_eq!(desk.complete(), 0);
+}
+
+/// A second without video, and 1.5 s without a report: whichever ends last.
+#[tokio::test(start_paused = true)]
+async fn the_judge_waits_until_no_video_has_come_for_a_second() {
+    for (last, at) in [(400, 1_500), (700, 1_700), (1_400, 2_400)] {
+        let mut desk = Desk::decoding().await;
+        tokio::time::sleep(ms(last)).await;
+        desk.decoder(|video| video.newest = Some(Instant::now()));
+        tokio::time::sleep(ms(at - last - 10)).await;
+        assert_eq!(desk.complete(), 0, "{last}");
+        tokio::time::sleep(ms(20)).await;
+        assert_eq!(desk.complete(), 1, "{last}");
+    }
+}
+
+/// The camera is back, but the first of its video went unseen.
+#[tokio::test(start_paused = true)]
+async fn the_judge_takes_it_back_when_video_goes_unseen_after_the_loss() {
+    for went_unseen in [false, true] {
+        for breaks_off in [false, true] {
+            let mut desk = Desk::decoding().await;
+            tokio::time::sleep(ms(5_000)).await;
+            assert_eq!(desk.words(), [COMPLETE]);
+            if went_unseen {
+                desk.decoder(|video| video.unseen_after = Some(video.frames));
+            }
+            desk.show(None).await;
+            tokio::time::sleep(ms(1)).await;
+            let expected = if went_unseen { vec![SHOWN] } else { vec![] };
+            assert_eq!(desk.words(), expected, "at the first report");
+            if breaks_off {
+                tokio::time::sleep(ms(5_000)).await;
+                let expected = if went_unseen { vec![] } else { vec![COMPLETE] };
+                assert_eq!(desk.words(), expected);
+            }
+        }
+    }
+    // A warm-up came, and then the decoder gave no more frames.
+    let mut desk = Desk::decoding().await;
+    tokio::time::sleep(ms(5_000)).await;
+    desk.show(None).await;
+    assert_eq!(desk.words(), [COMPLETE]);
+    desk.decoder(|video| video.unseen_after = Some(video.frames));
+    tokio::time::sleep(ms(5_000)).await;
+    assert_eq!(desk.words(), [SHOWN]);
+}
+
+/// The decoder gives its last second when its input ends, which is long after the loss. That is no new video.
+#[tokio::test(start_paused = true)]
+async fn the_last_frames_of_the_decoder_are_judged_and_renew_no_lease() {
+    let mut bird = plant(1).remove(0);
+    bird.push((area(20, 4, 1, 1), 2));
+    let usual = plant(1).remove(0);
+    for (last, expected) in [(usual.clone(), COMPLETE), (bird, SHOWN)] {
+        let mut desk = Desk::decoding().await;
+        let at = desk.now();
+        tokio::time::sleep(ms(10_000)).await;
+        assert_eq!(desk.words(), [COMPLETE]);
+        for n in 1..=3 {
+            desk.decoder(|video| video.frames += 1);
+            let (at, report) = (
+                MonoMs::from_millis(at.as_millis() + n * 200),
+                desk.film.report(Some(if n == 3 { &last } else { &usual })),
+            );
+            desk.writer.push(Arrived { at, report });
+        }
+        tokio::time::sleep(ms(1_400)).await;
+        let told = desk.told();
+        assert!(told.is_empty(), "no lease, and no word yet: {told:?}");
+        tokio::time::sleep(ms(200)).await;
+        assert_eq!(desk.words(), [expected]);
+    }
+}
+
+/// The engine hears it from somebody else than the judge, who may hang.
+#[tokio::test(start_paused = true)]
+async fn the_engine_hears_that_video_arrives_after_a_second_of_silence() {
+    for (wait, expected) in [(999, 0), (1_000, 1), (30_000, 1)] {
+        let mut desk = Desk::decoding().await;
+        tokio::time::sleep(ms(wait)).await;
+        for _ in 0..3 {
+            desk.decoder(|video| video.newest = Some(Instant::now()));
+            tokio::time::sleep(FRAME).await;
+        }
+        let told = desk.heard();
+        let heard = told.iter().filter(|message| {
+            matches!(message, FromJudge::VideoArrives { camera } if *camera == cam("cam-a"))
+        });
+        assert_eq!(heard.count(), expected, "{wait}");
+    }
+}
+
+/// A closed event is named for 30 s, though no frame says that time goes on.
+#[tokio::test(start_paused = true)]
+async fn a_closed_event_is_not_named_when_the_engine_has_forgotten_it() {
+    for (away, expected) in [(20_000, 1), (32_000, 0)] {
+        let mut desk = Desk::decoding().await;
+        let (id, at) = (EventId::new(7).unwrap(), desk.now());
+        desk.notices.try_send(Notice::Closed { id, at }).unwrap();
+        desk.play(&plant(3)).await;
+        desk.told();
+        // The decoder is slow to say that nothing is left.
+        for _ in 0..away / 500 {
+            desk.decoder(|video| video.newest = Some(Instant::now()));
+            tokio::time::sleep(ms(500)).await;
+        }
+        tokio::time::sleep(ms(1_500)).await;
+        assert_eq!(desk.complete(), expected, "{away}");
+    }
 }

@@ -19,7 +19,7 @@ use wardenlens_core::time::{MonoMs, MonotonicClock};
 use wardenlens_decode::{DECODER_ARGS, DecoderCommand};
 use wardenlens_ingest::{CancelToken, InstantClock, SupervisorConfig};
 
-use super::super::analysis::{self, Input, Read, Reader, State, View};
+use super::super::analysis::{self, Input, Read, Reader, Silence, State, View};
 use super::super::live::{Holder, SubCamera, SubSpec};
 use super::events_315::{Scripted, Ws, events_of, motion_starts};
 use super::live_302::{
@@ -597,6 +597,34 @@ async fn the_video_of_a_camera_becomes_reports_after_a_warm_up_of_5_s() {
     assert_eq!((decoder.starts().len(), camera.bench.sessions()), (1, 1));
     camera.bench.stop().await;
     decoder.assert_reaped();
+}
+
+/// The camera sends nothing more. Whether that is all depends on what the decoder made of its last video.
+#[tokio::test]
+async fn a_silent_camera_is_told_from_a_decoder_that_gives_nothing() {
+    let mute = LOCKSTEP.replace(
+        "then head -c 576000 /dev/zero",
+        "then n=$((n+1)); [ $n -gt 3 ] || head -c 576000 /dev/zero",
+    );
+    for (body, more, expected) in [
+        (LOCKSTEP, 0, Silence::Complete),
+        (&mute, 0, Silence::Complete),
+        (&mute, 3, Silence::Doubt),
+    ] {
+        let decoder = FakeDecoder::new(body);
+        let mut camera = Lockstep::new(&decoder);
+        for _ in 0..3 {
+            camera.second().await;
+        }
+        let silence = camera.reader.silence();
+        assert!(matches!(silence, Silence::LookAgain(_)), "{silence:?}");
+        for _ in 0..more {
+            camera.send();
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(camera.reader.silence(), expected, "{more}");
+        camera.bench.stop().await;
+    }
 }
 
 /// The decoder says that a picture is damaged, on time and without a gap. Only the mark on the frame shows it.

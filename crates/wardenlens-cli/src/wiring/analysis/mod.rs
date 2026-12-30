@@ -43,7 +43,7 @@ use wardenlens_ingest::CancelToken;
 use self::feed::Feed;
 #[cfg(not(test))]
 use self::history::Writer;
-pub(crate) use self::history::{Arrived, Read, Reports};
+pub(crate) use self::history::{Arrived, PAUSE, Read, Reports, Silence};
 #[cfg(test)]
 pub(crate) use self::history::{Reader, Writer};
 pub(crate) use self::status::State;
@@ -115,20 +115,22 @@ where
         tracing::info!("the video analysis is off (analysis.enabled); all events are shown");
     }
     for Input { id, sub, main } in cameras {
-        let (writer, reports) = Writer::new();
         let (status, state) = Status::new(id.clone(), State::SourceDown);
-        service.views.push((id.clone(), View { state, reports }));
+        let view = |reports| service.views.push((id.clone(), View { state, reports }));
         let (sub, decoder) = match (enabled, sub, &tuning.decoder) {
             (false, ..) => {
+                view(Reports::none());
                 status.set_quietly(State::Disabled);
                 continue;
             }
             (_, None, _) => {
+                view(Reports::none());
                 let why = "no sub stream is registered";
                 status.set(State::NoSubStream, Reason::Text(why), why);
                 continue;
             }
             (_, _, None) => {
+                view(Reports::none());
                 let why = "its launcher is not known";
                 status.set(State::DecoderMissing, Reason::Text(why), why);
                 continue;
@@ -142,7 +144,12 @@ where
             (decoder.clone(), tuning.settled),
             status,
         );
-        let work = run(feed, decoder, clock.clone(), writer, cancel.clone());
+        let feed = Arc::new(feed);
+        let source = Arc::clone(&feed);
+        let decoder = supervise(decoder, clock.clone(), move || Arc::clone(&source).open());
+        let (writer, reports) = Writer::new_of(decoder.0.intake());
+        view(reports);
+        let work = run(feed, decoder, writer, cancel.clone());
         service.tasks.push((id, tokio::spawn(work)));
     }
     service
@@ -186,13 +193,12 @@ impl Service {
 }
 
 /// The analysis of one camera until `cancel`. When it returns, its child is dead and reaped.
-async fn run<C>(feed: Feed, decoder: DecoderCommand, clock: C, reports: Writer, cancel: CancelToken)
-where
-    C: MonotonicClock + Send + Sync,
-{
-    let feed = Arc::new(feed);
-    let source = Arc::clone(&feed);
-    let (mut frames, work) = supervise(decoder, clock, move || Arc::clone(&source).open());
+async fn run(
+    feed: Arc<Feed>,
+    (mut frames, work): (Decoder, impl Future<Output = ()>),
+    reports: Writer,
+    cancel: CancelToken,
+) {
     let mut work = pin!(work);
     let is_over = tokio::select! {
         biased;

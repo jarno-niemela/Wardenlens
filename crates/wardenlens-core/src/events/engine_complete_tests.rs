@@ -40,6 +40,18 @@ impl Run {
             at: arrival(T0 + i64::try_from(mono).unwrap(), mono),
         })
     }
+    fn video(&mut self, mono: u64) -> Vec<Got> {
+        self.step(EngineInput::VideoArrives {
+            camera: camera('a'),
+            at: arrival(T0 + i64::try_from(mono).unwrap(), mono),
+        })
+    }
+    fn no_judge(&mut self, mono: u64) -> Vec<Got> {
+        self.step(EngineInput::JudgeEnded {
+            camera: camera('a'),
+            at: arrival(T0 + i64::try_from(mono).unwrap(), mono),
+        })
+    }
     fn judge(&mut self, n: u64, verdict: Verdict, complete: bool, mono: u64) -> Vec<Got> {
         self.step(EngineInput::Judged {
             id: EventId::new(n).unwrap(),
@@ -387,4 +399,106 @@ fn an_event_with_complete_evidence_needs_no_timer() {
     assert_eq!(r.0.scheduled(), 0);
     r.frame(3_000);
     assert_eq!(end(&r), Some(8_000));
+}
+
+/// One warm-up of 5 s fits in, a second one does not.
+#[test]
+fn video_that_nobody_judges_for_10_s_ends_complete_evidence() {
+    for closes in [false, true] {
+        let run = || {
+            let mut r = Run::complete();
+            if closes {
+                assert_eq!(r.feed(lost(OURS), 2_500), closed(1, USUAL));
+            }
+            assert_eq!(r.video(8_000), []);
+            // Only the first sign counts: the video may come and go.
+            assert_eq!(r.video(15_000), []);
+            r
+        };
+        let mut r = run();
+        assert_eq!(r.tick(17_999), []);
+        assert_eq!(r.tick(18_000), updated(1, NONE), "closed {closes}");
+        assert_eq!(r.tick(50_000), []);
+        // A judged frame in time: from then on its lease counts.
+        let mut r = run();
+        assert_eq!(r.frame(17_999), []);
+        assert_eq!(r.tick(22_998), []);
+        assert_eq!(r.tick(22_999), updated(1, NONE));
+        // The word of the judge does not put it off, and is worth nothing when the time is over.
+        let mut r = run();
+        assert_eq!(r.judge(1, USUAL, true, 17_000), []);
+        assert_eq!(r.tick(18_000), updated(1, NONE));
+        // The next loss begins anew.
+        let mut r = run();
+        r.frame(17_000);
+        assert_eq!(r.judge(1, USUAL, true, 19_000), []);
+        assert_eq!(r.tick(30_000), []);
+    }
+}
+
+/// The time of the change is the end of the limit, whenever somebody looks.
+#[test]
+fn a_late_look_changes_nothing_about_the_limit() {
+    let mut r = Run::complete();
+    r.video(8_000);
+    let mut out = Vec::new();
+    r.0.step(engine_input(In::Tick, 40_000, 40_000), &mut out);
+    assert_eq!(out[0].event.updated_at().as_i64(), T0 + 18_000);
+}
+
+/// It was heard before the judge said its word, which happens when both are under way.
+#[test]
+fn video_counts_from_before_the_word_of_the_judge_too() {
+    let mut r = Run::filtered(&[OURS]);
+    assert_eq!(r.video(1_900), []);
+    assert_eq!(r.judge(1, USUAL, true, 2_000), []);
+    assert_eq!(r.tick(11_899), []);
+    assert_eq!(r.tick(11_900), updated(1, NONE));
+    // Without a word it is an event as ever, also when the limit is over before the word.
+    let mut r = Run::filtered(&[OURS]);
+    r.video(200);
+    assert_eq!(r.tick(5_100), updated(1, NONE));
+}
+
+/// Then nobody can say that it is complete, or judge what comes.
+#[test]
+fn the_end_of_the_judge_ends_complete_evidence() {
+    for closes in [false, true] {
+        for (at, before, after) in [
+            (5_099, vec![], updated(1, NONE)),
+            (5_100, updated(1, NONE), vec![]),
+        ] {
+            let mut r = Run::complete();
+            if closes {
+                r.feed(lost(OURS), 2_500);
+            }
+            assert_eq!(r.no_judge(at), before, "{at}, closed {closes}");
+            assert_eq!(r.tick(5_100), after, "{at}, closed {closes}");
+            assert_eq!(r.no_judge(6_000), []);
+        }
+    }
+}
+
+/// Neither of the two says anything about an event that is watched, or about another camera.
+#[test]
+fn other_events_do_not_change_by_it() {
+    let other = |n: u64, at: Arrival| {
+        let camera = camera('b');
+        match n {
+            0 => EngineInput::VideoArrives { camera, at },
+            _ => EngineInput::JudgeEnded { camera, at },
+        }
+    };
+    let mut r = Run::complete();
+    for n in 0..2 {
+        assert_eq!(r.step(other(n, arrival(T0 + 6_000, 6_000))), []);
+    }
+    assert_eq!(r.tick(50_000), []);
+    assert_eq!(r.0.key_count(), 1, "no key is made for it");
+    let mut r = Run::filtered(&[A]);
+    assert_eq!(r.video(200), []);
+    assert_eq!(r.no_judge(300), []);
+    for at in (1_000..40_000).step_by(1_000) {
+        assert_eq!(r.frame(at), []);
+    }
 }

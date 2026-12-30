@@ -173,8 +173,8 @@ pub enum EngineInput {
     ///
     /// With `complete` evidence, a `Filtered` event whose only source is the analysis stays so when the
     /// lease ends, and also closes so without a frame of the last 2 s (ADR 0019 section 4). For any
-    /// other event it changes nothing. It holds until the next `Analysis` or `Judged` without it, or
-    /// until another source joins the event.
+    /// other event it changes nothing. It holds until the next `Analysis` or `Judged` without it,
+    /// until another source joins the event, or until `VideoArrives` or `JudgeEnded` ends it.
     Judged {
         /// The event.
         id: EventId,
@@ -185,6 +185,23 @@ pub enum EngineInput {
         /// The video is lost, and the judge has seen everything up to there, without any doubt.
         complete: bool,
         /// When the evidence arrived.
+        at: Arrival,
+    },
+    /// Video of `camera` arrives again after a silence, whether anybody can judge it or not. If no
+    /// `Analysis` follows within 10 s, no evidence is complete any more: somebody may be in that
+    /// video. Then an event that only complete evidence hid becomes `None` (ADR 0019 section 4). Only
+    /// the first of these inputs since the last `Analysis` counts.
+    VideoArrives {
+        /// The camera.
+        camera: CameraId,
+        /// When it arrived.
+        at: Arrival,
+    },
+    /// Nobody judges the events of `camera` any more, so no evidence is complete.
+    JudgeEnded {
+        /// The camera.
+        camera: CameraId,
+        /// When that was noticed.
         at: Arrival,
     },
     /// The service stops: every open event closes as `restart`. No verdict is awaited any more, so
@@ -347,6 +364,8 @@ impl Engine {
                 complete,
                 at,
             } => self.judged(id, &camera, (verdict, complete), at, out),
+            EngineInput::VideoArrives { camera, at } => self.video_arrives(&camera, at, out),
+            EngineInput::JudgeEnded { camera, at } => self.judge_ended(&camera, at, out),
             EngineInput::Shutdown(at) => self.shutdown(at, out),
         }
     }

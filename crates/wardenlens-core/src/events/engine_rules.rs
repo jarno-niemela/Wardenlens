@@ -167,6 +167,7 @@ impl Shared {
         match (due, k.ev.as_ref().and_then(|e| e.hold)) {
             (DueKind::Lease, _) => self.on_verdict_due(out, who, k, d, true),
             (DueKind::Verdict, _) => self.on_verdict_due(out, who, k, d, false),
+            (DueKind::Unjudged, _) => self.end_complete(out, who, k, d),
             // The activity had ended: stopped at the stop's wall time, no latch (S3b).
             (DueKind::Hold | DueKind::Max, Some(h)) => {
                 self.close(out, who, k, h.stop_wall.as_i64(), EndReason::Stopped, d);

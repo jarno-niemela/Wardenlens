@@ -23,7 +23,7 @@ use wardenlens_core::time::{MonotonicClock, Timestamp, UnixMs};
 use wardenlens_index::Index;
 use wardenlens_ingest::InstantClock;
 
-use super::super::analysis::{State, Writer};
+use super::super::analysis::{Reports, State, Writer};
 use super::super::events::{self, EventDriver, EventInput, EventInputs, Ports};
 use super::super::index::SharedIndex;
 use super::super::tests::events_ws_300::{Client, Rig, rig_of_events};
@@ -32,6 +32,7 @@ use super::*;
 use crate::test_support::ThreadLog;
 
 mod adversary_824;
+mod adversary_858;
 mod faults;
 pub(in crate::wiring) mod kept;
 mod lost_video;

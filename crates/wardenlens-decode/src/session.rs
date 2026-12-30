@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStderr, ChildStdin};
 use tokio::sync::mpsc::Sender;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 use wardenlens_core::live::{LiveEndReason, LiveItem, LiveSubscription};
 use wardenlens_core::time::MonotonicClock;
@@ -16,6 +17,7 @@ use wardenlens_core::time::MonotonicClock;
 use crate::command::DecoderCommand;
 use crate::end::{DecodeEnd, Ended};
 use crate::frame::{DecoderEvent, FRAME_BYTES, Frame};
+use crate::intake::{Held, Intake, Meter};
 use crate::stderr::{Drained, Stderr};
 use crate::timeline::Timeline;
 use crate::watchdog::{NEXT_FRAME, Verdict, Watchdog};
@@ -41,10 +43,10 @@ enum Stop {
 }
 
 /// What the parts of a session share. Never locked across an await.
-struct Shared(Mutex<(Timeline, Watchdog)>);
+struct Shared(Mutex<(Timeline, Watchdog, Meter)>);
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, (Timeline, Watchdog)> {
+    fn lock(&self) -> MutexGuard<'_, (Timeline, Watchdog, Meter)> {
         // Nothing under the lock can panic half way.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -56,6 +58,7 @@ pub(crate) async fn run<S, C>(
     subscription: S,
     clock: &C,
     events: &Sender<DecoderEvent>,
+    intake: &watch::Sender<Intake>,
 ) -> Report
 where
     S: LiveSubscription + Send,
@@ -85,6 +88,7 @@ where
     let shared = Shared(Mutex::new((
         Timeline::default(),
         Watchdog::new(Instant::now()),
+        Meter::new(intake.clone()),
     )));
 
     // In the order of who is asked first. The input is dropped here, so a lagging subscription ends before the child is reaped.
@@ -115,6 +119,7 @@ where
         (DecodeEnd::Exited(0), Some(reason)) => DecodeEnd::InputEnded(reason),
         (cause, _) => cause,
     });
+    guard.2.ended(guard.0.held(), cause.as_ref());
     Report {
         ended: cause.map(|cause| Ended {
             cause,
@@ -188,7 +193,11 @@ async fn frames(
         let stamp = {
             let mut guard = shared.lock();
             guard.1.frame_read();
-            guard.0.next_frame(complained())
+            let normal = guard.0.held().normal;
+            let stamp = guard.0.next_frame(complained());
+            let now = guard.0.held().now;
+            guard.2.frame_read(Held { now, normal }, Instant::now());
+            stamp
         };
         let Some(stamp) = stamp else {
             return Stop::Because(DecodeEnd::AheadOfInput);
@@ -212,13 +221,20 @@ where
     shared.lock().1.write_started(Instant::now());
     let mut written = stdin.write_all(&init).await;
     while written.is_ok() {
-        shared.lock().1.write_done(Instant::now());
+        {
+            let mut guard = shared.lock();
+            guard.1.write_done(Instant::now());
+            let held = guard.0.held();
+            guard.2.write_done(held, Instant::now());
+        }
         match subscription.next().await {
             LiveItem::Fragment(fragment) => {
                 {
                     let mut guard = shared.lock();
                     guard.0.feed(fragment.tfdt, fragment.duration, clock.now());
                     guard.1.write_started(Instant::now());
+                    let held = guard.0.held();
+                    guard.2.write_started(held, Instant::now());
                 }
                 written = stdin.write_all(&fragment.bytes).await;
             }
@@ -309,7 +325,11 @@ mod tests {
     fn fed() -> Shared {
         let mut line = Timeline::default();
         line.feed(0, 9000, wardenlens_core::time::MonoMs::from_millis(0));
-        Shared(Mutex::new((line, Watchdog::new(Instant::now()))))
+        let (watchdog, meter) = (
+            Watchdog::new(Instant::now()),
+            Meter::new(watch::Sender::default()),
+        );
+        Shared(Mutex::new((line, watchdog, meter)))
     }
 
     /// How `frames` ends for two frames in pieces like these, and how many came through.

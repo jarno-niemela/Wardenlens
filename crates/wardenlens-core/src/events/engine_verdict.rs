@@ -17,6 +17,9 @@ const LEASE_MS: u64 = 5_000;
 pub(crate) const PENDING_MS: u64 = 10_000;
 /// The same with a second look running.
 const SECOND_LOOK_MS: u64 = 30_000;
+/// When video arrives again, a valid frame must come within this time, or no evidence is complete any more.
+/// One warm-up of 5 s fits in, a second one does not.
+const UNJUDGED_MS: u64 = 10_000;
 /// How long a closed event is kept for a late verdict.
 pub(crate) const KEEP_MS: u64 = 30_000;
 /// Closed events kept per camera. The open limit allows 10 + 3 opens in [`KEEP_MS`] and one event
@@ -117,8 +120,8 @@ impl KeyState {
         }
     }
 
-    /// The earliest verdict timer: the end of the lease while an event depends on it, or the
-    /// deadline of a pending verdict.
+    /// The earliest verdict timer: the end of the lease while an event depends on it, the deadline of
+    /// a pending verdict, or that of video that nobody judges while complete evidence hides an event.
     pub(super) fn verdict_due(&self) -> Option<(u64, DueKind)> {
         let held = || self.kept.iter().map(|k| &k.ev).chain(&self.ev);
         let lease = held()
@@ -128,7 +131,9 @@ impl KeyState {
             .filter_map(OpenEv::verdict_deadline)
             .min()
             .map(|deadline| (deadline, DueKind::Verdict));
-        lease.into_iter().chain(pending).min()
+        let unjudged = self.unjudged.filter(|_| held().any(OpenEv::stays_filtered));
+        let unjudged = unjudged.map(|since| (since.saturating_add(UNJUDGED_MS), DueKind::Unjudged));
+        lease.into_iter().chain(pending).chain(unjudged).min()
     }
 
     /// Drops the kept events whose time is over at `now`, with the verdict they have. Not a timer:
@@ -143,6 +148,11 @@ impl KeyState {
     /// so no evidence is complete any more.
     pub(super) fn saw_frame(&mut self, frame: u64) {
         self.frame = self.frame.max(Some(frame));
+        self.unjudged = None;
+        self.forget_complete();
+    }
+
+    fn forget_complete(&mut self) {
         for e in self.kept.iter_mut().map(|k| &mut k.ev).chain(&mut self.ev) {
             e.complete = false;
         }
@@ -219,8 +229,9 @@ impl Shared {
         }
     }
 
-    /// The evidence of an event may have ceased to be complete at instant `now`. If the lease is over by
-    /// then, whatever depended on it alone is shown at once: its timer would lie in the past.
+    /// The evidence of an event may have ceased to be complete at instant `now`, or may have been called
+    /// complete too late. If the lease is over by then, whatever depended on it alone is shown at once: its
+    /// timer would lie in the past.
     fn settle_without_lease(
         &mut self,
         out: &mut Vec<Transition>,
@@ -228,9 +239,26 @@ impl Shared {
         k: &mut KeyState,
         now: u64,
     ) {
+        let limit = k.unjudged.map(|since| since.saturating_add(UNJUDGED_MS));
+        if limit.is_some_and(|limit| now >= limit) {
+            k.forget_complete();
+        }
         if now >= k.lease_end() {
             self.on_verdict_due(out, who, k, now, true);
         }
+    }
+
+    /// From instant `now` on no evidence is complete: whoever is in the video now, nobody has seen him.
+    pub(super) fn end_complete(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        now: u64,
+    ) {
+        k.forget_kept(now);
+        k.forget_complete();
+        self.settle_without_lease(out, who, k, now);
     }
 
     /// Applies a verdict for event `id` of the key, open or kept, that arrived at `now`. `complete`:
@@ -361,6 +389,7 @@ impl Shared {
     ) {
         k.forget_kept(now);
         k.frame = None;
+        k.unjudged = None;
         if let Some(e) = &mut k.ev {
             e.complete = false;
         }
@@ -401,6 +430,51 @@ impl Engine {
                 kind: JUDGED_KIND,
             };
             self.shared.settle_without_lease(out, who, k, m);
+            sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
+        }
+    }
+
+    /// `EngineInput::VideoArrives`. Without a key there is no event.
+    pub(super) fn video_arrives(
+        &mut self,
+        camera: &CameraId,
+        at: Arrival,
+        out: &mut Vec<Transition>,
+    ) {
+        self.with_motion(camera, at, out, |_, _, k, m, _| {
+            k.unjudged.get_or_insert(m);
+        });
+    }
+
+    /// `EngineInput::JudgeEnded`.
+    pub(super) fn judge_ended(
+        &mut self,
+        camera: &CameraId,
+        at: Arrival,
+        out: &mut Vec<Transition>,
+    ) {
+        self.with_motion(camera, at, out, |shared, who, k, m, out| {
+            shared.end_complete(out, who, k, m);
+        });
+    }
+
+    /// Does `work` on the `motion` key of `camera`, if there is one, at the instant of `at`.
+    fn with_motion(
+        &mut self,
+        camera: &CameraId,
+        at: Arrival,
+        out: &mut Vec<Transition>,
+        work: impl FnOnce(&mut Shared, Who<'_>, &mut KeyState, u64, &mut Vec<Transition>),
+    ) {
+        let m = self.advance(at);
+        self.expire(at.wall, m, out);
+        let kinds = self.keys.get_mut(camera);
+        if let Some(k) = kinds.and_then(|kinds| kinds.get_mut(&JUDGED_KIND)) {
+            let who = Who {
+                camera,
+                kind: JUDGED_KIND,
+            };
+            work(&mut self.shared, who, k, m, out);
             sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
         }
     }

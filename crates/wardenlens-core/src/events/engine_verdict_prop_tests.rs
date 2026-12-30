@@ -17,6 +17,14 @@ enum Op2 {
     Frame {
         cam: char,
     },
+    /// Video arrives again after a silence.
+    Video {
+        cam: char,
+    },
+    /// Nobody judges any more.
+    NoJudge {
+        cam: char,
+    },
     /// A verdict on the event `back` before the newest one of the key.
     Judge {
         cam: char,
@@ -93,6 +101,8 @@ fn build(
             9..=15 => Op2::Base(sig(cam, kind, src, Op::Inactive)),
             16..=17 => Op2::Base(sig(cam, kind, src, Op::Pulse)),
             18 => Op2::Base(In::Lost { cam, src }),
+            20 if verdict % 2 == 0 => Op2::Video { cam },
+            20 if verdict % 3 == 0 => Op2::NoJudge { cam },
             19 if verdict % 3 == 0 => Op2::Base(In::Shutdown),
             _ => Op2::Judge {
                 cam,
@@ -246,6 +256,7 @@ fn arb_lost(late: bool) -> impl Strategy<Value = Case> {
                     2 => Op2::Base(sig('a', MOTION, B, Op::Inactive)),
                     3 => ours(Op::Pulse),
                     4 if verdict % 4 == 0 => Op2::Base(In::Shutdown),
+                    4 if verdict % 4 == 1 => Op2::NoJudge { cam: 'a' },
                     _ => {
                         let word = VERDICTS[usize::from(verdict) % 6];
                         judge(usize::from(action) / 128, word, verdict >= 128)
@@ -263,6 +274,11 @@ fn arb_lost(late: bool) -> impl Strategy<Value = Case> {
                 evs.push((at + delay, at, Op2::Frame { cam: 'a' }));
             }
             t = last + 1000 + gap;
+            // Mostly it is heard that the video is back, and sometimes long before a frame is judged.
+            if word != 7 {
+                let early = if word % 3 == 0 { gap } else { 0 };
+                evs.push((t - early, t - early, Op2::Video { cam: 'a' }));
+            }
         }
         evs.sort_by_key(|e| e.0);
         Case {
@@ -304,6 +320,14 @@ fn to_input(c: &Case, op: Op2, mono: u64, out: &[Transition]) -> EngineInput {
     match op {
         Op2::Base(input) => engine_input(input, c.wall(mono), mono),
         Op2::Frame { cam } => EngineInput::Analysis {
+            camera: camera(cam),
+            at,
+        },
+        Op2::Video { cam } => EngineInput::VideoArrives {
+            camera: camera(cam),
+            at,
+        },
+        Op2::NoJudge { cam } => EngineInput::JudgeEnded {
             camera: camera(cam),
             at,
         },
@@ -359,17 +383,26 @@ struct Watched {
 }
 
 /// The events that may stay filtered without analysis: only it reported them, and since the judge
-/// said that their evidence is complete it said nothing else and no frame came.
+/// said that their evidence is complete it said nothing else, no frame came, and no video for 10 s.
 #[derive(Default)]
 struct Vouched {
     ids: std::collections::BTreeSet<EventId>,
+    /// Since when there is video again.
+    video: BTreeMap<char, u64>,
     /// How often an event was hidden after a step only because of that.
     used: u32,
 }
 
 impl Vouched {
-    fn note(&mut self, input: &EngineInput, seen: &BTreeMap<EventId, Watched>) {
+    fn note(&mut self, input: &EngineInput, seen: &BTreeMap<EventId, Watched>, now: u64) {
+        let of = |camera: &CameraId| camera.as_str().chars().next().unwrap();
         match input {
+            EngineInput::VideoArrives { camera, .. } => {
+                self.video.entry(of(camera)).or_insert(now);
+            }
+            EngineInput::JudgeEnded { camera, .. } => {
+                self.ids.retain(|id| seen[id].cam != of(camera));
+            }
             EngineInput::Judged {
                 id,
                 complete,
@@ -383,12 +416,20 @@ impl Vouched {
                 }
             }
             EngineInput::Analysis { camera, .. } => {
-                let cam = camera.as_str().chars().next();
-                self.ids.retain(|id| Some(seen[id].cam) != cam);
+                self.ids.retain(|id| seen[id].cam != of(camera));
+                self.video.remove(&of(camera));
             }
-            EngineInput::Shutdown(_) => self.ids.clear(),
+            EngineInput::Shutdown(_) => {
+                *self = Self {
+                    used: self.used,
+                    ..Self::default()
+                }
+            }
             _ => {}
         }
+        let video = &self.video;
+        let is_judged = |id: &EventId| video.get(&seen[id].cam).is_none_or(|v| now < v + 10_000);
+        self.ids.retain(is_judged);
     }
 }
 
@@ -425,7 +466,7 @@ fn run_counted(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Transition>, EngineCounters
             assert_eq!(t.seq, u64::try_from(i).unwrap() + 1);
             watch(&mut seen, t, before, now);
         }
-        vouched.note(&input, &seen);
+        vouched.note(&input, &seen, now);
         for (id, w) in &seen {
             let kept = w.closed.as_ref().is_none_or(|(at, _)| now < at + 30_000);
             let leased = frames.get(&w.cam).is_some_and(|f| now < f + 5000);
@@ -546,6 +587,8 @@ fn run_oracle(c: &Case, evs: &[(u64, Op2)]) -> (Vec<Rec>, [u64; 3]) {
         match *op {
             Op2::Base(input) => o.step(input, at.0, at.1, &mut out),
             Op2::Frame { cam } => o.frame(cam, at, &mut out),
+            Op2::Video { cam } => o.video(cam, at, &mut out),
+            Op2::NoJudge { cam } => o.no_judge(cam, at, &mut out),
             Op2::Judge {
                 cam,
                 kind,
@@ -595,7 +638,7 @@ fn without_verdicts(out: &[Transition]) -> BTreeMap<(char, u8), Vec<Rec>> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
 
     /// The engine equals the oracle, in output and in what it counted, also with frames that are
     /// reported late or a wall clock that steps once; after every step no verdict hangs and nothing

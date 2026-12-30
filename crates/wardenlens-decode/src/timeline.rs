@@ -8,6 +8,7 @@ use wardenlens_core::time::MonoMs;
 
 use crate::delay::Delay;
 use crate::frame::FRAMES_PER_SECOND;
+use crate::intake::{Held, MOST_HELD};
 use crate::pace::Pace;
 
 /// The clock of live fragments (ADR 0008 section 1).
@@ -116,6 +117,18 @@ impl Timeline {
             after_gap: passed_gap || inside || ahead || late || damaged,
             damaged,
         })
+    }
+
+    /// The video whose frames are still to come, and how much of that the decoder normally holds.
+    pub(crate) fn held(&self) -> Held {
+        let next = self.frames.saturating_mul(TICKS_PER_FRAME);
+        let newest = self.fed.back().map_or(0, |fed| fed.start);
+        let ms = newest.saturating_sub(next) / (TICKS_PER_SECOND / 1000);
+        let longest = self.delay.longest().map(Duration::from_millis);
+        Held {
+            now: Duration::from_millis(ms),
+            normal: longest.map_or(MOST_HELD, |delay| delay.min(MOST_HELD)),
+        }
     }
 
     /// The next fragment becomes the current one, and its gap the next frame's.

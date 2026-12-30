@@ -57,8 +57,8 @@ impl Open {
         self.v.0 == 3 && self.full && self.seen == OURS
     }
 
-    /// When the verdict changes by itself, with the newest frame `frame`.
-    fn runs_out(&self, frame: Option<u64>) -> Option<u64> {
+    /// When the verdict changes by itself, with the newest frame `frame`, and video that is `back`.
+    fn runs_out(&self, frame: Option<u64>, back: Option<u64>) -> Option<u64> {
         let lease = frame.map_or(0, |f| f.saturating_add(5000));
         match self.v.0 {
             1 => Some(
@@ -67,7 +67,7 @@ impl Open {
                         .saturating_add(if self.look { 30_000 } else { 10_000 }),
                 ),
             ),
-            3 if self.stays() => None,
+            3 if self.stays() => back.map(|b| b + 10_000),
             3 => Some(lease),
             _ => None,
         }
@@ -133,6 +133,8 @@ struct Key {
     burst: u64,
     opened: usize,
     shut: Vec<Shut>,
+    /// The first sign of video since the newest valid frame.
+    back: Option<u64>,
 }
 
 impl Key {
@@ -147,6 +149,7 @@ impl Key {
             burst,
             opened: 0,
             shut: Vec::new(),
+            back: None,
         }
     }
     fn refill(&mut self, t: u64) {
@@ -272,7 +275,8 @@ impl Oracle {
 
     /// Sets `None` where the verdict has run out at instant `t`.
     fn run_out(k: &mut Key, id: (char, u8), t: u64, frame: Option<u64>, out: &mut Vec<Rec>) {
-        let over = |e: &Open| e.runs_out(frame).is_some_and(|x| x <= t);
+        let back = k.back;
+        let over = |e: &Open| e.runs_out(frame, back).is_some_and(|x| x <= t);
         for s in &mut k.shut {
             if (s.e.v == PENDING || s.alive(t)) && over(&s.e) {
                 s.e.v = NONE;
@@ -296,14 +300,15 @@ impl Oracle {
             let frame = self.frames.get(&id.0).copied().filter(|_| id.1 == 1);
             loop {
                 // The verdict goes first when several deadlines are at one instant.
+                let back = k.back;
                 let soon = k
                     .shut
                     .iter()
                     .filter_map(|s| {
-                        let x = s.e.runs_out(frame)?;
+                        let x = s.e.runs_out(frame, back)?;
                         (s.e.v == PENDING || s.alive(x)).then_some(x)
                     })
-                    .chain(k.ev.as_ref().and_then(|e| e.runs_out(frame)))
+                    .chain(k.ev.as_ref().and_then(|e| e.runs_out(frame, back)))
                     .min();
                 // (deadline, type): 0 hold, 1 max, 2 token
                 let mut due: Option<(u64, u8)> = None;
@@ -431,6 +436,7 @@ impl Oracle {
                     k.shut.clear();
                     k.pend.clear();
                     k.active = 0;
+                    k.back = None;
                 }
             }
         }
@@ -442,6 +448,24 @@ impl Oracle {
         self.step(In::Tick, wall, mono, out);
         let f = self.frames.entry(cam).or_insert(mono);
         *f = mono.max(*f);
+        if let Some(k) = self.keys.get_mut(&(cam, 1)) {
+            Self::forget_full(k);
+            k.back = None;
+        }
+        self.show_the_unwatched(cam, out);
+    }
+
+    /// Video of `cam` arrives again.
+    pub(super) fn video(&mut self, cam: char, (wall, mono): (i64, u64), out: &mut Vec<Rec>) {
+        self.step(In::Tick, wall, mono, out);
+        let (m, burst) = (self.last, self.burst);
+        let k = self.keys.entry((cam, 1)).or_insert_with(|| Key::new(burst));
+        k.back = k.back.or(Some(m));
+    }
+
+    /// Nobody judges the events of `cam` any more.
+    pub(super) fn no_judge(&mut self, cam: char, (wall, mono): (i64, u64), out: &mut Vec<Rec>) {
+        self.step(In::Tick, wall, mono, out);
         if let Some(k) = self.keys.get_mut(&(cam, 1)) {
             Self::forget_full(k);
         }

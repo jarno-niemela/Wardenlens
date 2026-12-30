@@ -37,6 +37,9 @@ pub(crate) enum FromJudge {
     },
     /// The analysis of `camera` works: its newest valid frame arrived at `frame`.
     Analysed { camera: CameraId, frame: MonoMs },
+    /// Video of `camera` arrives again after a silence. This does not come from the judge, which may be the one that
+    /// hangs.
+    VideoArrives { camera: CameraId },
     /// A verdict on an event of `camera`. `is_complete`: its video is lost, and the evidence up to there is complete.
     Judged {
         camera: CameraId,
@@ -96,6 +99,12 @@ impl Judges {
         }
     }
 
+    /// The cameras whose judge has ended. It stays so: a word that it sent before may still be on the way.
+    pub(super) fn ended(&self) -> Vec<CameraId> {
+        let ended = self.0.iter().filter(|(_, desk)| desk.notices.is_closed());
+        ended.map(|(camera, _)| camera.clone()).collect()
+    }
+
     fn send(&mut self, camera: &CameraId, notice: Notice) {
         let Some(desk) = self.0.get_mut(camera) else {
             return; // the camera has no analysis
@@ -107,7 +116,8 @@ impl Judges {
                     tracing::warn!(camera = %camera, "the judge of the motion events does not keep up; the events of the camera are shown");
                 }
             }
-            // The judge has ended, which `wiring::judge` logs, and so has the lease of the camera.
+            // The judge has ended, which `wiring::judge` logs. No lease is renewed any more, and at its next tick the
+            // engine hears that no evidence is complete (`ended`).
             Err(TrySendError::Closed(_)) => {}
         }
     }

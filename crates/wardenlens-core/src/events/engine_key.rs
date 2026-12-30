@@ -64,6 +64,8 @@ pub(super) enum DueKind {
     Lease,
     /// The deadline of a pending verdict.
     Verdict,
+    /// Video arrives again and nobody has judged it in time, while complete evidence hides an event.
+    Unjudged,
     /// The hold deadline.
     Hold,
     /// The `max_open` deadline.
@@ -85,6 +87,8 @@ pub(super) struct KeyState {
     pub(super) kept: VecDeque<Kept>,
     /// Arrival of the newest valid frame the analysis reported. Only on a `motion` key.
     pub(super) frame: Option<u64>,
+    /// Since when video arrives again without a valid frame. Only on a `motion` key.
+    pub(super) unjudged: Option<u64>,
     tokens: u64,
     refill_at: u64,
     burst: u64,
@@ -101,6 +105,7 @@ impl KeyState {
             pending: VecDeque::new(),
             kept: VecDeque::new(),
             frame: None,
+            unjudged: None,
             tokens: burst,
             refill_at: 0,
             burst,
