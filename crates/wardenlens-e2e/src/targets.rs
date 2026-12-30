@@ -13,9 +13,6 @@ use crate::layers::Layers;
 use crate::monitor;
 use crate::session::Session;
 
-/// The wait for the starting page to appear in `Target.getTargets` (it can be late under load).
-pub(crate) const FIRST_PAGE_GUARD: Duration = Duration::from_secs(8);
-
 /// The `filter` of `Target.setAutoAttach` (ADR 0011 section 3 item 7 (b)): **exclude-style, ending in a
 /// catch-all `{}`**, so that a target type Chrome adds later is attached (paused) and then refused by the
 /// allow-list of [`crate::policy::target_allowed`], rather than silently never seen (#469: a list of

@@ -27,19 +27,26 @@ use crate::layout::{
 };
 use crate::procfs::{CMDLINE_CAP, read_cmdline_capped, wait_until_unnamed};
 use crate::session::Session;
-use crate::targets::{FIRST_PAGE_GUARD, adopt, wait_for_the_starting_page};
+use crate::targets::{adopt, wait_for_the_starting_page};
 
-/// Launch to the first protocol answer.
-pub(crate) const LAUNCH_GUARD: Duration = Duration::from_secs(8);
+/// Launch to the first protocol answer, and from there to the starting page. Like [`VERSION_GUARD`] it only turns a hang
+/// into a clear error: 8 s were too short for a Chrome that was starting on a busy host (#898; 0.9 s when idle).
+pub(crate) const LAUNCH_GUARD: Duration = Duration::from_secs(60);
+/// The longest that a start of Chrome takes before it fails with its own error. A guard of a test that starts Chrome is this
+/// **and** the time for the test itself, so that a slow start neither uses up the test's time nor hides behind its guard.
+pub const START_GUARD: Duration = VERSION_GUARD
+    .saturating_add(LAUNCH_GUARD)
+    .saturating_add(LAUNCH_GUARD);
 /// After the child exited, how long the waiter lets the stderr drain finish before it fails the commands.
 pub(crate) const STDERR_GRACE: Duration = Duration::from_secs(1);
-/// Each teardown wait is bounded by this unless a test says otherwise.
-pub(crate) const TEARDOWN_GUARD: Duration = Duration::from_secs(5);
+/// Each teardown wait is bounded by this unless a test says otherwise. Killed processes and joined threads need a CPU to end,
+/// so it is a hang guard like the others (#898).
+pub(crate) const TEARDOWN_GUARD: Duration = Duration::from_secs(30);
 
 /// How long the end-of-test check waits for a refused target's session to answer its round trip.
 const REFUSED_FENCE: Duration = Duration::from_secs(2);
 
-/// The bounds of the waits of one browser. Production uses [`TEARDOWN_GUARD`] (5 s) for each teardown
+/// The bounds of the waits of one browser. Production uses [`TEARDOWN_GUARD`] for each teardown
 /// bound, [`LAUNCH_GUARD`] for the launch, [`VERSION_GUARD`] for the `--version` run, [`STDERR_GRACE`]
 /// for the waiter and [`EXIT_GRACE`] for the reader. A crate-internal test shortens only the bound whose
 /// expiry is the behaviour under test and gives every other one a generous guard (TEST-5).
@@ -51,7 +58,7 @@ pub(crate) struct Guards {
     pub(crate) join: Duration,
     /// Step 4: the `/proc` scan for processes naming the directory.
     pub(crate) scan: Duration,
-    /// Launch to the first protocol answer.
+    /// Launch to the first protocol answer, and from there to the starting page.
     pub(crate) launch: Duration,
     /// The `--version` run, process exit.
     pub(crate) version: Duration,
@@ -360,24 +367,20 @@ impl Browser {
 
     /// First answer, runtime command-line check, adoption of the starting page.
     async fn bring_up(&mut self) -> Result<(), Error> {
-        match tokio::time::timeout(
-            self.guards.launch,
-            self.cdp.send(None, "Browser.getVersion", json!({})),
-        )
-        .await
-        {
-            Ok(answer) => {
-                answer?;
-            }
-            Err(_elapsed) => {
-                return Err(Error::LaunchTimeout {
-                    guard: self.guards.launch,
+        let guard = self.guards.launch;
+        // Not `send`: its own guard is shorter and names a command, not the launch.
+        self.cdp
+            .send_with_timeout(None, "Browser.getVersion", json!({}), guard)
+            .await
+            .map_err(|e| match e {
+                Error::CommandTimeout { .. } => Error::LaunchTimeout {
+                    guard,
                     detail: self.diag.describe(),
-                });
-            }
-        }
+                },
+                other => other,
+            })?;
         self.check_command_line()?;
-        let target_id = wait_for_the_starting_page(&self.cdp, FIRST_PAGE_GUARD).await?;
+        let target_id = wait_for_the_starting_page(&self.cdp, guard).await?;
         // The layers are enabled on the page's session by the handlers (`Page.enable` among them: page
         // events, `Page.windowOpen` included, only flow once it is on, section 3 item 7 (c)).
         let page = adopt(

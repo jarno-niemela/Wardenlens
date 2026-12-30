@@ -152,12 +152,12 @@ fails, never skips, when Chrome is missing.**
   Emulation, Network, Fetch, Runtime, CSS, DOM, Animation, Input, Accessibility).
 - **Stderr is drained continuously** by a second thread (it must never block Chrome) **through a bounded reader**: each line is read
   with `Read::take(4096)` on a `BufReader` (so a line without a newline cannot grow a buffer; the excess is skipped to the next newline),
-  the last 50 lines are kept for the failure message, nothing else is retained. **The drain's `join` is bounded by a 5 s guard** (the
+  the last 50 lines are kept for the failure message, nothing else is retained. **The drain's `join` is bounded by a 30 s guard** (*amended by #898*, was 5 s; the
   thread is left to die with the process if the pipe stays open). (M15: 2 702 bytes of Chrome stderr were drained during one run.)
 - **EOF can lag when the wrapper is used.** `google-chrome` starts `cat` helper processes that hold the pipe descriptors 3 and 4 open
   (adversary `r5_eof.py`, M25): after Chrome was killed the harness read EOF in 0.03 to 0.24 s, and in two of four runs (both with the
   wrapper) the `cat` processes were still alive at that instant; an earlier review measured up to about 5 s. **The harness bounds it:**
-  child exit is an EOF equivalent (the waiter thread above), teardown drops the harness's own pipe ends and waits at most **5 s** for the
+  child exit is an EOF equivalent (the waiter thread above), teardown drops the harness's own pipe ends and waits at most **30 s** (#898) for the
   read side to end, and then proceeds. The `cat` processes hold only pipes, no file under the profile, so they cannot recreate it; **the
   profile scan of the teardown (below) cannot see them** (their command line does not name the profile), which is a stated residual, not
   a measured absence. With the real binary there is no `cat`.
@@ -176,7 +176,7 @@ real binary (`/opt/google/chrome/chrome` on this host) to skip the wrapper.** M1
 **Validation, before any launch:**
 
 1. the path exists, is a regular file and is executable (`std::fs::metadata`, mode bit `0o111`);
-2. `<chrome> --version` with a **5 s** wall-clock hang guard prints a product name followed by `<major>.<minor>.<build>.<patch>`:
+2. `<chrome> --version` with a **60 s** wall-clock hang guard (*amended by #898*, was 5 s) prints a product name followed by `<major>.<minor>.<build>.<patch>`:
    `Google Chrome 158.0.8127.36` was measured (35 ms, M5); `Chromium` and `Google Chrome for Testing` are accepted by taking
    the first dotted four-number group after any product text (the Chrome-for-Testing form is **not** verified here, it is not
    installed). **The `--version` run uses an allow-list environment of its own: `PATH` (copied), `HOME` and `TMPDIR` both set to one temporary
@@ -322,12 +322,12 @@ about:blank
   waits, never calls `blocking_recv` or any other blocking call from a runtime thread, and **never panics** (ERR-1; a panic in `Drop`
   during unwinding aborts); whatever it could not do is left to the next run's start-up cleanup. **The teardown order (changed in #470 round 5):** (1) **kill Chrome at
   once**, SIGKILL of its process group (Chrome is spawned with `process_group(0)`; there is **no `Browser.close`**, which runs unload handlers and detaches sessions,
-  M36 and M40); (2) wait for the child, up to 5 s; (3) close the harness's pipe ends,
-  join the stderr drain **and the writer thread** (each bounded by a 5 s guard, above); (4) **scan `/proc` until no process names the
+  M36 and M40); (2) wait for the child, up to 30 s (#898); (3) close the harness's pipe ends,
+  join the stderr drain **and the writer thread** (each bounded by a 30 s guard, above); (4) **scan `/proc` until no process names the
   directory `<dir>` in its command line**; (5) remove `<dir>` with `std::fs::remove_dir_all` and **check that it is gone**, repeating
   the scan and the removal once if it is back; (6) **only then release the process-wide semaphore permit** (section 4). A permit released
   first would let the next test start while the previous Chrome still holds memory and its directory. **Failure is loud:** if the scan
-  of step 4 reaches its 5 s expiry with a process still naming `<dir>`, or if `<dir>` still exists after the repeat, **the test fails and
+  of step 4 reaches its 30 s expiry with a process still naming `<dir>`, or if `<dir>` still exists after the repeat, **the test fails and
   the message names the path** (and the surviving pids); **the existence check of step 5 is the real guard**, the scan only makes it
   likely to pass. **How the scan waits without a TEST-5 sleep in a test:** the polling loop lives in the **harness library**, not in a
   test, as a bounded guard loop (`tokio::time::timeout` around a loop that re-reads `/proc` and awaits `tokio::time::sleep` of 50 ms
@@ -350,10 +350,16 @@ about:blank
   milliseconds; between the two the entry has no pid file but is **younger than 1 hour**, so the age rule leaves it alone; after the
   rename it has a pid file with a live pid and start time. A harness writes its own `harness.pid` **before** it runs the cleanup, so it
   never judges its own directory. The remaining case, a harness that hangs for over an hour between `mkdir` and the pid file, would lose
-  its directory: that is a stated residual, bounded by the 60 s test guard being far below it.
-- **Timeouts (hang guards, TEST-5 (a)):** launch to first protocol answer 8 s (measured 0.7 to 0.9 s cold in M15), each command 20 s,
+  its directory: that is a stated residual, bounded by the test guard (minutes) being far below it.
+- **Timeouts (hang guards, TEST-5 (a)):** launch to first protocol answer 60 s (measured 0.7 to 0.9 s cold in M15), each command 20 s,
   each wait 20 s (section 5, item 6), and **each test 60 s measured from the moment its semaphore permit is taken** (time spent
   queued behind the other tests is not charged to it, section 4).
+  *Amended by #898:* the guards of the start and the end of Chrome were 5 s (`--version`), 8 s (launch, starting page) and 5 s (each
+  teardown wait), and they ended tests on a host that was only busy (9 `--version` runs and one launch in the kept gate logs): a cold
+  start reads about 250 MB of Chrome from a disk that others use, and TEST-5 (a) asks for 30 s at least. They are now 60 s, 60 s and 30 s. A guard of a
+  test includes the start, so it is `START_GUARD` (180 s: the `--version` run, the launch and the starting page at their longest) **and** the
+  test's own 60 s: a start that hangs then fails with its own message, which holds what Chrome wrote, and a slow one does not use up
+  the time of the test. The guard of the launch covers its first command also, which had the 20 s of a command.
 
 ### 3. No network: layers, and what each one really stops
 
@@ -555,7 +561,7 @@ made**; no strace, no capture. The statement stands as written.*
   10 were seen), and four concurrent ten-shot runs still produced byte-identical PNGs but took 2.6 s instead of 1 s each (M2): so
   determinism does not depend on the number, only wall time and memory do, and two keep the guards meaningful under load. A host with
   less memory lowers the constant by editing it; `E2E_BROWSERS` is one named constant in the harness, not an environment knob.
-  **The per-test 60 s guard starts when the permit is taken**, not when the test is queued.
+  **The per-test guard (60 s and `START_GUARD`, #898) starts when the permit is taken**, not when the test is queued.
 - The server is plain HTTP on loopback, which ADR 0009 permits (TLS is mandatory off loopback only); the browser's `Origin`
   is `http://127.0.0.1:<port>`, the same as the `Host`, so the `Origin` rule (ADR 0009 R1) is exercised for real.
 - **HTTP/1.1 only, so six connections per origin.** Browsers do not speak HTTP/2 without TLS, so the harness's plain loopback server is
@@ -727,7 +733,7 @@ The harness sets all of the following before each shot; M2 measures each.
    holds). The animation-frame re-check is needed because state set in a microtask after the last DOM change raises no
    mutation: the adversary's first-set mutation-only wait probe (`adv277/p4_wait.py`) hung to its guard although the condition had been true for 5 s (M13; with the
    animation-frame re-check the same page resolved). **The wait guard is 20 s** (a hang guard, TEST-5 (a)) and the per-test
-   timeout 60 s, so a wait that never resolves fails with its own message before the test timeout; the message lists the
+   timeout 60 s and the start of Chrome (#898), so a wait that never resolves fails with its own message before the test timeout; the message lists the
    requests still in flight. The shell exposes readiness as **`data-wl-ready="<route>"` on `<html>`**, set after the route's
    first data load has rendered (#285 adds it to the UI, a plain attribute, which the CSP allows: only the `style` attribute is
    blocked, ADR 0010 M1).
@@ -1528,8 +1534,8 @@ make the frame stable, was removed. The `live-full-*` baselines did not change (
    are tested; until then live pages are capped at 4 tiles. Proposed ticket, not created here.
 10. **Memory per Chrome** is 370 MiB of Pss (M19); `E2E_BROWSERS = 2` is about 0.75 GiB and was chosen for core count and load as well
     (section 4). A host with much less memory edits the constant.
-11. **A Chrome that never answers** is bounded by the 8 s launch guard; a renderer that hangs after launch by the 20 s command and wait
-    guards and the 60 s test guard. Neither was measured with a real hang.
+11. **A Chrome that never answers** is bounded by the 60 s launch guard (#898); a renderer that hangs after launch by the 20 s command and wait
+    guards and the test guard. Neither was measured with a real hang.
 12. **The MSE path for video** is measured by #473 (M45 and the `playback_309` tests). **Live-tile frame arrival** is measured by #637 (M46): the UI
     marks the tile picture boxes, and the full-screen picture box while it plays live (not a recorded clip, the playback page), with `data-wl-live`, and a page with two real tiles playing shoots byte-identically
     three times, with each picture's buffered media moving on and played through against one mark taken before the shot and checked again after it, and at the ten matrix cells with the same wait

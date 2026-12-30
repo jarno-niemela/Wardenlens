@@ -27,8 +27,9 @@ pub(crate) const FIXED_LIST: [&str; 4] = [
 /// The shell the pipe launch needs.
 pub(crate) const SHELL: &str = "/bin/sh";
 
-/// The `--version` hang guard.
-pub(crate) const VERSION_GUARD: Duration = Duration::from_secs(5);
+/// The `--version` hang guard. It only turns a hang into a clear error, so it is far above what a busy host needs: the
+/// first start of Chrome reads about 250 MB, and with a load of 8 on 4 CPUs that took over 5 s (#898; 0.3 s when warm).
+pub(crate) const VERSION_GUARD: Duration = Duration::from_secs(60);
 
 /// The most `--version` output that is read (SEC-2).
 const VERSION_OUTPUT_CAP: u64 = 4096;
@@ -207,7 +208,7 @@ fn spawn_version(
             .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn();
         match spawned {
             Err(e)
@@ -254,6 +255,13 @@ fn drain_available<R: Read>(stdout: &mut R, out: &mut Vec<u8>, cap: u64) -> std:
     }
 }
 
+/// Reads of `pipe` return at once from now on.
+fn set_nonblocking(pipe: impl std::os::fd::AsFd) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(&pipe)?;
+    rustix::fs::fcntl_setfl(&pipe, flags | rustix::fs::OFlags::NONBLOCK)?;
+    Ok(())
+}
+
 /// Runs `<chrome> --version` (with the safety switches and the allow-list environment). `exit_guard`
 /// bounds how long the process may run; the pipe is read without blocking and every read round is
 /// bounded (`drain_available`), so once the process has exited everything it wrote is already there, and
@@ -287,25 +295,22 @@ fn run_version_with(
         let _kill = child.kill();
         let _reap = child.wait();
     };
-    let Some(mut stdout) = child.stdout.take() else {
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         reap(&mut child);
         return Err(fail(VersionProblem::Run(std::io::Error::other(
-            "stdout was not piped",
+            "stdout and stderr were not piped",
         ))));
     };
-    let flags = rustix::fs::fcntl_getfl(&stdout).map_err(std::io::Error::from);
-    let nonblocking = flags.and_then(|f| {
-        rustix::fs::fcntl_setfl(&stdout, f | rustix::fs::OFlags::NONBLOCK)
-            .map_err(std::io::Error::from)
-    });
-    if let Err(e) = nonblocking {
+    if let Err(e) = set_nonblocking(&stdout).and_then(|()| set_nonblocking(&stderr)) {
         reap(&mut child);
         return Err(fail(VersionProblem::Run(e)));
     }
-    let mut out = Vec::new();
+    let (mut out, mut errors) = (Vec::new(), Vec::new());
     let started = Instant::now();
     let status = loop {
-        if let Err(e) = drain_available(&mut stdout, &mut out, VERSION_OUTPUT_CAP) {
+        let drained = drain_available(&mut stdout, &mut out, VERSION_OUTPUT_CAP)
+            .and_then(|_| drain_available(&mut stderr, &mut errors, VERSION_OUTPUT_CAP));
+        if let Err(e) = drained {
             reap(&mut child);
             return Err(fail(VersionProblem::Run(e)));
         }
@@ -313,7 +318,11 @@ fn run_version_with(
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= exit_guard => {
                 reap(&mut child);
-                return Err(fail(VersionProblem::Timeout { guard: exit_guard }));
+                out.append(&mut errors);
+                return Err(fail(VersionProblem::Timeout {
+                    guard: exit_guard,
+                    wrote: crate::error::escape_controls(String::from_utf8_lossy(&out).trim()),
+                }));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {

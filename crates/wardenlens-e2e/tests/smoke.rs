@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use wardenlens_e2e::{Browser, BrowserPermit};
+use wardenlens_e2e::{Browser, BrowserPermit, START_GUARD};
 
 const TITLE: &str = "wardenlens e2e smoke";
 
@@ -72,7 +72,7 @@ impl Page {
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn launches_chrome_navigates_to_a_loopback_page_and_reads_the_title() {
     // A hang guard only (TEST-5 (a)): the harness has its own bounds for every step.
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(START_GUARD.saturating_add(Duration::from_secs(60)), async {
         let page = Page::start();
         assert_ne!(page.addr.port(), 8080);
         let browser = Browser::launch(BrowserPermit::acquire().await.unwrap())

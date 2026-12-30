@@ -27,6 +27,9 @@ dark.addEventListener('change', changed);
 window.__loaded = fetch('/api/v1/session').then((r) => r.arrayBuffer().then(() => r.status), () => 0).then((s) => { render(); ready(); return s; });
 ";
 
+/// The guard of a wait that must succeed: that of the harness's own waits, so a busy host is no failure (#898).
+const SETTLES: Duration = Duration::from_secs(20);
+
 const BODY: &str = "<p id=\"w\">?</p><div id=\"host\"></div><div id=\"box\"></div>";
 
 const CSS: &str = "#box, #host { display: block; width: 60px; height: 30px; background: #36c; }";
@@ -251,7 +254,7 @@ async fn a_first_view_equal_to_the_current_one_does_not_hang() {
             .unwrap();
         let r = f
             .page()
-            .set_view_within(1000, Theme::Light, Duration::from_secs(5))
+            .set_view_within(1000, Theme::Light, SETTLES)
             .await;
         assert!(r.is_ok(), "{r:?}");
         f.finish().await.unwrap();
@@ -270,10 +273,7 @@ async fn a_first_view_at_the_default_width_settles() {
         f.open("/").await.unwrap();
         let s = evaluate_promise(&f.page(), "[innerWidth, innerHeight]").await;
         let w = u32::try_from(s[0].as_u64().unwrap()).unwrap();
-        let r = f
-            .page()
-            .set_view_within(w, Theme::Light, Duration::from_secs(5))
-            .await;
+        let r = f.page().set_view_within(w, Theme::Light, SETTLES).await;
         assert!(r.is_ok(), "default {s}: {r:?}");
         f.finish().await.unwrap();
     })
@@ -349,7 +349,7 @@ window.__all = Promise.all([
         assert_eq!((&v[4], &v[5], &v[6]), (&json!("aborted"), &json!("404"), &json!("es")), "{v}");
         let r = f
             .page()
-            .set_view_within(700, Theme::Light, Duration::from_secs(5))
+            .set_view_within(700, Theme::Light, SETTLES)
             .await;
         // The resize removed nothing the page re-sets: re-set it, the page has no handler.
         drop(r);
@@ -360,7 +360,7 @@ window.__all = Promise.all([
         .await;
         let r = f
             .page()
-            .set_view_within(700, Theme::Light, Duration::from_secs(5))
+            .set_view_within(700, Theme::Light, SETTLES)
             .await;
         assert!(
             r.is_ok(),
@@ -396,7 +396,8 @@ window.__held = fetch('/api/v1/session?never-read=1').then((r) => r.status);
         let msg = err.to_string();
         assert!(matches!(err, Error::WaitTimeout { .. }), "{msg}");
         assert!(msg.contains("never-read=1"), "{msg}");
-        assert!(started.elapsed() < Duration::from_secs(10), "{msg}");
+        // Its own guard and not the usual one of 20 s ended it.
+        assert!(started.elapsed() < SETTLES, "{msg}");
         f.finish().await.unwrap();
     })
     .await
@@ -421,7 +422,7 @@ async fn one_of_width_or_theme_changing_alone_settles_and_applies() {
         ];
         for (w, t) in steps {
             f.page()
-                .set_view_within(w, t, Duration::from_secs(5))
+                .set_view_within(w, t, SETTLES)
                 .await
                 .unwrap_or_else(|e| panic!("{w} {}: {e}", t.as_str()));
             let s = evaluate_promise(&f.page(), "document.getElementById('w').textContent").await;
@@ -493,10 +494,7 @@ async fn a_condition_ending_in_a_line_comment_still_works() {
         f.open("/").await.unwrap();
         let r = f
             .page()
-            .wait_for_within(
-                "window.__x === 1 // the page set it",
-                Duration::from_secs(3),
-            )
+            .wait_for_within("window.__x === 1 // the page set it", SETTLES)
             .await;
         assert!(r.is_ok(), "{r:?}");
         f.finish().await.unwrap();
@@ -533,7 +531,7 @@ window.__frames = new Promise((resolve) => {{ let n = {frames}; (function f() {{
         f.finish().await.unwrap();
         png
     }
-    tokio::time::timeout(Duration::from_secs(55), async {
+    tokio::time::timeout(GUARD, async {
         let light_early = shot_after("light", 10).await;
         let light_late = shot_after("light", 40).await;
         assert!(light_early == light_late, "control: the light-DOM animation is put at 0");
@@ -563,7 +561,7 @@ async fn the_edges_of_the_width_range_settle_and_apply() {
             wardenlens_e2e::MAX_WIDTH - 1,
         ] {
             f.page()
-                .set_view_within(w, Theme::Light, Duration::from_secs(5))
+                .set_view_within(w, Theme::Light, SETTLES)
                 .await
                 .unwrap_or_else(|e| panic!("{w}: {e}"));
             let s = evaluate_promise(&f.page(), "innerWidth").await;

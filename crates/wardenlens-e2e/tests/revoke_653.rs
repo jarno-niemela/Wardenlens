@@ -27,10 +27,12 @@ use common::click;
 use serde_json::json;
 use wardenlens_core::live::ClientClass;
 use wardenlens_core::user::Role;
-use wardenlens_e2e::{EventSeed, Fixture, LiveHub, START_UNIX_MS, Session, World, dist, password};
+use wardenlens_e2e::{
+    EventSeed, Fixture, LiveHub, START_GUARD, START_UNIX_MS, Session, World, dist, password,
+};
 
 /// The hang guard: the server's re-validation period is 30 s of real time, so the guard of the other rows is too short.
-const GUARD: Duration = Duration::from_secs(150);
+const GUARD: Duration = START_GUARD.saturating_add(Duration::from_secs(150));
 /// How long a wait for the server's re-validation may take: its period is 30 s.
 const REVOKE_WAIT: Duration = Duration::from_secs(50);
 const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";

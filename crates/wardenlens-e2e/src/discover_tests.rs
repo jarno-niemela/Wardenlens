@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::symlink;
 
 fn write_exec(path: &Path, bytes: &[u8], mode: u32) {
-    std::fs::write(path, bytes).unwrap();
+    crate::testkit::write_executable(path, bytes);
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
@@ -522,9 +522,36 @@ fn unparsable_version_text_is_escaped_in_the_message() {
 fn the_hang_message_names_the_guard_that_was_used_not_a_fixed_one() {
     let msg = VersionProblem::Timeout {
         guard: Duration::from_millis(200),
+        wrote: String::new(),
     }
     .to_string();
     assert!(msg.contains("200ms") && !msg.contains("5 s"), "{msg}");
+    assert!(msg.ends_with("it wrote: nothing"), "{msg}");
+}
+
+/// #898: a busy host is no hang. The floor is that of TEST-5 (a); a test of the guard passes a short one in.
+#[test]
+fn the_guard_of_the_version_run_is_far_above_a_cold_start_on_a_busy_host() {
+    assert_eq!(VERSION_GUARD, Duration::from_secs(60));
+}
+
+/// The guard always expires here, so it is only as long as a shell may need to start and write two lines.
+#[test]
+fn the_hang_message_holds_what_chrome_wrote_to_both_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        "#!/bin/sh\necho 'half an answer'\nprintf 'cannot\\033 read the profile\\n' >&2\nexec sleep 60\n",
+    );
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(10)).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("no answer within 10s, killed"), "{msg}");
+    assert!(
+        msg.contains("half an answer") && msg.contains("cannot\\u{1b} read the profile"),
+        "{msg}"
+    );
+    assert!(!msg.chars().any(char::is_control), "{msg:?}");
 }
 
 /// A reader that hands out `data`, then reports `WouldBlock` like an open non-blocking pipe.
