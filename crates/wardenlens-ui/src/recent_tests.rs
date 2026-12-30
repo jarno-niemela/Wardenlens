@@ -841,6 +841,58 @@ fn paged_feed() -> (Feed, Query) {
     (feed, q)
 }
 
+fn judged(mut event: EventDto, verdict: &str, reason: Option<&str>) -> EventDto {
+    event.verdict = Some(verdict.to_owned());
+    event.filter_reason = reason.map(str::to_owned);
+    event
+}
+
+/// The answer to "Not a false alarm" (#841): the card stays in its place and is real, whichever copy comes later.
+#[test]
+fn a_correction_changes_the_card_in_its_place_and_no_older_copy_undoes_it() {
+    let query = Query::new(&Filter::default().with_show(Show::All), NOON).unwrap();
+    let mut feed = Feed::default();
+    feed.restart(Show::All);
+    let filtered = judged(older_closed(1), "filtered", Some("streak"));
+    let real = judged(older_closed(1), "real", None);
+    let newer = ev(2, "cam-1", "motion", NOON - 60_000, Some(NOON - 50_000));
+    feed.first_page(EventList {
+        events: vec![newer.clone(), filtered.clone()],
+        next_cursor: None,
+    });
+    assert!(feed.corrected(real.clone()));
+    assert_eq!(feed.cards(), [newer.clone(), real.clone()]);
+    assert!(!feed.corrected(real.clone()), "the socket told it already");
+    feed.apply_live(&query, filtered.clone());
+    feed.merge(vec![filtered.clone()]);
+    assert_eq!(feed.cards(), [newer, real]);
+
+    // It is no card (any more): it does not become one, and a page read before brings it back as real.
+    let mut feed = Feed::default();
+    feed.restart(Show::All);
+    let real = judged(older_closed(3), "real", None);
+    assert!(!feed.corrected(real.clone()));
+    assert_eq!(feed.cards(), []);
+    feed.first_page(EventList {
+        events: vec![judged(older_closed(3), "filtered", Some("streak"))],
+        next_cursor: None,
+    });
+    assert_eq!(feed.cards(), [real]);
+}
+
+/// A row can be behind the event: the answer does not open a card again that the socket has closed.
+#[test]
+fn a_correction_does_not_open_a_closed_card() {
+    let mut feed = Feed::default();
+    feed.restart(Show::All);
+    feed.first_page(EventList {
+        events: vec![judged(older_closed(1), "filtered", Some("streak"))],
+        next_cursor: None,
+    });
+    feed.corrected(judged(older_open(1), "real", None));
+    assert_eq!(feed.cards(), [judged(older_closed(1), "real", None)]);
+}
+
 fn older_closed(id: u64) -> EventDto {
     ev(
         id,
