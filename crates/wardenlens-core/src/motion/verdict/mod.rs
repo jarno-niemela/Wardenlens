@@ -377,7 +377,9 @@ impl JudgedEvent {
         let is_off =
             evidence.is_filter_off_since(first) && !(is_late && self.verdict == Verdict::Pending);
         let finding = match evidence.since(first, self.raised_by) {
-            Some(Finding::UsualMotion) if is_off => Finding::FilterOff,
+            Some(finding) if is_off && finding.verdict().filter_reason().is_some() => {
+                Finding::FilterOff
+            }
             None | Some(Finding::UsualMotion) if is_late => Finding::NoEvidence,
             None if is_last => Finding::NoEvidence,
             finding => finding?,
