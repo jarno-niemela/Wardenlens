@@ -586,6 +586,8 @@ async fn video_that_goes_unseen_after_the_return_is_no_doubt_about_the_loss() {
         assert_eq!(desk.words(), [COMPLETE]);
         if is_back {
             desk.play(&plant(1)).await;
+            // The judge has read it before video goes unseen.
+            tokio::time::sleep(ms(1)).await;
         }
         desk.decoder(|video| video.unseen_after = Some(video.frames));
         tokio::time::sleep(ms(1)).await;
