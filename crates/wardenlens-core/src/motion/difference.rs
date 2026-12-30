@@ -27,11 +27,13 @@ use super::smooth::Smooth;
 ///   90 s. That is the best case: in a soft picture it is about a minute. With 90
 ///   levels half of that speed is enough. In a coat only 15 levels from the wall
 ///   it takes about 3 pixels per frame, which crosses the picture in 20 s.
-/// * *Towards the camera or away from it.* The edges move slowly although the
+/// * *Towards the camera.* The edges move slowly although the
 ///   person does not. So they are noticed much later than with the average, at
 ///   low sensitivity only a few metres away.
-/// * *In a stream of 2 pictures per second or fewer.* It sees nothing, at any
-///   speed: the decoder repeats pictures to get 5, nothing differs from a repeat,
+/// * *Away from the camera.* Somebody who walks away and is already some metres
+///   off may not be noticed at all: their edges get slower and slower.
+/// * *In a stream of 2 pictures per second or fewer.* It starts no event, at
+///   any speed: the decoder repeats pictures to get 5, nothing differs from a repeat,
 ///   and too few frames are left for an event to start.
 ///
 /// # Cost

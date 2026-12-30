@@ -274,7 +274,11 @@ fn the_weakness_of_the_difference_is_told_whenever_it_is_in_use() {
                 continue;
             }
             assert_eq!(lines.len(), 1, "{args:?}");
-            for part in ["slow movement", "towards the camera", "average"] {
+            for part in [
+                "slow movement",
+                "towards or away from the camera",
+                "average",
+            ] {
                 assert!(lines[0].contains(part), "{part}: {lines:?}");
             }
         }

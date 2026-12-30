@@ -22,7 +22,7 @@ const NOT_YET: &str =
     "note: this version stores these settings, but the service does not detect motion itself yet";
 
 /// What the owner has to know who chooses the difference (`docs/deploy.md`).
-const MISSES_SLOW: &str = "note: the method difference can miss slow movement and somebody who walks towards the camera; average does not have this weakness to that degree";
+const MISSES_SLOW: &str = "note: the method difference can miss slow movement and somebody who walks towards or away from the camera; average does not have this weakness to that degree";
 
 /// The value of an option, or an error with the valid ones. What was typed is not repeated.
 fn value<T: Setting>(

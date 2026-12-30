@@ -133,12 +133,13 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
 
 * So far the methods `difference` and `average` exist, and only the CPU. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
 * `difference` compares each picture only with the two before it. It forgets a changed light or a parked car at once, but **it misses slow movement**, and no sensitivity
-  changes that. `average` does not have these weaknesses to that degree. At the 5 pictures per second that are analysed:
+  removes that. `average` does not have these weaknesses to that degree. At the 5 pictures per second that are analysed:
   * **Across the picture:** a person who stands out moderately is missed if crossing the whole picture would take more than about 90 s at best, and about a minute in a soft picture. One who hardly
     stands out is missed already from about 20 s on.
-  * **Towards the camera or away from it:** the outline moves slowly even at a normal pace, so the person is noticed much later than with `average`, at sensitivity `low` only a few metres away. In a
+  * **Towards the camera:** the outline moves slowly even at a normal pace, so the person is noticed much later than with `average`, at sensitivity `low` only a few metres away. In a
     calculated scene (a camera 2.5 m up that sees 90 degrees, walking up from 12 m) that was at 3.3 m instead of 9.2 m at `low`, and at 7.0 m instead of 10.3 m at `medium` and `high`.
-  * **A camera that sends 2 pictures per second or fewer:** `difference` sees nothing, however fast somebody moves: no event starts.
+  * **Away from the camera:** somebody who walks away and is already some metres off may not be noticed at all. In the same scene, starting at 8 m, no event started at any sensitivity; with `average` one did.
+  * **A camera that sends 2 pictures per second or fewer:** `difference` starts no event, however fast somebody moves.
 * For `auto` the command also looks whether the vault has a password for the camera. If the vault cannot be read, showing and changing still work, and the output says that the catalogue
   lists motion events and that the password was not checked. ONVIF is asked without a password too, so there a missing one is shown but is not taken for a fault.
 * An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.
