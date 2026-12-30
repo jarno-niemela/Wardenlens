@@ -4,6 +4,7 @@ use core::fmt;
 
 use super::constants::{NEGLIGIBLE_LEVEL, PIXEL_CHANGE, PIXELS};
 use super::grid::{CellSet, per_cell};
+use super::median::median;
 
 /// The running average of the pictures of one camera.
 ///
@@ -59,10 +60,7 @@ impl Background {
             *average = if level < NEGLIGIBLE_LEVEL { 0.0 } else { level };
         }
         self.ordered.copy_from_slice(&self.difference);
-        let (_, &mut median, _) = self
-            .ordered
-            .select_nth_unstable_by(PIXELS / 2, f32::total_cmp);
-        // An even change of brightness is no movement: it moves the median too.
+        let median = median(&mut self.ordered);
         let is_changed = |value: f32| (value - median).abs() > PIXEL_CHANGE;
         CellSet::active(&per_cell(&self.difference, 0, |count: u8, value| {
             count.saturating_add(u8::from(is_changed(value)))
