@@ -91,9 +91,14 @@ fn what_is_not_built_falls_back_and_says_so() {
                 ..MotionSettings::default()
             };
             let not_built = Some(Fallback::NotBuilt);
+            let (built, method_fallback) = match method {
+                MotionMethod::Difference => (BuiltMethod::Difference, None),
+                MotionMethod::Average => (BuiltMethod::Average, None),
+                _ => (BuiltMethod::Average, not_built),
+            };
             let want = DetectorChoice {
-                method: BuiltMethod::Average,
-                method_fallback: not_built.filter(|_| method != MotionMethod::Average),
+                method: built,
+                method_fallback,
                 device: BuiltDevice::Cpu,
                 device_fallback: not_built.filter(|_| device == MotionDevice::Gpu),
             };

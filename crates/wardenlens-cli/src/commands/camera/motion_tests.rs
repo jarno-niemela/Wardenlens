@@ -238,6 +238,61 @@ fn options() -> [(&'static str, Vec<&'static str>); 4] {
     ]
 }
 
+/// Only a choice that this version does not have gets a remark.
+#[test]
+fn a_remark_names_what_is_used_instead_of_what_is_not_built() {
+    let site = site();
+    for method in values::<MotionMethod>() {
+        let (out, _) = run(&site, &["yard", "--method", method]).unwrap();
+        let remark = match method {
+            "difference" | "average" => "",
+            _ => " (not in this version yet: average is used until an update brings it)",
+        };
+        let line = format!("  method       {method}{remark}");
+        assert!(out.lines().any(|l| l == line), "{line}: {out}");
+    }
+}
+
+/// Shown with every choice that ends in the difference, whether it is made or only looked at.
+#[test]
+fn the_weakness_of_the_difference_is_told_whenever_it_is_in_use() {
+    let site = site();
+    let told = |args: &[&str]| {
+        let (out, err) = run(&site, args).unwrap();
+        assert!(!out.contains("can miss"), "{out}");
+        let lines: Vec<String> = err.lines().map(str::to_owned).collect();
+        lines
+            .into_iter()
+            .filter(|l| l.contains("can miss"))
+            .collect::<Vec<_>>()
+    };
+    for method in values::<MotionMethod>() {
+        for args in [&["yard", "--method", method][..], &["yard"]] {
+            let lines = told(args);
+            if method != "difference" {
+                assert_eq!(lines, [""; 0], "{args:?}");
+                continue;
+            }
+            assert_eq!(lines.len(), 1, "{args:?}");
+            for part in [
+                "slow movement",
+                "towards or away from the camera",
+                "average",
+            ] {
+                assert!(lines[0].contains(part), "{part}: {lines:?}");
+            }
+        }
+    }
+    let mut cli = Cli::command();
+    let motion = cli.find_subcommand_mut("camera").unwrap();
+    let motion = motion.find_subcommand_mut("motion").unwrap();
+    let help = motion.render_long_help().to_string();
+    assert!(
+        help.contains("`difference` can miss slow movement"),
+        "{help}"
+    );
+}
+
 #[test]
 fn an_unknown_value_lists_the_valid_ones_and_changes_nothing() {
     let site = site();
