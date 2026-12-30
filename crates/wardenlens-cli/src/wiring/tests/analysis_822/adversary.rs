@@ -2,6 +2,7 @@
 //! Paused time throughout. No child runs, so the times are exact: the
 //! launcher cannot be started, which is a decoder that crashes all the time.
 
+use tokio::sync::Semaphore;
 use wardenlens_core::live::{LiveSource, Mode, Stream};
 
 use super::*;
@@ -22,12 +23,14 @@ type Plan = Arc<dyn Fn(Duration) -> Answer + Send + Sync>;
 struct Planned {
     plan: Plan,
     zero: Instant,
+    turn: Option<Arc<Semaphore>>,
     opens: Arc<std::sync::Mutex<Vec<Duration>>>,
 }
 
 struct PlannedStream {
     plan: Plan,
     zero: Instant,
+    turn: Option<Arc<Semaphore>>,
     next: u32,
 }
 
@@ -45,6 +48,7 @@ impl StreamSource for Planned {
             Answer::Video | Answer::LateVideo => Ok(PlannedStream {
                 plan: Arc::clone(&self.plan),
                 zero: self.zero,
+                turn: self.turn.clone(),
                 next: 0,
             }),
             Answer::Refuse(error) => Err(error),
@@ -55,9 +59,12 @@ impl StreamSource for Planned {
 
 impl FrameSource for PlannedStream {
     async fn next_frame(&mut self) -> Result<Option<Frame>, IngestError> {
-        // The first picture comes at once, then one each second.
+        // The first picture comes at once, then one each second or when the test says so.
         if self.next > 0 {
-            tokio::time::sleep(secs(1)).await;
+            match &self.turn {
+                Some(turn) => turn.acquire().await.unwrap().forget(),
+                None => tokio::time::sleep(secs(1)).await,
+            }
         }
         if !matches!(
             (self.plan)(self.zero.elapsed()),
@@ -80,10 +87,21 @@ pub(super) fn rig(
     tuning: &analysis::Tuning,
     plan: impl Fn(Duration) -> Answer + Send + Sync + 'static,
 ) -> Rig {
+    rig_in_turn(tuning, plan, None)
+}
+
+/// With `turn`, each picture after the first of a connection waits for a permit and not for a second to pass. A decoder that is
+/// a child then never falls behind the video, however busy the host is (#898).
+pub(super) fn rig_in_turn(
+    tuning: &analysis::Tuning,
+    plan: impl Fn(Duration) -> Answer + Send + Sync + 'static,
+    turn: Option<Arc<Semaphore>>,
+) -> Rig {
     let (zero, opens) = (Instant::now(), Arc::default());
     let source = Planned {
         plan: Arc::new(plan),
         zero,
+        turn,
         opens: Arc::clone(&opens),
     };
     let id = CameraId::new("cam-a").unwrap();

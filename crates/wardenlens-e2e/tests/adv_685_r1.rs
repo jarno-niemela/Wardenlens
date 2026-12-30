@@ -16,7 +16,7 @@ use serde_json::json;
 use std::time::Duration;
 use wardenlens_core::live::ClientClass;
 use wardenlens_core::user::Role;
-use wardenlens_e2e::{Fixture, LiveHub, Theme, World, dist, password};
+use wardenlens_e2e::{Fixture, LiveHub, START_GUARD, Theme, World, dist, password};
 
 const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
 const MAIN: &str = ".live-tile[data-camera-id=\"cam-main\"] .tile-video";
@@ -30,9 +30,9 @@ fn world() -> World {
 }
 
 /// The hang guard of the long-stall test. Its idle runtime is about 24 s (22 s of stall on the page's clock, measured
-/// 23.6 s with the fixture start) and 27.0-27.5 s under a load of 20-25; 360 s is over 13x the loaded figure. The 60 s of
-/// [`GUARD`] is under 3x.
-const LONG_GUARD: Duration = Duration::from_secs(360);
+/// 23.6 s with the fixture start) and 27.0-27.5 s under a load of 20-25; 360 s is over 13x the loaded figure. The 60 s that
+/// [`GUARD`] gives a test are under 3x.
+const LONG_GUARD: Duration = START_GUARD.saturating_add(Duration::from_secs(360));
 
 fn listen() -> String {
     format!(
@@ -121,7 +121,7 @@ fn picture() -> String {
 /// watching its frames, as in production) runs on past the end at 1 s/s: 20 s into a stall it is more than 10 s past the
 /// media, and a trim relative to the playhead alone removes **all** of it (measured: 0 ranges after 22 s). The trim is now
 /// relative to `min(currentTime, newest buffered end)`: after a stall of more than two trim periods the tile still has a
-/// buffered range, and its end is unchanged. Idle runtime about 24 s, so the guard is [`LONG_GUARD`] (360 s, over 10x the loaded runtime).
+/// buffered range, and its end is unchanged. Idle runtime about 24 s, so the guard is [`LONG_GUARD`] (360 s and the start of Chrome, over 10x the loaded runtime).
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_long_stall_keeps_the_frozen_picture_buffered() {

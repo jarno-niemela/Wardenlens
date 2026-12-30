@@ -119,15 +119,20 @@ fn reproduces_the_worked_example_of_adr_0005_section_10() {
         .filter(|a| matches!(a, Action::MoveToArchive(_)))
         .count();
     assert_eq!((deletes, moves), (1_033, 333));
+    // The archive has room for one move; then each move waits for its own deletion (#900). The
+    // headroom goes last.
+    assert_eq!(
+        p.actions[..3],
+        [
+            Action::MoveToArchive(SegmentId::new(10_000)),
+            Action::Delete(SegmentId::new(0)),
+            Action::MoveToArchive(SegmentId::new(10_001)),
+        ]
+    );
     assert!(
-        p.actions[..1_033]
+        p.actions[665..]
             .iter()
             .all(|a| matches!(a, Action::Delete(_)))
-    );
-    assert_eq!(p.actions[0], Action::Delete(SegmentId::new(0)));
-    assert_eq!(
-        p.actions[1_033],
-        Action::MoveToArchive(SegmentId::new(10_000))
     );
     assert_eq!(p.archive, ArchiveStatus::Available);
     assert_eq!(p.hot, HotState::Ok);
@@ -258,8 +263,8 @@ fn evicts_archive_before_a_move_that_would_breach_its_floor() {
         vec![
             Action::Delete(SegmentId::new(6)),
             Action::Delete(SegmentId::new(7)),
-            Action::Delete(SegmentId::new(8)),
             Action::MoveToArchive(SegmentId::new(1)),
+            Action::Delete(SegmentId::new(8)),
         ]
     );
     let (_, arch_free, _) = simulate(240, Some(255), &segments, &p);

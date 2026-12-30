@@ -16,6 +16,7 @@
 - Amended by ADR 0020 (#876): section 9 (a token becomes an API key with an owner, permissions, cameras and an end date; users can make keys over the web, a key never can).
 - Amended by ADR 0017 (#813): section 8 (crate map: new adapter crate `decode`, depends on core, used by `cli`; ADR 0017 section 2).
 - Amended by ADR 0019 (#845): section 8 (crate map: new adapter crate `motion-gpu`, depends on core, used by `cli`; ADR 0019 section 5).
+- Amended by ADR 0021 (#888): section 8 (core gains the list of changeable settings and a settings port; no new crate) and section 9 (the settings and restart routes, sessions only; ADR 0021 section 7).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002).
 Examples use only `192.0.2.x` (TEST-NET-1) or `*.invalid`. Crate facts below were observed on 2026-11-23 with

@@ -617,7 +617,7 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn at_most_ten_pages_are_loaded_and_the_list_says_it_was_cut() {
-    tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(GUARD + Duration::from_secs(60), async {
         let (f, _hub) = start(paged_world(520)).await;
         f.run(async |f| {
             sign_in(f).await;

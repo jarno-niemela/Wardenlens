@@ -8,8 +8,8 @@ use crate::time::{DurationMs, Timestamp};
 
 use super::tests::simulate;
 use super::{
-    Action, ArchiveState, ArchiveStatus, HotState, MinFreePercent, PlanInput, Policy, SegmentId,
-    StoredSegment, Tier, VolumeSpace, effective_reserve_bytes, plan,
+    Action, ArchiveState, ArchiveStatus, HotState, MinFreePercent, Plan, PlanInput, Policy,
+    SegmentId, StoredSegment, Tier, VolumeSpace, effective_reserve_bytes, plan,
 };
 
 fn volume() -> impl Strategy<Value = VolumeSpace> {
@@ -33,6 +33,19 @@ fn segments() -> impl Strategy<Value = Vec<StoredSegment>> {
             })
             .collect()
     })
+}
+
+/// What the plan takes from the hot volume, in order. A segment that passes through an archive that
+/// cannot keep it is named twice in the plan (#900) and once here.
+fn leaving_hot(p: &Plan, segs: &[StoredSegment]) -> Vec<SegmentId> {
+    let mut left: Vec<SegmentId> = Vec::new();
+    for a in &p.actions {
+        let (Action::MoveToArchive(id) | Action::Delete(id)) = a;
+        if segs.iter().any(|s| s.id == *id && s.tier == Tier::Hot) && !left.contains(id) {
+            left.push(*id);
+        }
+    }
+    left
 }
 
 proptest! {
@@ -64,7 +77,11 @@ proptest! {
         let mut seen = HashSet::new();
         for a in &p.actions {
             let id = match a { Action::MoveToArchive(id) | Action::Delete(id) => *id };
-            prop_assert!(seen.insert(id), "segment in two actions");
+            // At most one move and one deletion, in this order: moved into an archive that cannot
+            // keep everything, then deleted there as the oldest (#900).
+            let is_move = matches!(a, Action::MoveToArchive(_));
+            prop_assert!(seen.insert((id, is_move)), "the same action twice");
+            prop_assert!(!seen.contains(&(id, !is_move)) || (!is_move && p.archive == ArchiveStatus::Full));
         }
         let (hot_after, arch_after, _) = simulate(hot.free_bytes, archive.map(|a| a.free_bytes), &segs, &p);
 
@@ -93,9 +110,10 @@ proptest! {
         for tier in [Tier::Hot, Tier::Archive] {
             let mut sorted: Vec<&StoredSegment> = segs.iter().filter(|s| s.tier == tier).collect();
             sorted.sort_by_key(|s| (s.ended_at, s.id));
+            let mut seen = HashSet::new();
             let picked: Vec<SegmentId> = p.actions.iter()
                 .map(|a| match a { Action::MoveToArchive(id) | Action::Delete(id) => *id })
-                .filter(|id| sorted.iter().any(|s| s.id == *id))
+                .filter(|id| sorted.iter().any(|s| s.id == *id) && seen.insert(*id))
                 .collect();
             let prefix: Vec<SegmentId> = sorted.iter().take(picked.len()).map(|s| s.id).collect();
             prop_assert_eq!(picked, prefix);
@@ -104,18 +122,9 @@ proptest! {
             let (Action::MoveToArchive(id) | Action::Delete(id)) = a;
             prop_assert!(segs.iter().any(|s| s.id == *id));
         }
-        // Archive deletions precede moves, which precede hot deletions.
-        let rank = |a: &Action, segs: &[StoredSegment]| match a {
-            Action::MoveToArchive(_) => 1,
-            Action::Delete(id) => {
-                if segs.iter().any(|s| s.id == *id && s.tier == Tier::Archive) { 0 } else { 2 }
-            }
-        };
-        let ranks: Vec<u8> = p.actions.iter().map(|a| rank(a, &segs)).collect();
-        prop_assert!(ranks.windows(2).all(|w| w[0] <= w[1]));
         // Without an archive nothing archive-side is touched.
         if archive.is_none() {
-            prop_assert!(ranks.iter().all(|r| *r == 2));
+            prop_assert!(!moved && !arch_deleted);
         }
     }
 
@@ -154,21 +163,13 @@ proptest! {
         if let Some(budget) = p.rolling_budget {
             let limit = fed.unwrap_or(hot_total.saturating_sub(ingested));
             let bytes_of = |id: &SegmentId| segs.iter().find(|s| s.id == *id).map_or(0, |s| s.bytes);
-            let gone: u64 = p.actions.iter()
-                .filter_map(|a| match a {
-                    Action::MoveToArchive(id) => Some(bytes_of(id)),
-                    Action::Delete(id) if segs.iter().any(|s| s.id == *id && s.tier == Tier::Hot) => Some(bytes_of(id)),
-                    _ => None,
-                })
-                .sum();
+            let left = leaving_hot(&p, &segs);
+            let gone: u64 = left.iter().map(bytes_of).sum();
             let remaining = hot_total - gone;
             // Reserve 0: nothing forces a ratchet, so the level is held.
             prop_assert_eq!(budget, limit);
             prop_assert!(remaining <= limit);
-            let last = p.actions.iter().rev().find_map(|a| match a {
-                Action::Delete(id) if segs.iter().any(|s| s.id == *id && s.tier == Tier::Hot) => Some(bytes_of(id)),
-                _ => None,
-            });
+            let last = left.get(p.kept_moves..).and_then(|given_up| given_up.last()).map(bytes_of);
             if let Some(last) = last {
                 prop_assert!(remaining + last > limit);
             }
@@ -238,11 +239,9 @@ proptest! {
                 // A ratchet: the budget is what is left, and the last hot delete was needed
                 // for the reserve (without it free space would have been under the reserve).
                 prop_assert_eq!(b, remaining);
-                let is_hot = |id: &SegmentId| segs.iter().any(|s| s.id == *id && s.tier == Tier::Hot);
-                let last = p.actions.iter().rev().find_map(|a| match a {
-                    Action::Delete(id) if is_hot(id) => segs.iter().find(|s| s.id == *id).map(|s| s.bytes),
-                    _ => None,
-                });
+                let bytes_of = |id: &SegmentId| segs.iter().find(|s| s.id == *id).map_or(0, |s| s.bytes);
+                let left = leaving_hot(&p, &segs);
+                let last = left.get(p.kept_moves..).and_then(|given_up| given_up.last()).map(bytes_of);
                 let last = last.unwrap();
                 prop_assert!(hot_after - last < reserve, "ratchet without the reserve forcing it");
             }

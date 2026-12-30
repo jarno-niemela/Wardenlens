@@ -7,6 +7,8 @@
     reason = "integration-test helpers outside #[test] fns; clippy.toml in-tests allowances do not reach them"
 )]
 
+mod exec_file;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -172,17 +174,18 @@ impl Setup {
         let hooks = self.home.path().join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         for h in ["pre-commit", "pre-push"] {
-            std::fs::copy(staged.join(h), hooks.join(h)).unwrap();
+            exec_file::copy_executable(&staged.join(h), &hooks.join(h));
         }
         let bin = self.home.path().join(".cargo/bin");
         std::fs::create_dir_all(&bin).unwrap();
         // Hermetic: the binary cargo built for this test (this commit), copied into the
         // temporary HOME, never an installed copy.
-        std::fs::copy(env!("CARGO_BIN_EXE_wardenlens"), bin.join("wardenlens")).unwrap();
+        exec_file::copy_executable(
+            Path::new(env!("CARGO_BIN_EXE_wardenlens")),
+            &bin.join("wardenlens"),
+        );
         let cargo = self.fakebin.path().join("cargo");
-        std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        exec_file::write_script(&cargo, "#!/bin/sh\nexit 0\n");
         let remote = self.home.path().join("remote.git");
         let o = self
             .git_cmd(self.home.path())

@@ -106,7 +106,7 @@ impl Drop for FakeCamera {
 
 fn serve(mut stream: TcpStream, mode: &Mode, requests: &Mutex<Vec<String>>) {
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -236,8 +236,9 @@ impl Site {
 
 fn fast() -> ClientConfig {
     let mut c = ClientConfig::default();
-    c.connect_timeout = Duration::from_secs(5);
-    c.request_timeout = Duration::from_secs(5);
+    // No test waits for these to pass; the thread of the fake camera may get a CPU late (#898).
+    c.connect_timeout = Duration::from_secs(30);
+    c.request_timeout = Duration::from_secs(30);
     c.backoff = Backoff::new(DurationMs::from_millis(1), DurationMs::from_millis(1));
     c
 }

@@ -29,6 +29,9 @@ fn private_dir(p: &Path) {
     fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// A wait for a `serve` of this test to start or to answer: a hang guard, so a busy host is no failure (#898).
+const BUSY: Duration = Duration::from_secs(60);
+
 /// One config (its own state directory and key) over hot and archive roots that may be shared.
 struct Site {
     dir: TempDir,
@@ -72,18 +75,20 @@ impl Site {
         self.command(args).stdin(Stdio::null()).output().unwrap()
     }
 
-    fn serve(&self) -> Child {
-        self.command(&["serve"])
+    fn serve(&self) -> Serve {
+        let child = self
+            .command(&["serve"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        Serve(child)
     }
 
     fn http(&self, path: &str, token: Option<&str>) -> Option<(u16, String)> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(BUSY)).unwrap();
         let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
         write!(
             s,
@@ -100,7 +105,7 @@ impl Site {
     }
 
     fn wait_up(&self, child: &mut Child) {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + BUSY;
         while Instant::now() < end {
             if let Some(st) = child.try_wait().unwrap() {
                 let mut e = String::new();
@@ -117,6 +122,44 @@ impl Site {
         }
         panic!("the API did not come up");
     }
+}
+
+/// A `serve` that does not outlive the test, also when an assertion fails.
+struct Serve(Child);
+
+impl std::ops::Deref for Serve {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Serve {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        // It has ended already unless the test failed.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The exit code and the errors of a `serve` that has to end by itself.
+fn refusal(child: &mut Child) -> (i32, String) {
+    let code = wait_exit(child, BUSY);
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    (code, err)
 }
 
 fn wait_exit(child: &mut Child, within: Duration) -> i32 {
@@ -177,7 +220,7 @@ fn a_second_serve_over_the_same_hot_root_is_refused() {
     a.wait_up(&mut first);
     let mut second = b.serve();
     let refused = {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + BUSY;
         let mut code = None;
         while Instant::now() < end {
             if let Some(st) = second.try_wait().unwrap() {
@@ -211,9 +254,8 @@ fn a_world_writable_state_directory_is_refused_without_creating_files_in_it() {
     let site = Site::new(&hot, &archive);
     let state = site.dir.path().join("state");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
-    let out = site.run(&["serve"]);
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(2), "{err}");
+    let (code, err) = refusal(&mut site.serve());
+    assert_eq!(code, 2, "{err}");
     let left: Vec<_> = fs::read_dir(&state)
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -231,9 +273,8 @@ fn a_missing_state_directory_names_the_index() {
     let (_v, hot, archive) = volumes();
     let site = Site::new(&hot, &archive);
     fs::remove_dir(site.dir.path().join("state")).unwrap();
-    let out = site.run(&["serve"]);
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(2), "{err}");
+    let (code, err) = refusal(&mut site.serve());
+    assert_eq!(code, 2, "{err}");
     assert!(err.contains("index"), "{err}");
 }
 

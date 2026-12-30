@@ -71,6 +71,10 @@ async fn ordinary_streams_are_never_marked() {
 }
 
 /// ffmpeg gives five frames at once then, up to 1.8 s late, and that is its normal way.
+///
+/// Its threads race each other at the start, whatever the pace of the input: with the fifth picture come 16 frames and seldom, more often on a busy
+/// host, 17 or 18 (#898). The frames that came early are the least delay for the 25 frames that `Delay` looks back, and the steady state after them is
+/// marked for that long. So marks may follow the start, but only once, for no longer than that, and never later in the clip.
 #[tokio::test]
 async fn one_picture_per_second_is_not_marked_for_ever() {
     let Some(fake) = ffmpeg() else { return };
@@ -79,7 +83,11 @@ async fn one_picture_per_second_is_not_marked_for_ever() {
     assert!(frames.len() > 140, "{}", frames.len());
     let marked: Vec<_> = (0..frames.len()).filter(|&k| frames[k].after_gap).collect();
     // At the start ffmpeg waits for four pictures, which are 4 s here.
-    assert!(marked.iter().all(|&k| k < 30), "{marked:?}");
+    let after_start: Vec<_> = marked.iter().copied().filter(|&k| k >= 5).collect();
+    if let (Some(first), Some(last)) = (after_start.first(), after_start.last()) {
+        assert!(last - first < 25, "marked for too long: {marked:?}");
+        assert!(*last < 50, "marked in the steady state: {marked:?}");
+    }
 }
 
 /// A decoder that says nothing for 3 s of video and then gives all frames at once, while both clocks run together.

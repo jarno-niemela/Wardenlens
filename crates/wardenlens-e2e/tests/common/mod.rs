@@ -22,8 +22,8 @@ use wardenlens_core::live::ClientClass;
 use wardenlens_core::user::Role;
 use wardenlens_e2e::error::Error;
 use wardenlens_e2e::{
-    EventSeed, Fixture, LiveHub, Run, START_UNIX_MS, Session, Theme, World, dist, password,
-    synthetic_bundle,
+    EventSeed, Fixture, LiveHub, Run, START_GUARD, START_UNIX_MS, Session, Theme, World, dist,
+    password, synthetic_bundle,
 };
 
 /// Writes `contents` to `path` as an executable (mode 0755) so that a later `execve` of `path` cannot fail with
@@ -170,11 +170,12 @@ pub(crate) fn run_output(cmd: &mut Command) -> Output {
     }
 }
 
-/// The per-test hang guard (TEST-5 (a)). It wraps the whole test, so it also bounds the wait for a
+/// The per-test hang guard (TEST-5 (a)): 60 s for the test itself, and what a start of Chrome may take before it fails with its
+/// own error (#898). It wraps the whole test, so it also bounds the wait for a
 /// browser permit (at most `E2E_BROWSERS` run at once; the tests are short, so queueing is a few seconds).
 /// A test that needs the guard to start only after the permit is taken uses `BrowserPermit::acquire`
 /// first and `Fixture::start_with_permit` inside the guard.
-pub(crate) const GUARD: Duration = Duration::from_secs(60);
+pub(crate) const GUARD: Duration = START_GUARD.saturating_add(Duration::from_secs(60));
 
 /// The one stylesheet of every planted page: `.hit` gives a click target a fixed size, so a click does not
 /// depend on the width of a text run. The production CSP refuses `style=` attributes, so the size comes from
