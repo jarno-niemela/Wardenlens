@@ -4,7 +4,9 @@
 use super::super::areas::AreaMark::{self, Added, Locked, Removed};
 use super::super::areas::{AreasEdit, FilterSwitch};
 use super::super::grid::CellSet;
-use super::super::mask::scenes::{Clip, area, clip, cloth, hits, mask_from, mask_of, play, windy};
+use super::super::mask::scenes::{
+    Clip, area, clip, cloth, hits, live, mask_from, mask_of, play, windy,
+};
 use super::super::scene::{block, union};
 use super::stage::*;
 use super::*;
@@ -102,27 +104,61 @@ fn nobody_who_walks_into_out_of_or_through_an_added_area_is_filtered() {
     }
 }
 
-/// Accepted (ADR 0017, residual risk 2): who drifts a few cells inside the area and
-/// touches the cloth is one track with it, whose centre moves less than he does. Then only
-/// the size tells: 19 cells are too many where 9 are usual. The cells of a wide added area
-/// expect half of it, here 40, each until something has moved in it, so he is hidden there
-/// while he touches one of them. In a learned area he is not.
+/// Who drifts a few cells inside the area and touches the cloth is one track with it,
+/// whose centre moves less than he does (ADR 0017, residual risk 2). Then the size tells: 19
+/// cells are too many where 9 are usual. Only an area in which nothing was ever hit expects
+/// up to half of its cells, here 40, and hides him.
 #[test]
-fn who_stays_beside_the_cloth_is_hidden_in_a_wide_added_area_but_not_in_a_learned_one() {
-    let alone = clip(45, |k| area(9.0 + k / 10.0, 8.0, 2, 5));
-    let cloth = cloth(9.0, alone.len());
-    let pairs = alone.iter().zip(&cloth);
-    let beside: Clip = pairs.map(|(a, b)| union(&[*a, *b])).collect();
-    let [(_, never_hit), (_, hit)] = added_places();
-    let table = [
+fn who_stays_beside_the_cloth_is_shown_once_anything_was_hit_in_the_added_area() {
+    let cloth = cloth(9.0, 45);
+    let mut never_hit = MotionMask::new();
+    edit(&mut never_hit, &[(Added, PLACE())]);
+    let mut hit = never_hit.clone();
+    live(&mut hit, &hits(&windy(9.0)));
+    let mut next_block = hit.clone();
+    live(&mut next_block, &vec![[[0; 32]; 24]; 96]);
+    let mut restarted = MotionMask::from_bytes(&next_block.to_bytes()).unwrap();
+    let _ = restarted.restore_areas(next_block.areas().clone());
+    let table = vec![
         ("never hit", never_hit, USUAL),
-        ("hit in some cells", hit, USUAL),
+        ("hit in one slot", hit, REAL),
+        ("a block later", next_block, REAL),
+        ("restarted", restarted, REAL),
         ("learned", mask_of(&PLACE(), 9), REAL),
     ];
-    for (name, mask, expected) in table {
-        assert_eq!(judged(&mask, &alone), NONE, "4 cells alone, {name}");
-        assert_eq!(judged(&mask, &beside), expected, "{name}");
+    for (width, height) in [(2, 5), (5, 6)] {
+        let person = clip(45, |k| area(9.0 + k / 10.0, 8.0, width, height));
+        let pairs = person.iter().zip(&cloth);
+        let beside: Clip = pairs.map(|(a, b)| union(&[*a, *b])).collect();
+        for (name, mask, expected) in &table {
+            assert_eq!(judged(mask, &cloth), USUAL, "{name}");
+            let verdict = judged(mask, &beside);
+            assert_eq!(verdict, *expected, "{width}x{height}, {name}");
+        }
     }
+}
+
+/// The price of it (ADR 0017 section 4): in an area where 4 cells are usual, up to 10 are
+/// filtered, until a slot has trained the larger cloth.
+#[test]
+fn a_second_larger_cloth_in_an_added_area_is_shown_until_a_slot_has_trained_it() {
+    let small = vec![block(9, 7, 2, 2); 20];
+    let large = vec![block(13, 9, 4, 3); 20];
+    let hit = |cells: CellSet, size| {
+        let mut hits = [[0; 32]; 24];
+        for cell in cells.iter() {
+            hits[usize::from(cell.row())][usize::from(cell.column())] = size;
+        }
+        hits
+    };
+    let mut mask = MotionMask::new();
+    edit(&mut mask, &[(Added, PLACE())]);
+    assert_eq!(judged(&mask, &large), USUAL, "never hit");
+    live(&mut mask, &[hit(block(9, 7, 2, 2), 4)]);
+    assert_eq!(judged(&mask, &small), USUAL);
+    assert_eq!(judged(&mask, &large), REAL);
+    live(&mut mask, &[hit(block(13, 9, 4, 3), 12)]);
+    assert_eq!(judged(&mask, &large), USUAL);
 }
 
 /// 12 added cells: half of them is 6, so up to 12 cells are usual. Of 4 it is 3, so 9.

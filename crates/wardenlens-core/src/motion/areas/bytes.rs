@@ -130,12 +130,12 @@ fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
             _ => return Err(AreasBytesError::ImpossibleValue),
         },
         revision: u64::from_le_bytes(*revision),
+        added: set(added),
         locked: set(locked),
         new_by_day: set(by_day),
         new_in_infrared: set(in_infrared),
         ..UserAreas::default()
     };
-    areas.set_added(set(added));
     let blocks = blocks.iter().map(|block| u32::from_le_bytes(*block));
     let removed = Cell::all().zip(blocks);
     areas.set_removed(removed.filter_map(|(cell, block)| Some((cell, block.checked_sub(1)?))));

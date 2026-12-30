@@ -31,6 +31,8 @@ mod slot;
 mod way;
 
 #[cfg(test)]
+mod adversary_830_tests;
+#[cfg(test)]
 mod adversary_tests;
 #[cfg(test)]
 mod areas_tests;
@@ -59,13 +61,12 @@ pub use bytes::{MASK_BYTES, MaskBytesError};
 pub use cause::{Blocked, Passing, Untrained};
 
 use super::activity::{Activity, Report};
-use super::areas::{AreaMark, AreasEdit, UserAreas};
-use super::constants::COLUMNS;
+use super::areas::{AddedSizes, AreaMark, AreasEdit, UserAreas};
 use super::grid::{Cell, CellSet};
 use super::picture::Mode;
 pub(super) use constants::{CENTRE_PARTS, PASSING_WAY};
 use constants::{SLOT_FRAMES, WINDOW_FRAMES};
-use history::{History, SIZE_PARTS};
+use history::History;
 use slot::{Finished, Slot};
 
 /// Learns where the picture of one camera usually moves.
@@ -86,6 +87,8 @@ use slot::{Finished, Slot};
 pub struct MotionMask {
     history: History,
     areas: UserAreas,
+    added_by_day: AddedSizes,
+    added_in_infrared: AddedSizes,
     slot: Slot,
     /// Analysed frames of the running slot.
     frames: u16,
@@ -108,7 +111,8 @@ pub struct SlotEnd {
     /// hour ended.
     pub should_save: bool,
     /// Whether [`UserAreas::to_bytes`] is worth storing: cells are new, new ones are
-    /// not learned any more, or the time of a removed area is over.
+    /// not learned any more, or the time of a removed area is over. **It is told once**,
+    /// so remember it until the areas are stored, also when that fails.
     pub should_save_areas: bool,
     /// Whether the slot was the last one of an hour of analysed time.
     pub is_hour_end: bool,
@@ -140,6 +144,8 @@ impl MotionMask {
         Self {
             history,
             areas: UserAreas::default(),
+            added_by_day: AddedSizes::new(),
+            added_in_infrared: AddedSizes::new(),
             slot: Slot::new(),
             frames: 0,
             is_mixed: false,
@@ -221,7 +227,7 @@ impl MotionMask {
         } else {
             Some(blocked.map_or(Untrained::TooLittleMotion, |b| Untrained::Passing(b.by)))
         };
-        let is_hour_end = self.history.next_slot();
+        let is_hour_end = self.history.next_slot(self.areas.cells(AreaMark::Added));
         let areas = self.areas.clone();
         self.areas.add_new(mode, &newly_learned);
         self.settle_areas();
@@ -243,16 +249,40 @@ impl MotionMask {
         &self.areas
     }
 
+    /// The areas as [`edit_areas`](Self::edit_areas) would make them now. Nothing changes.
+    #[must_use]
+    pub fn edited_areas(&self, edit: &AreasEdit) -> UserAreas {
+        let mut areas = self.areas.clone();
+        areas.edit(edit, self.history.block);
+        for mode in [Mode::Day, Mode::Infrared] {
+            let learned = self.learned(mode);
+            areas.keep_new(mode, &learned.difference(areas.cells(AreaMark::Removed)));
+        }
+        areas
+    }
+
     /// Replaces the marks and the switch of the user, from the next frame on. What was
-    /// learned in a removed area is forgotten now. Store both forms then, the areas first:
-    /// restored marks are applied again, but what is learned would be back after a crash
-    /// if the mark was taken away and nothing was saved in between.
+    /// learned in a removed area is forgotten now and does not come back.
+    ///
+    /// # When the edit has to be stored first
+    ///
+    /// 1. Store [`edited_areas`](Self::edited_areas). If that fails, nothing has changed.
+    /// 2. Call this with the same edit. Then store what is learned as well: restored marks
+    ///    are applied again, but the old cells would be back after a crash if the mark was
+    ///    taken away and nothing was saved in between.
+    /// 3. If [`areas`](Self::areas) are not what was stored, store them again. That
+    ///    happens when a slot ended in between: a cell became new, or a block ended and the
+    ///    removal is dated one later. After a crash before that, the new cell is not
+    ///    announced, or the mark ends one block earlier.
+    ///
+    /// Take no other edit in between: each one raises the revision.
     pub fn edit_areas(&mut self, edit: &AreasEdit) {
-        self.areas.edit(edit, self.history.block);
+        self.areas = self.edited_areas(edit);
         self.settle_areas();
     }
 
-    /// Takes the areas as they were stored. Give them to a mask that was just read, or to
+    /// Takes the areas as they were stored, before the first report: the measured sizes of
+    /// added cells are forgotten at the end of a block in which they are not added. Give them to a mask that was just read, or to
     /// a new one if there was none. Returns whether they are worth storing again: they
     /// are when they had been stored with another mask than this one.
     #[must_use = "they may have to be stored"]
@@ -270,6 +300,11 @@ impl MotionMask {
         for mode in [Mode::Day, Mode::Infrared] {
             self.areas.keep_new(mode, &self.history.mode(mode).learned);
         }
+        let (added, history) = (self.areas.cells(AreaMark::Added), &self.history);
+        self.added_by_day
+            .update(added, |cell| history.day.size(cell));
+        self.added_in_infrared
+            .update(added, |cell| history.infrared.size(cell));
     }
 
     /// The learned cells of this mode that no admin has seen yet, without those around
@@ -302,16 +337,20 @@ impl MotionMask {
 
     /// How large the blobs that move on a learned cell usually are, in cells.
     /// `None` for a cell that is neither learned nor added, and for a locked one. In an
-    /// added cell in which nothing moved yet it is half of the added area, at least 3.
+    /// added cell in which nothing moved yet it is half of the connected added area, at
+    /// least 3, and no more than the largest size measured in that area, if there is one.
     pub fn usual_size(&self, mode: Mode, cell: Cell) -> Option<f32> {
-        let mode = self.history.mode(mode);
-        let before = usize::from(cell.row()).saturating_mul(COLUMNS);
-        let history = mode
-            .cells
-            .get(before.saturating_add(usize::from(cell.column())))?;
-        let size = f32::from(history.size) / f32::from(SIZE_PARTS);
-        self.areas
-            .usual_size(cell, mode.learned.contains(cell), size)
+        if self.areas.cells(AreaMark::Locked).contains(cell) {
+            return None; // else it would excuse somebody large beside it
+        }
+        let history = self.history.mode(mode);
+        if history.learned.contains(cell) {
+            return Some(history.size(cell));
+        }
+        match mode {
+            Mode::Day => self.added_by_day.of(cell),
+            Mode::Infrared => self.added_in_infrared.of(cell),
+        }
     }
 
     /// The stored form of what is learned. The running slot and the areas are not in it.

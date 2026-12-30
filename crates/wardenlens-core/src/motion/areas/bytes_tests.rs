@@ -20,14 +20,16 @@ fn seal(bytes: &mut [u8]) {
 
 fn full_areas() -> UserAreas {
     let at = |column, row| CellSet::from_iter(Cell::new(column, row));
-    let mut areas = UserAreas::default();
-    areas.set_added(at(0, 0));
-    areas.locked = at(31, 0);
-    areas.new_by_day = at(8, 1);
-    areas.new_in_infrared = at(16, 23);
+    let mut areas = UserAreas {
+        filter: FilterSwitch::Off,
+        revision: 0x1112_1314_1516_1718,
+        added: at(0, 0),
+        locked: at(31, 0),
+        new_by_day: at(8, 1),
+        new_in_infrared: at(16, 23),
+        ..UserAreas::default()
+    };
     areas.set_removed([(Cell::new(31, 23).unwrap(), 0x0102_0304)].into_iter());
-    areas.revision = 0x1112_1314_1516_1718;
-    areas.filter = FilterSwitch::Off;
     areas
 }
 
@@ -151,13 +153,16 @@ proptest! {
             let marked = Cell::all().zip(&marks).filter(move |(_, own)| **own == mark);
             marked.map(|(cell, _)| cell)
         };
-        let mut areas = UserAreas::default();
-        areas.set_added(of(1).collect());
-        areas.locked = of(2).collect();
+        let mut areas = UserAreas {
+            filter: if is_off { FilterSwitch::Off } else { FilterSwitch::On },
+            revision,
+            added: of(1).collect(),
+            locked: of(2).collect(),
+            new_by_day: by_day,
+            new_in_infrared: in_infrared,
+            ..UserAreas::default()
+        };
         areas.set_removed(of(3).zip(first..));
-        (areas.new_by_day, areas.new_in_infrared) = (by_day, in_infrared);
-        areas.revision = revision;
-        areas.filter = if is_off { FilterSwitch::Off } else { FilterSwitch::On };
         prop_assert_eq!(UserAreas::from_bytes(&areas.to_bytes()), Ok(areas));
     }
 

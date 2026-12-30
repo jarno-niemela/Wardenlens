@@ -250,7 +250,7 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 |---|---|
 | **locked** | never in `E`, whatever is learned or added; learning goes on unseen |
 | **removed** | what was learned there is reset at once, and nothing is learned there for 42 blocks (14 days). Then the mark disappears and learning starts from zero |
-| **added** | in `E` at once. Until its cells have been hit, their usual size `z` is half the cells of the connected added area, at least 3 |
+| **added** | in `E` at once. Until one of its cells has been hit, their usual size `z` is half the cells of the connected added area, at least 3; after that see below |
 
 **Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last motion and the count of the running hour with 8 bits each: 25 bytes, so
 38,400 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switches of
@@ -262,8 +262,12 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
 
 - **The 42 blocks** begin with the block of the removal, as for the hours with motion. A date after the present block counts as made now, because a learned mask that was damaged starts its blocks again; so no
   mark lasts longer. A cell that is still removed in the next edit keeps its date.
-- **Usual size:** what was measured in this mode, as soon as a cell was hit, else that of the table, for each cell by itself. **The cost:** in a wide added area somebody who touches moving cloth and stays
-  inside, moving less than 4 cells, is hidden up to twice that size as long as he touches a cell in which nothing moved yet (80 added cells: up to 80 cells). A learned area shows him. A locked cell has none, even if it is learned: it must not excuse somebody large beside it.
+- **Usual size,** for each mode by itself: a cell that was hit has what was measured there. The first hit ends the default for the whole connected area: its other cells have the largest size measured in
+  it, at least 3 and at most the default. A measured size stays over blocks and restarts, also where motion is too rare to be learned, until the area is removed or the learning starts over (section 12);
+  without the mark it is forgotten at the end of the block. A locked cell has none, even if it is learned: it must not excuse somebody large beside it.
+  **The cost:** a second, larger cloth in the same area is shown until a slot has trained it (5 minutes in which it moves in 4 windows of 10 s): with 4 cells measured, from 11 cells on. If it never
+  moves that often, or has over 24 cells, it stays visible, unless it is drawn as an area of its own. **What is left:** in an area in which nothing was ever hit, somebody who stays inside and moves less
+  than 4 cells is hidden up to twice the default (80 added cells: up to 80 cells), beside moving cloth too.
 - **New cells** are told only if they or a neighbour can be in `E`: not in the middle of a locked area, but as soon as it is unlocked. What is no longer learned is not new.
 - **After a restart** every mark is applied again to what was learned, so the areas are stored before the learned value.
 - The value has 3,476 bytes with name, version, check sum and revision; damaged, too long or of an unknown version is an error of its own and never "no areas". The switch `filter` is only kept there.
@@ -596,7 +600,7 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 | mark an event | it hides one ended event that a person has looked at, and changes no mask and no rule |
 | add the offered cells | an ordinary added area (section 4) that the admin saves himself; R0 to R2 hold in it |
 | switch a rule off | only adds doubt, and does not silence the source either (below). On again is the state of section 5 |
-| start over | R0 and R1 hold. Without areas nothing is left in `E`. **In a kept added area sizes are judged as on its first day until it is hit again:** in one of 8x12 cells where 4 were usual, R2 begins above 96 cells instead of 10. A person who stays wholly inside can be filtered there meanwhile; so can one in a mask that was `too_large` and no longer is. The question says so |
+| start over | R0 and R1 hold. Without areas nothing is left in `E`. **In a kept added area sizes are judged as on its first day until one of its cells is hit again in this mode:** in one of 8x12 cells where 4 were usual, R2 begins above 96 cells instead of 10. A person who stays wholly inside can be filtered there meanwhile; so can one in a mask that was `too_large` and no longer is. The question says so |
 
 ### Marking a false alarm (#913)
 
@@ -658,7 +662,7 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 |---|---|---|
 | learned cells, hours, usual sizes, the running slot and the count of analysed time, both modes | deleted | deleted |
 | marks "new" | deleted | deleted |
-| added, locked | kept. Added cells have the usual size of an area that was never hit | deleted |
+| added, locked | kept. The measured sizes are gone, so added cells have the usual size of an area that was never hit | deleted |
 | removed | kept; the 42 blocks begin again | deleted |
 | `filter` and the rules | kept | kept: they are choices, not places. Only if the transaction cannot read the value they are on again, and the question says so |
 | recordings, events, verdicts of events whose judging is over, other cameras | kept | kept |
@@ -709,7 +713,7 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
 1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, the rests of section 1 make that rare, and
    `analysis.enabled = false` ends it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
-   whole event, is not larger than R2 allows and moves less than 4 cells. Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
+   whole event, is not larger than R2 allows and moves less than 4 cells. In an added area R2 allows as many cells as were added until something was hit there in this mode, then what was measured (section 4). Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
    seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.
 3. **A place where people move without passing can be learned**: somebody working on one spot, or **a stretch between two hidden places on which the centre moves less than 4
    cells**. That can be a gap, a row of such gaps if a post hides 5 cells or more, or hides somebody for over 3 s, and all persons are alike, or a row of slits of 1 cell with 3 hidden (there also different persons), or a full diagonal behind posts that show 3 cells and hide 4 (equal persons), or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with

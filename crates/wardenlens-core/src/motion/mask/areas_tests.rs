@@ -13,6 +13,7 @@ use proptest::test_runner::TestRunner;
 use super::super::areas::AreaMark::{Added, Locked, Removed};
 use super::super::areas::FilterSwitch;
 use super::super::scene::{Dice, block, union};
+use super::history::CellHistory;
 use super::scenes::{
     Player, QUIET, SEVEN_HOURS, all_hit, cloth, hits, mask_from, mask_of, play, random, windy,
 };
@@ -314,7 +315,8 @@ fn an_added_area_has_its_measured_size_as_soon_as_it_was_hit() {
     assert_eq!(sizes(&player.mask), [[Some(10.0); 2]; 2]);
     let _ = player.play(Mode::Day, &windy(5.0));
     assert!(player.mask.learned(Mode::Day).is_empty());
-    let expected = [[Some(9.0), Some(10.0)], [Some(10.0); 2]];
+    // The cell that was not hit expects no more than the largest that was measured.
+    let expected = [[Some(9.0), Some(10.0)]; 2];
     assert_eq!(sizes(&player.mask), expected);
 }
 
@@ -338,7 +340,7 @@ fn without_areas_everything_is_as_it_was_before() {
         let hit_cells = u32::try_from(hit_cells.count()).unwrap();
         assert!(hit_cells > 0);
         let learned = before.train(Mode::Day, &hits);
-        let is_hour_end = before.next_slot();
+        let is_hour_end = before.next_slot(&CellSet::EMPTY);
         let end = ends.next().unwrap();
         assert_eq!((end.newly_learned, end.hit_cells), (learned, hit_cells));
         assert_eq!((end.is_hour_end, end.untrained), (is_hour_end, None));
@@ -364,6 +366,160 @@ fn without_areas_everything_is_as_it_was_before() {
             }
         }
     }
+}
+
+#[test]
+fn a_locked_cell_has_no_usual_size() {
+    let mut mask = mask_of(&block(4, 4, 2, 1), 9);
+    mask.edit_areas(&edit(&[(Locked, block(4, 4, 1, 1))]));
+    let size = |column| mask.usual_size(Mode::Day, Cell::new(column, 4).unwrap());
+    assert_eq!([size(4), size(5)], [None, Some(9.0)]);
+}
+
+/// What is stored first is what the mask then has, and asking changes nothing.
+#[test]
+fn edited_areas_are_those_of_the_mask_after_the_edit() {
+    let (left, right) = (block(5, 5, 2, 2), block(20, 5, 2, 2));
+    let mut mask = MotionMask::new();
+    let _ = teach(&mut mask, Mode::Infrared, &union(&[left, right]));
+    let first = edit(&[(Removed, left), (Added, block(10, 10, 3, 3))]);
+    let (before, history) = (mask.areas().clone(), mask.history.clone());
+    let edited = mask.edited_areas(&first);
+    assert_eq!(edited.revision(), 1);
+    assert_eq!(edited.new_cells(Mode::Infrared), right);
+    assert_eq!((mask.areas(), &mask.history), (&before, &history));
+    mask.edit_areas(&first);
+    assert_eq!(*mask.areas(), edited);
+
+    // A block that ends in between only dates the removal one later.
+    let second = edit(&[(Removed, right)]);
+    let stored = mask.edited_areas(&second);
+    let _ = end_block(&mut mask);
+    mask.edit_areas(&second);
+    assert_ne!(*mask.areas(), stored);
+    assert_eq!(mask.areas().cells(Removed), stored.cells(Removed));
+    assert_eq!(mask.areas().revision(), stored.revision());
+}
+
+fn restarted(mask: &MotionMask) -> MotionMask {
+    let mut back = MotionMask::from_bytes(&mask.to_bytes()).unwrap();
+    let areas = UserAreas::from_bytes(&mask.areas().to_bytes()).unwrap();
+    assert!(!back.restore_areas(areas), "nothing changed");
+    back
+}
+
+#[test]
+fn a_measured_size_in_an_added_area_stays_until_the_area_is_removed() {
+    let place = block(5, 10, 5, 4);
+    let cell = Cell::new(6, 11).unwrap();
+    let size = |mask: &MotionMask| MODES.map(|mode| mask.usual_size(mode, cell));
+    let mut mask = MotionMask::new();
+    mask.edit_areas(&edit(&[(Added, place)]));
+    for mode in MODES {
+        let _ = slot(&mut mask, mode, &place);
+    }
+    for number in 0..100 {
+        let _ = end_block(&mut mask);
+        assert_eq!(size(&mask), [Some(9.0); 2], "block {number}");
+        assert_eq!(size(&restarted(&mask)), [Some(9.0); 2], "block {number}");
+    }
+    let mut other = mask.clone();
+    other.edit_areas(&edit(&[(Removed, place)]));
+    other.edit_areas(&edit(&[(Added, place)]));
+    assert_eq!(size(&other), [Some(10.0); 2], "removed");
+    // Without the mark it ages like any other cell.
+    mask.edit_areas(&edit(&[]));
+    let _ = end_block(&mut mask);
+    mask.edit_areas(&edit(&[(Added, place)]));
+    assert_eq!(size(&mask), [Some(10.0); 2], "not added for a while");
+}
+
+#[test]
+fn one_hit_ends_the_default_size_of_the_whole_connected_area_in_its_mode() {
+    let (place, other) = (block(2, 2, 10, 4), block(20, 2, 10, 4)); // 40 cells each
+    let (near, far, apart) = (block(2, 2, 1, 1), (11, 5), (20, 2));
+    let at = |(column, row)| Cell::new(column, row).unwrap();
+    // The size of the hit, and what the cells that were not hit expect then.
+    for (hit_size, expected) in [
+        (1, 3.0),
+        (3, 3.0),
+        (4, 4.0),
+        (19, 19.0),
+        (20, 20.0),
+        (24, 20.0),
+    ] {
+        let mut mask = MotionMask::new();
+        mask.edit_areas(&edit(&[(Added, union(&[place, other]))]));
+        let finished = Finished {
+            hits: hit(&near, hit_size),
+            is_crowded: false,
+            blocked: None,
+        };
+        let _ = mask.learn(Mode::Day, &finished, false);
+        for mask in [&mask, &restarted(&mask)] {
+            let size = |mode, place| mask.usual_size(mode, at(place)).unwrap();
+            let sizes = [
+                size(Mode::Day, (2, 2)),
+                size(Mode::Day, far),
+                size(Mode::Day, apart),
+                size(Mode::Infrared, far),
+            ];
+            assert_eq!(sizes, [f32::from(hit_size), expected, 20.0, 20.0]);
+        }
+        // Joined by an edit, both are one area of 88 cells.
+        let bridge = block(12, 2, 8, 1);
+        mask.edit_areas(&edit(&[(Added, union(&[place, bridge, other]))]));
+        let joined = f32::from(hit_size).max(3.0);
+        assert_eq!(mask.usual_size(Mode::Day, at(apart)), Some(joined));
+        assert_eq!(mask.usual_size(Mode::Infrared, at(apart)), Some(44.0));
+        // And apart again, only one of them was hit.
+        mask.edit_areas(&edit(&[(Added, union(&[place, other]))]));
+        assert_eq!(mask.usual_size(Mode::Day, at(apart)), Some(20.0));
+    }
+}
+
+/// How a cell aged before there were areas (#818), written down once more. Beside it is an
+/// added area.
+#[test]
+fn cells_that_are_not_added_age_as_before() {
+    let added = block(20, 0, 12, 24);
+    let mut dice = Dice::new(830);
+    let mut mask = MotionMask::new();
+    mask.edit_areas(&edit(&[(Added, added)]));
+    let (mut kept, mut cleared) = (0, 0);
+    for _ in 0..100 {
+        for _ in 0..4 {
+            let mut hits = all_hit(0);
+            for peak in hits.as_flattened_mut() {
+                *peak = if random(&mut dice) < 0.02 { 7 } else { 0 };
+            }
+            let finished = Finished {
+                hits,
+                is_crowded: false,
+                blocked: None,
+            };
+            let _ = mask.learn(Mode::Day, &finished, false);
+        }
+        let before = mask.history.day.cells.clone();
+        let _ = end_block(&mut mask);
+        for ((cell, now), was) in Cell::all().zip(&mask.history.day.cells).zip(&before) {
+            let mut expected = *was;
+            expected.hours.rotate_right(1);
+            (expected.hours[0], expected.slots) = (0, 0);
+            expected.idle += 1;
+            if expected.idle > 90 {
+                expected = CellHistory::EMPTY;
+                if added.contains(cell) {
+                    expected.size = was.size;
+                    kept += u32::from(was.size > 0);
+                } else {
+                    cleared += u32::from(was.size > 0);
+                }
+            }
+            assert_eq!(*now, expected, "{cell:?}");
+        }
+    }
+    assert!(kept > 100 && cleared > 100, "{kept} {cleared}");
 }
 
 #[derive(Debug, Clone)]

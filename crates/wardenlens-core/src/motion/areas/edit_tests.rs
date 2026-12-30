@@ -1,7 +1,7 @@
 //! What a user may send, and what an edit does to the marks.
 
 use super::super::grid::{Cell, CellSet};
-use super::super::scene::{block, union};
+use super::super::scene::union;
 use super::AreaMark::{Added, Locked, Removed};
 use super::*;
 
@@ -136,30 +136,4 @@ fn a_removal_later_than_now_counts_from_now() {
     assert_eq!(*areas.cells(Removed), cell(5, 5));
     areas.pass_to(45);
     assert!(areas.cells(Removed).is_empty());
-}
-
-#[test]
-fn an_added_area_has_half_its_cells_as_size_until_it_was_hit() {
-    let mut areas = UserAreas::default();
-    let (wide, small) = (block(2, 2, 5, 3), block(20, 2, 2, 3));
-    let (tiny, corner) = (block(20, 8, 2, 2), block(22, 10, 1, 1));
-    areas.edit(&edit(&[(Added, union(&[wide, small, tiny, corner]))]), 0);
-    let size = |column, row, is_learned, measured| {
-        areas.usual_size(Cell::new(column, row).unwrap(), is_learned, measured)
-    };
-    assert_eq!(size(6, 4, false, 0.0), Some(7.5), "half of 15");
-    assert_eq!(size(20, 2, false, 0.0), Some(3.0), "half of 6");
-    assert_eq!(size(21, 9, false, 0.0), Some(3.0), "at least 3, not 2.5");
-    assert_eq!(size(6, 4, false, 1.5), Some(1.5), "hit");
-    assert_eq!(size(6, 4, true, 9.0), Some(9.0), "learned");
-    assert_eq!(size(7, 4, false, 0.0), None, "beside it");
-    assert_eq!(size(7, 4, false, 9.0), None, "hit, but not learned");
-    assert_eq!(size(7, 4, true, 9.0), Some(9.0), "learned beside it");
-}
-
-#[test]
-fn a_locked_cell_has_no_usual_size() {
-    let mut areas = UserAreas::default();
-    areas.edit(&edit(&[(Locked, cell(4, 4))]), 0);
-    assert_eq!(areas.usual_size(Cell::new(4, 4).unwrap(), true, 9.0), None);
 }

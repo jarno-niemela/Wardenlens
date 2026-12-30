@@ -19,6 +19,7 @@
 
 mod bytes;
 mod edit;
+mod sizes;
 
 #[cfg(test)]
 mod bytes_tests;
@@ -27,6 +28,7 @@ mod edit_tests;
 
 pub use bytes::{AREAS_BYTES, AreasBytesError};
 pub use edit::{AreaMark, AreasEdit, AreasEditError};
+pub(super) use sizes::AddedSizes;
 
 use super::constants::{COLUMNS, ROWS};
 use super::grid::{Cell, CellSet, PerCell};
@@ -36,8 +38,6 @@ use super::picture::Mode;
 /// hours with motion: the block of the removal is the first. ADR 0017 section 4,
 /// "removed".
 const REMOVED_BLOCKS: u32 = 42;
-/// The least usual size of an added cell that was never hit. Section 4, "added".
-const LEAST_ADDED_SIZE: f32 = 3.0;
 
 /// Whether events of the camera may be filtered at all (ADR 0017 section 8, `filter`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -64,8 +64,6 @@ pub struct UserAreas {
     removed: CellSet,
     /// The block in which a cell was removed; 0 for one that is not.
     removed_in: Box<PerCell<u32>>,
-    /// The cells of the connected added area a cell is in; 0 for one that is not added.
-    added_sizes: Box<PerCell<u16>>,
     /// The learned cells no admin has seen yet.
     new_by_day: CellSet,
     new_in_infrared: CellSet,
@@ -101,19 +99,6 @@ impl UserAreas {
         ignored.difference(&self.removed).difference(&self.locked)
     }
 
-    /// The usual size of what moves on a cell, or `None` if no motion is usual there.
-    /// `measured` is what was seen, 0 before the first hit.
-    pub(super) fn usual_size(&self, cell: Cell, is_learned: bool, measured: f32) -> Option<f32> {
-        if self.locked.contains(cell) {
-            return None; // else it would excuse somebody large beside it
-        }
-        let added = at(&self.added_sizes, cell);
-        if is_learned || (added > 0 && measured > 0.0) {
-            return Some(measured);
-        }
-        (added > 0).then(|| (f32::from(added) / 2.0).max(LEAST_ADDED_SIZE))
-    }
-
     /// Replaces all marks and the switch in block `block`. A cell that stays removed
     /// keeps its date, or each edit elsewhere would prolong it.
     pub(super) fn edit(&mut self, edit: &AreasEdit, block: u32) {
@@ -122,7 +107,7 @@ impl UserAreas {
             let date = before.contains(cell).then(|| at(&dates, cell));
             (cell, date.unwrap_or(block))
         }));
-        self.set_added(edit.added);
+        self.added = edit.added;
         self.locked = edit.locked;
         self.filter = edit.filter;
         self.revision = self.revision.saturating_add(1);
@@ -170,18 +155,6 @@ impl UserAreas {
         match mode {
             Mode::Day => &mut self.new_by_day,
             Mode::Infrared => &mut self.new_in_infrared,
-        }
-    }
-
-    fn set_added(&mut self, added: CellSet) {
-        self.added = added;
-        *self.added_sizes = [[0; COLUMNS]; ROWS];
-        let mut left = added;
-        while let Some(area) = left.take_blob() {
-            let size = u16::try_from(area.len()).unwrap_or(u16::MAX);
-            for cell in area.iter() {
-                put(&mut self.added_sizes, cell, size);
-            }
         }
     }
 

@@ -60,14 +60,19 @@ impl CellHistory {
         sum >= LEARN_HOURS && first >= Some(LEARN_APART)
     }
 
-    /// Begins another block. A cell that was idle for too long starts anew.
-    fn next_block(&mut self) {
+    /// Begins another block. A cell that was idle for too long starts anew. If a user
+    /// added it, the usual size stays: it is used although the cell is not learned.
+    fn next_block(&mut self, is_added: bool) {
         self.hours.rotate_right(1);
         let [running, ..] = &mut self.hours;
         *running = 0;
         self.idle = self.idle.saturating_add(1);
         if self.idle > FORGET_BLOCKS {
-            *self = Self::EMPTY;
+            let size = if is_added { self.size } else { 0 };
+            *self = Self {
+                size,
+                ..Self::EMPTY
+            };
         }
     }
 }
@@ -100,9 +105,20 @@ impl ModeHistory {
         learned
     }
 
-    fn next_block(&mut self) {
-        for history in &mut self.cells {
-            history.next_block();
+    /// The usual size of what moves on a cell, 0 if nothing did.
+    pub(super) fn size(&self, cell: Cell) -> f32 {
+        let before = usize::from(cell.row()).saturating_mul(COLUMNS);
+        let history = self
+            .cells
+            .get(before.saturating_add(usize::from(cell.column())));
+        history.map_or(0.0, |history| {
+            f32::from(history.size) / f32::from(SIZE_PARTS)
+        })
+    }
+
+    fn next_block(&mut self, added: &CellSet) {
+        for (cell, history) in Cell::all().zip(&mut self.cells) {
+            history.next_block(added.contains(cell));
         }
         let cells = Cell::all().zip(&self.cells);
         self.learned = cells
@@ -174,8 +190,8 @@ impl History {
     }
 
     /// Passes the time of one slot, for both modes. Returns whether an hour
-    /// ended.
-    pub(super) fn next_slot(&mut self) -> bool {
+    /// ended. The usual size of `added` cells is not forgotten.
+    pub(super) fn next_slot(&mut self, added: &CellSet) -> bool {
         self.slot = self.slot.saturating_add(1);
         if self.slot < HOUR_SLOTS {
             return false;
@@ -189,8 +205,8 @@ impl History {
         if self.hour >= BLOCK_HOURS {
             self.hour = 0;
             self.block = self.block.saturating_add(1);
-            self.day.next_block();
-            self.infrared.next_block();
+            self.day.next_block(added);
+            self.infrared.next_block(added);
         }
         true
     }
