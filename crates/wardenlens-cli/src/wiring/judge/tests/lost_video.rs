@@ -550,13 +550,22 @@ async fn a_closed_event_is_shown_too_when_video_dies_with_the_decoder() {
     }
 }
 
-/// Before #858 the last frames of the decoder renewed the lease. They still do for an event of the camera.
+/// Before #858 the last frames of the decoder renewed the lease. They still do for an event of the camera, and
+/// once the event is shown because video went unseen.
 #[tokio::test(start_paused = true)]
 async fn the_last_frames_of_the_decoder_renew_the_lease_for_a_camera_with_its_own_detection() {
-    for (source, expected) in [(EventSource::Onvif, 1), (OURS, 0)] {
+    for (source, unseen, expected) in [
+        (EventSource::Onvif, false, 1),
+        (OURS, false, 0),
+        (OURS, true, 1),
+    ] {
         let mut desk = Desk::decoding_for(source).await;
         let at = desk.now().as_millis();
         tokio::time::sleep(ms(10_000)).await;
+        if unseen {
+            desk.decoder(|video| video.unseen_after = Some(video.frames));
+            tokio::time::sleep(ms(1)).await;
+        }
         desk.told();
         // A second of video: one of its frames is due.
         for n in 1..=4 {
@@ -570,7 +579,7 @@ async fn the_last_frames_of_the_decoder_renew_the_lease_for_a_camera_with_its_ow
         let leases = told
             .iter()
             .filter(|m| matches!(m, FromJudge::Analysed { .. }));
-        assert_eq!(leases.count(), expected, "{source:?}: {told:?}");
+        assert_eq!(leases.count(), expected, "{source:?} {unseen}: {told:?}");
     }
 }
 
