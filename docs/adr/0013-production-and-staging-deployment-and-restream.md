@@ -17,6 +17,7 @@
   (`docs/278-adr-vendor-drivers`); #345 (ADR 0014) and #372 (ADR 0015) are open spikes. No number clashes.
 - Consumed by ADR 0014 (#345): the "staging restream from production" row requested under "Constraints on other ADRs" is row E5 (`privacy`, `Loopback`, `Private` and `UniqueLocal` only, IP literal). **Amended by ADR 0014 section 2.2 (row E5 notes) and section 6: `restream.upstream` is refused at config load when it is link-local** (this ADR's validation and constraint accepted link-local; the metadata address lives in that range); the connector port is usable with a vetted literal and no DNS (ADR 0014 section 4.2).
 - Amended by ADR 0017 (#813): section 8 (the image contains a static ffmpeg built from pinned source) and staging runs with `analysis.enabled = false` (ADR 0017 sections 2 and 9).
+- Amended by ADR 0021 (#888): section 7 (`storage.hot_max_bytes` is allowed with an archive too, its bounds are 10 GB to 100 TB or 0 for none, and `storage.archive_max_bytes` is added; quarantined files now count toward it; without an archive it does not wait; `hot_retention_secs` is unchanged) and section 1 (compose files set `WARDENLENS_SUPERVISED`); ADR 0021 sections 3 and 6.
 
 Cameras are never named (ARCH-7). Rates come from ADR 0005 section 10 by reference. Examples use `*.example` names and RFC 1918 example
 addresses where the address class matters (a TEST-NET address is not `Local` in ADR 0008 section 8, so it would be a wrong example).

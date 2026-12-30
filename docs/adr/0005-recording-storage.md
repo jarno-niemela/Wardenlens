@@ -5,6 +5,7 @@
 - Ticket: #41 (epic #16)
 - Referred to by ADR 0008 (#274): clips and recaps copy the whole fragments of section 3's segment layout, rebasing `mfhd` and `tfdt` only; the layout must stay readable by that cutter.
 - Amended by ADR 0013 (#279): sections 6, 8 and 11 (`storage.archive_root` becomes optional: no archive means no archive tier, status `disabled`; two new hot-tier rules, `storage.hot_max_bytes` and `storage.hot_retention_secs`, valid only without an archive, applied after the floor rules; ADR 0013 section 7).
+- Amended by ADR 0021 (#888): section 5 (tables `settings` and `settings_revision`), section 6 (an optional maximum space for recordings per disk beside the floor, with or without an archive; the order of planner steps; quarantined files are counted) and section 9 (the quarantine is sized at start); ADR 0021 sections 3 and 9.
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002); no
 addresses or names appear here. Crate facts were observed on 2026-11-23 with `cargo info <crate>`, the crates.io API
