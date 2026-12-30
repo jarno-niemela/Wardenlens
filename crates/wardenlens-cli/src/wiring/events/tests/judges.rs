@@ -14,8 +14,8 @@ use wardenlens_ingest::InstantClock;
 
 use super::super::engine_task::{self, Item};
 use super::super::hub::Hub;
-use super::super::tally::VerdictCounts;
 use super::*;
+use wardenlens_core::events::VerdictCounts;
 
 const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
 

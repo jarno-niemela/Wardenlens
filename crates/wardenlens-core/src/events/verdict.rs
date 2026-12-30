@@ -57,6 +57,17 @@ impl FilterReason {
     }
 }
 
+/// How many closed `motion` events of a camera got which verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerdictCounts {
+    /// A rule or a user said real.
+    pub real: u64,
+    /// Shown without a judgement: no analysis, no evidence in time, or doubt.
+    pub none: u64,
+    /// By [`FilterReason`], in the order of [`FilterReason::ALL`].
+    pub filtered: [u64; FilterReason::ALL.len()],
+}
+
 /// What the video analysis, or a user, thinks of an event (ADR 0017 section 6; stored codes are
 /// append-only). Everything but `Filtered` is shown: a failure or a doubt ends in `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

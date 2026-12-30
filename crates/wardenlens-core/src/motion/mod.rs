@@ -45,6 +45,8 @@
 //! [`UserAreas`] are what a user adds to the mask, removes from it or locks. The mask
 //! keeps them, so all that use it obey them.
 //!
+//! [`MotionMasks`] is the port of the page that shows the mask and changes them.
+//!
 //! [`MotionRules`] raise events instead of judging them: for a camera that has no
 //! motion events of its own, they say when a movement starts and ends (ADR 0019
 //! section 3).
@@ -61,6 +63,7 @@ mod constants;
 mod frame;
 mod grid;
 mod mask;
+mod masks;
 mod method;
 mod picture;
 mod rules;
@@ -98,6 +101,9 @@ pub use grid::{Cell, CellSet};
 pub use mask::{
     Blocked, LearnedArea, LearningProgress, MASK_BYTES, MaskBytesError, ModeProgress, MotionMask,
     Passing, SlotEnd, Untrained,
+};
+pub use masks::{
+    EditableAreas, MaskEdit, MaskError, MaskState, MaskView, MotionMasks, NotAnalysed,
 };
 pub use method::{Method, Order};
 pub use picture::Mode;
