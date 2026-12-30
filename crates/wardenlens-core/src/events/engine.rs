@@ -179,6 +179,17 @@ pub enum EngineInput {
         /// When the evidence arrived.
         at: Arrival,
     },
+    /// The event would be `Filtered`, but the user does not want filtering: the verdict is `None`, and
+    /// that is the only doubt. As a filtered one it does not silence its sources at `max_open`, with the
+    /// same conditions (ADR 0017 section 12). A later `Judged` or a lost analysis takes that back.
+    FilterOff {
+        /// The event.
+        id: EventId,
+        /// Its camera.
+        camera: CameraId,
+        /// When the evidence arrived.
+        at: Arrival,
+    },
     /// The service stops: every open event closes as `restart`. No verdict is awaited any more, so
     /// what was `Pending` or `Filtered`, open or closed at most 30 s ago, becomes `None`.
     Shutdown(Arrival),
@@ -337,7 +348,10 @@ impl Engine {
                 camera,
                 verdict,
                 at,
-            } => self.judged(id, &camera, verdict, at, out),
+            } => self.judged(id, &camera, (verdict, false), at, out),
+            EngineInput::FilterOff { id, camera, at } => {
+                self.judged(id, &camera, (Verdict::None, true), at, out);
+            }
             EngineInput::Shutdown(at) => self.shutdown(at, out),
         }
     }
@@ -551,3 +565,7 @@ mod verdict_tests;
     reason = "test arithmetic on small bounded values"
 )]
 mod verdict_prop_tests;
+
+#[cfg(test)]
+#[path = "engine_filter_off_tests.rs"]
+mod filter_off_tests;

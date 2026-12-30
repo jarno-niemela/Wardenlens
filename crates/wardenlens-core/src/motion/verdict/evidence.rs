@@ -129,6 +129,8 @@ pub(super) struct Evidence {
     /// [`Finding::UsualMotion`] if one cell is enough. Not one of the findings,
     /// because it does not hold for every event.
     any_usual: Option<u64>,
+    /// The newest frame at which the user did not want filtering.
+    filter_off: Option<u64>,
 }
 
 impl Evidence {
@@ -141,6 +143,7 @@ impl Evidence {
             outside_of_event: Latest::NONE,
             findings: Findings::NONE,
             any_usual: None,
+            filter_off: None,
         }
     }
 
@@ -153,6 +156,16 @@ impl Evidence {
     #[cfg(test)]
     pub(super) fn tracks(&self) -> (usize, usize) {
         (self.tracks.len(), self.tracks.capacity())
+    }
+
+    /// The user does not want filtering at the last frame.
+    pub(super) fn see_filter_off(&mut self) {
+        self.filter_off = Some(self.frame);
+    }
+
+    /// Whether an event whose frames begin with `first` has seen that.
+    pub(super) fn is_filter_off_since(&self, first: u64) -> bool {
+        self.filter_off >= Some(first)
     }
 
     /// What decides an event of these sources whose frames begin with `first`.

@@ -52,8 +52,9 @@ pub enum FilterSwitch {
 /// The areas of one camera, and what belongs to them. The default is a camera for which
 /// nobody ever changed anything.
 ///
-/// The [`filter`](Self::filter) switch is only kept here: **the mask and the judge do not
-/// look at it**, so whoever feeds the judge has to obey it.
+/// The [`filter`](Self::filter) switch is only kept here: **the mask does not look at it**,
+/// so whoever feeds the judge gives it to
+/// [`MotionJudge::set_filter`](super::MotionJudge::set_filter).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UserAreas {
     filter: FilterSwitch,

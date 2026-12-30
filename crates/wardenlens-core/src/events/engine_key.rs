@@ -35,6 +35,9 @@ pub(super) struct OpenEv {
     pub(super) verdict: Verdict,
     /// The judge said that a second look is running: a pending verdict may take longer.
     pub(super) second_look: bool,
+    /// The verdict is `None` only because the user does not want filtering. For the latch, and only
+    /// there, the event counts as filtered (ADR 0017 section 12).
+    pub(super) only_filter_off: bool,
 }
 
 /// How a pending open's activity ended before it could open (TYPE-1: a stop and a loss are one enum).

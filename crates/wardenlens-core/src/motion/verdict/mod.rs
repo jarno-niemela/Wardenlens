@@ -35,8 +35,10 @@
 //!    the start. Call [`join`](MotionJudge::join) when another source comes to it,
 //!    and [`close`](MotionJudge::close) when it closes, with the time of the step.
 //!    One step can open and close.
-//! 3. Send each judgement to the engine as `EngineInput::Judged`, and log its
-//!    [`Finding`].
+//! 3. Send each judgement to the engine as `EngineInput::Judged`, and one with
+//!    [`Finding::FilterOff`] as `EngineInput::FilterOff`. Log its [`Finding`].
+//! 4. Call [`set_filter`](MotionJudge::set_filter) when the user switches the filtering
+//!    of the camera.
 //!
 //! # Not here
 //!
@@ -65,6 +67,8 @@ mod areas_tests;
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]
+mod filter_tests;
+#[cfg(test)]
 mod naive_tests;
 #[cfg(test)]
 mod people_tests;
@@ -79,6 +83,7 @@ pub use finding::Finding;
 use std::collections::VecDeque;
 
 use super::activity::Report;
+use super::areas::FilterSwitch;
 use super::mask::MotionMask;
 use super::picture::Mode;
 use super::rules::Sensitivity;
@@ -188,6 +193,8 @@ struct JudgedEvent {
     /// The first frame that belongs to it, once there are frames up to the open.
     first: Option<u64>,
     verdict: Verdict,
+    /// The last finding was [`Finding::FilterOff`].
+    is_only_filter_off: bool,
 }
 
 /// Judges the motion events of one camera.
@@ -197,6 +204,7 @@ pub struct MotionJudge {
     /// When the last frames arrived, oldest first.
     arrivals: VecDeque<MonoMs>,
     events: Vec<JudgedEvent>,
+    filter: FilterSwitch,
 }
 
 impl Default for MotionJudge {
@@ -213,6 +221,21 @@ impl MotionJudge {
             evidence: Evidence::new(),
             arrivals: VecDeque::with_capacity(KEPT_ARRIVALS),
             events: Vec::with_capacity(MOST_EVENTS),
+            filter: FilterSwitch::On,
+        }
+    }
+
+    /// Whether the user wants filtering, from now on. While it is off no judgement is
+    /// `Filtered`, and an event that was is shown with the next frame. An event that has
+    /// seen it off stays shown when it is on again.
+    pub fn set_filter(&mut self, filter: FilterSwitch) {
+        self.filter = filter;
+        self.heed_filter();
+    }
+
+    fn heed_filter(&mut self) {
+        if self.filter == FilterSwitch::Off {
+            self.evidence.see_filter_off();
         }
     }
 
@@ -232,6 +255,7 @@ impl MotionJudge {
         out: &mut Vec<Judgement>,
     ) {
         self.evidence.observe(report, mask);
+        self.heed_filter();
         if let Some((report, sensitivity)) = detector {
             self.evidence.observe_detector(report, sensitivity, mask);
         }
@@ -272,6 +296,7 @@ impl MotionJudge {
             closed: None,
             first: None,
             verdict: Verdict::Pending,
+            is_only_filter_off: false,
         };
         // Without a frame from before the start it is not known what is missing.
         // So many events at a time can only wait for frames that do not come.
@@ -321,6 +346,7 @@ impl MotionJudge {
 impl JudgedEvent {
     fn found(&mut self, finding: Finding) -> Judgement {
         self.verdict = finding.verdict();
+        self.is_only_filter_off = finding == Finding::FilterOff;
         Judgement {
             event: self.id,
             finding,
@@ -347,7 +373,11 @@ impl JudgedEvent {
         let deadline = opened.saturating_add(DurationMs::from_millis(PENDING_MS));
         let is_late = newest >= deadline;
         let is_last = self.is_over(newest);
+        // What comes too late for an event that still waits is no evidence, wanted or not.
+        let is_off =
+            evidence.is_filter_off_since(first) && !(is_late && self.verdict == Verdict::Pending);
         let finding = match evidence.since(first, self.raised_by) {
+            Some(Finding::UsualMotion) if is_off => Finding::FilterOff,
             None | Some(Finding::UsualMotion) if is_late => Finding::NoEvidence,
             None if is_last => Finding::NoEvidence,
             finding => finding?,
@@ -356,7 +386,9 @@ impl JudgedEvent {
         let is_change = if finding == Finding::NoEvidence {
             self.verdict == Verdict::Pending
         } else {
-            self.verdict.may_become(finding.verdict())
+            // Another doubt takes back that the switch is the only one.
+            let is_other = self.is_only_filter_off && finding != Finding::FilterOff;
+            self.verdict.may_become(finding.verdict()) || is_other
         };
         is_change.then(|| self.found(finding))
     }
