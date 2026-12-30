@@ -49,6 +49,7 @@ const TOKEN_ONLY: &[&str] = &[
     "PRAGMA locking_mode = EXCLUSIVE",
     "PRAGMA synchronous = OFF",
     "PRAGMA foreign_keys = OFF",
+    "PRAGMA ignore_check_constraints = ON",
     "PRAGMA main.locking_mode = EXCLUSIVE",
 ];
 

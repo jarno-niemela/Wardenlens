@@ -5,7 +5,7 @@ use wardenlens_core::storage::{SegmentIndex, Tier};
 
 use super::*;
 use crate::error::IndexError;
-use crate::migrate::{MIGRATIONS, Migration};
+use crate::migrate::{self, MIGRATIONS, Migration};
 
 /// The real migrations followed by one synthetic step.
 fn with_real(extra: Migration) -> Vec<Migration> {
@@ -338,4 +338,161 @@ fn a_migration_trigger_that_rolls_back_is_a_transaction_ended_error() {
     );
     let idx = Index::open(&f.path).unwrap();
     assert_eq!(version(&idx.conn), 9);
+}
+
+// ---- rows that break a CHECK (#848) ----
+
+/// Rows that a tool wrote without the CHECKs, by the version that made their table.
+const ODD: [(usize, &str); 5] = [
+    (
+        1,
+        "INSERT INTO segments (camera_id, started_at_ms, duration_ms, ended_at_ms, bytes, frame_count, tier) \
+         VALUES ('fine', 1700000000000, 1000, 1700000001000, 5, 1, 9)",
+    ),
+    (
+        2,
+        "INSERT INTO cameras (id, model, rtsp_port, main_path, created_at_ms, updated_at_ms) \
+         VALUES ('fine', 'acme/c1', 554, '/main', 1700000000000, 1700000000000), \
+                ('long', 'acme/' || hex(zeroblob(31)), 554, '/main', 1700000000000, 1700000000000), \
+                ('port', 'acme/c1', 0, '/main', 1700000000000, 1700000000000)",
+    ),
+    (
+        4,
+        "UPDATE cameras SET allow_basic_auth = 7 WHERE id = 'port'",
+    ),
+    (
+        5,
+        "INSERT INTO events (camera_id, kind, sources, started_at_ms, updated_at_ms) \
+         VALUES ('fine', 99, 1, 1700000000000, 1700000000000)",
+    ),
+    (7, "UPDATE events SET verdict = 99"),
+];
+
+/// What SQLite finds wrong with the rows, their CHECKs included.
+fn damage(c: &Connection) -> Vec<String> {
+    let mut s = c.prepare("PRAGMA integrity_check").unwrap();
+    let rows = s.query_map([], |r| r.get(0)).unwrap();
+    let mut found: Vec<String> = rows.map(Result::unwrap).collect();
+    found.sort();
+    found
+}
+
+/// The CHECKs hold for a normal write: an odd value is refused, and so is not stored.
+fn assert_checks_hold(c: &Connection, when: &str) {
+    let write =
+        "INSERT INTO api_tokens (id, digest, name, created_at_ms) VALUES ('x', x'00', 'n', 1)";
+    let e = c.execute(write, []).unwrap_err();
+    assert!(e.to_string().contains("CHECK constraint"), "{when}: {e}");
+}
+
+/// An update from every version neither stops at an odd row, nor repairs it, nor adds to the damage.
+#[test]
+fn an_update_takes_odd_rows_and_leaves_them_as_odd_as_they_were() {
+    for from in 1..MIGRATIONS.len() {
+        let f = fixture();
+        drop(Index::open_with(&f.path, &MIGRATIONS[..from], || {}).unwrap());
+        let before = {
+            let c = raw(&f.path);
+            c.execute_batch("PRAGMA ignore_check_constraints = ON")
+                .unwrap();
+            for (_, sql) in ODD.iter().filter(|(since, _)| *since <= from) {
+                c.execute_batch(sql).unwrap();
+            }
+            c.execute_batch("PRAGMA ignore_check_constraints = OFF")
+                .unwrap();
+            damage(&c)
+        };
+        assert!(before[0].contains("CHECK"), "{from}: {before:?}");
+        let idx = Index::open(&f.path).unwrap_or_else(|e| panic!("from {from}: {e:?}"));
+        assert_eq!(version(&idx.conn), 9);
+        assert_checks_hold(&idx.conn, "after the update");
+        assert_eq!(damage(&idx.conn), before, "from {from}");
+        if from >= 2 {
+            let odd: (i64, i64) = idx
+                .conn
+                .query_row(
+                    "SELECT (SELECT length(model) FROM cameras WHERE id = 'long'), rtsp_port \
+                     FROM cameras WHERE id = 'port'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(odd, (67, 0));
+        }
+    }
+}
+
+/// The CHECKs are off while the scripts run, so a script that copies rows would carry an odd one into
+/// a new table without a word. None does: the one `SELECT` reads a table that its own script has just
+/// created. A later script that rebuilds a table has to look at the rows itself.
+#[test]
+fn no_script_copies_stored_rows() {
+    let mut selects = Vec::new();
+    for m in MIGRATIONS {
+        let code: Vec<&str> = m
+            .sql
+            .lines()
+            .map(|l| l.split("--").next().unwrap())
+            .collect();
+        for s in code.join(" ").split(';') {
+            if s.to_ascii_uppercase().contains("SELECT") {
+                selects.push((m.version, s.trim().to_owned()));
+            }
+        }
+    }
+    let counts =
+        "INSERT INTO event_counts SELECT camera_id, COUNT(*) FROM events GROUP BY camera_id";
+    assert_eq!(selects, [(5, counts.to_owned())]);
+    let made = MIGRATIONS[4].sql.find("CREATE TABLE events (").unwrap();
+    assert!(made < MIGRATIONS[4].sql.find(counts).unwrap());
+}
+
+/// The CHECKs are back on every way out of the runner.
+#[test]
+fn the_checks_hold_again_after_the_migrations_however_they_end() {
+    let (_f, mut idx) = open_new();
+    assert_checks_hold(&idx.conn, "a new index");
+    let step = |version, sql| with_real(Migration { version, sql });
+    let ends: [(&str, Vec<Migration>, bool); 5] = [
+        ("nothing to do", MIGRATIONS.to_vec(), true),
+        ("newer than known", MIGRATIONS[..3].to_vec(), false),
+        ("a bad script", step(10, "SELECT * FROM nope;"), false),
+        ("no new version", step(10, "CREATE TABLE lazy (x);"), false),
+        ("a step", step(10, S10.sql), true),
+    ];
+    for (when, migrations, is_ok) in ends {
+        let end = migrate::run(&mut idx.conn, &migrations);
+        assert_eq!(end.is_ok(), is_ok, "{when}: {end:?}");
+        assert!(idx.conn.is_autocommit(), "{when}");
+        assert_checks_hold(&idx.conn, when);
+    }
+}
+
+/// An unknown motion setting does not stop the next version that adds a column to `cameras`.
+#[test]
+fn a_later_step_takes_an_unknown_setting_too() {
+    let next = with_real(Migration {
+        version: 10,
+        sql: "ALTER TABLE cameras ADD COLUMN later INTEGER NOT NULL DEFAULT 0 CHECK (later < 5); \
+              PRAGMA user_version = 10;",
+    });
+    for name in [
+        "motion_detect",
+        "motion_method",
+        "motion_sensitivity",
+        "motion_device",
+    ] {
+        let (f, mut idx) = open_new();
+        idx.insert_camera(&camera_tests::simple("cam1"), &[], camera_tests::at(BASE))
+            .unwrap();
+        idx.conn
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; UPDATE cameras SET {name} = 'vibe';"
+            ))
+            .unwrap();
+        drop(idx);
+        let idx = Index::open_with(&f.path, &next, || {}).unwrap();
+        let stored = idx.motion_settings(&cam("cam1")).unwrap().unwrap();
+        assert_eq!(stored.unknown, [name]);
+    }
 }

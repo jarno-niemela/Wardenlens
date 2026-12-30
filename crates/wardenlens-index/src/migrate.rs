@@ -84,7 +84,21 @@ pub(crate) fn check_not_newer(found: i64, migrations: &[Migration]) -> Result<()
 /// script, the generation bump, `COMMIT`; see `sql::write_tx`) per script. The version is read
 /// again inside the transaction, so a competing process that migrated first is noticed. A failure
 /// rolls the failing step back and leaves earlier steps committed.
+///
+/// The CHECKs are off while the scripts run and on again however they end. `ALTER TABLE ... ADD
+/// COLUMN` tests every CHECK of every row of the table, so one odd row, which the reads take or which
+/// costs its own camera only, would stop the update and with it the recording of all cameras. Such a
+/// row is as odd afterwards as it was. **So a script that copies or computes stored values has to
+/// test them itself** (a test shows that none copies rows yet).
 pub(crate) fn run(conn: &mut Db, migrations: &[Migration]) -> Result<(), IndexError> {
+    sql::execute_unversioned(conn, sql::CHECKS_OFF).map_err(IndexError::sqlite("checks off"))?;
+    let done = run_steps(conn, migrations);
+    let restored =
+        sql::execute_unversioned(conn, sql::CHECKS_ON).map_err(IndexError::sqlite("checks on"));
+    done.and(restored)
+}
+
+fn run_steps(conn: &mut Db, migrations: &[Migration]) -> Result<(), IndexError> {
     for m in migrations {
         sql::write_tx_opt(conn, "migrate", |w| {
             let stored = user_version(w.read_conn())?;

@@ -583,6 +583,9 @@ pub(crate) const INSTANCE_ID: ReadSql = ReadSql("SELECT instance_id FROM index_m
 pub(crate) const SET_WAL: &str = "PRAGMA journal_mode = WAL";
 pub(crate) const SET_SYNC: &str = "PRAGMA synchronous = FULL";
 pub(crate) const SET_FK: &str = "PRAGMA foreign_keys = ON";
+/// For the migrations only; see `migrate::run`.
+pub(crate) const CHECKS_OFF: &str = "PRAGMA ignore_check_constraints = ON";
+pub(crate) const CHECKS_ON: &str = "PRAGMA ignore_check_constraints = OFF";
 /// Must equal `open::JOURNAL_SIZE_LIMIT` (a test checks).
 pub(crate) const SET_JOURNAL_LIMIT: &str = "PRAGMA journal_size_limit = 67108864";
 pub(crate) const GET_SYNC: ReadSql = ReadSql("PRAGMA synchronous");

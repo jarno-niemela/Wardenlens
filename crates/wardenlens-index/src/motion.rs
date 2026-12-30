@@ -2,8 +2,9 @@
 //!
 //! Four columns of `cameras`. Only this module reads them, so **a value that this build does not
 //! know costs that one setting of that one camera**: the camera is still listed, and its default is
-//! used in place of the value ([`StoredMotionSettings`]). The CHECKs of the schema keep such a value
-//! out; only a tool that ignores them can write one.
+//! used in place of the value ([`StoredMotionSettings`]). The CHECKs of the schema refuse such a value,
+//! so only a tool that ignores them can write one. It stays until the next change of a setting of the
+//! camera, and stops no later migration, because those run without the CHECKs (`migrate::run`).
 //!
 //! The settings belong to the id. They stay when the model, the port, a stream or the host changes
 //! (`camera add`, `import`), and they go when the camera is removed.
