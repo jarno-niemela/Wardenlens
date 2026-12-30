@@ -1,7 +1,28 @@
 //! Round 3 attacks on #822: what comes after a lease was given up, and cameras that are away for a while.
 
-use super::adversary::{Answer, crashing, rig};
+use tokio::sync::Semaphore;
+
+use super::adversary::{Answer, crashing, rig, rig_in_turn};
 use super::*;
+
+/// Sends a second of video when the 5 reports about the last one are there, until one has a result. Tells how many had none.
+async fn warm_up(turn: &Semaphore, reader: &mut Reader) -> u32 {
+    for second in 0.. {
+        turn.add_permits(1);
+        let mut is_valid = false;
+        for _ in 0..5 {
+            let read = tokio::time::timeout(GUARD, reader.next()).await;
+            let Ok(Some(Read::Report(arrived))) = read else {
+                panic!("no report about second {second}: {read:?}");
+            };
+            is_valid = !matches!(arrived.report.report().activity, Activity::WarmingUp);
+        }
+        if is_valid {
+            return second;
+        }
+    }
+    unreachable!("the seconds do not end")
+}
 
 /// The state of a give-up must not outlive the rest: the next lease is analysed, and each change is one line.
 #[tokio::test]
@@ -9,8 +30,12 @@ async fn after_a_give_up_the_next_lease_is_analysed_and_logged_once() {
     let log = ThreadLog::start();
     let analysed = || log.matching(&["INFO", "is analysed"]).len();
     let decoder = FakeDecoder::new(LOCKSTEP);
-    let mut rig = rig(&decoder.tuning(Path::new("/bin/true")), |_| Answer::Video);
+    let turn = Arc::new(Semaphore::new(0));
+    let tuning = decoder.tuning(Path::new("/bin/true"));
+    let mut rig = rig_in_turn(&tuning, |_| Answer::Video, Some(Arc::clone(&turn)));
+    let mut reader = rig.bench.view.reports.reader();
     rig.bench.main.send_replace(RUNS);
+    assert_eq!(warm_up(&turn, &mut reader).await, 5);
     rig.bench.until(State::Analysing).await;
     rig.bench.main.send_replace(DOWN);
     eventually("the end is heeded", || async {
@@ -24,7 +49,12 @@ async fn after_a_give_up_the_next_lease_is_analysed_and_logged_once() {
     tokio::time::advance(secs(901)).await;
     tokio::time::resume();
     rig.bench.main.send_replace(RUNS);
+    turn.add_permits(1);
     rig.bench.until(State::WarmingUp).await;
+    for _ in 0..5 {
+        assert!(matches!(reader.next().await, Some(Read::Report(_))));
+    }
+    assert_eq!(warm_up(&turn, &mut reader).await, 4, "and the one before");
     rig.bench.until(State::Analysing).await;
     assert_eq!((decoder.starts().len(), analysed()), (2, 2));
     assert_eq!(log.matching(&["WARN", "is not analysed"]).len(), 1);

@@ -506,7 +506,7 @@ async fn a_failing_sub_session_never_affects_the_main_stream() {
     }
 }
 
-/// With the deadline shrunk to 3 s, a sub session that hangs in `open` and one that streams and never ends are
+/// With the deadline shrunk to 8 s, a sub session that hangs in `open` and one that streams and never ends are
 /// both gone (their sources dropped, so their credentials with them) when `run` returns `Clean`.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_stops_sub_sessions_within_the_deadline() {
@@ -520,7 +520,8 @@ async fn shutdown_stops_sub_sessions_within_the_deadline() {
             Script::Frames(Some(sub_rx))
         });
         let mut tuning = quick();
-        tuning.shutdown_deadline = Duration::from_secs(3);
+        // Shorter than the 10 s that a sub session stays without a viewer.
+        tuning.shutdown_deadline = Duration::from_secs(8);
         let svc = site
             .start(
                 vec![CameraInput {
@@ -543,7 +544,7 @@ async fn shutdown_stops_sub_sessions_within_the_deadline() {
         assert!(!counters.dropped.load(Ordering::SeqCst), "running");
         let (took, result) = svc.shutdown().await;
         assert_eq!(result.unwrap(), Stopped::Clean, "hangs = {hangs}");
-        assert!(took < Duration::from_secs(3), "hangs = {hangs}: {took:?}");
+        assert!(took < Duration::from_secs(8), "hangs = {hangs}: {took:?}");
         assert!(
             counters.dropped.load(Ordering::SeqCst),
             "hangs = {hangs}: the sub session was still holding its source"

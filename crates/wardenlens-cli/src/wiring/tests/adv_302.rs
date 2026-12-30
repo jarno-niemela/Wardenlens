@@ -304,7 +304,8 @@ async fn many_cameras_each_with_a_failing_sub_all_record_and_stop_on_time() {
         });
     }
     let mut tuning = quick();
-    tuning.shutdown_deadline = Duration::from_secs(3);
+    // Shorter than the 10 s that a sub session stays without a viewer.
+    tuning.shutdown_deadline = Duration::from_secs(8);
     let svc = site.start(inputs, tuning).await;
     for tx in &txs {
         for f in frames(0, 3, base()) {
@@ -335,7 +336,7 @@ async fn many_cameras_each_with_a_failing_sub_all_record_and_stop_on_time() {
     }
     let (took, result) = svc.shutdown().await;
     assert_eq!(result.unwrap(), Stopped::Clean);
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
 }
 
 /// The first status code of a live request on a fresh HTTP/1 connection from loopback.

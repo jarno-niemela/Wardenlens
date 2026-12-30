@@ -29,6 +29,9 @@ fn private_dir(p: &Path) {
     fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// A wait for a `serve` of this test to start or to answer: a hang guard, so a busy host is no failure (#898).
+const BUSY: Duration = Duration::from_secs(60);
+
 /// One config (its own state directory and key) over hot and archive roots that may be shared.
 struct Site {
     dir: TempDir,
@@ -83,7 +86,7 @@ impl Site {
 
     fn http(&self, path: &str, token: Option<&str>) -> Option<(u16, String)> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(BUSY)).unwrap();
         let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
         write!(
             s,
@@ -100,7 +103,7 @@ impl Site {
     }
 
     fn wait_up(&self, child: &mut Child) {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + BUSY;
         while Instant::now() < end {
             if let Some(st) = child.try_wait().unwrap() {
                 let mut e = String::new();
@@ -219,7 +222,7 @@ fn a_non_regular_object_at_the_lock_name_is_refused_without_hanging() {
         }
         let site = Site::new(&hot, &archive);
         let mut child = site.serve();
-        let code = wait_exit(&mut child, Duration::from_secs(10));
+        let code = wait_exit(&mut child, BUSY);
         let mut err = String::new();
         child
             .stderr

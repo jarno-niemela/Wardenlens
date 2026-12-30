@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
 
+/// A wait for a `serve` of this test to start or to answer: a hang guard, so a busy host is no failure (#898).
+const BUSY: Duration = Duration::from_secs(60);
+
 struct Site {
     dir: TempDir,
     port: u16,
@@ -81,7 +84,7 @@ impl Site {
 
     fn http(&self, path: &str, token: Option<&str>) -> Option<(u16, String)> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(BUSY)).unwrap();
         let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
         write!(
             s,
@@ -99,7 +102,7 @@ impl Site {
 
     /// Waits until the API answers `health`.
     fn wait_up(&self, child: &mut Child) {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + BUSY;
         while Instant::now() < end {
             assert!(child.try_wait().unwrap().is_none(), "serve exited early");
             if self

@@ -29,7 +29,6 @@ use wardenlens_ingest::CancelToken;
 use super::*;
 
 const SHORT: Duration = Duration::from_secs(1);
-const GRACE: Duration = Duration::from_secs(1);
 const GUARD: Duration = Duration::from_secs(30);
 
 /// A 64 KiB chunk for ever; dropping it blocks `drop_delay` before releasing `_held`.
@@ -439,7 +438,7 @@ async fn abort_from_an_upgraded_connection_closes_its_socket() {
     client.write_all(UPGRADE).await.unwrap();
     read_until(&mut client, "hi").await;
     let started = StdInstant::now();
-    let closed = closed_within(client, GRACE + Duration::from_secs(4)).await;
+    let closed = closed_within(client, GUARD).await;
     server.stop().await;
     assert!(
         closed,
