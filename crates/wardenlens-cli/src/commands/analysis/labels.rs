@@ -2,9 +2,10 @@
 //!
 //! A report shows the camera names and event ids of it, so both are taken from the pass-list of the file list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
+use wardenlens_core::events::MAX_EVENT_DURATION_MS;
 use wardenlens_core::time::UnixMs;
 
 use super::event::EventTime;
@@ -15,7 +16,7 @@ use super::measure::hold_ms;
 const MOST_ENTRIES: usize = 100_000;
 
 /// What a person saw in an event (ADR 0017 section 10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Label {
     Real,
     Wind,
@@ -48,7 +49,7 @@ impl Label {
 }
 
 /// An entry of the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Labelled {
     /// `None` when the entry names no usable camera.
     pub(super) camera: Option<String>,
@@ -64,27 +65,25 @@ pub(super) struct Labelled {
 pub(super) fn labels(bytes: &[u8]) -> Result<Vec<Labelled>, InputError> {
     let mut events = entries(bytes).ok_or(InputError::NotLabels)?;
 
-    // What the first entry of each event says, and whether all others say the same.
-    let mut known = HashMap::new();
+    // How many different things the entries say of each event. A repeated entry is counted once, with the first one.
+    let (mut seen, mut known) = (HashSet::new(), HashMap::new());
     let key = |event: &Labelled| Some((event.camera.clone()?, event.id.clone()));
     for event in &mut events {
         let Some(key) = key(event) else {
             continue;
         };
-        let says = (event.label, event.event);
-        let (first, agree) = known.entry(key).or_insert((None, true));
-        match first {
-            None => *first = Some(says),
-            Some(first) if *first == says => {
-                // It is counted once, with the first one.
-                (event.label, event.event) = (None, Err("duplicate_event"));
-            }
-            Some(_) => *agree = false,
+        if seen.insert(event.clone()) {
+            let different = known.entry(key).or_insert(0_usize);
+            *different = different.saturating_add(1);
+        } else {
+            (event.label, event.event) = (None, Err("duplicate_event"));
         }
     }
     for event in &mut events {
-        let known = key(event).and_then(|key| known.get(&key));
-        if known.is_some_and(|(_, agree)| !agree) && event.event != Err("duplicate_event") {
+        let different = key(event).and_then(|key| known.get(&key));
+        if different.is_some_and(|different| *different > 1)
+            && event.event != Err("duplicate_event")
+        {
             event.event = Err("contradiction");
         }
     }
@@ -133,7 +132,10 @@ fn labelled(number: usize, entry: &Value) -> Labelled {
         _ if label.is_none() => Err("bad_label"),
         // How long it was is not known, and what comes late in it can be what makes it real.
         (Some(_), None) if !has_end => Err("no_end"),
-        (Some(start), Some(end)) if start <= end => {
+        // The service has no longer event, and a wrong end would keep all video up to it from a mask.
+        (Some(start), Some(end))
+            if (0..=MAX_EVENT_DURATION_MS).contains(&end.saturating_sub(start)) =>
+        {
             let close = end.saturating_add(hold_ms());
             Ok(EventTime { start, close })
         }
