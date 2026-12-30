@@ -174,13 +174,26 @@ pub(crate) fn event_channel(
     }
 }
 
-/// What the catalogue says about the motion events of a camera of `model` whose main stream is `main`.
-/// Only its [`event_channel`] counts, because the service listens to no other one. That a password is
-/// stored is not checked here.
+/// What is known of the login of a camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredLogin {
+    /// The vault has one.
+    Present,
+    /// The vault has none.
+    Missing,
+    /// The vault could not be read, or nobody looked.
+    NotChecked,
+}
+
+/// What the catalogue and the login say about the motion events of a camera of `model` whose main
+/// stream is `main`. Only its [`event_channel`] counts, because the service listens to no other one.
+/// The vendor channels do nothing without a login. ONVIF is asked without one too, and some cameras
+/// answer that, so a missing login is no fault there.
 pub(crate) fn camera_motion(
     entries: &[CatalogueEntry],
     model: &ModelRef,
     main: &RtspPath,
+    login: StoredLogin,
 ) -> CameraMotion {
     let lists = |source| {
         find(entries, model).is_some_and(|entry| {
@@ -188,11 +201,15 @@ pub(crate) fn camera_motion(
             events.any(|e| e.kind == EventKind::Motion && e.source == source)
         })
     };
+    let with_login = match login {
+        StoredLogin::Missing => CameraMotion::Unusable(ChannelFault::NoPassword),
+        StoredLogin::Present | StoredLogin::NotChecked => CameraMotion::Reported,
+    };
     let (is_listed, motion) = match event_channel(entries, model, main) {
         EventChannel::Unlisted | EventChannel::NotListed => (false, CameraMotion::None),
         EventChannel::Onvif(_) => (lists(EventSource::Onvif), CameraMotion::Reported),
-        EventChannel::Baichuan(_) => (lists(EventSource::Baichuan), CameraMotion::Reported),
-        EventChannel::Cgi { .. } => (lists(EventSource::Cgi), CameraMotion::Reported),
+        EventChannel::Baichuan(_) => (lists(EventSource::Baichuan), with_login),
+        EventChannel::Cgi { .. } => (lists(EventSource::Cgi), with_login),
         EventChannel::NoChannel => (
             lists(EventSource::Cgi),
             CameraMotion::Unusable(ChannelFault::NoChannelNumber),
@@ -441,10 +458,27 @@ mod tests {
                     write!(text, "[[events]]\nkind = \"{kind}\"\nsource = \"{source}\"\nstatus = \"observed\"\n").unwrap();
                 }
                 let entries = [CatalogueEntry::from_toml_str(&text).unwrap()];
-                let of =
-                    |model| camera_motion(&entries, &parse_model(model).unwrap(), &main_path(main));
-                assert_eq!(of("acme/m1"), want, "{events:?} {port:?} {main}");
-                assert_eq!(of("acme/none"), No);
+                let of = |model, login| {
+                    let model = parse_model(model).unwrap();
+                    camera_motion(&entries, &model, &main_path(main), login)
+                };
+                let is_onvif = matches!(
+                    event_channel(&entries, &parse_model("acme/m1").unwrap(), &main_path(main)),
+                    EventChannel::Onvif(_)
+                );
+                let without = match want {
+                    Yes if !is_onvif => Unusable(ChannelFault::NoPassword),
+                    other => other,
+                };
+                for (login, want) in [
+                    (StoredLogin::Present, want),
+                    (StoredLogin::NotChecked, want),
+                    (StoredLogin::Missing, without),
+                ] {
+                    let case = format!("{events:?} {port:?} {main} {login:?}");
+                    assert_eq!(of("acme/m1", login), want, "{case}");
+                    assert_eq!(of("acme/none", login), No, "{case}");
+                }
             }
         }
     }

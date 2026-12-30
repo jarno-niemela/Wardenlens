@@ -69,6 +69,108 @@ fn without_options_it_shows_the_settings_and_changes_and_logs_nothing() {
     assert_eq!(stored(&site, "yard"), MotionSettings::default());
 }
 
+/// The line of `detect`.
+fn detect(site: &Site, args: &[&str]) -> String {
+    let (out, err) = run(site, args).unwrap();
+    for word in ["credential", "cam:", "sentinel"] {
+        assert!(!out.contains(word) && !err.contains(word), "{out}{err}");
+    }
+    out.lines()
+        .find(|l| l.starts_with("  detect "))
+        .unwrap()
+        .to_owned()
+}
+
+fn drop_login(site: &Site, id: &str) {
+    let key = KeyFile::load(site.config.key_file()).unwrap();
+    let mut vault = Vault::open(&vault_path(&site.config), key).unwrap();
+    let id = CameraId::new(id).unwrap();
+    assert!(
+        vault
+            .rm(&id.entry_id(EntryKind::Credential).unwrap())
+            .unwrap()
+    );
+}
+
+/// `auto` says that a camera reports motion only if its login is there (reolink: a vendor channel
+/// with a port, tp-link: ONVIF, rtt: nothing listed).
+#[test]
+fn auto_claims_only_what_the_catalogue_and_the_vault_say() {
+    const REPORTS: &str = "(off for this camera: it reports motion itself)";
+    let site = site();
+    add_closed(&site, "gate", "tp-link/tapo-c110");
+    let none = detect(&site, &["yard"]);
+    assert!(none.contains("(on for this camera: "), "{none}");
+    for id in ["lawn", "gate"] {
+        assert!(detect(&site, &[id]).ends_with(REPORTS));
+        drop_login(&site, id);
+    }
+    drop_login(&site, "yard");
+    let vendor = "but no password is stored for it)";
+    let onvif = "no password is stored, and not every camera sends them without one)";
+    for (id, want) in [("lawn", vendor), ("gate", onvif)] {
+        let line = detect(&site, &[id]);
+        assert!(
+            line.contains("auto (off ") && line.ends_with(want),
+            "{line}"
+        );
+    }
+    assert_eq!(detect(&site, &["yard"]), none);
+
+    // The setting decides, not the camera.
+    assert_eq!(
+        detect(&site, &["lawn", "--detect", "on"]),
+        "  detect       on"
+    );
+    assert_eq!(
+        detect(&site, &["lawn", "--detect", "off"]),
+        "  detect       off"
+    );
+}
+
+/// Changes a byte of the sealed login of `id` in the vault file. The id is in the file twice, before
+/// the login and in an index, so the place is the one that leaves a vault that opens.
+fn damage_login(site: &Site, id: &str) {
+    let path = vault_path(&site.config);
+    let entry = CameraId::new(id).unwrap();
+    let entry = entry.entry_id(EntryKind::Credential).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let text = entry.as_str().as_bytes();
+    let found = (0..bytes.len()).filter(|i| bytes[*i..].starts_with(text));
+    let is_damaged = found.into_iter().any(|at| {
+        let mut changed = bytes.clone();
+        changed[at..][text.len()..][30] ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        let key = KeyFile::load(site.config.key_file()).unwrap();
+        let got = Vault::open(&path, key).map(|v| v.get(&entry));
+        matches!(got, Ok(Err(VaultError::CorruptEntry { .. })))
+    });
+    assert!(is_damaged);
+}
+
+/// No key, no vault, or an entry that cannot be read: settings are shown and changed all the same.
+#[test]
+fn without_a_usable_vault_the_password_is_said_to_be_unchecked() {
+    for broken in ["key", "vault", "entry"] {
+        let site = site();
+        match broken {
+            "key" => std::fs::remove_file(site.config.key_file()).unwrap(),
+            "vault" => std::fs::remove_file(vault_path(&site.config)).unwrap(),
+            _ => damage_login(&site, "lawn"),
+        }
+        let files = site.files();
+        for args in [&["lawn"][..], &["lawn", "--sensitivity", "low"]] {
+            let line = detect(&site, args);
+            assert!(
+                line.ends_with("whether a password is stored was not checked)"),
+                "{broken}: {line}"
+            );
+        }
+        assert_eq!(stored(&site, "lawn").sensitivity, Sensitivity::Low);
+        assert_eq!(site.files(), files, "{broken}: nothing is created");
+    }
+}
+
 #[test]
 fn options_change_what_they_name_and_every_change_is_logged_once() {
     let site = site();

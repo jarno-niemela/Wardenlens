@@ -283,7 +283,7 @@ Cameras live in the registry, not in the TOML file, so the settings per camera a
 
 | setting | values | default |
 |---|---|---|
-| `motion_detect` | `auto`, `on`, `off` | `auto` = on if Wardenlens gets no `motion` events from the camera: its catalogue entry lists none, or its model has no entry. A listed channel that lacks a port or a password is a fault to repair: it stays off, and the page says "not watching" with that cause |
+| `motion_detect` | `auto`, `on`, `off` | `auto` = on if Wardenlens gets no `motion` events from the camera: its catalogue entry lists none, or its model has no entry. A listed channel that lacks a port or a password is a fault to repair: it stays off, and the page says "not watching" with that cause. Only the channel that the service uses counts: if a vendor channel with motion has no port and the service therefore uses ONVIF, whose list has no motion, it is on |
 | `motion_method` | `difference`, `average`, `mixture`, `census`, `flow` | `average` |
 | `motion_sensitivity` | `low`, `medium`, `high` | `medium` |
 | `motion_device` | `auto`, `cpu`, `gpu` | `auto` (= CPU for now) |

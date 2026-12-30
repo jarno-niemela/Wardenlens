@@ -1,16 +1,19 @@
 //! `camera motion`: shows and changes how motion is detected in the video of a camera (ADR 0019
-//! section 6). The settings are in the registry; the vault is not opened.
+//! section 6). The settings are in the registry. The vault is only asked whether the camera has a
+//! login, to say what `auto` means for it; without a usable vault all else works.
 
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::config::Config;
+use wardenlens_core::entry::EntryKind;
 use wardenlens_core::motion::{
-    BuiltDevice, BuiltMethod, CameraMotion, ChannelFault, Detection, Fallback, MotionSettings,
+    BuiltDevice, BuiltMethod, ChannelFault, Detection, Fallback, MotionDetect, MotionSettings,
     MotionSettingsEdit, Setting,
 };
 use wardenlens_index::MotionSettingsChange;
+use wardenlens_vault::Vault;
 
-use super::catalogue::camera_motion;
-use super::{CameraCmdError, catalogue, now, open_existing_index};
+use super::catalogue::{StoredLogin, camera_motion};
+use super::{CameraCmdError, catalogue, load_key, now, open_existing_index, vault_path};
 use crate::args::CameraMotionArgs;
 use crate::terminal::Terminal;
 
@@ -56,8 +59,6 @@ pub(super) fn motion(
         .map_err(CameraCmdError::Index)?
         .ok_or(CameraCmdError::NotFound)?;
     let record = camera.record();
-    let of_camera = camera_motion(&entries, record.model(), &record.streams().main);
-
     let settings = if edit == MotionSettingsEdit::default() {
         let stored = index
             .motion_settings(&id)
@@ -82,7 +83,30 @@ pub(super) fn motion(
         }
         change.new
     };
-    show(&id, settings, of_camera, term).map_err(CameraCmdError::Output)
+    // Last, so that a vault that is in use or damaged never holds up a change.
+    let login = match settings.detect {
+        MotionDetect::Auto => stored_login(config, &id),
+        MotionDetect::On | MotionDetect::Off => StoredLogin::NotChecked,
+    };
+    let of_camera = camera_motion(&entries, record.model(), &record.streams().main, login);
+    let detect = reason(settings.detect.decide(of_camera), login);
+    show(&id, settings, detect, term).map_err(CameraCmdError::Output)
+}
+
+/// Whether the vault has a login for the camera. Why it cannot be read is not told: the message could
+/// name an entry.
+fn stored_login(config: &Config, id: &CameraId) -> StoredLogin {
+    let look = || {
+        let entry = id.entry_id(EntryKind::Credential).ok()?;
+        let key = load_key(config.key_file()).ok()?;
+        let vault = Vault::open(&vault_path(config), key).ok()?;
+        vault.get(&entry).ok()
+    };
+    match look() {
+        Some(Some(_)) => StoredLogin::Present,
+        Some(None) => StoredLogin::Missing,
+        None => StoredLogin::NotChecked,
+    }
 }
 
 /// One line per setting that changed, because a change can blind a camera.
@@ -95,7 +119,7 @@ fn log_change(id: &CameraId, change: &MotionSettingsChange) {
 fn show(
     id: &CameraId,
     settings: MotionSettings,
-    camera: CameraMotion,
+    detect: &str,
     term: &mut impl Terminal,
 ) -> std::io::Result<()> {
     let choice = settings.detector();
@@ -113,12 +137,7 @@ fn show(
     };
     let out = term.out();
     writeln!(out, "{id}")?;
-    writeln!(
-        out,
-        "  detect       {}{}",
-        settings.detect.as_str(),
-        reason(settings.detect.decide(camera))
-    )?;
+    writeln!(out, "  detect       {}{}", settings.detect.as_str(), detect)?;
     writeln!(
         out,
         "  method       {}{}",
@@ -135,22 +154,31 @@ fn show(
     writeln!(term.err(), "{NOT_YET}")
 }
 
-/// What `auto` means for the camera.
-fn reason(detection: Detection) -> &'static str {
+/// What `auto` means for the camera. It says that the camera reports motion only if nothing that is
+/// known speaks against it.
+fn reason(detection: Detection, login: StoredLogin) -> &'static str {
     match detection {
         Detection::SetOn | Detection::SetOff => "",
         Detection::NoCameraEvents => {
             " (on for this camera: the catalogue lists no motion events that the service gets from it)"
         }
-        Detection::CameraReports => " (off for this camera: it reports motion itself)",
+        Detection::CameraReports => match login {
+            StoredLogin::Present => " (off for this camera: it reports motion itself)",
+            StoredLogin::Missing => {
+                " (off for this camera: the catalogue lists motion events of its own; no password is stored, and not every camera sends them without one)"
+            }
+            StoredLogin::NotChecked => {
+                " (off for this camera: the catalogue lists motion events of its own; whether a password is stored was not checked)"
+            }
+        },
         Detection::ChannelUnusable(ChannelFault::NoPort) => {
-            " (off for this camera: it reports motion itself, but the catalogue names no port for that)"
+            " (off for this camera: the catalogue lists motion events of its own, but no port for them)"
         }
         Detection::ChannelUnusable(ChannelFault::NoChannelNumber) => {
-            " (off for this camera: it reports motion itself, but its channel number is not known)"
+            " (off for this camera: the catalogue lists motion events of its own, but its channel number is not known)"
         }
         Detection::ChannelUnusable(ChannelFault::NoPassword) => {
-            " (off for this camera: it reports motion itself, but no password is stored for it)"
+            " (off for this camera: the catalogue lists motion events of its own, but no password is stored for it)"
         }
     }
 }

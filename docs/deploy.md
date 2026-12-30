@@ -126,12 +126,14 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
 
 | option | values | default | meaning |
 |---|---|---|---|
-| `--detect` | `auto`, `on`, `off` | `auto` | `auto` is on if the camera's model has no entry in the catalogue, or its entry lists no motion events that the service gets. If they are listed but cannot be received (no port, no channel number, no password), it stays off, because that is a fault to repair |
+| `--detect` | `auto`, `on`, `off` | `auto` | `auto` is on if the camera's model has no entry in the catalogue, or its entry lists no motion events that the service gets. If they are listed but cannot be received (no port, no channel number, no password), it stays off, because that is a fault to repair. Only the channel that the service uses counts: if a vendor channel with motion has no port, and the service therefore uses ONVIF, which lists no motion, `auto` is on |
 | `--method` | `difference`, `average`, `mixture`, `census`, `flow` | `average` | how movement is found |
 | `--sensitivity` | `low`, `medium`, `high` | `medium` | how large something must be to count; `high` finds the smallest |
 | `--device` | `auto`, `cpu`, `gpu` | `auto` | where it is computed; `auto` is the CPU for now |
 
 * So far only the method `average` and the CPU exist. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
+* For `auto` the command also looks whether the vault has a password for the camera. If the vault cannot be read, showing and changing still work, and the output says that the catalogue
+  lists motion events and that the password was not checked. ONVIF is asked without a password too, so there a missing one is shown but is not taken for a fault.
 * An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.
 * Each change is logged with `by="cli"`, the camera id, the setting, the old and the new value. The line is in the output of the command, **not in the log of the service**
   (`docker compose logs`), and `RUST_LOG=warn` hides it.
@@ -410,6 +412,21 @@ Before, a login ended after 12 h without use and after 7 days at the latest.
 **The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings does (schema version 9). An older version then stops with
 `index schema version 9 is newer than the supported 8` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
 copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is.
+
+Without a copy, version 9 can be turned back into version 8; only the motion settings are lost. **Only on version 9** (`sqlite3 index.db 'PRAGMA user_version'` prints 9), with the service
+stopped, as the owner of the file, and **with `-bail`**: without it `sqlite3` goes on after an error and can store the wrong version, and then no version opens the index.
+
+```sh
+sqlite3 -bail index.db <<'SQL'
+BEGIN;
+ALTER TABLE cameras DROP COLUMN motion_detect;
+ALTER TABLE cameras DROP COLUMN motion_method;
+ALTER TABLE cameras DROP COLUMN motion_sensitivity;
+ALTER TABLE cameras DROP COLUMN motion_device;
+PRAGMA user_version = 8;
+COMMIT;
+SQL
+```
 
 For the logins:
 
