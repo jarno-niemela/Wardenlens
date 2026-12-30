@@ -39,7 +39,7 @@ pub(super) struct TickState {
     /// A failed move does not forbid the delete that the floor then demands (a different action).
     pub(super) failed: HashSet<(SegmentId, bool)>,
     pub(super) replans: u32,
-    /// The hot quarantine is evicted for a plan's deletes once per tick.
+    /// The hot quarantine is evicted in place of a plan's deletes once per tick.
     pub(super) hot_quarantine_done: bool,
     /// Listed once per tick, when a plan first needs space on the archive.
     pub(super) archive_quarantine: Option<ArchiveQuarantine>,

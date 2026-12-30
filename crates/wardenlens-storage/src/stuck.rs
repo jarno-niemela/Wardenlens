@@ -38,8 +38,9 @@ pub(crate) enum Tries {
 /// longest ago first ([`last_try`](Self::last_try)): each of them has its turn, also while others
 /// go on failing. Failed moves are the exception: their retry lets in only those whose last try is
 /// the longest ago ([`failed_among`](Self::failed_among)), and as every failure in it counts as a
-/// try, the others have their turn in a later one. Files are asked for with [`held_back`](Self::held_back), to which
-/// the loop adds the freeze, the archive's quarantine with [`excluded`](Self::excluded).
+/// try, the others have their turn in a later one. Rows are asked for with
+/// [`held_back`](Self::held_back) (for the archive's the loop itself adds the freeze), quarantined
+/// files with [`excluded`](Self::excluded).
 #[derive(Debug)]
 pub(crate) struct Stuck<K> {
     failures: HashMap<K, Failure>,
@@ -69,8 +70,8 @@ struct Failure {
 enum Retry {
     /// Ticks since the last retry in which anything was held back.
     Waited(u32),
-    /// Until a tick in which something refuses (a move: fails, whatever the cause). One that only deletes may not have come to the
-    /// files that refused before.
+    /// Until a tick in which something refuses (a move: fails, whatever the cause). One that only
+    /// deletes may not have come to the files that refused before.
     Due,
 }
 
@@ -177,7 +178,7 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         found
     }
 
-    /// As [`held_back`](Self::held_back), but everything while frozen.
+    /// As [`held_back`](Self::held_back), but everything while frozen, unless `tries` lets it in.
     pub(crate) fn excluded<'a>(
         &mut self,
         all: impl Iterator<Item = &'a K> + Clone,

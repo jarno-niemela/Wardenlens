@@ -56,9 +56,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             report.index_errors = report.index_errors.saturating_add(1);
             return;
         };
+        // Video that refuses to be deleted does not free the disk by a move either.
         let refusing = u64::try_from(self.stuck.hot.len()).unwrap_or(u64::MAX);
-        let video = totals.hot.bytes > 0
-            && (current.archive.is_available() || refusing < totals.hot.segments);
+        let video = refusing < totals.hot.segments;
         self.share.begin(actions, video);
         if !video || !self.stuck.hot_quarantine.frozen() {
             let need = HotNeed::Floor(totals.hot.bytes);

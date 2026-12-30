@@ -645,20 +645,34 @@ actions, and the hot volume would fill meanwhile.
   (never video) still go until the emergency reserve is free. When a plan gives up video of the hot volume, quarantined
   files go before it, and for one that refuses the next one goes. One warning per tick and volume tells how many
   quarantined files were deleted.
-- *What this quarantine may cost (#906).* While there is video on the hot volume, refusals of its quarantined files take
-  at most half of a tick's actions, rounded up; with one action, never two ticks in a row. So a folder that refuses never
-  stops the moves and deletions of video. No quarantined file is tried twice in a tick. After 10 ticks with refusals
-  only, the whole quarantine waits for the retry (every 17 ticks), with two exceptions for the files that never refused.
-  Below the emergency reserve they do not wait, and they go before those that refused. When the floor
-  needs files that refused, the retry leaves the first 16 ticks to a plan that gives up video, and begins with the files
-  that never refused there; without such a plan, those that refused are tried after that.
+- *Who may use the actions of a tick (#906).* One rule for both volumes. No file is tried twice in a tick.
+
+  | What | Which actions of the tick |
+  |---|---|
+  | Moves, and deletions of video that nothing speaks against | all that are left |
+  | What may refuse: quarantined files, files that refused before (in a retry), the video of an archive that was given up | only until half of the actions (rounded up) went to deletions that did not work; with one action, not in the tick after one that did not work |
+  | Every deletion that does not work, video that never refused included | counts toward that half |
+  | The hot volume has no video that can move or be deleted | all actions are for all |
+
+  So the share bounds what is *known* to be doubtful. Video that refuses for the first time can take the other half too,
+  until it is marked, or its archive is given up.
+- *When the hot volume's quarantine is given up (#906):* after 10 ticks with refusals only. A file that goes ends this.
+
+  | State | Files that never refused | Files that refused |
+  |---|---|---|
+  | Not given up | every tick | in a retry (every 17 ticks) |
+  | Given up, and there is video that can move or be deleted | in a retry | in a retry |
+  | Given up, no such video, below the emergency reserve | every tick | in a retry |
+
+  With video, its moves and deletions free the reserve. A retry then waits for the plan: when the plan gives up video,
+  the files go in its place, those that never refused first. A rolling buffer (case 3 below) that has nothing to give
+  up in this tick makes the retry wait for one that has. In every other case the bullet above says which file is first.
 - *A floor of the archive that refusals put out of reach.* Its own deletions stop as soon as its free space plus the
   files that can still go no longer reach the floor: they would lose recordings for nothing (case 4 below). When only
   the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.
 - *An archive that deletes nothing.* After 10 ticks in which deletions of a kind (video or quarantine) only failed,
-  nothing of that kind counts as deletable, so the hot volume falls back to case 3 below in time. For archive video half
-  of the actions (with one action: every second tick that needs space) then still go to files never tried, oldest first,
-  so that a long run of such files ends. The hot volume's own video never stops being tried.
+  nothing of that kind counts as deletable, so the hot volume falls back to case 3 below in time. Archive video never
+  tried is then still tried within the share above, oldest first, so that a long run of such files ends. The hot volume's own video never stops being tried.
 - *The hot volume never waits for the archive.* While deletions there only fail, a hot segment is deleted without looking
   for its copy on the archive; if that look fails, only the hot file goes. When the archive's writes have failed until it
   counted as unavailable, one hot segment is deleted before each further try, until a move works.
@@ -679,9 +693,9 @@ actions, and the hot volume would fill meanwhile.
   is judged with all its video, because what refuses to be deleted can still move. If it can do neither, quarantined files
   (never video) can go for a floor out of reach. A file that refuses for the first time is not known before: good
   quarantined files may have gone by then. How long a good quarantined file of the hot volume waits depends on how many
-  files that refuse are older and not yet tried. Below the emergency reserve, and in the first 10 ticks of refusals, half
-  of the actions of each tick go to them (with one action: every second tick). After that only each retry does, so with
-  thousands of them it can take hours. Files that refused before wait as long as every retry finds as many new ones that
+  files that refuse are older and not yet tried. In the first 10 ticks of refusals up to half of the actions of each tick
+  go to them (with one action: every second tick). After that only each retry does, so with thousands of them it can
+  take hours, also below the emergency reserve while there is video. Files that refused before wait as long as every retry finds as many new ones that
   refuse. With one action per tick and a new segment every second tick, an archive at its floor needs every action (one
   deletion and one move for each segment). Then none is left for refusals, and the hot volume can fill before the archive
   is given up. With a segment every third tick nothing was lost in the tests. The default is 64 actions.

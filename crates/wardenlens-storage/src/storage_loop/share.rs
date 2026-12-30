@@ -14,7 +14,7 @@ pub(super) struct Share {
     spent: usize,
     /// One action has no half: the tick after such a deletion is for the others.
     rests: bool,
-    /// The main disk has video that can move or be deleted. Without it nothing needs the other half.
+    /// The main disk has video that did not refuse. Without it nothing needs the other half.
     video: bool,
 }
 
@@ -55,6 +55,56 @@ impl Share {
             Tries::LastResort
         } else {
             self.tries()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_of_the_actions_rounded_up_can_be_lost_while_there_is_video() {
+        for (actions, half) in [(1, 1), (2, 1), (3, 2), (8, 4), (64, 32)] {
+            let mut s = Share::default();
+            for video in [true, false] {
+                s.begin(actions, video);
+                for _ in 0..half {
+                    assert_eq!((s.open(), s.tries()), (true, Tries::Retry), "{actions}");
+                    s.spend();
+                }
+                let after = if video { Tries::Sure } else { Tries::Retry };
+                assert_eq!((s.open(), s.tries()), (!video, after), "{actions}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_one_action_every_second_tick_is_open_whatever_refuses_between() {
+        for (actions, open) in [(1, [true, false, true, false]), (2, [true; 4])] {
+            let mut s = Share::default();
+            for open in open {
+                s.begin(actions, true);
+                assert_eq!(s.open(), open, "{actions}");
+                // In the tick of rest this is video that nothing spoke against.
+                s.spend();
+            }
+            s.begin(actions, true);
+            s.begin(actions, true);
+            assert!(s.open(), "nothing refused in the tick before");
+        }
+    }
+
+    #[test]
+    fn only_a_low_disk_without_video_needs_its_quarantine_at_once() {
+        let mut s = Share::default();
+        for (video, low, tries) in [
+            (false, true, Tries::LastResort),
+            (false, false, Tries::Retry),
+            (true, true, Tries::Retry),
+        ] {
+            s.begin(8, video);
+            assert_eq!(s.hot_quarantine(low), tries);
         }
     }
 }
