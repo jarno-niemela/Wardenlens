@@ -357,7 +357,8 @@ about:blank
   *Amended by #898:* the guards of the start and the end of Chrome were 5 s (`--version`), 8 s (launch, starting page) and 5 s (each
   teardown wait), and they ended tests on a host that was only busy (9 `--version` runs and one launch in the kept gate logs): a cold
   start reads about 250 MB of Chrome from a disk that others use, and TEST-5 (a) asks for 30 s at least. They are now 60 s, 60 s and 30 s. A guard of a
-  test includes the start, so it is `START_GUARD` (180 s: the `--version` run, the launch and the starting page at their longest) **and** the
+  test includes the start, so it is `START_GUARD` (180 s: the sum of the guards of the `--version` run, the launch and the starting page; the commands after
+  them, which adopt the page, have the 20 s of any command and are not in it) **and** the
   test's own 60 s: a start that hangs then fails with its own message, which holds what Chrome wrote, and a slow one does not use up
   the time of the test. The guard of the launch covers its first command also, which had the 20 s of a command.
 

@@ -85,7 +85,15 @@ pub(crate) async fn wait_for_the_starting_page(
 ) -> Result<String, Error> {
     let poll = async {
         loop {
-            let targets = cdp.send(None, "Target.getTargets", json!({})).await?;
+            // Not `send`: its own guard is shorter. This one is longer than what is left of `guard`, which ends the wait.
+            let targets = cdp
+                .send_with_timeout(
+                    None,
+                    "Target.getTargets",
+                    json!({}),
+                    guard.saturating_add(POLL),
+                )
+                .await?;
             if let Some(id) = single_page(&targets)? {
                 return Ok::<String, Error>(id);
             }

@@ -349,9 +349,9 @@ window.__all = Promise.all([
         assert_eq!((&v[4], &v[5], &v[6]), (&json!("aborted"), &json!("404"), &json!("es")), "{v}");
         let r = f
             .page()
-            .set_view_within(700, Theme::Light, SETTLES)
+            .set_view_within(700, Theme::Light, Duration::from_secs(5))
             .await;
-        // The resize removed nothing the page re-sets: re-set it, the page has no handler.
+        // It cannot settle: the page has no handler that sets the attribute again. Set it here.
         drop(r);
         evaluate_promise(
             &f.page(),

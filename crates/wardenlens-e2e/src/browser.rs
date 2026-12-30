@@ -32,8 +32,10 @@ use crate::targets::{adopt, wait_for_the_starting_page};
 /// Launch to the first protocol answer, and from there to the starting page. Like [`VERSION_GUARD`] it only turns a hang
 /// into a clear error: 8 s were too short for a Chrome that was starting on a busy host (#898; 0.9 s when idle).
 pub(crate) const LAUNCH_GUARD: Duration = Duration::from_secs(60);
-/// The longest that a start of Chrome takes before it fails with its own error. A guard of a test that starts Chrome is this
-/// **and** the time for the test itself, so that a slow start neither uses up the test's time nor hides behind its guard.
+/// The three long guards of a start of Chrome: the `--version` run, the launch and the starting page. The commands after them
+/// (the adoption of the page, the list of targets in an error) have the 20 s of any command and are not in this sum. A guard of
+/// a test that starts Chrome is this **and** the time for the test itself, so that a slow start neither uses up the test's time
+/// nor hides behind its guard.
 pub const START_GUARD: Duration = VERSION_GUARD
     .saturating_add(LAUNCH_GUARD)
     .saturating_add(LAUNCH_GUARD);

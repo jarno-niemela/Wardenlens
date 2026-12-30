@@ -275,14 +275,18 @@ pub(crate) fn run_version(
     env: &BTreeMap<String, String>,
     exit_guard: Duration,
 ) -> Result<ChromeVersion, Error> {
-    run_version_with(chrome, env, exit_guard, || {})
+    let is_over = |elapsed, _: &[u8], _: &[u8]| elapsed >= exit_guard;
+    run_version_with(chrome, env, exit_guard, || {}, is_over)
 }
 
+/// [`run_version`] that ends when `is_over` says so, which sees the time since the start and what was read of both outputs.
+/// A test has its own; `exit_guard` is what the error names.
 fn run_version_with(
     chrome: &Path,
     env: &BTreeMap<String, String>,
     exit_guard: Duration,
     on_busy: impl FnMut(),
+    is_over: impl Fn(Duration, &[u8], &[u8]) -> bool,
 ) -> Result<ChromeVersion, Error> {
     let fail = |problem| Error::ChromeVersion {
         path: chrome.to_path_buf(),
@@ -316,7 +320,7 @@ fn run_version_with(
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= exit_guard => {
+            Ok(None) if is_over(started.elapsed(), &out, &errors) => {
                 reap(&mut child);
                 out.append(&mut errors);
                 return Err(fail(VersionProblem::Timeout {
