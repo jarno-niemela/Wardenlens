@@ -170,6 +170,35 @@ fn a_slot_with_a_warm_up_is_told_apart() {
     }
 }
 
+/// The end of every track and the 15 frames that do not train take movement as a warm-up does. A slot with both had the longer
+/// of the two.
+#[test]
+fn a_slot_with_a_light_step_is_told_apart() {
+    let step = Activity::LightStep(LightStep {
+        cause: StepCause::Brightness,
+        changed: nothing(),
+    });
+    let mut stage = Stage::new(MIDNIGHT);
+    stage.frames(700, None);
+    stage.push(step, false);
+    stage.frames(800, None);
+    stage.calm(1);
+    stage.push(step, false);
+    stage.push(Activity::WarmingUp, false);
+    stage.calm(1);
+    // It trains all the same, and says nothing about the next one.
+    stage.push(step, false);
+    stage.windy(1);
+    stage.calm(1);
+    let slots = &stage.json()["slots_of_5_min"];
+    let causes = json!({
+        "too_little_motion": 2,
+        "too_little_motion_and_light_step": 1,
+        "too_little_motion_and_warm_up": 1,
+    });
+    assert_eq!(slots["untrained_by_cause"], causes);
+}
+
 /// A place is learned with 6 hours of motion over at least 17 hours. Each day says how large the mask was at its end.
 #[test]
 fn the_mask_is_told_by_day() {

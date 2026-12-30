@@ -269,6 +269,8 @@ pub(super) struct Measures {
     has_motion: bool,
     /// The running slot has a warm-up in it. A gap, a late frame and damage each start one.
     has_warm_up: bool,
+    /// The running slot has a light step in it.
+    has_light_step: bool,
     days: Vec<Day>,
     movements: Movements,
     probe: Probe,
@@ -294,6 +296,7 @@ impl Measures {
     ) {
         self.span = Some((self.span.map_or(at, |(first, _)| first), at));
         self.has_warm_up |= report.activity == Activity::WarmingUp;
+        self.has_light_step |= matches!(report.activity, Activity::LightStep(_));
         let (kind, seen) = match report.activity {
             _ if is_damaged => ("damaged", Seen::Unknown),
             Activity::WarmingUp => ("warming_up", Seen::Unknown),
@@ -347,10 +350,15 @@ impl Measures {
             *trained = trained.saturating_add(u32::from(end.untrained.is_none()));
         }
         let has_warm_up = std::mem::take(&mut self.has_warm_up);
+        let has_light_step = std::mem::take(&mut self.has_light_step);
         match end.untrained {
-            // A warm-up begins with the end of every track, so movement around it is lost.
+            // Both begin with the end of every track, so movement around them is lost, and what follows does not train: 25 frames
+            // of a warm-up, 15 after a light step.
             Some(Untrained::TooLittleMotion) if has_warm_up => {
                 self.causes.count("too_little_motion_and_warm_up");
+            }
+            Some(Untrained::TooLittleMotion) if has_light_step => {
+                self.causes.count("too_little_motion_and_light_step");
             }
             Some(untrained) => self.causes.count(cause(untrained)),
             None => {}
