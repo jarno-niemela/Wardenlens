@@ -330,6 +330,58 @@ fn an_event_with_a_warm_up_in_it_is_not_judged() {
     assert_eq!(watch.finish(&[]), Err(Unjudged::MissingFrames));
 }
 
+/// What a mask could filter depends on the mode, and only the frames of the event count: here those from 15 to 25.4 s.
+#[test]
+fn the_cells_are_those_of_the_mode_of_the_event() {
+    let mask = MotionMask::from_bytes(learned()).unwrap();
+    let judged = Ok(Finding::NoEvidence);
+    let lost = Err(Unjudged::MissingFrames);
+    // By day from one frame to another, where the mask has learned nothing, and a warm-up at a frame.
+    for (day, warm_up, expected) in [
+        (0..0, 200, (Some(16), judged)),
+        (0..75, 200, (Some(16), judged)),
+        (0..76, 200, (Some(0), judged)),
+        (90..91, 200, (Some(0), judged)),
+        (127..128, 200, (Some(0), judged)),
+        (128..150, 200, (Some(16), judged)),
+        (0..0, 127, (Some(16), lost)),
+        (0..0, 128, (Some(16), judged)),
+    ] {
+        let mut watch = Watch::new(event(15, 20));
+        for frame in 0..150 {
+            let mut report = report(frame, &[]);
+            if day.contains(&frame) {
+                report.mode = Mode::Day;
+            }
+            if frame == warm_up {
+                report.activity = Activity::WarmingUp;
+            }
+            let at = START + i64::try_from(frame).unwrap() * 200;
+            watch.observe(&report, at, &mask);
+        }
+        let found = (watch.cells, watch.finish(&[]));
+        assert_eq!(found, expected, "{day:?} {warm_up}");
+    }
+}
+
+/// The service shows it for good, so frames that are missing after that change nothing.
+#[test]
+fn what_is_real_stays_so_when_frames_are_missed_later() {
+    let mask = MotionMask::new();
+    let away = [Blob::for_test(place(20, 5), TrackId::for_test(1))];
+    let mut watch = Watch::new(event(15, 20));
+    for frame in 0..150 {
+        let is_moving = (80..90).contains(&frame);
+        let mut report = report(frame, if is_moving { &away } else { &[] });
+        if frame == 100 {
+            report.activity = Activity::WarmingUp;
+        }
+        let at = START + i64::try_from(frame).unwrap() * 200;
+        watch.observe(&report, at, &mask);
+    }
+    assert_eq!(watch.finish(&[]), Ok(Finding::MovedOutside));
+}
+
 /// The times are those of the event: what moves before the look-back or after the last look does not count.
 #[test]
 fn only_what_moves_during_the_event_counts() {
@@ -420,6 +472,18 @@ async fn what_two_files_show_is_not_judged() {
         let found = result(pictures(dir.path(), ""), &files, event).await;
         assert_eq!(found, expected, "{start} {close}");
     }
+}
+
+/// A short file began since, but only the long one before it has the time of the event.
+#[tokio::test]
+async fn a_file_that_began_long_before_is_played() {
+    let dir = tempfile::tempdir().unwrap();
+    let calm = picture(&[]);
+    let long = film(dir.path(), "long", 0, 80, |_| &calm);
+    let short = film(dir.path(), "short", 40_000, 4, |_| &calm);
+    let files = [long, short];
+    let found = result(pictures(dir.path(), ""), &files, event(72, 74)).await;
+    assert_eq!(found, Ok(Finding::NoEvidence));
 }
 
 /// A decoder can only start at a keyframe, and the pictures of a GOP belong together.

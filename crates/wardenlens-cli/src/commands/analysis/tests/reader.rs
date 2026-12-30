@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use super::super::input::Segment;
-use super::super::reader::{Cause, Hole, Piece, play};
+use super::super::reader::{Cause, Hole, Piece, play, stretches};
 use super::{START, clip, clips, recording, write};
 use crate::test_support::ThreadLog;
 
@@ -683,4 +683,29 @@ fn a_read_only_directory_is_enough_and_stays_as_it_is() {
     mode(dir.path(), 0o700);
     assert_eq!(told, vec![Gop(true, 0, 2900, 30)]);
     assert_eq!(before, after);
+}
+
+/// Times that go back in one file are no second file, and no file is longer than 600 s, whatever its last GOP says.
+#[test]
+fn the_stretches_of_a_file_are_in_order_and_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = clip().1[0];
+    let gop = |at: u64, pictures: usize| (at, 200, vec![picture; pictures]);
+    let gops = [
+        gop(0, 10),
+        gop(1000, 1),
+        gop(4000, 10),
+        gop(2500, 1),
+        gop(6000, 10),
+        gop(599_000, 10),
+    ];
+    let stretches = |path: PathBuf| {
+        let found = stretches(&Segment { path, start: START }).into_iter();
+        let after = found.map(|(from, to)| (from - START, to - START));
+        after.collect::<Vec<_>>()
+    };
+    let expected = [(0, 2000), (2500, 2700), (4000, 8000), (599_000, 600_000)];
+    let file = write(dir.path(), "file", &recording(&gops));
+    assert_eq!(stretches(file), expected);
+    assert_eq!(stretches(dir.path().join("none")), []);
 }
