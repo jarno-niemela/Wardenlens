@@ -221,7 +221,7 @@ impl Ws {
 // ---- sources the tests script -----------------------------------------------------------------
 
 /// A source the test drives by hand.
-struct Scripted(mpsc::UnboundedReceiver<Result<SourceItem, SourceError>>);
+pub(super) struct Scripted(pub(super) mpsc::UnboundedReceiver<Result<SourceItem, SourceError>>);
 
 impl EventDriver for Scripted {}
 impl EventDriver for Failing {}
@@ -234,6 +234,21 @@ impl SignalSource for Scripted {
             None => std::future::pending().await,
         }
     }
+}
+
+/// Motion that begins at `wall`, for [`Scripted`].
+pub(super) fn motion_starts(camera: &str, wall: i64, mono: &InstantClock) -> SourceItem {
+    let at = Arrival {
+        wall: wardenlens_core::time::UnixMs::new(wall).unwrap(),
+        mono: wardenlens_core::time::MonotonicClock::now(mono),
+    };
+    SourceItem::Signal(wardenlens_core::events::RawSignal::new(
+        CameraId::new(camera).unwrap(),
+        wardenlens_core::events::EventKind::Motion,
+        EventSource::Onvif,
+        wardenlens_core::events::SignalState::Active,
+        at,
+    ))
 }
 
 /// A source that fails for good at once, and one that panics: neither may touch a camera.
@@ -552,21 +567,25 @@ async fn show_and_its_cursor_work_over_the_real_index() {
     for (show, want) in choices {
         let mut seen = Vec::new();
         let mut next = String::new();
+        let mut ended = false;
         for page in 0..want.len() {
             let (status, body) = svc
                 .get(&format!("/api/v1/events?limit=1{show}{next}"))
                 .await;
             assert_eq!(status, 200, "{show}: {body}");
             seen.push(body["events"][0]["id"].as_u64().unwrap());
-            match body["next_cursor"].as_str() {
-                Some(cursor) => next = format!("&cursor={cursor}"),
-                None => assert_eq!(page + 1, want.len(), "{show}"),
+            if let Some(cursor) = body["next_cursor"].as_str() {
+                next = format!("&cursor={cursor}");
+            } else {
+                assert_eq!(page + 1, want.len(), "{show}");
+                ended = body["next_cursor"].is_null();
             }
             if page == 0 {
                 cursors.push(next.clone());
             }
         }
         assert_eq!(seen, want, "{show}");
+        assert!(ended, "{show}: the last page has no cursor");
     }
     for (i, cursor) in cursors.iter().enumerate() {
         for (j, (show, _)) in choices.iter().enumerate() {
@@ -647,7 +666,13 @@ impl wardenlens_core::events::EventStore for Slow {
 /// success when it stops in time.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
-    for (stalls, clean) in [(true, false), (false, true)] {
+    for (stalls, hangs, judge_hangs, clean) in [
+        (true, false, false, false),
+        // The same for the video analysis (#822) and the judges (#824).
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
         let site = Site::new();
         let (feed, source) = mpsc::unbounded_channel();
         let hub = Arc::new(events::Hub::new());
@@ -663,18 +688,10 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
             snapshots,
             events::Tuning::default(),
         );
-        let at = Arrival {
-            wall: wardenlens_core::time::UnixMs::new(wall.load(Ordering::SeqCst)).unwrap(),
-            mono: wardenlens_core::time::MonotonicClock::now(&mono),
-        };
-        feed.send(Ok(SourceItem::Signal(
-            wardenlens_core::events::RawSignal::new(
-                CameraId::new("cam-ev").unwrap(),
-                wardenlens_core::events::EventKind::Motion,
-                EventSource::Onvif,
-                wardenlens_core::events::SignalState::Active,
-                at,
-            ),
+        feed.send(Ok(motion_starts(
+            "cam-ev",
+            wall.load(Ordering::SeqCst),
+            &mono,
         )))
         .unwrap();
         wardenlens_core::events::EventFeed::recv(&mut watching.feed)
@@ -690,6 +707,10 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
         let parts = Parts {
             running: Vec::new(),
             events: service,
+            analysis: (
+                super::super::analysis::Service::fake(hangs),
+                super::super::judge::Service::fake(judge_hangs),
+            ),
             storage,
             http: tokio::spawn(async {}),
             stop_http: CancelToken::new(),
@@ -710,7 +731,11 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
             &ConnectionStats::default(),
         )
         .await;
-        assert_eq!(result.is_ok(), clean, "stalls={stalls}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            clean,
+            "stalls={stalls}, hangs={hangs}: {result:?}"
+        );
         assert!(started.elapsed() < GUARD, "{:?}", started.elapsed());
     }
 }

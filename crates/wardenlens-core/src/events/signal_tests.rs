@@ -107,3 +107,29 @@ fn raw_signal_may_carry_client_disconnect_so_the_engine_can_count_the_drop() {
     );
     assert!(!s.kind.is_event_kind());
 }
+
+#[test]
+fn an_earlier_arrival_keeps_both_clocks_together() {
+    let (min, max) = (UnixMs::MIN.as_i64(), UnixMs::MAX.as_i64());
+    let t0 = 1_700_000_000_000;
+    for (wall, mono, want_wall) in [
+        (t0, 5_000, t0),
+        (t0, 4_999, t0 - 1),
+        (t0, 0, t0 - 5_000),
+        // Later: that has not happened yet.
+        (t0, 5_001, t0),
+        (min + 10, 0, min),
+        // A broken clock is not turned into a time.
+        (min, 0, min),
+        (max, 0, max),
+        (max - 1, 4_999, max - 2),
+    ] {
+        let now = Arrival {
+            wall: UnixMs::new(wall).unwrap(),
+            mono: MonoMs::from_millis(5_000),
+        };
+        let at = now.at(MonoMs::from_millis(mono));
+        assert_eq!(at.wall.as_i64(), want_wall, "{wall} {mono}");
+        assert_eq!(at.mono.as_millis(), mono.min(5_000));
+    }
+}

@@ -39,6 +39,12 @@ impl DecoderCommand {
         })
     }
 
+    /// The decoder's file.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
     /// No shell, an empty environment, three pipes. The child is killed when its handle is dropped, whatever drops it.
     pub(crate) fn build(&self) -> Command {
         let mut command = Command::new(&self.launcher);

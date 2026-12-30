@@ -37,6 +37,8 @@ fn ev(id: u64, camera: &str, started: i64, ended: Option<i64>, reason: Option<&s
         ended_at: ended,
         end_reason: reason.map(str::to_owned),
         truncated: false,
+        verdict: None,
+        filter_reason: None,
     }
 }
 

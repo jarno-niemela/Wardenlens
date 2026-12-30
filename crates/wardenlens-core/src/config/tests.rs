@@ -493,6 +493,46 @@ fn sections_must_be_tables() {
     }
 }
 
+// --- [analysis] -----------------------------------------------------------------------------
+
+#[test]
+fn the_analysis_is_on_unless_it_is_switched_off() {
+    let enabled =
+        |section: &str| parse(&format!("{MINIMAL}\n{section}\n")).map(|c| c.analysis_enabled());
+    assert_eq!(enabled(""), Ok(true), "no section");
+    assert_eq!(enabled("[analysis]"), Ok(true), "an empty section");
+    assert_eq!(enabled("[analysis]\nenabled = true"), Ok(true));
+    assert_eq!(enabled("[analysis]\nenabled = false"), Ok(false));
+}
+
+#[test]
+fn a_mistake_in_the_analysis_section_is_an_error_and_not_the_default() {
+    let error = |section: &str| parse(&format!("{section}\n{MINIMAL}")).unwrap_err();
+    for value in ["0", "\"false\"", "[]", "{}"] {
+        assert_eq!(
+            error(&format!("[analysis]\nenabled = {value}")),
+            ConfigError::WrongType {
+                key: "analysis.enabled"
+            },
+            "{value}"
+        );
+    }
+    assert_eq!(
+        error("analysis = false"),
+        ConfigError::WrongType { key: "analysis" }
+    );
+    // The other values are constants of ADR 0017, not keys.
+    for key in ["enable = false", "enabled = false\nfps = 5"] {
+        assert_eq!(
+            error(&format!("[analysis]\n{key}")),
+            ConfigError::UnknownKey {
+                section: "analysis"
+            },
+            "{key}"
+        );
+    }
+}
+
 // --- invariant: unknown fields, size bound --------------------------------------------------
 
 #[test]

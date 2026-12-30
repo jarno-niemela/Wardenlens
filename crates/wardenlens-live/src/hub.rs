@@ -17,7 +17,7 @@ use wardenlens_core::video::Frame;
 use wardenlens_mp4::LiveFragment as Mp4Fragment;
 
 use crate::limits::Caps;
-use crate::window::{JoinError, State};
+use crate::window::{JoinError, Joiner, State};
 
 /// Why a subscription was refused. One variant per cause (ERR-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -201,6 +201,7 @@ impl<C: MonotonicClock> LiveHub<C> {
         HubHandle {
             inner: Arc::clone(&self.inner),
             clock: Arc::clone(&self.clock),
+            in_process: false,
         }
     }
 
@@ -301,6 +302,7 @@ impl<C: MonotonicClock> LiveHub<C> {
 pub struct HubHandle<C> {
     inner: Arc<Inner>,
     clock: Arc<C>,
+    in_process: bool,
 }
 
 impl<C> Clone for HubHandle<C> {
@@ -308,11 +310,22 @@ impl<C> Clone for HubHandle<C> {
         Self {
             inner: Arc::clone(&self.inner),
             clock: Arc::clone(&self.clock),
+            in_process: self.in_process,
         }
     }
 }
 
 impl<C: MonotonicClock> HubHandle<C> {
+    /// A handle for a subscriber that is part of the service, not a viewer (ADR 0017 section 1). Its subscriptions
+    /// neither count for `live.max_streams` nor are refused by it, so its user must bound them.
+    #[must_use]
+    pub fn in_process(&self) -> Self {
+        Self {
+            in_process: true,
+            ..self.clone()
+        }
+    }
+
     /// A new all-frames subscriber: see [`HubHandle::subscribe_mode`].
     ///
     /// # Errors
@@ -332,7 +345,11 @@ impl<C: MonotonicClock> HubHandle<C> {
     pub fn subscribe_mode(&self, mode: Mode) -> Result<Subscription, HubError> {
         let now = self.clock.now();
         let mut st = self.inner.lock();
-        match st.join(now, &self.inner.caps, matches!(mode, Mode::Keyframes)) {
+        let joiner = Joiner {
+            keyframes: matches!(mode, Mode::Keyframes),
+            in_process: self.in_process,
+        };
+        match st.join(now, &self.inner.caps, joiner) {
             Ok(j) => Ok(Subscription {
                 inner: Arc::clone(&self.inner),
                 id: j.id,

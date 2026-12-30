@@ -6,7 +6,7 @@
 - Amends: ADR 0002 "Consequences" (connection budget: section 1 here), ADR 0003 "Decision" (decoding starts on the CPU, H.265 is not analysed: sections 1 and 2),
   ADR 0004 section 8 (new crate `decode`: section 2 here), ADR 0013 section 8 (the image gains the decoder: section 2 here),
   ADR 0007 sections 1, 4, 5, 8, 9 and 12 (the verdict: sections 6 to 8 here), ADR 0014 section 4.7 (one more pinned child process: section 2 here),
-  ADR 0008 sections 1 and 10 (the sub session is permanent for an analysed camera; no recap of a filtered event: sections 1 and 7 here)
+  ADR 0008 sections 1 and 10 (the sub session of an analysed camera is held whenever the camera serves it; no recap of a filtered event: sections 1 and 7 here)
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
 - Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
 
@@ -53,6 +53,25 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
   subscriber takes no permit of ADR 0008 section 7.
 - **Connections per analysed camera: two RTSP sessions (main and sub), always, plus the event channel if the camera has one.** Before: one, and the second on demand. ADR 0002
   measured two clients per camera; a second session held for days is not measured (risk 1).
+- **The other users of the camera come first** (#822). So the lease is not held at every moment:
+  - The analysis asks for the sub stream only when the main stream has run for 10 s, and gives its lease back when the main stream is lost: a camera with room for one session
+    gives it to the recording. It then rests 1 minute, doubling to 15 with each loss of the main stream. Only an hour with both streams makes that rest 1 minute again: if the
+    second session is what makes the camera drop the main one, the gaps in the recording become rare.
+  - No video in 30 s, a refused session, or the third break without 5 minutes of video in between ends the lease too. The rest is 1 minute, doubling to 15, and 1 again after 5
+    minutes of video without a break.
+  - A refused login or session ends the lease **whenever it comes**, also long after the start and while the decoder waits: one attempt, not a row of them. A refused login, a wrong
+    codec, B-frames and a refused sandbox rest 15 minutes at once. A decoder that does not exist gives the lease back as well.
+  - Two failed connections in a row end the lease as well, also if the camera closes them without an answer or does not answer: some cameras do that after a wrong password. The
+    event sources have the same limit (ADR 0012 section 5.4). The growing rest follows. A connection that opens sets the count back. That is at most 14 attempts in the first hour
+    and 8 in each later one.
+  - When only the decoder restarts, the lease is kept.
+  - **The login guard of the event sources (ADR 0012 section 5.4) is not used**; it is part of the vendor drivers. The event source and the sub stream of a camera therefore count
+    refused logins apart. The sub stream adds one at once and then at most 4 an hour, and none if the password is wrong from the start, because then the main stream does not run.
+- **A viewer gets what he would get without the analysis** (#822). He never waits for a rest. If he is the first one since the linger time and the session of the analysis has no
+  video at that moment, he gets a new session at once instead of the rest of its attempt or backoff. A session with video is never cut. This is one new
+  session per linger time at most, as many as viewers alone can start. After a refused login his session also tries again every few seconds until the linger time after him is
+  over, as before this ADR. **One limit:** a connection that has gone silent without an error counts as one with video until the idle timeout of 10 s, and who comes in that time
+  joins it: he sees the last pictures, and the new connection comes up to about 12 s later.
 - **No verdict, so every event is shown:** no sub stream configured, a codec other than H.264 (H.265 included), B-frames, or a camera whose sub session is down. The analysis
   state names the cause (section 9).
 - A camera without an event channel gets no events from this ADR. The analysis judges events, it does not raise them.
@@ -315,8 +334,24 @@ Everything else is ignored and counted.
   kept after its close (below), becomes `none`.
 - `Judged { id, camera, verdict, at }` changes the event and emits one `Updated` with the whole event. An unchanged verdict emits nothing.
 
+**The two clocks of an input belong to the same instant.** The engine counts from one to the other, so `wall` is the time at which `mono` was read, for a frame that arrived
+some time ago too.
+
 **Deadlines** (engine timers on the monotonic clock): `pending` becomes `none` 10 s after the open, or at 30 s if a second look is running (the judge says so by `Judged` with
 `pending`). So no event stays pending because something hangs.
+
+**The way of an event to its verdict (#824).** Each analysed camera has one task with its own mask and judge.
+
+| from | queue | to | when it is full |
+|---|---|---|---|
+| analysis | ring of 10 s | judge | the oldest report goes; the hole in the frame numbers is doubt |
+| engine | 64 per camera: opened (with the first activity and the open on the monotonic clock), closed | judge | the notice is dropped and logged. That takes over 3 minutes in which the judge reads nothing and renews no lease, so the events are `none` already |
+| judges | 256 for all: leases, verdicts | engine | the judge waits, and drops nothing: a lost `real` would leave an event hidden. It renews no lease meanwhile |
+
+The engine reads the messages of the judges after those of the event sources and never waits for them. A verdict counts with the time at which the engine reads it, so one that
+waited does not get past its deadline. The judge reads what the engine tells it before it looks at the next frame. Each judgement is one line in the log with the camera id, the
+event, the verdict and the reason; at most 30 lines per camera in half an hour are at `info`, the others at `debug`, and the next one says how many they were. The counts of section 8
+are kept beside the open events. They count every closed `motion` event once, by its present verdict, and are logged at a clean stop.
 
 **After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps **every** closed `motion` event for 30 s after its
 close, with its `pending` deadline; at most 14 per camera (the open limit gives 10 + 3 in 30 s, and one was open before). A verdict for a kept event emits `Updated` with the end
@@ -327,8 +362,9 @@ look still changes it.
 **At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources
 that are still active open a **new** event at once: it costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old event becomes later does
 not matter to it. **It starts at the instant of the close on the clock of the input that triggers it** (that input's wall time minus the monotonic time since the close), never
-after that input: where the old one ends, unless the wall clock was stepped meanwhile. Then the step heals with this event, and after a step back it may start before the stored
-end of the old one. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
+after that input: where the old one ends, unless the wall clock was stepped meanwhile or the old event was opened by a late signal. Then the step heals with this event, and after a step back it may start before the stored
+end of the old one. If the wall time of that input is exactly the smallest or the largest one there is (the clamp values of a clock outside 2000 to 2099), it says nothing, and the
+new event starts at the stored end of the old one; it would start in 2000 otherwise and be pruned (#824). `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched are released and
 count as active from that verdict on, but not from before the stored end of the old event.
 
 **A doubtful event in wind that never stops still latches.** If somebody walks through such a cloth and the next event opens within about 18 s (15 s and the look-back), it is `none`, or `real` if he is seen
@@ -346,8 +382,9 @@ with a row it closes (#819). `Shutdown` treats the events the engine holds, open
 rows whose `ended_at` (when the motion stopped; the close comes `hold` later) lies less than 30 s plus the longest `hold` allowed, so 90 s, before the **newest stored time**
 (the latest end of any segment or filtered event) become `none` too. Start-up knows only the present `hold`, not that of the run that crashed, and an event that waited for the
 open limit closes up to 40 s after its end with any `hold` (corrected by #819). What ended after the start of this run is left out, because the recorders do not wait for the
-event store; if nothing is left, every `filtered` row becomes `none`. Unless the clock was set back or forward shortly before the crash, the newest stored time is never later
-than the crash, so none is missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
+event store; if nothing is left, every `filtered` row becomes `none`. Unless the clock was set back or forward before the crash, however long before, the newest stored time is never later
+than the crash, so none is missed; some that closed up to a segment length earlier are shown again as well. After such a step a finished recovery time (below), or recordings from a clock that was ahead, can keep
+one hidden until the clock has passed that time. All these events may have turned real in the part nobody saw.
 
 **Dying between two of these steps is safe (#819).** The newest stored time is itself stored (table `event_recovery`, one row) before the first reset, as unfinished, and the
 last reset marks it finished in its own transaction. A start that finds an unfinished one uses it, so a run that records but dies before its recovery is done does not move the
@@ -424,7 +461,8 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names
-camera id and cause once per change, never an address.
+camera id and cause once per change, never an address; a new reason for the same cause is a line too. The same line comes at most every 15 minutes for one camera, and
+`warming_up` only when it lasts over a minute (#822).
 
 ## 10. Evaluation
 
@@ -491,8 +529,8 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 
 ## Residual risks
 
-1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, `analysis.enabled = false` ends
-   it; the wiring task checks this on the live system.
+1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, the rests of section 1 make that rare, and
+   `analysis.enabled = false` ends it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
    whole event, is not larger than R2 allows and moves less than 4 cells. Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
    seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.

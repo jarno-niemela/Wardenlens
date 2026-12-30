@@ -61,6 +61,22 @@ cause (ADR 0017 section 9):
 | `sandbox_unavailable` | a kernel before 6.12 or without Landlock, the service runs as root, or a limit could not be set | see the check below for the reason |
 | `decoder_failed` | the decoder ended or gave no pictures; it is started again after 1 to 60 s | look at the log; it has the decoder's last messages |
 
+**What the filter decides** is in the log too (#824): one line `motion event judged` per judgement, with the camera id, the event, the verdict and the
+reason. `usual_motion` hides the event from Recent, unless the verdict came too late; every other reason shows it. The line is written before the event
+service takes the verdict, so **Recent is right where the two differ**; a verdict that was not taken has the line `the engine refused a verdict` at `debug`.
+
+The value `mask` in these lines says how what was learned is used:
+
+| `mask` | meaning |
+|---|---|
+| `learning` | nothing is learned yet, so nothing is hidden. That takes days, and starts again with every start of the service, because it is kept in memory only |
+| `active` | usual motion in the learned places is hidden |
+| `too_large` | the learned places cover more than a quarter of the picture, so nothing is hidden |
+
+A line `a place with usual motion was learned` comes when a place is added; its `mask` says whether motion there is hidden from now on. The warning `the judge of
+the motion events has ended` means that nothing of that camera is filtered until the next start; its events are all shown. A clean stop logs the number of
+events by verdict for each camera.
+
 To see the reason by hand:
 
 ```sh

@@ -102,6 +102,80 @@ impl<'a> ValidFrame<'a> {
     }
 }
 
+/// A [`Report`] that can be kept or sent to another task.
+///
+/// Its size is bounded like that of the report: at most about 32 KB, with the
+/// most blobs and tracks there can be, and a few hundred bytes for a usual one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptReport {
+    frame: u64,
+    mode: Mode,
+    is_plain: bool,
+    ended: Box<[EndedTrack]>,
+    activity: KeptActivity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeptActivity {
+    WarmingUp,
+    LightStep(LightStep),
+    Valid {
+        cells: CellSet,
+        is_settling: bool,
+        blobs: Box<[Blob]>,
+        joined: Box<[JoinedTracks]>,
+    },
+}
+
+impl From<Report<'_>> for KeptReport {
+    fn from(report: Report<'_>) -> Self {
+        Self {
+            frame: report.frame,
+            mode: report.mode,
+            is_plain: report.is_plain,
+            ended: report.ended.into(),
+            activity: match report.activity {
+                Activity::WarmingUp => KeptActivity::WarmingUp,
+                Activity::LightStep(step) => KeptActivity::LightStep(step),
+                Activity::Valid(valid) => KeptActivity::Valid {
+                    cells: valid.cells,
+                    is_settling: valid.is_settling,
+                    blobs: valid.blobs.into(),
+                    joined: valid.joined.into(),
+                },
+            },
+        }
+    }
+}
+
+impl KeptReport {
+    /// The report as the analyser gave it.
+    #[must_use]
+    pub fn report(&self) -> Report<'_> {
+        Report {
+            frame: self.frame,
+            mode: self.mode,
+            is_plain: self.is_plain,
+            ended: &self.ended,
+            activity: match &self.activity {
+                KeptActivity::WarmingUp => Activity::WarmingUp,
+                KeptActivity::LightStep(step) => Activity::LightStep(*step),
+                KeptActivity::Valid {
+                    cells,
+                    is_settling,
+                    blobs,
+                    joined,
+                } => Activity::Valid(ValidFrame {
+                    cells: *cells,
+                    is_settling: *is_settling,
+                    blobs,
+                    joined,
+                }),
+            },
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl<'a> ValidFrame<'a> {
     /// A frame for tests of what judges or learns from frames. It is not

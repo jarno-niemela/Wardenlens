@@ -3,6 +3,9 @@
 //! [`Hub`]. **It never awaits the store**: a step is a handful of ordered-map operations and one
 //! `Hub::publish`, so R7 does not depend on the database.
 //!
+//! What the judges send comes in a queue of its own, which is read after the intake, and what they have
+//! to know is offered without waiting ([`Judges`]).
+//!
 //! The task ends when every sender of the intake is gone (the orchestrator drops them after the
 //! sources have stopped, so the queue is drained first) and then feeds `Shutdown`, which closes
 //! every open event as `restart` (a truncated event) and publishes those closes like any other
@@ -15,11 +18,12 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
-    Arrival, Engine, EngineCounters, EngineInput, EventSource, SourceItem, Transition,
+    Arrival, Engine, EngineCounters, EngineInput, EventId, EventSource, SourceItem,
 };
-use wardenlens_core::time::{Clock, MonotonicClock};
+use wardenlens_core::time::{Clock, MonoMs, MonotonicClock};
 
 use super::hub::Hub;
+use super::judges::{FromJudge, Judges};
 use super::wall_ms;
 
 /// The engine's tick (ADR 0007 section 6).
@@ -42,9 +46,9 @@ pub(crate) enum Item {
 /// Runs until the intake is closed and empty, then closes the open events. Returns the engine so a
 /// caller can read its counters.
 pub(crate) async fn run<W: Clock, M: MonotonicClock>(
-    mut engine: Engine,
+    engine: Engine,
     hub: Arc<Hub>,
-    mut intake: mpsc::Receiver<Item>,
+    (mut intake, mut judged): (mpsc::Receiver<Item>, mpsc::Receiver<FromJudge>),
     (wall, mono): (W, M),
     tick: Duration,
 ) -> Engine {
@@ -54,8 +58,12 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
         wall: wall_ms(&wall),
         mono: mono.now(),
     };
-    let mut out = Vec::new();
-    let mut seen = Seen::default();
+    let mut steps = Steps {
+        engine,
+        hub,
+        judges: Judges::default(),
+        seen: Seen::default(),
+    };
     loop {
         let input = tokio::select! {
             biased;
@@ -72,20 +80,30 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
                     Some(EngineInput::Lost { camera, source, at: now() })
                 }
             },
+            Some(message) = judged.recv() => match message {
+                FromJudge::Join { camera, notices } => {
+                    steps.judges.join(camera, notices);
+                    None
+                }
+                // The frame may be older than what the engine has seen since; the lease counts from it.
+                FromJudge::Analysed { camera, frame } => {
+                    Some(EngineInput::Analysis { camera, at: now().at(frame) })
+                }
+                // Not the time of the evidence: a verdict that waited here must meet its deadline.
+                FromJudge::Judged { camera, id, verdict } => {
+                    Some(EngineInput::Judged { id, camera, verdict, at: now() })
+                }
+            },
             _ = ticker.tick() => Some(EngineInput::Tick(now())),
         };
-        if let Some(input) = input {
-            step(&mut engine, &hub, input, &mut out, &mut seen);
+        match input {
+            Some(input @ EngineInput::Judged { id, .. }) => steps.judged(id, input, now().mono),
+            Some(input) => steps.step(input, now().mono),
+            None => {}
         }
     }
-    step(
-        &mut engine,
-        &hub,
-        EngineInput::Shutdown(now()),
-        &mut out,
-        &mut seen,
-    );
-    engine
+    steps.step(EngineInput::Shutdown(now()), now().mono);
+    steps.engine
 }
 
 /// The counters already logged, so each increase is logged once.
@@ -96,17 +114,43 @@ pub(super) struct Seen {
     evicted: u64,
 }
 
-fn step(
-    engine: &mut Engine,
-    hub: &Hub,
-    input: EngineInput,
-    out: &mut Vec<Transition>,
-    seen: &mut Seen,
-) {
-    out.clear();
-    engine.step(input, out);
-    hub.publish(std::mem::take(out));
-    report(engine.counters(), seen);
+/// The engine and what follows each of its steps.
+struct Steps {
+    engine: Engine,
+    hub: Arc<Hub>,
+    judges: Judges,
+    seen: Seen,
+}
+
+impl Steps {
+    /// One step, taken at `now`: never before an instant the engine knows, because all use one clock.
+    fn step(&mut self, input: EngineInput, now: MonoMs) {
+        let mut out = Vec::new();
+        self.engine.step(input, &mut out);
+        // Before the next step: the engine knows a closed event for a while only.
+        self.judges.tell(&self.engine, &out, now);
+        self.hub.publish(out);
+        report(self.engine.counters(), &mut self.seen);
+    }
+
+    /// The step of a verdict on event `id`. The judge has logged it before the engine decides, so a verdict that comes
+    /// too late is logged here once more.
+    fn judged(&mut self, id: EventId, input: EngineInput, now: MonoMs) {
+        let ignored = |c: EngineCounters| {
+            let unknown = c
+                .verdicts_unknown_event
+                .saturating_add(c.verdicts_wrong_kind);
+            c.verdicts_refused.saturating_add(unknown)
+        };
+        let before = ignored(self.engine.counters());
+        self.step(input, now);
+        if ignored(self.engine.counters()) > before {
+            tracing::debug!(
+                event = id.get(),
+                "the engine refused a verdict; the event stays as it is"
+            );
+        }
+    }
 }
 
 /// Logs each counter that says something is wrong, once per increase.

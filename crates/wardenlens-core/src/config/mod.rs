@@ -32,6 +32,7 @@
 //! | `auth.session_idle_secs`, `auth.session_absolute_secs` | 34560000, 0 (no absolute limit) | 600-34560000, 0 or 3600-34560000, idle at most a non-zero absolute; a set absolute also caps the idle default |
 //! | `ui.assets_dir` | unset (no UI) | absolute, canonical, not equal to or inside a root, the database directory or the secrets directory |
 //! | `service.environment` | `production` | `production` or `staging` |
+//! | `analysis.enabled` | `true` | the video analysis (ADR 0017 section 9); `false` opens no sub session and starts no decoder |
 //!
 //! # Docker
 //! On Docker's default bridge network the process must listen on all container interfaces, so the
@@ -136,6 +137,7 @@ pub struct Config {
     web: web::Web,
     limits: limits::Limits,
     mode_max: Mode,
+    analysis_enabled: bool,
 }
 
 impl Config {
@@ -163,16 +165,7 @@ impl Config {
         let key_file = path(secrets, "key_file", "secrets.key_file")?;
         check_layout(&hot_root, &archive_root, &database_path, &key_file)?;
 
-        let hot_min_free = min_free(
-            storage,
-            "hot_min_free_percent",
-            "storage.hot_min_free_percent",
-        )?;
-        let archive_min_free = min_free(
-            storage,
-            "archive_min_free_percent",
-            "storage.archive_min_free_percent",
-        )?;
+        let [hot_min_free, archive_min_free] = floors(storage)?;
         let hot_max_age_secs = ranged(
             storage,
             "hot_max_age",
@@ -226,6 +219,7 @@ impl Config {
             web,
             limits,
             mode_max: gate::parse_ceiling(&root)?,
+            analysis_enabled: analysis_enabled(&root)?,
         })
     }
 
@@ -256,6 +250,13 @@ impl Config {
     )]
     const fn gated_value_set(&self, _key: &str) -> bool {
         false
+    }
+
+    /// `analysis.enabled`: whether the sub stream of each camera is analysed. It is the only key
+    /// of the analysis; every other value is a constant of ADR 0017.
+    #[must_use]
+    pub const fn analysis_enabled(&self) -> bool {
+        self.analysis_enabled
     }
 
     /// The address the API listens on; already checked by [`bind::check_bind`].
@@ -487,9 +488,25 @@ fn section<'a>(parent: &'a Table, name: &'static str) -> Result<&'a Table, Confi
     }
 }
 
+fn analysis_enabled(root: &Table) -> Result<bool, ConfigError> {
+    let analysis = section(root, "analysis")?;
+    reject_unknown(analysis, &keys::ANALYSIS)?;
+    boolean_or(analysis, "enabled", "analysis.enabled", true)
+}
+
+/// A flag that is off when it is absent.
 fn boolean(t: &Table, name: &str, key: &'static str) -> Result<bool, ConfigError> {
+    boolean_or(t, name, key, false)
+}
+
+fn boolean_or(
+    t: &Table,
+    name: &str,
+    key: &'static str,
+    default: bool,
+) -> Result<bool, ConfigError> {
     match t.get(name) {
-        None => Ok(false),
+        None => Ok(default),
         Some(Value::Boolean(b)) => Ok(*b),
         Some(_) => Err(ConfigError::WrongType { key }),
     }
@@ -539,6 +556,22 @@ fn ranged(
         return Err(ConfigError::OutOfRange { key, min, max });
     }
     u32::try_from(value).map_err(|_| ConfigError::OutOfRange { key, min, max })
+}
+
+/// The least free space of the hot and of the archive volume.
+fn floors(storage: &Table) -> Result<[MinFreePercent; 2], ConfigError> {
+    Ok([
+        min_free(
+            storage,
+            "hot_min_free_percent",
+            "storage.hot_min_free_percent",
+        )?,
+        min_free(
+            storage,
+            "archive_min_free_percent",
+            "storage.archive_min_free_percent",
+        )?,
+    ])
 }
 
 fn min_free(t: &Table, name: &str, key: &'static str) -> Result<MinFreePercent, ConfigError> {
