@@ -101,7 +101,8 @@ pub struct StorageLoop<I, F, U> {
     /// Hot segments this tick deleted for the emergency reserve because they cannot be read;
     /// `None` until it has looked for them.
     unreadable_deleted: Option<u32>,
-    /// With one action per tick every second tick is a probe of a frozen archive.
+    /// With one action per tick: whether the next tick may probe a frozen archive. It may until a
+    /// deletion there was tried; the tick after that belongs to the main disk.
     probe_turn: bool,
     observer: Box<dyn Observer>,
     /// What the API reads (ticket #63): rebuilt after every tick.

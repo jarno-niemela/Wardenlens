@@ -639,7 +639,7 @@ actions, and the hot volume would fill meanwhile.
   the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.
 - *An archive that deletes nothing.* After 10 ticks in which deletions of a kind (video or quarantine) only failed,
   nothing of that kind counts as deletable, so the hot volume falls back to case 3 below in time. For archive video half
-  of the actions (with one action: every second tick) then still go to files never tried, oldest first, so that a long
+  of the actions (with one action: every second tick that needs space) then still go to files never tried, oldest first, so that a long
   run of such files ends. The hot volume's own video never stops being tried.
 - *The hot volume never waits for the archive.* While deletions there only fail, a hot segment is deleted without looking
   for its copy on the archive; if that look fails, only the hot file goes. When the archive's writes have failed until it

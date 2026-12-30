@@ -28,8 +28,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             step.kind,
             Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_)
         );
-        if on_archive && effect == Effect::None {
-            run.tick.archive_closed = true;
+        if on_archive {
+            self.probe_turn = false;
+            run.tick.archive_closed |= effect == Effect::None;
         }
         match step.kind {
             // Its id is only good for this plan; the file itself is not tried again.

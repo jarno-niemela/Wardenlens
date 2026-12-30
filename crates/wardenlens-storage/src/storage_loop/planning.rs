@@ -334,7 +334,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
     }
 
     /// How many deletions on a frozen archive may fail in this tick: half of the actions go to
-    /// files that were never tried, so that the first one that can be deleted is found soon.
+    /// files that were never tried, so that the first one that can be deleted is found soon. With one
+    /// action it is every second tick of those that need space there: were it every second tick of
+    /// all, the need could always fall on the others.
     fn probes(&mut self) -> usize {
         if !self.stuck.archive.frozen() {
             return 0;
@@ -343,8 +345,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         if half > 0 {
             return half;
         }
-        self.probe_turn = !self.probe_turn;
-        usize::from(self.probe_turn)
+        usize::from(std::mem::replace(&mut self.probe_turn, true))
     }
 
     /// `segments` plus the archive's quarantined files as its oldest segments, so that the plan
