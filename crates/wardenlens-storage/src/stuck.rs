@@ -12,7 +12,8 @@ use crate::evict::Candidate;
 const RETRY_TICKS: u32 = 16;
 /// Ticks in which deletions failed and none worked, after which nothing of the kind counts as
 /// deletable: with thousands of such files the main disk would else fill while each is tried. The
-/// main disk's own video is never frozen: there is nothing to fall back to.
+/// main disk's own files are never frozen: there is nothing to fall back to for its video, and its
+/// quarantine leaves half of the actions to others ([`Stuck::leaves_half`]).
 const FREEZE_TICKS: u32 = 10;
 
 /// Failed moves after which a file that cannot be read may be deleted for the emergency reserve.
@@ -27,8 +28,9 @@ const UNREAD_TRIES: u32 = 2;
 /// longest ago first ([`last_try`](Self::last_try)): each of them has its turn, also while others
 /// go on failing. Failed moves are the exception: their retry lets in only those whose last try is
 /// the longest ago ([`failed_among`](Self::failed_among)), and as every failure in it counts as a
-/// try, the others have their turn in a later one. Rows are asked for with [`held_back`](Self::held_back) (for the
-/// archive's the loop itself adds the freeze), quarantined files with [`excluded`](Self::excluded).
+/// try, the others have their turn in a later one. Files are asked for with [`held_back`](Self::held_back) (for the
+/// archive's rows the loop itself adds the freeze), the archive's quarantine with
+/// [`excluded`](Self::excluded).
 #[derive(Debug)]
 pub(crate) struct Stuck<K> {
     failures: HashMap<K, Failure>,
@@ -39,8 +41,11 @@ pub(crate) struct Stuck<K> {
     /// Ticks with failures only, since a deletion last worked.
     failing_ticks: u32,
     retry: Retry,
-    /// What this tick saw.
-    failed: bool,
+    /// Failures in this tick.
+    failed: usize,
+    /// The tick before had failures.
+    failed_before: bool,
+    /// A deletion worked in this tick.
     deleted: bool,
 }
 
@@ -71,7 +76,8 @@ impl<K> Default for Stuck<K> {
             forgiven: 0,
             failing_ticks: 0,
             retry: Retry::Waited(0),
-            failed: false,
+            failed: 0,
+            failed_before: false,
             deleted: false,
         }
     }
@@ -80,7 +86,13 @@ impl<K> Default for Stuck<K> {
 impl<K: Eq + Hash + Clone> Stuck<K> {
     /// Only failures since a deletion last worked, in one whole tick or in this one so far.
     pub(crate) const fn refusing(&self) -> bool {
-        self.failing_ticks > 0 || (self.failed && !self.deleted)
+        self.failing_ticks > 0 || (self.failed > 0 && !self.deleted)
+    }
+
+    /// Whether failures leave half of the `actions` of a tick to others, or with one action every
+    /// second tick.
+    pub(crate) const fn leaves_half(&self, actions: usize) -> bool {
+        self.failed < actions.div_ceil(2) && !(actions == 1 && self.failed_before)
     }
 
     /// Nothing of this kind counts as deletable.
@@ -104,8 +116,9 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         self.failures.get(key).map_or(0, |f| f.last)
     }
 
-    /// The files among `all` that failed, unless a retry is due. When `all` is `complete`, files
-    /// that are not in it are forgotten.
+    /// The files among `all` that failed; when a retry is due, only those that failed in this very
+    /// tick: none is tried twice in it. When `all` is `complete`, files that are not in it are
+    /// forgotten.
     pub(crate) fn held_back<'a>(
         &mut self,
         all: impl Iterator<Item = &'a K>,
@@ -114,12 +127,11 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
     where
         K: 'a,
     {
-        let failed = self.failed_among(all, complete);
+        let mut failed = self.known_among(all, complete);
         if self.retrying() {
-            HashSet::new()
-        } else {
-            failed
+            failed.retain(|k| self.last_try(k) == self.tick);
         }
+        failed
     }
 
     /// The files among `all` that failed and must not be chosen now. A retry lets in those whose
@@ -130,6 +142,19 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         all: impl Iterator<Item = &'a K>,
         complete: bool,
     ) -> HashSet<K>
+    where
+        K: 'a,
+    {
+        let mut found = self.known_among(all, complete);
+        if self.retrying() {
+            let first = found.iter().map(|k| self.last_try(k)).min().unwrap_or(0);
+            found.retain(|k| self.last_try(k) > first);
+        }
+        found
+    }
+
+    /// The files among `all` that failed, those forgiven left out.
+    fn known_among<'a>(&mut self, all: impl Iterator<Item = &'a K>, complete: bool) -> HashSet<K>
     where
         K: 'a,
     {
@@ -144,10 +169,6 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
             self.failures.retain(|k, _| found.contains(k));
         }
         found.retain(|k| self.tries(k) > self.forgiven);
-        if self.retrying() {
-            let first = found.iter().map(|k| self.last_try(k)).min().unwrap_or(0);
-            found.retain(|k| self.last_try(k) > first);
-        }
         found
     }
 
@@ -188,7 +209,7 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
                 self.failures.clear();
             }
         } else {
-            self.failed = true;
+            self.failed = self.failed.saturating_add(1);
             let failure = self.failures.entry(key.clone()).or_default();
             failure.tries = failure.tries.saturating_add(1);
             failure.last = self.tick;
@@ -197,17 +218,18 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
 
     pub(crate) fn end_tick(&mut self) {
         self.tick = self.tick.saturating_add(1);
-        if self.failed && !self.deleted {
+        self.failed_before = self.failed > 0;
+        if self.failed_before && !self.deleted {
             self.failing_ticks = self.failing_ticks.saturating_add(1);
         }
         let holds = self.frozen() || !self.failures.is_empty();
         self.retry = match self.retry {
-            Retry::Due if self.failed => Retry::Waited(0),
+            Retry::Due if self.failed_before => Retry::Waited(0),
             Retry::Waited(n) if holds && n.saturating_add(1) >= RETRY_TICKS => Retry::Due,
             Retry::Waited(n) if holds => Retry::Waited(n.saturating_add(1)),
             unchanged => unchanged,
         };
-        self.failed = false;
+        self.failed = 0;
         self.deleted = false;
     }
 }

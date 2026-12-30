@@ -143,8 +143,9 @@ impl Goals {
 ///    that refused last, until the floor holds (with headroom when that can be reached too).
 ///    Nothing goes in vain here, so a retry tries them although the others are enough.
 /// 2. Only with them it can be reached: they go first. When they refuse again, nothing else went in
-///    vain.
-/// 3. It cannot be reached because files refuse: only what the emergency reserve needs goes.
+///    vain. Below the emergency reserve 3 comes before this.
+/// 3. It cannot be reached because files refuse: only what the emergency reserve needs goes, first
+///    the files that never refused.
 /// 4. It cannot be reached at all: nothing goes (P2).
 ///
 /// The listing is walked once, whatever refuses (SEC-2).
@@ -219,7 +220,7 @@ impl HotEviction {
             target
         } else if without >= floor {
             floor
-        } else if with >= floor {
+        } else if with >= floor && self.free >= reserve {
             // The free space alone is below the floor too.
             return self.doubtful.next();
         } else if with.saturating_add(self.refused) >= floor {

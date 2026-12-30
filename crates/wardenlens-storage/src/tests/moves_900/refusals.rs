@@ -456,7 +456,7 @@ fn failing_writes_do_not_make_refusing_files_tried_again() {
         failed += w.tick().delete_failed;
     }
     assert_eq!(w.lost, 0);
-    // Ten files, and in one tick of 16 those with the fewest failures again.
+    // Ten files, and in one tick of 16 those tried the longest ago again.
     assert!((10..=50).contains(&failed), "{failed} failures");
 }
 
