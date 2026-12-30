@@ -21,9 +21,9 @@ const UNREAD_TRIES: u32 = 2;
 /// The files of one kind that refused. A file that is gone leaves with the next complete listing,
 /// so this is bounded by the rows, or by the quarantine listing.
 ///
-/// `failing_ticks` only decides whether all of the kind is held back (frozen); `wait` runs while
-/// anything is held back, and when it is over `retrying` lets files in for the next tick that
-/// deletes, frozen or not. Rows are asked for with [`failed_among`](Self::failed_among) (for the
+/// `failing_ticks` only decides whether all of the kind is held back (frozen). The wait of `retry`
+/// runs while anything is held back, and a retry that is due lets in everything, frozen or not, so
+/// nothing is held back for ever. Rows are asked for with [`held_back`](Self::held_back) (for the
 /// archive's the loop itself adds the freeze), quarantined files with [`excluded`](Self::excluded).
 #[derive(Debug)]
 pub(crate) struct Stuck<K> {
@@ -33,13 +33,20 @@ pub(crate) struct Stuck<K> {
     forgiven: u32,
     /// Ticks with failures only, since a deletion last worked.
     failing_ticks: u32,
-    /// Ticks since the last retry.
-    wait: u32,
-    /// The next deletions are a retry. It lasts for the first tick that deletes anything.
-    retrying: bool,
+    retry: Retry,
     /// What this tick saw.
     failed: bool,
     deleted: bool,
+}
+
+/// When the files that are held back are tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// Ticks since the last retry in which anything was held back.
+    Waited(u32),
+    /// Until a tick in which something refuses. One that only deletes may not have come to the
+    /// files that refused before.
+    Due,
 }
 
 impl<K> Default for Stuck<K> {
@@ -48,8 +55,7 @@ impl<K> Default for Stuck<K> {
             failures: HashMap::new(),
             forgiven: 0,
             failing_ticks: 0,
-            wait: 0,
-            retrying: false,
+            retry: Retry::Waited(0),
             failed: false,
             deleted: false,
         }
@@ -65,6 +71,35 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
     /// Nothing of this kind counts as deletable.
     pub(crate) const fn frozen(&self) -> bool {
         self.failing_ticks >= FREEZE_TICKS
+    }
+
+    /// The next deletions are a retry.
+    pub(crate) fn retrying(&self) -> bool {
+        self.retry == Retry::Due
+    }
+
+    /// How often `key` failed. A retry begins with the files that failed, the fewest failures
+    /// first, so one that never goes does not hide the others.
+    pub(crate) fn tries(&self, key: &K) -> u32 {
+        self.failures.get(key).copied().unwrap_or(0)
+    }
+
+    /// The files among `all` that failed, unless a retry is due. When `all` is `complete`, files
+    /// that are not in it are forgotten.
+    pub(crate) fn held_back<'a>(
+        &mut self,
+        all: impl Iterator<Item = &'a K>,
+        complete: bool,
+    ) -> HashSet<K>
+    where
+        K: 'a,
+    {
+        let failed = self.failed_among(all, complete);
+        if self.retrying() {
+            HashSet::new()
+        } else {
+            failed
+        }
     }
 
     /// The files among `all` that failed and must not be chosen now. A retry lets in those with
@@ -88,17 +123,15 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         if complete {
             self.failures.retain(|k, _| found.contains(k));
         }
-        let failures = |k: &K| self.failures.get(k).copied().unwrap_or(0);
-        found.retain(|k| failures(k) > self.forgiven);
-        if self.retrying {
-            let fewest = found.iter().map(failures).min().unwrap_or(0);
-            found.retain(|k| failures(k) > fewest);
+        found.retain(|k| self.tries(k) > self.forgiven);
+        if self.retrying() {
+            let fewest = found.iter().map(|k| self.tries(k)).min().unwrap_or(0);
+            found.retain(|k| self.tries(k) > fewest);
         }
         found
     }
 
-    /// As [`failed_among`](Self::failed_among), but everything while frozen. A retry then takes
-    /// the files never tried first.
+    /// As [`held_back`](Self::held_back), but everything while frozen.
     pub(crate) fn excluded<'a>(
         &mut self,
         all: impl Iterator<Item = &'a K> + Clone,
@@ -107,22 +140,10 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
     where
         K: 'a,
     {
-        if !self.frozen() {
-            return self.failed_among(all, complete);
-        }
-        let untried = |k: &&K| !self.failures.contains_key(*k);
-        if !self.retrying {
+        if self.frozen() && !self.retrying() {
             return all.cloned().collect();
         }
-        if all.clone().any(|k| untried(&k)) {
-            return all.filter(|k| !untried(k)).cloned().collect();
-        }
-        self.failed_among(all, complete)
-    }
-
-    /// Whether `key` refused before: a retry begins with these.
-    pub(crate) fn refused(&self, key: &K) -> bool {
-        self.failures.contains_key(key)
+        self.held_back(all, complete)
     }
 
     /// Try all of them again: the archive came or went, and with it perhaps the cause. The count of
@@ -131,8 +152,10 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
     /// archive does not take every action.
     fn forget(&mut self) {
         self.failures.clear();
-        self.retrying = self.frozen() && self.wait > 0;
-        self.wait = 0;
+        self.retry = match self.retry {
+            Retry::Waited(1..) | Retry::Due if self.frozen() => Retry::Due,
+            _ => Retry::Waited(0),
+        };
     }
 
     /// A deletion of `key` worked or failed.
@@ -155,13 +178,13 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         if self.failed && !self.deleted {
             self.failing_ticks = self.failing_ticks.saturating_add(1);
         }
-        if self.retrying && (self.failed || self.deleted) {
-            self.retrying = false;
-            self.wait = 0;
-        } else if self.frozen() || !self.failures.is_empty() {
-            self.wait = self.wait.saturating_add(1);
-            self.retrying = self.wait >= RETRY_TICKS;
-        }
+        let holds = self.frozen() || !self.failures.is_empty();
+        self.retry = match self.retry {
+            Retry::Due if self.failed => Retry::Waited(0),
+            Retry::Waited(n) if holds && n.saturating_add(1) >= RETRY_TICKS => Retry::Due,
+            Retry::Waited(n) if holds => Retry::Waited(n.saturating_add(1)),
+            unchanged => unchanged,
+        };
         self.failed = false;
         self.deleted = false;
     }
@@ -295,19 +318,13 @@ mod tests {
         idle(&mut s, 1);
         assert_eq!(out(&mut s, 0..4), vec![1, 2, 3]);
         idle(&mut s, 16);
-        assert_eq!(
-            out(&mut s, 0..4),
-            vec![1],
-            "1 failed twice: the others go first"
-        );
-        s.record(&0, true);
-        assert_eq!(
-            out(&mut s, 0..4),
-            vec![1],
-            "another file says nothing about these"
-        );
-        s.record(&2, true);
+        // All are let in; 1 failed twice, so the others go first.
         assert_eq!(out(&mut s, 0..4), Vec::<u32>::new());
+        assert_eq!([1, 2, 3].map(|k| s.tries(&k)), [2, 1, 1]);
+        s.record(&0, true);
+        assert_eq!(s.tries(&1), 2, "another file says nothing about these");
+        s.record(&2, true);
+        assert_eq!([1, 2, 3].map(|k| s.tries(&k)), [0; 3]);
     }
 
     #[test]
@@ -320,14 +337,17 @@ mod tests {
         }
         assert_eq!(out(&mut s, 0..20).len(), 20);
         idle(&mut s, 6);
-        // The retry takes those never tried; when all were, those with the fewest failures.
-        assert_eq!(out(&mut s, 0..20), (0..10).collect::<Vec<_>>());
-        assert_eq!(out(&mut s, 0..10), Vec::<u32>::new());
+        // The retry takes all, those never tried first.
+        assert_eq!(out(&mut s, 0..20), Vec::<u32>::new());
+        assert_eq!((s.tries(&9), s.tries(&10)), (1, 0));
         s.record(&10, false);
         s.end_tick();
         assert_eq!(out(&mut s, 0..20).len(), 20, "still nothing");
         idle(&mut s, 16);
         s.record(&11, true);
+        s.end_tick();
+        assert_eq!(out(&mut s, 0..20), Vec::<u32>::new(), "the retry goes on");
+        s.record(&3, false);
         s.end_tick();
         assert_eq!(
             out(&mut s, 0..20),
@@ -376,8 +396,8 @@ mod tests {
     /// How many files of each kind are left out, asked for as the loop does.
     fn held_back(s: &mut StuckFiles, id: SegmentId, file: &Candidate) -> [usize; 4] {
         [
-            s.hot.failed_among([id].iter(), true).len(),
-            s.archive.failed_among([id].iter(), true).len(),
+            s.hot.held_back([id].iter(), true).len(),
+            s.archive.held_back([id].iter(), true).len(),
             s.hot_quarantine.excluded([file].into_iter(), true).len(),
             s.archive_quarantine
                 .excluded([file].into_iter(), true)

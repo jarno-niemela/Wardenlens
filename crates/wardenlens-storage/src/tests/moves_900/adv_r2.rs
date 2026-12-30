@@ -128,7 +128,7 @@ fn quarantine_and_video_stuck_together() {
         let mut w = World::over(env, &start, v + 60);
         w.state.lock().unwrap().pinned =
             vec![(Tier::Archive, "_quarantine"), (Tier::Archive, "cam-9")];
-        let (mut first, mut min) = (None, u64::MAX);
+        let mut first = None;
         for t in 0..150 {
             if actions > 2 || t % 2 == 0 {
                 w.record(SEG);
@@ -137,9 +137,12 @@ fn quarantine_and_video_stuck_together() {
             if r.moved + r.deleted > 0 {
                 first.get_or_insert(t);
             }
-            min = min.min(w.hot_free());
         }
         assert_eq!(w.lost, 0);
+        assert!(
+            first.is_some_and(|t| t <= 22),
+            "{actions} actions: {first:?}"
+        );
     }
 }
 

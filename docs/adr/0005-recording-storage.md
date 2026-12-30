@@ -626,9 +626,11 @@ actions, and the hot volume would fill meanwhile.
   `archive_full`. Only a segment that would not fit an empty archive is deleted from the hot volume. Age alone never
   causes this: aged video that the archive cannot keep stays where it is.
 - *Files that cannot be deleted* (quarantined ones too) are left out of the plan and do not count as space to win back;
-  the next file goes instead, in the same tick. They are tried again in one tick of 16, those with the fewest failures
-  first, before any other file; when one of them goes, all count again. An archive that comes or goes frees what
-  refused there, not what refused on the hot volume. A tick plans again at most twice for this.
+  the next file goes instead, in the same tick. After 16 ticks they are tried again: then all of them count as space to
+  win back. Quarantined files go first, then the video that refused, the fewest failures first, then the rest. The retry
+  lasts until a tick in which something refuses, however long nothing is needed, so no file is left out for ever. When a
+  file that refused goes, all count again. An archive that comes or goes frees what refused there, not what refused on
+  the hot volume. A tick plans again at most twice for this.
 - *A floor of the archive that refusals put out of reach.* Its own deletions stop as soon as its free space plus the
   files that can still go no longer reach the floor: they would lose recordings for nothing (case 4 below). When only
   the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.

@@ -10,8 +10,7 @@ use crate::steps::{Kind, Place, Reason, Step, Subjects};
 
 /// The files of the archive that may be deleted now, in the order of the plan. The loop takes the
 /// first each time a deletion is due, so nothing goes before something older that can go. In a
-/// retry the video that refused before comes first: it decides what can still be reached. (Such
-/// quarantined files come before all other video anyway.)
+/// retry the video that refused before comes first: it decides what can still be reached.
 #[derive(Debug, Default)]
 pub(crate) struct Candidates {
     queue: VecDeque<(Rank, Step)>,
@@ -21,8 +20,16 @@ pub(crate) struct Candidates {
     passing: HashMap<SegmentId, Timestamp>,
 }
 
-/// Whether it never refused, its time and its id.
-type Rank = (bool, Timestamp, SegmentId);
+type Rank = (Turn, Timestamp, SegmentId);
+
+/// The derived order counts: quarantined files come before all video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Turn {
+    Quarantined,
+    /// How often it refused.
+    Refused(u32),
+    Good,
+}
 
 const fn deletion(id: SegmentId, bytes: u64, kind: Kind) -> Step {
     let reason = Reason::OwnFloor;
@@ -35,14 +42,14 @@ const fn deletion(id: SegmentId, bytes: u64, kind: Kind) -> Step {
 }
 
 impl Candidates {
-    /// For the steps `todo` over `segments`, without what `excluded` names. `refused` tells
-    /// which video refused before.
+    /// For the steps `todo` over `segments`, without what `excluded` names. `tries` tells
+    /// how often a video refused before.
     pub(crate) fn new(
         todo: &[Step],
         segments: &[StoredSegment],
         subjects: &Subjects,
         excluded: impl Fn(SegmentId) -> bool,
-        refused: impl Fn(SegmentId) -> bool,
+        tries: impl Fn(SegmentId) -> u32,
     ) -> Self {
         if todo.is_empty() {
             return Self::default();
@@ -70,8 +77,12 @@ impl Candidates {
                 Some(Place::Quarantine(at)) => Kind::DeleteQuarantined(at),
             };
             bytes = bytes.saturating_add(s.bytes);
-            let good = !refused(s.id);
-            queue.push(((good, s.ended_at, s.id), deletion(s.id, s.bytes, kind)));
+            let turn = match (kind, tries(s.id)) {
+                (Kind::DeleteQuarantined(_), _) => Turn::Quarantined,
+                (_, 0) => Turn::Good,
+                (_, n) => Turn::Refused(n),
+            };
+            queue.push(((turn, s.ended_at, s.id), deletion(s.id, s.bytes, kind)));
         }
         queue.sort_unstable_by_key(|(rank, _)| *rank);
         Self {
@@ -84,7 +95,7 @@ impl Candidates {
     /// A segment has moved into the archive.
     pub(crate) fn arrived(&mut self, id: SegmentId, bytes: u64) {
         if let Some(ended_at) = self.passing.remove(&id) {
-            let rank = (true, ended_at, id);
+            let rank = (Turn::Good, ended_at, id);
             let step = deletion(id, bytes, Kind::DeleteArchived { after_move: true });
             let at = self.queue.partition_point(|(other, _)| *other < rank);
             self.queue.insert(at, (rank, step));
@@ -171,7 +182,11 @@ mod tests {
         let after = Kind::DeleteArchived { after_move: true };
         let todo = [deletion(SegmentId::new(7), 10, after)];
         let two = |id: SegmentId| id.as_u64() == 2;
-        let mut c = Candidates::new(&todo, &segments, &subjects, two, |id| id.as_u64() == 5);
+        let mut c = Candidates::new(&todo, &segments, &subjects, two, |id| match id.as_u64() {
+            1 => 2,
+            5 => 1,
+            _ => 0,
+        });
         // 1, 5 and the one that is not loaded.
         assert_eq!(c.bytes(), 30);
         c.arrived(SegmentId::new(7), 10);
@@ -179,7 +194,7 @@ mod tests {
         assert_eq!(c.bytes(), 40);
         let all: Vec<Step> = std::iter::from_fn(|| c.take_oldest()).collect();
         assert_eq!(all[2].kind, after);
-        // 5 refused before.
+        // 5 refused once and 1 twice.
         assert_eq!(ids(all), [5, 1, 7]);
         assert!(c.is_empty());
         assert_eq!(c.bytes(), 10);

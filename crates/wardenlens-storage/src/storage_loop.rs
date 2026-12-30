@@ -276,6 +276,8 @@ struct Run<'a> {
     hot_left: u64,
     /// Bytes that should have left the main disk by a deletion, but refused.
     hot_short: u64,
+    /// The deletion on the main disk that comes before the next try while writes fail.
+    owed: Option<SegmentId>,
     /// Something refused, and only a new plan finds what goes instead.
     refused: bool,
     planned_available: bool,
@@ -996,13 +998,19 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         rows: &[StoredSegment],
         truncated: Truncated,
         standin: Option<SegmentId>,
-        probing: bool,
+        tick: &TickState,
     ) -> Carried {
         let of = |tier| rows.iter().filter(move |s| s.tier == tier).map(|s| &s.id);
         let hot_complete = !truncated.hot;
-        let mut undeletable = self.stuck.hot.failed_among(of(Tier::Hot), hot_complete);
+        let mut undeletable = self.stuck.hot.held_back(of(Tier::Hot), hot_complete);
         let archive = of(Tier::Archive);
-        undeletable.extend(self.stuck.archive.failed_among(archive, !truncated.archive));
+        undeletable.extend(self.stuck.archive.held_back(archive, !truncated.archive));
+        // A retry lets in everything, but nothing twice in a tick.
+        let refused =
+            |id: &SegmentId| self.stuck.hot.tries(id) > 0 || self.stuck.archive.tries(id) > 0;
+        let failed = tick.failed.iter().filter(|(_, is_move)| !is_move);
+        undeletable.extend(failed.map(|(id, _)| *id).filter(refused));
+        let probing = tick.probes_left > 0;
         let left = of(Tier::Archive).any(|id| Some(*id) != standin && !undeletable.contains(id));
         if !left || (self.stuck.archive.frozen() && !probing) {
             undeletable.extend(of(Tier::Archive).copied().chain(standin));
@@ -1010,6 +1018,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         Carried {
             room_made: self.room_made,
             undeletable,
+            retried: of(Tier::Hot)
+                .map(|id| (*id, self.stuck.hot.tries(id)))
+                .filter(|(_, n)| *n > 0)
+                .collect(),
             unmovable: self.stuck.unmovable(of(Tier::Hot), hot_complete),
         }
     }
@@ -1128,7 +1140,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             } else {
                 (segments, None, false)
             };
-            let mut carried = self.carried(&loaded, truncated, standin, tick.probes_left > 0);
+            let mut carried = self.carried(&loaded, truncated, standin, &tick);
             carried.unmovable.extend(&tick.unmovable);
             // The loaded rows and the quarantined files: every executed id must be one of them (the
             // `with_unseen_archive` stand-in, or any unloaded id, is never executed).
@@ -1205,6 +1217,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 }
             }
             let moves = todo.iter().any(|s| matches!(s.kind, Kind::Move { .. }));
+            let mut owed = None;
             if (moves || hold) && self.writes == Writes::FailedLast {
                 self.writes = Writes::TryAgain;
                 let mode = PlanMode {
@@ -1219,6 +1232,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     refuse_hot,
                 };
                 if let Some(first) = steps(&alone, &subjects, limits).into_iter().next() {
+                    owed = Some(first.id);
                     delete_before_moves(&mut todo, first);
                 }
             }
@@ -1249,13 +1263,14 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             report.archive_full = planned.archive == ArchiveStatus::Full;
             let failed = &tick.failed;
             let excluded = |id| carried.undeletable.contains(&id) || failed.contains(&(id, false));
-            let refused = |id| self.stuck.archive.refused(&id);
-            let candidates = Candidates::new(&todo, &plan_segments, &subjects, excluded, refused);
+            let tries = |id| self.stuck.archive.tries(&id);
+            let candidates = Candidates::new(&todo, &plan_segments, &subjects, excluded, tries);
             let mut run = Run {
                 account,
                 candidates,
                 hot_left: hot_total,
                 hot_short: 0,
+                owed,
                 refused: false,
                 planned_available,
                 max_actions: self.cfg.max_actions_per_tick,
@@ -1317,6 +1332,15 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     if run.tick.failed.contains(&(step.id, false)) {
                         continue;
                     }
+                    if run.hot_short > 0
+                        && self.stuck.hot.retrying()
+                        && self.stuck.hot.tries(&step.id) == 0
+                        && run.may_replan()
+                    {
+                        // The files that refused before came first: without them the floor may be
+                        // out of reach, and good video would go for nothing.
+                        return Err(Ended::Replan);
+                    }
                 }
                 Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_) => {
                     if step.reason == Reason::OwnFloor {
@@ -1327,7 +1351,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 }
             }
             match self.take_step(step, run)? {
-                Effect::Undeletable if self.writes == Writes::TryAgain => {
+                Effect::Undeletable if run.owed == Some(step.id) => {
                     self.delete_next(segments, carried, run)?;
                 }
                 Effect::Undeletable => run.hot_short = run.hot_short.saturating_add(step.bytes),
@@ -1378,7 +1402,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         Ok(())
     }
 
-    /// The deletion that comes before the next move while writes fail refused: delete the oldest
+    /// The deletion owed before the next move while writes fail refused: delete the oldest
     /// row of the main disk that can go. When none can, the move is tried all the same.
     fn delete_next(
         &mut self,
@@ -1392,7 +1416,8 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         let excluded = |id| carried.undeletable.contains(&id) || failed.contains(&(id, false));
         for next in hot_spares(&[], segments, excluded) {
             if self.take_step(&next, run)? != Effect::Undeletable {
-                // It may be in the plan: there is nothing left to move or to delete.
+                // It may be in the plan too. It is gone, or the index refused: either way this
+                // plan neither moves nor deletes it.
                 run.tick.failed.extend([(next.id, true), (next.id, false)]);
                 break;
             }
@@ -1954,7 +1979,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             _ => &mut self.stuck.archive_quarantine,
         };
         let excluded = stuck.excluded(sized.files.iter().map(|(c, _)| c), !sized.incomplete);
-        sized.without(&excluded)
+        let mut sized = sized.without(&excluded);
+        // Only a retry finds any that failed before.
+        sized.files.sort_by_key(|(c, _)| stuck.tries(c));
+        sized
     }
 
     /// Before the plan: delete quarantined files of the hot volume when it is below its floor,

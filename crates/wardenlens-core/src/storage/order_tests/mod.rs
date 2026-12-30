@@ -226,6 +226,28 @@ fn what_cannot_be_moved_stays_unless_the_archive_is_too_small() {
 }
 
 #[test]
+fn what_refused_before_is_deleted_first_with_the_fewest_failures_first() {
+    let segs = archive_and_hot(0, 6);
+    let carried = Carried {
+        retried: [(1, 2), (3, 1), (4, 1)]
+            .map(|(id, n)| (SegmentId::new(id), n))
+            .into(),
+        ..Carried::default()
+    };
+    // Nothing can be archived: 40 have to go.
+    let mut pin = input(vol(1000, 220), vol(1000, 260), &segs);
+    pin.archive = ArchiveState::Unavailable;
+    let p = plan_carried(&pin, &carried).unwrap();
+    assert_eq!(p.actions, [del(3), del(4), del(1), del(0)]);
+    // What moves goes in the order of time, also when the archive cannot keep it.
+    pin.archive = ArchiveState::Available(vol(1000, 260));
+    let p = plan_carried(&pin, &carried).unwrap();
+    let moved = moves(&p.actions);
+    assert_eq!(p.kept_moves, 1);
+    assert_eq!(moved, [mv(0), mv(1), mv(2), mv(3)]);
+}
+
+#[test]
 fn what_cannot_be_deleted_is_not_chosen_and_gives_no_space() {
     let segs = archive_and_hot(4, 5);
     let carried = |ids: &[u64]| Carried {
@@ -464,6 +486,7 @@ proptest! {
             room_made,
             undeletable: stuck.into_iter().map(SegmentId::new).collect(),
             unmovable: unreadable.into_iter().map(SegmentId::new).collect(),
+            ..Carried::default()
         };
         let p = plan_carried(&pin, &carried).unwrap();
         check_steps(&p, &pin, room_made)?;

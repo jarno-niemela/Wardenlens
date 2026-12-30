@@ -385,7 +385,11 @@ pub fn plan_carried(input: &PlanInput<'_>, carried: &Carried) -> Result<Plan, Pl
     };
     let below_floor = side.as_ref().is_some_and(|s| s.room < s.floor);
     let archive_cannot_help = side.is_none() || moves.archive_full || below_floor;
-    let given_up = give_up(&hot, &need, &moves, archive_cannot_help, carried);
+    let can_move = |s: &StoredSegment| {
+        side.as_ref().is_some_and(|side| side.fits_alone(s.bytes))
+            && !carried.unmovable.contains(&s.id)
+    };
+    let given_up = give_up(&hot, &need, &moves, archive_cannot_help, carried, can_move);
     let kept = hot.iter().filter(|s| !carried.unmovable.contains(&s.id));
     let kept = kept.take(moves.count).copied();
     let leaving = kept.chain(given_up.segments.iter().copied());
@@ -580,7 +584,7 @@ struct GivenUp<'a> {
 ///
 /// It is moved all the same when the archive can hold it at all, so that the oldest video is
 /// lost and not this (see [`ArchiveSide::order`]). Files that cannot be deleted are left out: they
-/// would free nothing.
+/// would free nothing. Those that are tried again come first: they decide what can be reached.
 ///
 /// Giving up goes to the target only when deleting all hot video can reach it; when only the
 /// floor is reachable it stops there, since deleting further loses recordings for no gain.
@@ -596,6 +600,7 @@ fn give_up<'a>(
     moves: &Moves,
     archive_cannot_help: bool,
     carried: &Carried,
+    can_move: impl Fn(&StoredSegment) -> bool,
 ) -> GivenUp<'a> {
     let mut out = GivenUp {
         segments: Vec::new(),
@@ -606,15 +611,21 @@ fn give_up<'a>(
         return out;
     }
     let mut kept = moves.count;
-    let candidates = hot
+    let mut candidates: Vec<&StoredSegment> = hot
         .iter()
+        .copied()
         .filter(move |s| {
             // The first movable ones move and stay in the archive.
             let moves = kept > 0 && !carried.unmovable.contains(&s.id);
             kept = kept.saturating_sub(usize::from(moves));
             !moves
         })
-        .filter(|s| !carried.undeletable.contains(&s.id));
+        .filter(|s| !carried.undeletable.contains(&s.id))
+        .collect();
+    candidates.sort_by_key(|s| match carried.retried.get(&s.id) {
+        Some(n) if !can_move(s) => (false, *n),
+        _ => (true, 0),
+    });
     if need.unsatisfiable {
         let mut remaining = need.hot_total.saturating_sub(moves.bytes);
         let mut free = need.free.saturating_add(moves.bytes);
