@@ -5,8 +5,8 @@ use super::super::activity::{Activity, Report, ValidFrame};
 use super::super::grid::CellSet;
 use super::super::mask::{CENTRE_PARTS, MotionMask};
 use super::super::picture::Mode;
+use super::super::rules::{Sensitivity, is_further_step, moving_blobs};
 use super::super::track::{JoinedTracks, MOST_TRACKS, TrackId};
-use super::MaskUse;
 use super::constants::{
     DOUBT_CELLS, DOUBT_FRAMES, DOUBT_FRAMES_OF_EVENT, DOUBT_WINDOW, INSIDE_CELLS, LARGER_CELLS,
     LARGER_TIMES, OUTSIDE_CELLS, TRACK_FRAMES,
@@ -14,6 +14,7 @@ use super::constants::{
 use super::finding::{Finding, Findings};
 use super::latest::Latest;
 use super::way::Way;
+use super::{MaskUse, RaisedBy};
 
 /// The cells of a track in one frame, as sums.
 #[derive(Debug, Clone, Copy, Default)]
@@ -40,6 +41,8 @@ struct TrackEvidence {
     larger: Latest<TRACK_FRAMES>,
     /// Frames that count for R4.
     inside: Latest<TRACK_FRAMES>,
+    /// The same if one cell is enough.
+    any_inside: Latest<TRACK_FRAMES>,
 }
 
 impl TrackEvidence {
@@ -58,6 +61,7 @@ impl TrackEvidence {
             outside: Latest::NONE,
             larger: Latest::NONE,
             inside: Latest::NONE,
+            any_inside: Latest::NONE,
         }
     }
 
@@ -95,6 +99,9 @@ impl TrackEvidence {
         if current.inside >= INSIDE_CELLS {
             self.inside.add(current.frame);
         }
+        if current.inside > 0 {
+            self.any_inside.add(current.frame);
+        }
         let cells = current.inside.saturating_add(current.outside);
         let centres = [current.columns, current.rows].map(|sum| {
             let parts = sum.saturating_mul(u32::from(CENTRE_PARTS));
@@ -119,6 +126,9 @@ pub(super) struct Evidence {
     outside: Latest<DOUBT_FRAMES>,
     outside_of_event: Latest<DOUBT_FRAMES_OF_EVENT>,
     findings: Findings,
+    /// [`Finding::UsualMotion`] if one cell is enough. Not one of the findings,
+    /// because it does not hold for every event.
+    any_usual: Option<u64>,
 }
 
 impl Evidence {
@@ -130,6 +140,7 @@ impl Evidence {
             outside: Latest::NONE,
             outside_of_event: Latest::NONE,
             findings: Findings::NONE,
+            any_usual: None,
         }
     }
 
@@ -144,9 +155,33 @@ impl Evidence {
         (self.tracks.len(), self.tracks.capacity())
     }
 
-    /// What decides an event whose frames begin with `first`.
-    pub(super) fn since(&self, first: u64) -> Option<Finding> {
-        self.findings.since(first)
+    /// What decides an event of these sources whose frames begin with `first`.
+    pub(super) fn since(&self, first: u64, raised_by: RaisedBy) -> Option<Finding> {
+        let is_usual = raised_by.inside_cells() < INSIDE_CELLS && self.any_usual >= Some(first);
+        // The usual motion comes after everything else that can be found.
+        let found = self.findings.since(first, raised_by.is_ours());
+        found.or_else(|| is_usual.then_some(Finding::UsualMotion))
+    }
+
+    /// Looks at what the raising method says about the frame that
+    /// [`observe`](Self::observe) got last.
+    pub(super) fn observe_detector(
+        &mut self,
+        report: &Report<'_>,
+        sensitivity: Sensitivity,
+        mask: &MotionMask,
+    ) {
+        if is_further_step(report) {
+            self.found(Finding::LightSeries);
+        }
+        let Activity::Valid(frame) = report.activity else {
+            return;
+        };
+        let area = mask.area(report.mode);
+        let is_outside = |blob: CellSet| blob.count_in(&area) < blob.len();
+        if frame.is_wide_change() || moving_blobs(&frame, sensitivity).any(is_outside) {
+            self.found(Finding::OnlyDetector);
+        }
     }
 
     pub(super) fn observe(&mut self, report: &Report<'_>, mask: &MotionMask) {
@@ -162,6 +197,9 @@ impl Evidence {
             self.found(Finding::MaskTooLarge);
         }
 
+        if is_further_step(report) {
+            self.found(Finding::LightSeries);
+        }
         match report.activity {
             Activity::WarmingUp => self.found(Finding::MissingFrames),
             Activity::LightStep(_) => self.found(Finding::LightChange),
@@ -207,6 +245,7 @@ impl Evidence {
             findings.add(Finding::MovedOutside, track.outside.oldest());
             findings.add(Finding::MuchLarger, track.larger.oldest());
             findings.add(Finding::UsualMotion, track.inside.oldest());
+            self.any_usual = self.any_usual.max(track.any_inside.oldest());
             if track.current.outside >= DOUBT_CELLS {
                 findings.add(Finding::SeenOutside, Some(frame));
             }
@@ -253,6 +292,7 @@ impl Evidence {
         into.outside.add_all(&from.outside);
         into.larger.add_all(&from.larger);
         into.inside.add_all(&from.inside);
+        into.any_inside.add_all(&from.any_inside);
         self.findings.add(Finding::SeenOutside, common);
     }
 

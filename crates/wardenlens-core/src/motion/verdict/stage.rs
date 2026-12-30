@@ -10,8 +10,8 @@ use super::super::mask::MotionMask;
 use super::super::mask::scenes::{Clip, QUIET, area, cloth, mask_of};
 use super::super::picture::Mode;
 use super::super::track::Tracker;
-use super::{Finding, Judgement, MotionJudge};
-use crate::events::{EventId, FilterReason, OpenTimes, Verdict};
+use super::{Finding, Judgement, MotionJudge, RaisedBy, Sensitivity};
+use crate::events::{EventId, EventSource, EventSources, FilterReason, OpenTimes, Verdict};
 use crate::time::MonoMs;
 
 pub(super) const FRAME_MS: u64 = 200;
@@ -21,6 +21,20 @@ pub(super) const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
 
 pub(super) fn id(event: u64) -> EventId {
     EventId::new(event).unwrap()
+}
+
+/// An event that only the camera reports. The sensitivity must not matter.
+pub(super) const CAMERA: RaisedBy =
+    RaisedBy::of(EventSources::of(EventSource::Cgi), Sensitivity::High);
+/// One of the camera and the analysis.
+pub(super) const BOTH: RaisedBy = RaisedBy::of(
+    EventSources::of(EventSource::Onvif).with_analysis(),
+    Sensitivity::High,
+);
+
+/// One that only the analysis raised.
+pub(super) const fn analysis(sensitivity: Sensitivity) -> RaisedBy {
+    RaisedBy::of(EventSources::EMPTY.with_analysis(), sensitivity)
 }
 
 /// An event that did not have to wait.
@@ -37,6 +51,7 @@ pub(super) enum Shot {
     Cells(CellSet),
     Settling(CellSet),
     LightStep,
+    FurtherStep,
     WarmUp,
 }
 
@@ -80,6 +95,11 @@ impl Stage {
     }
 
     pub(super) fn show(&mut self, shot: Shot) {
+        self.show_with(shot, None);
+    }
+
+    /// A frame of which the raising method, another one, says `detector`.
+    pub(super) fn show_with(&mut self, shot: Shot, detector: Option<(&Report<'_>, Sensitivity)>) {
         let activity = match shot {
             Shot::Cells(cells) | Shot::Settling(cells) => {
                 self.tracker.observe(self.number, &cells);
@@ -87,7 +107,7 @@ impl Stage {
                 let (blobs, joined) = (self.tracker.blobs(), self.tracker.joined());
                 Activity::Valid(ValidFrame::for_test(cells, is_settling, blobs, joined))
             }
-            Shot::LightStep => {
+            Shot::LightStep | Shot::FurtherStep => {
                 self.tracker.end_all();
                 Activity::LightStep(LightStep {
                     cause: StepCause::Brightness,
@@ -103,11 +123,15 @@ impl Stage {
             frame: self.number,
             mode: self.mode,
             is_plain: false,
+            spread: 0,
+            is_step_while_settling: matches!(shot, Shot::FurtherStep),
+            is_repeat: false,
             ended: self.tracker.ended(),
             activity,
         };
         let at = MonoMs::from_millis(self.now);
-        self.judge.observe(&report, at, &self.mask, &mut self.out);
+        self.judge
+            .observe(&report, detector, at, &self.mask, &mut self.out);
         self.number += 1;
         self.now += FRAME_MS;
     }
@@ -131,7 +155,7 @@ impl Stage {
     pub(super) fn open_after(&mut self, event: u64, started: u64, opened: u64) {
         let [started, opened] = [started, opened].map(MonoMs::from_millis);
         let times = OpenTimes { started, opened };
-        self.judge.open(id(event), times, &mut self.out);
+        self.judge.open(id(event), times, CAMERA, &mut self.out);
     }
 
     pub(super) fn close(&mut self, event: u64) {

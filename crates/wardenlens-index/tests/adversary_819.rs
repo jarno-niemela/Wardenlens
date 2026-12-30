@@ -373,7 +373,8 @@ fn a_migration_cut_at_any_frame_of_the_log_keeps_every_event() {
     }
     let c = Connection::open(&f.path).unwrap();
     c.execute_batch(
-        "DROP TABLE event_recovery; DROP INDEX events_filtered; DROP INDEX events_pending; \
+        "ALTER TABLE cameras DROP COLUMN motion_detect; ALTER TABLE cameras DROP COLUMN motion_method; ALTER TABLE cameras DROP COLUMN motion_sensitivity; ALTER TABLE cameras DROP COLUMN motion_device; \
+             DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration; DROP TABLE event_recovery; DROP INDEX events_filtered; DROP INDEX events_pending; \
          ALTER TABLE events DROP COLUMN filter_reason; ALTER TABLE events DROP COLUMN verdict; \
          PRAGMA user_version = 6; PRAGMA wal_checkpoint(TRUNCATE);",
     )

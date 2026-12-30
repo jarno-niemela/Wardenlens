@@ -20,7 +20,7 @@ pub(super) const COLUMNS: usize = FRAME_WIDTH / CELL_SIDE;
 /// Rows of the grid. Section 3, "cell".
 pub(super) const ROWS: usize = FRAME_HEIGHT / CELL_SIDE;
 /// Cells of the grid (768). Section 3, "cell".
-pub(super) const CELLS: u32 = 768;
+pub const CELLS: u32 = 768;
 /// Pixels of a cell (100). Section 3, "cell".
 pub(super) const CELL_PIXELS: u64 = 100;
 
@@ -63,6 +63,14 @@ pub(super) const DAY_CHROMA: u32 = 2;
 pub(super) const PLAIN_DEVIATION: u64 = 5;
 /// Mean below which a picture is plain. Section 3, "plain picture".
 pub(super) const PLAIN_MEAN: u64 = 20;
+
+/// Place of the 5th percentile among the 768 cell means in rising order,
+/// counted from 0: the nearest rank, `768 * 0.05 = 38.4` rounded up, is the
+/// 39th. ADR 0019 section 3, "blind picture".
+pub(super) const SPREAD_LOW_RANK: usize = 38;
+/// The same for the 95th: `768 * 0.95 = 729.6`, so the 730th. ADR 0019
+/// section 3, "blind picture".
+pub(super) const SPREAD_HIGH_RANK: usize = 729;
 
 /// Blobs this many frames apart can still belong to one track. Section 3,
 /// "Track".

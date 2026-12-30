@@ -35,6 +35,7 @@ async fn raw_get(addr: SocketAddr, path: &str) -> (u16, String, Vec<u8>) {
 async fn started(site: &Site) -> Running_ {
     site.start(
         vec![CameraInput {
+            registration: None,
             camera: camera("cam-ok", "192.0.2.10"),
             source: Fake::Fails,
             sub: None,
@@ -169,6 +170,7 @@ async fn recording_continues_when_the_bundle_is_refused() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,
@@ -196,6 +198,7 @@ async fn a_stalled_bundle_load_does_not_delay_shutdown() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Fails,
                 sub: None,

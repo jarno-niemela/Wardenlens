@@ -4,7 +4,7 @@
 //! fetches the cameras (and has the user's grid preferences read), measures the grid area with a `ResizeObserver` and renders
 //! what the pure functions return. Video in tiles is task #305.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -20,17 +20,18 @@ use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::api::ops::{LIST_CAMERAS, LIST_EVENTS};
-use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
+use crate::api::types::{CameraDto, CameraList, EventList};
 use crate::app::ArchiveMemory;
 use crate::archive_open::opened_from_archive;
 use crate::event_link::EventLink;
-use crate::event_stream::LinkState;
+use crate::event_stream::{LinkState, Step};
 use crate::layout::{Layout, Viewport, layout, more_count};
 use crate::motion::{ListingRead, Motion, MotionStore, RecapLedger, RecapStatus, recap_attribute};
 use crate::player::{Status, TileStream, page_capabilities, when_capabilities_known};
 use crate::preferences_owner::PreferencesOwner;
 use crate::ready::live_data_ready;
 use crate::recap::{RecapPlayer, RecapSignals};
+use crate::recent::{AfterRequery, PENDING_WAIT_MS, Pass, REPEAT_REQUERY_MS, Requeries, unsettled};
 use crate::recorded::{EventSpans, playback_bar};
 use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, playback_time};
 use crate::session::{
@@ -46,8 +47,8 @@ use crate::tiles::{
 };
 use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, focus_came_from_after, focus_left_grid,
-    focus_on_page, focus_tile_link, history_back, now_ms, page_visible, set_css_property, sleep_ms,
-    target_in, tile_link_camera,
+    focus_on_page, focus_tile_link, history_back, monotonic_ms, now_ms, page_visible,
+    set_css_property, sleep_ms, target_in, tile_link_camera,
 };
 
 /// How often the page's motion clock moves, seconds. A recent-motion window that has passed turns its tile idle within this long
@@ -169,8 +170,8 @@ struct MotionLink {
     alive: Cell<bool>,
     /// The socket's snapshot has arrived on this connection (`motion::MotionStore::apply_listing`).
     synced: Cell<bool>,
-    running: Cell<bool>,
-    again: Cell<bool>,
+    /// The order of the listings: the rules of the Recent page's requeries.
+    listings: RefCell<Requeries>,
 }
 
 impl MotionLink {
@@ -180,22 +181,41 @@ impl MotionLink {
     }
 }
 
-/// Takes the answer of the listing. A plain function, not part of the async block: the page may be gone by the time the answer
-/// comes, so every reactive access is a `try_*` form (`tests/source_scan.rs`).
+/// Puts what the listing read into the store, and returns the events to look up among the false alarms
+/// (`MotionStore::take_listing`): none when the page is gone. A plain function, for the reason that `finish_listing` is one.
+fn take_listing(
+    link: &MotionLink,
+    m: Motions,
+    read: &ListingRead,
+    unjudged: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    if !link.is_alive() {
+        return BTreeSet::new();
+    }
+    let synced = link.synced.get();
+    m.store
+        .try_update(|s| s.take_listing(read, unjudged, synced))
+        .unwrap_or_default()
+}
+
+/// Ends the listing. A plain function, not part of the async block: the page may be gone by the time the answer
+/// comes, so every reactive access is a `try_*` form (`tests/source_scan.rs`). The store has taken what was read.
 fn finish_listing(
     link: &Rc<MotionLink>,
     m: Motions,
     session: RwSignal<SessionState>,
-    result: Option<Vec<EventDto>>,
+    read: ListingRead,
 ) {
-    link.running.set(false);
+    let result = read.into_result();
+    let after = link
+        .listings
+        .borrow_mut()
+        .ended(result.as_deref().is_some_and(unsettled));
     if !link.alive.get() {
         return;
     }
-    // A `401` already ended the session (`authed_client`). A listing whose first page failed leaves the store as it is.
-    if let Some(events) = result {
-        let synced = link.synced.get();
-        let _ = m.store.try_update(|s| s.apply_listing(&events, synced));
+    // A `401` already ended the session (`authed_client`). A listing whose first page failed leaves everything as it is.
+    if result.is_some() {
         // The ledger forgets the events that left the recap window (or the store), so they do not crowd out the ones that
         // can still be asked for.
         let now = now_ms();
@@ -206,8 +226,48 @@ fn finish_listing(
         });
     }
     let _ = m.answered.try_set(true);
-    if link.again.replace(false) {
-        list_motion(link, m, session);
+    match after {
+        AfterRequery::Nothing => {}
+        AfterRequery::RunAgain => list_motion(link, m, session, Pass::First),
+        AfterRequery::RepeatLater(number) => {
+            let link = Rc::clone(link);
+            spawn_local(async move {
+                sleep_ms(REPEAT_REQUERY_MS).await;
+                if link.is_alive() && link.listings.borrow().is_newest(number) {
+                    list_motion(&link, m, session, Pass::Repeat);
+                }
+            });
+        }
+    }
+}
+
+/// Takes one step of the event socket.
+fn on_motion_step(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState>, step: &Step) {
+    if let Step::Event(event) = step {
+        let told = m.store.try_update(|s| s.take_live(event));
+        let Some(told) = told else {
+            return;
+        };
+        if told.recap {
+            let _ = m
+                .ledger
+                .try_update(|g| g.defer(&event.camera, event.id, monotonic_ms()));
+        }
+        if told.waits {
+            let (camera, id) = (event.camera.clone(), event.id);
+            spawn_local(async move {
+                sleep_ms(PENDING_WAIT_MS).await;
+                let _ = m.store.try_update(|s| s.reveal(&camera, id));
+            });
+        }
+        return;
+    }
+    let _ = m.store.try_update(|s| s.apply_step(step));
+    // Every snapshot follows a time without the socket, the first one too: what changed since the last listing is only on the
+    // server, and the server's list can be behind the snapshot, so it is read again now and once more later.
+    if let Step::Snapshot { .. } = step {
+        link.listings.borrow_mut().missed();
+        list_motion(link, m, session, Pass::First);
     }
 }
 
@@ -216,41 +276,48 @@ fn finish_listing(
 /// with the cursor added: the server binds a cursor to its filter), the bound and what to log (one `warn` line when the bound is
 /// hit, or when a page after the first fails: the cameras whose events are only in the unread rest load as idle). A page that
 /// fails ends the read and the pages before it are kept. One listing at a time: a request made while one runs is run once more
-/// after it. The loop stops when the page is gone; every reactive access after an `.await` is a `try_*` form.
-fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState>) {
-    if link.running.replace(true) {
-        link.again.set(true);
+/// after it, and one after a snapshot, or that listed an event that is being judged, is repeated some seconds later (`Requeries`). One
+/// more read looks up the events whose verdict the listing cannot tell (`MotionStore::take_listing`), if there are any. The
+/// loop stops when the page is gone; every reactive access after an `.await` is a `try_*` form.
+fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState>, pass: Pass) {
+    if !link.listings.borrow_mut().start(pass) {
         return;
     }
-    let mut read = ListingRead::new();
-    // The first page's query is built here, from this clock reading, and every later page repeats it (`ListingRead::query`).
-    let Some(first) = read.query(now_ms()) else {
-        link.running.set(false);
-        let _ = m.answered.try_set(true);
-        return;
-    };
+    let unjudged = m
+        .store
+        .try_with_untracked(MotionStore::unjudged_closes)
+        .unwrap_or_default();
     let link = Rc::clone(link);
     spawn_local(async move {
-        let mut pairs = first;
-        loop {
-            let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let result = authed_client(session)
-                .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
-                .await;
-            // The page may be gone: stop at once (`finish_listing` sees it too).
-            if !link.is_alive() || !read.accept(result) {
-                break;
-            }
-            match read.query(now_ms()) {
-                Some(next) => pairs = next,
-                None => break,
-            }
-        }
+        let mut read = ListingRead::new();
+        read_pages(&link, session, &mut read).await;
         if let Some(line) = read.warning() {
             web_sys::console::warn_1(&line.into());
         }
-        finish_listing(&link, m, session, read.into_result());
+        let omitted = take_listing(&link, m, &read, &unjudged);
+        if let Some(mut alarms) = read.false_alarms(&omitted) {
+            read_pages(&link, session, &mut alarms).await;
+            let _ = m
+                .store
+                .try_update(|s| s.take_false_alarms(&omitted, &alarms));
+        }
+        finish_listing(&link, m, session, read);
     });
+}
+
+/// Reads the pages of `read`. The first page's query is built from the clock then, and every later page repeats it
+/// (`ListingRead::query`).
+async fn read_pages(link: &MotionLink, session: RwSignal<SessionState>, read: &mut ListingRead) {
+    while let Some(pairs) = read.query(now_ms()) {
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let result = authed_client(session)
+            .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
+            .await;
+        // The page may be gone: stop at once (`finish_listing` sees it too).
+        if !link.is_alive() || !read.accept(result) {
+            break;
+        }
+    }
 }
 
 /// How much longer than the cache's backoff the page waits before it asks for the capabilities again, so the ask is due when it
@@ -488,10 +555,9 @@ fn LivePage(session: RwSignal<SessionState>, preferences: PreferencesOwner) -> i
     let link = Rc::new(MotionLink {
         alive: Cell::new(true),
         synced: Cell::new(false),
-        running: Cell::new(false),
-        again: Cell::new(false),
+        listings: RefCell::new(Requeries::default()),
     });
-    list_motion(&link, motions, session);
+    list_motion(&link, motions, session, Pass::First);
     // One socket per page session, shared by every tile: the Recent page opens its own while it is on screen, and the two pages
     // are never on screen together.
     let events = EventLink::new(
@@ -499,12 +565,8 @@ fn LivePage(session: RwSignal<SessionState>, preferences: PreferencesOwner) -> i
         {
             let link = Rc::clone(&link);
             move |step| {
-                if !link.alive.get() {
-                    return;
-                }
-                let relist = store.try_update(|s| s.apply_step(&step)).unwrap_or(false);
-                if relist {
-                    list_motion(&link, motions, session);
+                if link.alive.get() {
+                    on_motion_step(&link, motions, session, &step);
                 }
             }
         },

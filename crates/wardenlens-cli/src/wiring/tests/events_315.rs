@@ -392,6 +392,7 @@ async fn a_failing_event_source_never_changes_recording_or_live_state() {
         let addr = listener.local_addr().unwrap();
         let svc = site.start_events(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,
@@ -604,8 +605,8 @@ async fn show_and_its_cursor_work_over_the_real_index() {
 // ---- the event service inside `shut_down` -----------------------------------------------------
 
 /// A store whose writes never answer, or that takes them and forgets them.
-struct Slow {
-    stalls: bool,
+pub(super) struct Slow {
+    pub(super) stalls: bool,
 }
 
 impl wardenlens_core::events::EventStore for Slow {

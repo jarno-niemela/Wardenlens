@@ -278,6 +278,7 @@ pub(super) async fn isolated(protocol: Protocol, failure: Failure) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cameras = vec![CameraInput {
+        registration: None,
         camera: camera("cam-ok", "192.0.2.10"),
         source: Fake::Live(Some(rx)),
         sub: None,

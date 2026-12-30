@@ -88,7 +88,7 @@ use wardenlens_core::motion::MotionMask;
 use wardenlens_core::recording::{RecordingError, SegmentConfig};
 use wardenlens_core::time::Timestamp;
 use wardenlens_fsutil::RootDir;
-use wardenlens_index::Index;
+use wardenlens_index::{Index, Registration};
 use wardenlens_ingest::{
     CancelToken, InstantClock, SplitMixJitter, StreamSource, Supervisor, SupervisorConfig,
 };
@@ -133,6 +133,9 @@ pub(crate) struct CameraInput<S> {
     pub(crate) camera: Camera,
     pub(crate) source: S,
     pub(crate) sub: Option<S>,
+    /// Which camera and view this is, from the listing that `camera` comes from: what is learned of it is kept under
+    /// this. `None`: it is not kept.
+    pub(crate) registration: Option<Registration>,
 }
 
 /// The hub handles of the cameras that started (a test hook).
@@ -305,6 +308,8 @@ impl wardenlens_core::time::Clock for SystemClock {
 /// A camera whose tasks are running.
 struct Running {
     id: CameraId,
+    /// As in [`CameraInput`].
+    registration: Option<Registration>,
     supervisor: JoinHandle<()>,
     /// The state of the main stream.
     link: watch::Receiver<ConnectionState>,
@@ -502,8 +507,8 @@ where
         &storage,
     )
     .await;
-    tracing::info!(cameras = %running.len(), "recording started");
-    let analysis = start_analysis((config, &tuning), &running, mono, &event_service, &cancel);
+    let judged = (&event_service, &index);
+    let analysis = start_analysis((config, &tuning), &running, mono, judged, &cancel);
 
     let parts = (session_settings, directory, snapshots_rx);
     let ui = (config.assets_dir(), &tuning);
@@ -622,12 +627,13 @@ fn layer_routes(
     live::with_route(router, config, hubs, live_limits, stop_http)
 }
 
-/// Starts the video analysis of the cameras that started, and the judges between it and `events`.
+/// Starts the video analysis of the cameras that started, and the judges between it and `events`, which keep what they
+/// learn in `index`.
 fn start_analysis(
     (config, tuning): (&Config, &Tuning),
     running: &[Running],
     clock: InstantClock,
-    events: &events::Service,
+    (events, index): (&events::Service, &SharedIndex),
     cancel: &CancelToken,
 ) -> (analysis::Service, judge::Service) {
     let cameras = running.iter().map(|r| analysis::Input {
@@ -649,11 +655,16 @@ fn start_analysis(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         probe.extend(service.views.iter().cloned());
     }
-    // What usually moves is not stored yet: every start learns it afresh.
-    let inputs = service.analysed().map(|(camera, view)| judge::Input {
-        camera: camera.clone(),
-        view: view.clone(),
-        mask: MotionMask::new(),
+    let masks = judge::Masks::new(index.clone(), events.has_unwritten(), cancel);
+    let inputs = service.analysed().map(|(camera, view)| {
+        let of = running.iter().find(|r| r.id == *camera);
+        let of = of.and_then(|r| r.registration.clone());
+        judge::Input {
+            camera: camera.clone(),
+            view: view.clone(),
+            mask: MotionMask::new(),
+            home: of.map(|of| (masks.clone(), of)),
+        }
     });
     let judges = judge::start(inputs, events.judges(), cancel);
     (service, judges)
@@ -863,7 +874,8 @@ async fn shut_down(
     let mut on_time = stop_all(parts.running, parts.storage, parts.http, deadline).await;
     on_time &= within(deadline, events).await.unwrap_or(false);
     on_time &= within(deadline, analysis).await.unwrap_or(false);
-    // They end by themselves: their reports and the engine are gone.
+    // They end by themselves: their reports and the engine are gone. What they learned is saved last, so that it takes no
+    // time from a recording or an event.
     on_time &= judges.stop(deadline).await;
     tracing::info!(peak_connections = stats.peak(), "API connections at most");
     if on_time {
@@ -912,6 +924,7 @@ async fn start_cameras<S: StreamSource>(
             shared,
             wake: storage.waker(),
             seed: u64::try_from(position).unwrap_or(0),
+            registration: input.registration,
         };
         if let Ok(r) = setup.start(&id, input.source, input.sub).await {
             running.push(r);
@@ -920,6 +933,7 @@ async fn start_cameras<S: StreamSource>(
             tracing::error!(camera = %id, "camera skipped: its recorder could not be set up");
         }
     }
+    tracing::info!(cameras = %running.len(), "recording started");
     (running, directory)
 }
 
@@ -1029,6 +1043,7 @@ struct Setup<'a> {
     shared: &'a Shared<'a>,
     wake: Sender<Wake>,
     seed: u64,
+    registration: Option<Registration>,
 }
 
 impl Setup<'_> {
@@ -1107,6 +1122,7 @@ impl Setup<'_> {
         });
         Ok(Running {
             id: id.clone(),
+            registration: self.registration,
             supervisor,
             link: state,
             sub,

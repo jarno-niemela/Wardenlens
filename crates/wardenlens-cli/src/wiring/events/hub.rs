@@ -128,7 +128,6 @@ impl Hub {
     }
 
     /// Nothing queued and nothing in flight.
-    #[cfg(test)]
     pub(crate) fn queue_idle(&self) -> bool {
         self.lock().queue.is_idle()
     }

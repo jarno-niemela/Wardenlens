@@ -253,8 +253,42 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 **Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last motion and the count of the running hour with 8 bits each: 25 bytes, so
 38,400 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switch of
 section 8, a revision, and a bitmap per mode of the learned cells that are *new since an admin last looked*) have a limit of 4 KiB and their own column. Saved at most once per
-slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged,
-oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere.
+slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses what came after the last save: at most one slot of something new, and up to an hour of counted quiet time. Damaged,
+oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere; so does a change of its address or stream (below).
+
+**In the index (#826).** Table `motion_masks`, one row per camera: the learned value and the areas, each with its limit, and a write counter for the areas. The format version is
+inside each value, for the learned one in byte 3; the index reads neither. The counter serves compare-and-swap: whoever writes the areas value, the service or a user, names the
+count it read and is refused if another write came first. **It is not the revision of section 8.** That one is inside the value and changes only with a `PUT`, so a newly learned
+area or `seen` never makes an open page outdated. A stored value out of its bounds does not keep the index from opening; damage to the file itself does, as for every table.
+
+**A mask belongs to one view (#826).** In doubt an event is shown, so the learned value and the areas are deleted when a camera is removed, and also when the **host, the port, or the
+main or sub path** of a camera changes, as an import can do: the id may then stand for another camera or another channel. The camera, its recordings and its events stay. Another
+name, login, model or Basic setting keeps the mask. **The cost:** a camera that only got a new address learns again, often for one to four days, and areas drawn by hand must be drawn
+again; the import says for which cameras (only `updated` if an earlier run was interrupted after it had dropped the mask). `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
+`registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. The host is only in the
+vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. It drops it **once more after**
+that, for a service that started in between with the old host (#827). It does so also when a vault write fails; if the index refuses the second drop twice, the import
+stops and names `camera learn-again`. A host in the vault that cannot be decrypted counts as another one, is replaced, and the import says so. Not covered: a host changed
+by hand in the vault (`vault set`, `vault mv`), an import that dies (not: fails) between the vault and the second drop while a service started after the first, an `index.db` that is
+restored beside a `vault.db` of another time, and a camera that is turned (residual risk 7). The way out of each is `wardenlens camera learn-again <id>`: it deletes what was learned and
+drawn and renews the `registration`, and the camera stays. A running service filters with the old mask until it is restarted, but cannot save it.
+
+**Over a restart (#827).** The judge task of a camera owns its mask. The store works beside it: the judge never waits for a read or a save.
+
+| moment | what happens |
+|---|---|
+| start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy, or no turn within a minute (below): again after 1 s, doubling to 5 minutes, and one warning. If the read itself breaks off, nothing is filtered or saved until the next start |
+| the learned value is damaged or of an unknown version | one line in the log, the camera learns again, the next save replaces the value |
+| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start; learning and saving go on. Until #830 this holds for every stored areas value |
+| end of a slot with `should_save` | one save. It waits until no event waits to be written, and only one camera saves at a time, so an event waits for one mask at most. After a minute it gives up |
+| a save failed | the mask stays in memory, one attempt at the end of each next slot; one warning per hour and camera |
+| `CameraNotRegistered` | the camera is gone or shows another view: one line, no more saves. What was learned since the start goes on filtering, because this service still shows the old view; if it happens at the read, nothing is filtered |
+| clean stop | after the last event is stored: one save, if a slot ended since the last one. A save that is on its way ends first, so an older mask never replaces a newer one. No save starts in the last 3 s before the deadline of the stop |
+
+**The time while the service is off does not count**, whether that is a minute or a year, and the wall clock is not read at all, so a step of it changes nothing. A slot goes on with
+analysed time: the running slot is lost and starts again, the hour, the block and the 30 days after which a cell leaves go on where they were at the last save. A stored mask is
+therefore as good as on the day it was saved. What moved while nobody looked is not known; if the camera was turned meanwhile, `wardenlens camera learn-again <id>`
+deletes the old mask (residual risk 7). A stored mask is used from the first valid frame, but an event needs a complete look-back of 3 s, so nothing is filtered in the first 8 s of video.
 
 ## 5. The rules
 
@@ -305,7 +339,7 @@ R4 and R5 wait.
   events. The Rust judge therefore filters the same or less.
 - The first verdict comes when a frame has arrived that is at most 0.4 s older than the open. R4 counts only until 10 s after the open, when the engine gives up as well.
 - **Built in steps.** #820 builds R0, R1, R2 and R4. Until #828 adds R3 and R5, every light step, the 15 frames after it and every streak are doubt, so these events are shown. The cases
-  of ADR 0019 follow with its source (#847).
+  of ADR 0019 (events that the analysis raised) were added by #847.
 - R1 and R2 do not count the 15 frames after a step.
 - **Entering and leaving** are R1: a track that enters or leaves has frames outside. The look-back covers what came in before the camera reported.
 - **A lamp is often switched on by a person.** Two of the three real events in the data began with a light step. With the warm-up frames of their clips admitted (`--set WARM=0`),
@@ -423,6 +457,12 @@ So only a filtered light change shows up and goes away. The alternative, hiding 
 wait acts at once, for an open or a closed event: `filtered` removes the card; `real` and `none` put it back at the place of its start time. A page that loads later shows a
 pending event without waiting. A client that ignores the new fields shows every event the socket sends and gets the default list without filtered ones.
 
+**The live grid after a gap (#829).** What changed while the socket was away is learnt from the events listing. Every snapshot counts as the end of a gap, also the first after the
+page has loaded, so the listing is read again after it, and once more 5 s later, because the server tells the socket before it writes the store. The listing leaves false alarms out,
+but an event can also be missing because it was deleted or is not stored yet. So a closed event that was being judged before the listing was asked for, and that a complete listing
+does not have, stays; one more read with `show=filtered` looks for it, and it leaves the tile only if its verdict there is `filtered`. Because the store can be behind, a tile also asks for a
+recap 1 s after the live message that made the event eligible (its close, or a later verdict).
+
 **A new learned area is announced.** When learned cells come into `E`, Recent and the Cameras page show "New ignored area on <camera>: check" until an admin has opened the mask page,
 where the area can be locked or removed. A viewer sees the text without the link. The notice never delays or blocks the filtering; with `filter` off there is none.
 
@@ -457,7 +497,7 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 |---|---|
 | decoder missing, sandbox refused, crash, hang, flood, bad bytes | the lease ends, open events become `none`; restart with delay; recording, live view and events go on |
 | sub session down, gap, warm-up | the same for that camera |
-| store busy | the mask stays in memory and is saved later; the verdict uses the event write queue |
+| store busy | the mask stays in memory and is saved later (section 4, over a restart); the verdict uses the event write queue |
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names
@@ -477,6 +517,7 @@ camera id and cause once per change, never an address; a new reason for the same
 4. Report by label and reason, as counts. A constant changed after looking at the result needs new video for the next claim.
 
 The replay command is `wardenlens analysis replay` in `cli`: it uses the product's own crates and opens its input read-only.
+What is learned from continuous video, and what keeps places from being learned, is measured without labels by `wardenlens analysis measure` (#866).
 
 **Result of the prototype.** 63 events of one evening: 3 real, 60 not real. The 60 are 52 wind or streak (among them 1 with nothing visible and 2 without usable frames) and 8
 light.
@@ -548,7 +589,7 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
    frame) can look like a light change, by day too.
 6. **The lamp shows a person who then stands still** for the whole second look: he is part of the new background, and the event is filtered as a light change. When he moves, the
    camera reports again. A lens covered by something with a pattern is not a plain picture and can be filtered the same way.
-7. After a camera is turned, the old mask stays for 30 days. The user can remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
+7. After a camera is turned, the old mask stays for 30 days, over restarts too. `wardenlens camera learn-again <id>` and a restart remove it all, the areas drawn by hand included. **Nothing in the mask limits the share of the picture that is learned:** small places all
    over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore filters nothing above a quarter (section 5).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
    decoders), and 512 MiB per decoder and 256 threads for all that start together. Decoders

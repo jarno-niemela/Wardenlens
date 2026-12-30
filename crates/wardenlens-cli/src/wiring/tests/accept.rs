@@ -48,6 +48,7 @@ async fn partial_header_and_idle_connections_are_closed_and_recording_continues(
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,

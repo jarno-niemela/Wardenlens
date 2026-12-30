@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
+use wardenlens_core::camera::StreamSet;
 use wardenlens_core::events::{
     Arrival, EnginePolicy, Event, EventId, EventKind, EventLister, EventSource, RawSignal,
     SignalSource, SignalState, SourceError, SourceItem,
@@ -26,12 +27,15 @@ use super::super::analysis::{State, Writer};
 use super::super::events::{self, EventDriver, EventInput, EventInputs, Ports};
 use super::super::index::SharedIndex;
 use super::super::tests::events_ws_300::{Client, Rig, rig_of_events};
+use super::store::{MaskStore, MaskTable};
 use super::*;
 use crate::test_support::ThreadLog;
 
 mod adversary_824;
 mod faults;
+pub(in crate::wiring) mod kept;
 mod parts;
+mod restart;
 mod verdicts;
 
 /// The wall clock at the start of a test.
@@ -111,6 +115,9 @@ impl Film {
             frame,
             mode: Mode::Day,
             is_plain: false,
+            spread: 0,
+            is_step_while_settling: false,
+            is_repeat: false,
             ended: &ended,
             activity: match shot {
                 Some(_) => Activity::Valid(ValidFrame::for_test(cells, false, &blobs, &[])),
@@ -141,32 +148,67 @@ fn lone_judge(mask: MotionMask) -> Judge {
         camera: cam("cam-a"),
         view: View { state, reports },
         mask,
+        home: None,
     })
 }
 
-/// The mask of a judge that has watched the plant for 25 hours.
-fn learned() -> MotionMask {
-    static MASK: OnceLock<MotionMask> = OnceLock::new();
-    MASK.get_or_init(|| learn(&plant(20))).clone()
-}
+const SLOTS: usize = 24 * 12 + 3;
 
-/// The mask of a judge after 25 hours with `gust`, of at most 150 frames, 8 times in each of 3 slots of 5 minutes, in 6
+/// The reports of these slots of 25 hours with `gust`, of at most 150 frames, 8 times in each of 3 slots of 5 minutes, in 6
 /// different hours.
-fn learn(gust: &[Shot]) -> MotionMask {
-    let mut judge = lone_judge(MotionMask::new());
-    let (mut film, mut out) = (Film::default(), Vec::new());
-    let still = Shot::new();
-    for slot in 0..24 * 12 + 3 {
+fn watch(slots: std::ops::Range<usize>, gust: &[Shot], mut see: impl FnMut(KeptReport)) {
+    let (mut film, still) = (Film::default(), Shot::new());
+    for slot in slots {
         let is_windy = slot % 12 < 3 && matches!(slot / 12, 0..=4 | 24);
         for frame in 0..1500 {
             let shot = gust.get(frame % 150).filter(|_| is_windy && frame < 1200);
-            let at = MonoMs::from_millis(film.next * 200);
-            let report = film.report(Some(shot.unwrap_or(&still)));
-            judge.observe(&Arrived { at, report }, &mut out);
-            out.clear();
+            see(film.report(Some(shot.unwrap_or(&still))));
         }
     }
-    judge.mask
+}
+
+/// The mask after 25 hours with the plant.
+pub(in crate::wiring) fn learned() -> MotionMask {
+    static MASK: OnceLock<MotionMask> = OnceLock::new();
+    let learn_the_last = || {
+        let mut mask = almost_learned();
+        watch(SLOTS - 1..SLOTS, &plant(20), |report| {
+            let _ = mask.observe(&report.report());
+        });
+        mask
+    };
+    MASK.get_or_init(learn_the_last).clone()
+}
+
+/// The same before the last slot, which the plant still needs.
+fn almost_learned() -> MotionMask {
+    static MASK: OnceLock<MotionMask> = OnceLock::new();
+    let learn_most = || {
+        let mut mask = MotionMask::new();
+        watch(0..SLOTS - 1, &plant(20), |report| {
+            let _ = mask.observe(&report.report());
+        });
+        mask
+    };
+    let mask = MASK.get_or_init(learn_most).clone();
+    assert!(mask.area(Mode::Day).is_empty());
+    mask
+}
+
+/// The mask of a judge after 25 hours with `gust`.
+fn learn(gust: &[Shot]) -> MotionMask {
+    let mut judge = lone_judge(MotionMask::new());
+    let (mut at, mut out) = (0, Vec::new());
+    watch(0..SLOTS, gust, |report| {
+        let arrived = Arrived {
+            at: MonoMs::from_millis(at),
+            report,
+        };
+        judge.observe(&arrived, &mut out);
+        at += 200;
+        out.clear();
+    });
+    judge.kept.mask().clone()
 }
 
 // ---- the service around the judges ----
@@ -194,6 +236,53 @@ struct Camera {
 /// What the socket told: the change, the number of the event, its verdict with the reason, and whether it is open.
 type Told = (String, u64, String, bool);
 
+/// An index with the cameras `cam-a` and `cam-b`. It outlives the services of a test, like the file.
+#[derive(Clone)]
+struct Base {
+    index: SharedIndex,
+    background: super::super::index::BackgroundIndex,
+    _dir: Arc<tempfile::TempDir>,
+}
+
+impl Base {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), private).unwrap();
+        let mut index = Index::open(&dir.path().join("index.db")).unwrap();
+        for id in ["cam-a", "cam-b"] {
+            let path = |text| wardenlens_core::camera::RtspPath::new(text).unwrap();
+            let record = wardenlens_index::CameraRecord::new(
+                cam(id),
+                wardenlens_core::camera::ModelRef::new("acme", "c1").unwrap(),
+                std::num::NonZeroU16::new(554).unwrap(),
+                StreamSet::new(path("/one"), Some(path("/two"))),
+            );
+            let now = UnixMs::new(T0).unwrap();
+            index.upsert_camera(&record, &[], now).unwrap();
+        }
+        let (index, background) = super::super::index::handles(index);
+        Self {
+            index,
+            background,
+            _dir: Arc::new(dir),
+        }
+    }
+
+    async fn registration(&self, id: &str) -> Registration {
+        let id = cam(id);
+        let read = self.index.read(move |i| i.get_camera(&id, &[]).unwrap());
+        read.await.unwrap().unwrap().registration()
+    }
+
+    /// What is stored for this registration.
+    async fn stored(&self, of: &Registration) -> Option<Vec<u8>> {
+        let of = of.clone();
+        let read = self.index.read(move |i| i.learned_mask(&of).unwrap());
+        read.await.unwrap()
+    }
+}
+
 struct World {
     cameras: Vec<Camera>,
     signals: mpsc::UnboundedSender<SourceItem>,
@@ -206,9 +295,9 @@ struct World {
     server: Rig,
     /// The events that a client of the socket heard. It reads all the time, or it would miss a ping.
     heard: mpsc::UnboundedReceiver<Value>,
-    _index: SharedIndex,
+    _base: Base,
     _storage: watch::Sender<StorageSnapshot>,
-    _dir: tempfile::TempDir,
+    stop: CancelToken,
 }
 
 /// The policy of the product, but `max_open` is a minute.
@@ -225,11 +314,20 @@ impl World {
     }
 
     async fn with(cameras: &[(&str, MotionMask)], policy: EnginePolicy) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-        std::fs::set_permissions(dir.path(), private).unwrap();
-        let index = Index::open(&dir.path().join("index.db")).unwrap();
-        let (index, _background) = super::super::index::handles(index);
+        let cameras: Vec<_> = cameras
+            .iter()
+            .map(|(id, mask)| (*id, mask.clone(), None))
+            .collect();
+        Self::on(Base::new(), cameras, policy, None).await
+    }
+
+    /// A service on `base`. A camera with a registration keeps its mask there, or in `store`.
+    async fn on(
+        base: Base,
+        cameras: Vec<(&str, MotionMask, Option<Registration>)>,
+        policy: EnginePolicy,
+        store: Option<Arc<dyn MaskStore>>,
+    ) -> Self {
         let mono = InstantClock::new();
         let step = Arc::<std::sync::atomic::AtomicI64>::default();
         let (signals, source) = mpsc::unbounded_channel();
@@ -249,9 +347,12 @@ impl World {
             policy,
             ..events::Tuning::default()
         };
-        let (service, ports) = events::start(&index, inputs, snapshot, tuning);
+        let (service, ports) = events::start(&base.index, inputs, snapshot, tuning);
+        let ending = CancelToken::new();
+        let store = store.unwrap_or_else(|| Arc::new(MaskTable(base.index.clone())));
+        let masks = Masks::of(store, service.has_unwritten(), &ending);
         let (mut played, mut inputs) = (Vec::new(), Vec::new());
-        for (id, mask) in cameras {
+        for (id, mask, of) in cameras {
             let (writer, reports) = Writer::new();
             let (state, seen) = watch::channel(State::Analysing);
             played.push(Camera {
@@ -265,10 +366,11 @@ impl World {
                     state: seen,
                     reports,
                 },
-                mask: mask.clone(),
+                mask,
+                home: of.map(|of| (masks.clone(), of)),
             });
         }
-        let judges = start(inputs, service.judges(), &CancelToken::new());
+        let judges = start(inputs, service.judges(), &ending);
         let server = rig_of_events(ports.clone());
         let mut client = Client::open(&server, &server.bearers[0]).await;
         while client.message().await["type"] != "snapshot" {}
@@ -291,9 +393,9 @@ impl World {
             step,
             server,
             heard,
-            _index: index,
+            _base: base,
             _storage: storage,
-            _dir: dir,
+            stop: ending,
         }
     }
 
@@ -383,16 +485,18 @@ impl World {
         }
     }
 
+    /// As the service stops: the events are stored before the masks.
     async fn stop(mut self) {
+        self.stop.cancel();
         for camera in &mut self.cameras {
             camera.reports = None;
         }
         let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(self.service.stop(deadline).await);
         assert!(
             self.judges.stop(deadline).await,
             "the judges end by themselves"
         );
-        assert!(self.service.stop(deadline).await);
     }
 }
 

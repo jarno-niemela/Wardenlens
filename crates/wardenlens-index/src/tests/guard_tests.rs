@@ -49,6 +49,7 @@ const TOKEN_ONLY: &[&str] = &[
     "PRAGMA locking_mode = EXCLUSIVE",
     "PRAGMA synchronous = OFF",
     "PRAGMA foreign_keys = OFF",
+    "PRAGMA ignore_check_constraints = ON",
     "PRAGMA main.locking_mode = EXCLUSIVE",
 ];
 
@@ -65,9 +66,15 @@ fn tokens() -> Vec<ReadSql> {
         sql::LATEST_START,
         sql::GET_CAMERA,
         sql::LIST_CAMERAS,
+        sql::MOTION_SETTINGS,
         sql::CAMERA_EXISTS,
         sql::CAMERA_COUNT,
         sql::ORPHAN_CAMERAS,
+        sql::SAME_STREAMS,
+        sql::REGISTRATION_EXISTS,
+        sql::LEARNED_MASK,
+        sql::MASK_AREAS,
+        sql::AREAS_REVISION,
         sql::TOKEN_EXISTS,
         sql::TOKEN_COUNT,
         sql::FIND_TOKEN,

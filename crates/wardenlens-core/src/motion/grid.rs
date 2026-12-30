@@ -143,9 +143,20 @@ impl CellSet {
     /// Takes one blob out of the set: the cells connected with the first one,
     /// diagonals included. `None` when the set is empty.
     pub(super) fn take_blob(&mut self) -> Option<Self> {
+        self.take_connected(Self::grown)
+    }
+
+    /// The same, but cells with one empty cell between them are connected too.
+    pub(super) fn take_loose_blob(&mut self) -> Option<Self> {
+        self.take_connected(|blob| blob.grown().grown())
+    }
+
+    /// Takes the first cell out of the set and all that can be reached from it,
+    /// each step within what `reach` makes of the cells so far.
+    fn take_connected(&mut self, reach: impl Fn(&Self) -> Self) -> Option<Self> {
         let mut blob = Self::from_iter([self.iter().next()?]);
         loop {
-            let mut next = blob.grown();
+            let mut next = reach(&blob);
             for (row, own) in next.rows.iter_mut().zip(&self.rows) {
                 *row &= own;
             }
@@ -238,6 +249,19 @@ mod tests {
         );
         assert_eq!(cells.take_blob(), Some(CellSet::from_iter([cell(7, 3)])));
         assert_eq!(cells.take_blob(), None);
+    }
+
+    #[test]
+    fn loose_blobs_connect_over_one_free_cell_but_not_over_two() {
+        let first = [cell(3, 3), cell(5, 3), cell(7, 5), cell(6, 7)];
+        let second = [cell(3, 10), cell(3, 12)];
+        let mut cells = CellSet::from_iter(first.into_iter().chain(second));
+        assert_eq!(cells.take_loose_blob(), Some(CellSet::from_iter(first)));
+        assert_eq!(cells.take_loose_blob(), Some(CellSet::from_iter(second)));
+        assert_eq!(cells.take_loose_blob(), None);
+        // Nor from the end of a row to the start of the next.
+        let mut cells = CellSet::from_iter([cell(31, 3), cell(0, 4)]);
+        assert_eq!(cells.take_loose_blob().unwrap().len(), 1);
     }
 
     proptest! {

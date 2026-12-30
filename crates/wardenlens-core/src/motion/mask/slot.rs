@@ -7,6 +7,7 @@ use super::super::activity::ValidFrame;
 use super::super::constants::{COLUMNS, ROWS, TRACK_REACH_FRAMES};
 use super::super::grid::{Cell, CellSet, PerCell};
 use super::super::track::{EndedTrack, JoinedTracks, TrackId};
+use super::cause::{Blocked, Blockers, Passing};
 use super::constants::{
     CHAIN_FRAMES, CHAIN_PAUSE_FRAMES, CHAIN_REACH, HIT_FRAMES, HIT_WINDOWS, SPEED_FRAMES,
 };
@@ -176,12 +177,19 @@ impl Track {
             && (self.way.frames() < CHAIN_FRAMES || now.saturating_sub(self.last) >= wait)
     }
 
-    /// Decides by its own way whether the track trains.
-    fn judge(&mut self) {
-        let passes = self.way.passes();
-        if passes || self.way.frames() < HIT_FRAMES {
+    /// Decides by its own way whether the track trains. What it keeps from
+    /// training is told to `blockers`.
+    fn judge(&mut self, blockers: &mut Blockers) {
+        let passing = self.way.passing();
+        let is_short = self.way.frames() < HIT_FRAMES;
+        if let Some(by) = passing {
+            // A short track hits nothing, so only its way across is told.
+            let windows = (!is_short).then_some(&self.marks.windows);
+            blockers.add(by, windows, &self.cells);
+        }
+        if passing.is_some() || is_short {
             self.marks = Marks {
-                crossed: if passes { self.cells } else { CellSet::EMPTY },
+                crossed: passing.map_or(CellSet::EMPTY, |_| self.cells),
                 ..Marks::NONE
             };
         }
@@ -200,6 +208,17 @@ pub(super) struct Slot {
     marks: Marks,
     /// There were too many tracks to follow.
     is_crowded: bool,
+    /// What passed, only to explain the slot. Boxed: it is 12 KB, and a mask is
+    /// moved around.
+    blockers: Box<Blockers>,
+}
+
+/// What a slot leads to.
+pub(super) struct Finished {
+    pub(super) hits: Hits,
+    /// Whether it had too many tracks and hits nothing for that reason.
+    pub(super) is_crowded: bool,
+    pub(super) blocked: Option<Blocked>,
 }
 
 impl Slot {
@@ -208,6 +227,7 @@ impl Slot {
             tracks: Vec::with_capacity(MOST_TRACKS),
             marks: Marks::NONE,
             is_crowded: false,
+            blockers: Box::new(Blockers::NONE),
         }
     }
 
@@ -216,6 +236,7 @@ impl Slot {
         self.tracks.clear();
         self.marks = Marks::NONE;
         self.is_crowded = false;
+        *self.blockers = Blockers::NONE;
     }
 
     /// Adds a frame that lies in window number `window`.
@@ -270,7 +291,7 @@ impl Slot {
             let track = self.tracks.iter_mut().find(|track| track.id == end.id);
             if let Some(track) = track {
                 track.has_ended = true;
-                track.judge();
+                track.judge(&mut self.blockers);
                 self.connect(end.id);
             }
         }
@@ -284,12 +305,12 @@ impl Slot {
 
     /// Ends the slot and returns its hits. The tracks go on without their
     /// cells, but with what they did so far.
-    pub(super) fn finish(&mut self) -> Hits {
+    pub(super) fn finish(&mut self) -> Finished {
         for at in 0..self.tracks.len() {
             if let Some(track) = self.tracks.get_mut(at)
                 && !track.has_ended
             {
-                track.judge();
+                track.judge(&mut self.blockers);
             }
             self.count(at);
         }
@@ -298,9 +319,14 @@ impl Slot {
             track.marks = Marks::NONE;
         }
         let marks = core::mem::replace(&mut self.marks, Marks::NONE);
+        let blockers = core::mem::replace(&mut *self.blockers, Blockers::NONE);
         let mut hits = [[0; COLUMNS]; ROWS];
         if core::mem::take(&mut self.is_crowded) {
-            return hits;
+            return Finished {
+                hits,
+                is_crowded: true,
+                blocked: None,
+            };
         }
         let crossed = marks.crossed.grown();
         let seen = marks.windows.as_flattened().iter();
@@ -311,14 +337,20 @@ impl Slot {
                 *hit = peak;
             }
         }
-        hits
+        Finished {
+            blocked: blockers.blocked(&marks.windows, &hits),
+            hits,
+            is_crowded: false,
+        }
     }
 
     /// The memory held, which stays the same.
     #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
         let tracks = self.tracks.capacity().saturating_mul(size_of::<Track>());
-        size_of::<Self>().saturating_add(tracks)
+        size_of::<Self>()
+            .saturating_add(size_of::<Blockers>())
+            .saturating_add(tracks)
     }
 
     /// The track with this id, a new one if there is none; `None` when there is
@@ -415,6 +447,8 @@ impl Slot {
         let extent = chain.fold(Extent::EMPTY, |all, t| all.with(t.way.extent()));
         if extent.passes() {
             self.marks.crossed.add(&track.cells);
+            self.blockers
+                .add(Passing::Chain, Some(&track.marks.windows), &track.cells);
         } else {
             self.marks.add(&track.marks);
         }

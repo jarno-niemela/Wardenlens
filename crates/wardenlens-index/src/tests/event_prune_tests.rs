@@ -940,7 +940,7 @@ use std::sync::{Arc, Mutex};
 
 /// Every top-level statement the connection starts from now on, in order (trigger bodies, which the
 /// driver reports as `-- ...` comments, are left out).
-fn trace(idx: &mut Index) -> Arc<Mutex<Vec<String>>> {
+pub(super) fn trace(idx: &mut Index) -> Arc<Mutex<Vec<String>>> {
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&log);
     idx.conn
@@ -959,7 +959,7 @@ fn trace(idx: &mut Index) -> Arc<Mutex<Vec<String>>> {
 }
 
 /// (transactions begun, rollbacks, statements) since the last call.
-fn drain_log(log: &Arc<Mutex<Vec<String>>>) -> (usize, usize, usize) {
+pub(super) fn drain_log(log: &Arc<Mutex<Vec<String>>>) -> (usize, usize, usize) {
     let v = std::mem::take(&mut *log.lock().unwrap());
     let begins = v.iter().filter(|t| t.starts_with("BEGIN")).count();
     let rollbacks = v.iter().filter(|t| t.starts_with("ROLLBACK")).count();

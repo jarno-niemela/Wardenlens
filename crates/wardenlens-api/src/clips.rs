@@ -31,7 +31,9 @@
 //! # Recap
 //!
 //! `?kind=<EventKind>` (optional). The clip of the camera's latest closed event whose end reason is
-//! [`recap_eligible`](wardenlens_core::events::EndReason::recap_eligible) and that ended within
+//! [`recap_eligible`](wardenlens_core::events::EndReason::recap_eligible), whose verdict is too
+//! ([`Verdict::recap_eligible`](wardenlens_core::events::Verdict::recap_eligible): neither a false alarm nor still being
+//! judged, ADR 0017 section 7; read at each request, so a later verdict counts) and that ended within
 //! `recap.window_secs` (600) of now, from [`RECAP_PRE_ROLL_MS`] before its start to its end, capped at
 //! `recap.max_secs` (30) (the cap cuts the end: `Wardenlens-Clip-Truncated: max_secs`). None is
 //! `404 no_qualifying_event`. The events come from the [`ClipSettings::with_events`] port; a router
@@ -227,6 +229,7 @@ impl<E: EventLister + Send + Sync> RecapEvents for E {
                     // Newest first by start: the first eligible closed event is the latest.
                     if let EventEnd::Closed { at, reason } = event.end()
                         && reason.recap_eligible()
+                        && event.verdict().recap_eligible()
                         && at >= since
                     {
                         return Ok(Some(ClosedEvent {

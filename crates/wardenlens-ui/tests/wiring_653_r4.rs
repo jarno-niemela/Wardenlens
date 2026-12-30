@@ -200,7 +200,13 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "live.rs",
         "EventLink::new(args)",
-        r"move||session_token(session),{letlink=Rc::clone(&link);move|step|{if!link.alive.get(){return;}letrelist=store.try_update(|s|s.apply_step(&step)).unwrap_or(false);ifrelist{list_motion(&link,motions,session);}}},{letlink=Rc::clone(&link);move|state|{link.synced.set(state==LinkState::Live);let_=feed_live.try_set(state);}},move|opened_under|end_session_from(session,opened_under),move||Box::pin(recheck_session(session)),",
+        r"move||session_token(session),{letlink=Rc::clone(&link);move|step|{iflink.alive.get(){on_motion_step(&link,motions,session,&step);}}},{letlink=Rc::clone(&link);move|state|{link.synced.set(state==LinkState::Live);let_=feed_live.try_set(state);}},move|opened_under|end_session_from(session,opened_under),move||Box::pin(recheck_session(session)),",
+    ),
+    // What the live page's step closure did itself until #829.
+    (
+        "live.rs",
+        "on_motion_step",
+        r"fnon_motion_step(link:&Rc<MotionLink>,m:Motions,session:RwSignal<SessionState>,step:&Step){ifletStep::Event(event)=step{lettold=m.store.try_update(|s|s.take_live(event));letSome(told)=toldelse{return;};iftold.recap{let_=m.ledger.try_update(|g|g.defer(&event.camera,event.id,monotonic_ms()));}iftold.waits{let(camera,id)=(event.camera.clone(),event.id);spawn_local(asyncmove{sleep_ms(PENDING_WAIT_MS).await;let_=m.store.try_update(|s|s.reveal(&camera,id));});}return;}let_=m.store.try_update(|s|s.apply_step(step));ifletStep::Snapshot{..}=step{link.listings.borrow_mut().missed();list_motion(link,m,session,Pass::First);}}",
     ),
     (
         "recent_page.rs",

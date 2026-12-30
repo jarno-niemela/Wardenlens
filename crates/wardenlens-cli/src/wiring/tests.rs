@@ -423,11 +423,13 @@ async fn e2e_recordings_are_listed_both_tiers_are_shown_and_a_failing_camera_is_
         .start(
             vec![
                 CameraInput {
+                    registration: None,
                     camera: camera("cam-bad", "192.0.2.20"),
                     source: Fake::Fails,
                     sub: None,
                 },
                 CameraInput {
+                    registration: None,
                     camera: camera("cam-ok", "192.0.2.10"),
                     source: Fake::Live(Some(rx)),
                     sub: None,
@@ -497,6 +499,7 @@ async fn shutdown_flushes_and_indexes_the_open_segment_within_the_deadline() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,

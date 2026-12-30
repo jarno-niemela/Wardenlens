@@ -571,13 +571,13 @@ fn too_many_tracks_spoil_their_slot_only() {
     let mut slot = Slot::new();
     let room = slot.bytes();
     crowd(&mut slot, MOST_TRACKS, 0);
-    assert_eq!(hit_cells(&slot.finish()).len(), 128);
+    assert_eq!(hit_cells(&slot.finish().hits).len(), 128);
     slot.end_tracks(&[], 1000);
     crowd(&mut slot, MOST_TRACKS + 1, 1000);
-    assert!(hit_cells(&slot.finish()).is_empty());
+    assert!(hit_cells(&slot.finish().hits).is_empty());
     slot.end_tracks(&[], 2000);
     crowd(&mut slot, 3, 2000);
-    assert_eq!(hit_cells(&slot.finish()).len(), 3);
+    assert_eq!(hit_cells(&slot.finish().hits).len(), 3);
     assert_eq!(slot.bytes(), room);
 }
 

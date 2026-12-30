@@ -63,7 +63,7 @@ impl Site {
                 match transition.change {
                     Change::Opened => {
                         let times = self.engine.open_times(name, event.id()).unwrap();
-                        stage.judge.open(event.id(), times, &mut stage.out);
+                        stage.judge.open(event.id(), times, CAMERA, &mut stage.out);
                     }
                     Change::Closed => {
                         let at = MonoMs::from_millis(ms);

@@ -403,6 +403,7 @@ pub(super) fn camera_set(
                     camera,
                     source,
                     sub,
+                    registration: Some(s.registration()),
                 });
             }
             Err(reason) => {
@@ -750,6 +751,22 @@ mod tests {
         for camera in ["camera=cam-a", "camera=cam-c"] {
             let none = log.matching(&["WARN", "no event source", camera]);
             assert_eq!(none.len(), 1, "{camera}: {}", log.text());
+        }
+    }
+
+    /// What is learned is kept under the registration of the listing that started the camera (#827).
+    #[test]
+    fn a_camera_brings_its_registration_from_the_listing() {
+        let site = Site::new();
+        site.add("cam-a", true, true, None);
+        site.add("cam-b", true, true, None);
+        let set = site.camera_set(FingerprintKey::random());
+        let index = Index::open(site.config.database_path()).unwrap();
+        let catalogue = crate::commands::camera::catalogue().unwrap();
+        let listed = index.list_cameras(&catalogue).unwrap();
+        assert_eq!((set.cameras.len(), listed.len()), (2, 2));
+        for (input, stored) in set.cameras.iter().zip(&listed) {
+            assert_eq!(input.registration, Some(stored.registration()));
         }
     }
 

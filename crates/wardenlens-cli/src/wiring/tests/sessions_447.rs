@@ -351,6 +351,7 @@ async fn a_corrupt_auth_keys_row_disables_only_the_session_routes() {
     let svc = site
         .start(
             vec![CameraInput {
+                registration: None,
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
                 sub: None,

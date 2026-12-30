@@ -173,20 +173,20 @@ fn cam(main_uri: &str, sub_uri: &str) -> FakeCamera {
 }
 
 /// A port that nothing listens on: every connect is refused at once.
-fn closed_port() -> NonZeroU16 {
+pub(super) fn closed_port() -> NonZeroU16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     NonZeroU16::new(l.local_addr().unwrap().port()).unwrap()
 }
 
 // ---- the site ----
 
-struct Site {
+pub(super) struct Site {
     _dir: tempfile::TempDir,
-    config: Config,
+    pub(super) config: Config,
 }
 
 impl Site {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let t = dir.path().display().to_string();
         for d in ["state", "keys"] {
@@ -224,7 +224,7 @@ impl Site {
             .unwrap()
     }
 
-    fn files(&self) -> Vec<String> {
+    pub(super) fn files(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.config.database_path().parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -247,14 +247,14 @@ fn ip(s: &str) -> IpAddr {
 }
 
 /// The machine owns nothing, so loopback is the fake camera.
-fn foreign() -> Fake {
+pub(super) fn foreign() -> Fake {
     Fake {
         own: Vec::new(),
         names: Vec::new(),
     }
 }
 
-fn args(id: &str, host: &str, model: &str, onvif_port: Option<NonZeroU16>) -> AddArgs {
+pub(super) fn args(id: &str, host: &str, model: &str, onvif_port: Option<NonZeroU16>) -> AddArgs {
     AddArgs {
         id: id.to_owned(),
         host: host.to_owned(),
@@ -266,14 +266,14 @@ fn args(id: &str, host: &str, model: &str, onvif_port: Option<NonZeroU16>) -> Ad
     }
 }
 
-struct Outcome {
-    result: Result<(), CameraCmdError>,
+pub(super) struct Outcome {
+    pub(super) result: Result<(), CameraCmdError>,
     out: String,
     err: String,
     input_left: usize,
 }
 
-fn run_add(site: &Site, net: &Fake, a: &AddArgs, stdin: &str) -> Outcome {
+pub(super) fn run_add(site: &Site, net: &Fake, a: &AddArgs, stdin: &str) -> Outcome {
     let mut term = Scripted::piped(stdin);
     let services = Services {
         network: net,
@@ -289,7 +289,7 @@ fn run_add(site: &Site, net: &Fake, a: &AddArgs, stdin: &str) -> Outcome {
     }
 }
 
-fn pw() -> String {
+pub(super) fn pw() -> String {
     format!("{PASSWORD}\n")
 }
 
@@ -744,7 +744,7 @@ fn the_password_cannot_be_given_on_the_command_line() {
 
 // ---- list and remove ----
 
-fn add_closed(site: &Site, id: &str, model: &str) {
+pub(super) fn add_closed(site: &Site, id: &str, model: &str) {
     let a = args(id, "127.0.0.1", model, Some(closed_port()));
     run_add(site, &foreign(), &a, &pw()).result.unwrap();
 }
@@ -852,6 +852,93 @@ fn remove_of_an_unknown_id_is_not_found_and_creates_nothing() {
     assert_eq!(site.cameras().len(), 1);
     let err = remove(&site.config, "Bad Id", &mut Scripted::piped("")).unwrap_err();
     assert!(matches!(err, CameraCmdError::Camera(_)));
+}
+
+// ---- learn-again (#827) ----
+
+fn learn_again_out(site: &Site, id: &str) -> String {
+    let mut term = Scripted::piped("");
+    learn_again(&site.config, id, &mut term).unwrap();
+    assert_eq!(term.err, b"");
+    String::from_utf8(term.out).unwrap()
+}
+
+/// Learned and drawn, of that camera only. A service that runs can no longer save what it knows.
+#[test]
+fn learn_again_deletes_the_mask_of_that_camera_and_nothing_else() {
+    let site = Site::new();
+    add_closed(&site, "yard", "reolink/rlc-520a");
+    add_closed(&site, "lawn", "dahua/ipc-hfw4431r-z");
+    let before = site.cameras();
+    let mut index = Index::open(site.config.database_path()).unwrap();
+    for camera in &before {
+        let of = camera.registration();
+        index.save_learned_mask(&of, b"learned").unwrap();
+        index
+            .save_mask_areas(&of, wardenlens_index::AreasRevision::default(), b"areas")
+            .unwrap();
+    }
+    drop(index);
+    let out = learn_again_out(&site, "yard");
+    for part in [
+        "yard: ",
+        "learned",
+        "drawn by hand",
+        "deleted",
+        "restart the service",
+    ] {
+        assert!(out.contains(part), "{part}: {out}");
+    }
+    let after = site.cameras();
+    let mut index = Index::open(site.config.database_path()).unwrap();
+    for (old, new) in before.iter().zip(&after) {
+        let is_yard = new.record().id().as_str() == "yard";
+        assert_eq!(new.record(), old.record());
+        assert_eq!(new.registration() == old.registration(), !is_yard);
+        let of = new.registration();
+        assert_eq!(index.learned_mask(&of).unwrap().is_none(), is_yard);
+        assert_eq!(index.mask_areas(&of).unwrap().is_none(), is_yard);
+        let saved = index.save_learned_mask(&old.registration(), b"more");
+        assert_eq!(saved.is_err(), is_yard);
+    }
+    for kind in [
+        EntryKind::Host,
+        EntryKind::DisplayName,
+        EntryKind::Credential,
+    ] {
+        assert!(site.entry("yard", kind).is_some(), "{kind:?}");
+    }
+}
+
+/// What the service knows may not be saved yet, so it can no longer be, and has to be restarted here too.
+#[test]
+fn learn_again_with_nothing_stored_says_so_and_still_ends_the_old_view() {
+    let site = Site::new();
+    add_closed(&site, "yard", "reolink/rlc-520a");
+    let old = site.cameras()[0].registration();
+    let out = learn_again_out(&site, "yard");
+    assert!(out.contains("nothing was stored") && !out.contains("deleted"));
+    assert!(out.contains("restart the service"), "{out}");
+    let mut index = Index::open(site.config.database_path()).unwrap();
+    let saved = index.save_learned_mask(&old, b"old view");
+    assert!(matches!(saved, Err(IndexError::CameraNotRegistered)));
+}
+
+#[test]
+fn learn_again_of_an_unknown_id_is_not_found_and_creates_nothing() {
+    let site = Site::new();
+    let run = |id| learn_again(&site.config, id, &mut Scripted::piped("")).unwrap_err();
+    assert!(matches!(run("nobody"), CameraCmdError::NotFound));
+    assert_eq!(site.files().len(), 0);
+    add_closed(&site, "yard", "reolink/rlc-520a");
+    assert!(matches!(run("nobody"), CameraCmdError::NotFound));
+    assert_eq!(site.cameras().len(), 1);
+    assert!(matches!(run("Bad Id"), CameraCmdError::Camera(_)));
+    let parsed = Cli::try_parse_from(["wardenlens", "camera", "learn-again", "yard"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(Command::Camera(CameraCommand::LearnAgain { id })) if id == "yard"
+    ));
 }
 
 /// A remove that failed after the row went leaves vault entries; running it again cleans them.

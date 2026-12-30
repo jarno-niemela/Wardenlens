@@ -272,6 +272,7 @@ pub(crate) struct Service {
     cancel: CancelToken,
     task: JoinHandle<()>,
     judges: mpsc::Sender<FromJudge>,
+    hub: Arc<Hub>,
 }
 
 impl Service {
@@ -293,7 +294,7 @@ impl Service {
         let (judges, messages) = mpsc::channel(judges::JUDGED_CAPACITY);
         let task = tokio::spawn(orchestrate(
             store,
-            hub,
+            Arc::clone(&hub),
             (inputs, messages),
             storage,
             tuning,
@@ -303,7 +304,15 @@ impl Service {
             cancel,
             task,
             judges,
+            hub,
         }
+    }
+
+    /// Tells whether an event waits to be written or is being written, for whoever writes to the same store and must
+    /// not get ahead of the events.
+    pub(crate) fn has_unwritten(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let hub = Arc::clone(&self.hub);
+        move || !hub.queue_idle()
     }
 
     /// Where the judges of the cameras send. The engine reads it once the start-up recovery is done.

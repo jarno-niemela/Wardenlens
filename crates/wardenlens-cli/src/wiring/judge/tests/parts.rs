@@ -131,6 +131,7 @@ async fn a_judge_waits_for_a_full_queue_and_drops_nothing() {
         camera: cam("cam-a"),
         view: View { state, reports },
         mask: learned(),
+        home: None,
     };
     let _judges = start([input], &engine, &CancelToken::new());
     let Some(FromJudge::Join { notices, .. }) = inbox.recv().await else {
@@ -151,11 +152,14 @@ async fn a_judge_waits_for_a_full_queue_and_drops_nothing() {
         started: at,
         opened: at,
     };
+    let sources = wardenlens_core::events::EventSources::of(EventSource::Onvif);
     let id = EventId::new(7).unwrap();
     // The inbox is full of leases while all this happens.
     push(&plant(10));
     tokio::time::sleep(FRAME).await;
-    notices.try_send(Notice::Opened { id, times }).unwrap();
+    notices
+        .try_send(Notice::Opened { id, times, sources })
+        .unwrap();
     push(&plant_and_person(10));
     let mut verdicts = Vec::new();
     while let Ok(Some(message)) = tokio::time::timeout(FRAME, inbox.recv()).await {
@@ -177,6 +181,7 @@ async fn a_judge_that_is_behind_reads_its_notices_before_the_frames() {
         camera: cam("cam-a"),
         view: View { state, reports },
         mask: learned(),
+        home: None,
     };
     let _judges = start([input], &engine, &CancelToken::new());
     let Some(FromJudge::Join { notices, .. }) = inbox.recv().await else {
@@ -199,9 +204,12 @@ async fn a_judge_that_is_behind_reads_its_notices_before_the_frames() {
         started: at,
         opened: at,
     };
+    let sources = wardenlens_core::events::EventSources::of(EventSource::Onvif);
     for id in 1..=10 {
         let id = EventId::new(id).unwrap();
-        notices.try_send(Notice::Opened { id, times }).unwrap();
+        notices
+            .try_send(Notice::Opened { id, times, sources })
+            .unwrap();
         push(Some(&still));
     }
     tokio::time::sleep(FRAME).await;
@@ -240,7 +248,10 @@ async fn a_judge_that_ends_too_early_is_reported_once() {
         if stopping {
             stop.cancel();
         }
-        let work = async move { assert!(!panics, "synthetic") };
+        let work = async move {
+            assert!(!panics, "synthetic");
+            Kept::new(cam("cam-a"), MotionMask::new(), None)
+        };
         watched(cam("cam-a"), work, stop).await;
         let told = log.matching(&[
             "WARN",
@@ -263,6 +274,7 @@ async fn a_judge_whose_analysis_ended_is_reported() {
             camera: cam("cam-a"),
             view: View { state, reports },
             mask: MotionMask::new(),
+            home: None,
         };
         let (engine, _inbox) = mpsc::channel(8);
         let stop = CancelToken::new();
@@ -293,7 +305,7 @@ async fn an_aborted_judge_does_no_more_work() {
     let (held, mut gone) = mpsc::channel::<()>(1);
     let work = async move {
         let _held = held;
-        std::future::pending::<()>().await;
+        std::future::pending().await
     };
     let task = tokio::spawn(watched(cam("cam-a"), work, CancelToken::new()));
     tokio::time::sleep(FRAME).await;

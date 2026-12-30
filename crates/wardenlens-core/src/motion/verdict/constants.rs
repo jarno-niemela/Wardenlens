@@ -8,7 +8,8 @@ pub(super) const LOOK_BACK_FRAMES: u64 = 15;
 pub(super) const TRACK_FRAMES: usize = 3;
 /// Cells of a track outside the mask that count for R1.
 pub(super) const OUTSIDE_CELLS: u32 = 2;
-/// Cells of a track inside the mask that count for R4.
+/// Cells of a track inside the mask that count for R4. Fewer for an event that only
+/// the analysis raised, if it is that sensitive (ADR 0019 section 4).
 pub(super) const INSIDE_CELLS: u32 = 2;
 /// A blob is much larger than usual (R2) above this many times the usual size,
 pub(super) const LARGER_TIMES: f64 = 2.0;
@@ -40,7 +41,7 @@ pub(super) const LARGEST_AREA_CELLS: u32 = 192;
 /// and until one has arrived that is this much later than its close: 2 frames, the
 /// delay of the analysis (`LAG` of the prototype in
 /// `spikes/video-analysis/rules.py`).
-pub(super) const ANALYSIS_DELAY_MS: u64 = 400;
+pub const ANALYSIS_DELAY_MS: u64 = 400;
 /// Frames whose arrival is remembered, to find where an event began (45 s). Not
 /// from the ADR: an event waits up to 40 s for a token of the engine (ADR 0007
 /// section 4, rule 7), and the rest is reserve.
