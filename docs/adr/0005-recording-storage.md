@@ -645,6 +645,13 @@ actions, and the hot volume would fill meanwhile.
   (never video) still go until the emergency reserve is free. When a plan gives up video of the hot volume, quarantined
   files go before it, and for one that refuses the next one goes. One warning per tick and volume tells how many
   quarantined files were deleted.
+- *What this quarantine may cost (#906).* While there is video on the hot volume, refusals of its quarantined files take
+  at most half of a tick's actions, rounded up; with one action, never two ticks in a row. So a folder that refuses never
+  stops the moves and deletions of video. No quarantined file is tried twice in a tick. After 10 ticks with refusals
+  only, the whole quarantine waits for the retry (every 17 ticks), with two exceptions for the files that never refused.
+  Below the emergency reserve they do not wait, and they go before those that refused. When the floor
+  needs files that refused, the retry leaves the first 16 ticks to a plan that gives up video, and begins with the files
+  that never refused there; without such a plan, those that refused are tried after that.
 - *A floor of the archive that refusals put out of reach.* Its own deletions stop as soon as its free space plus the
   files that can still go no longer reach the floor: they would lose recordings for nothing (case 4 below). When only
   the headroom is out of reach, the floor is the target. What the hot volume needs is still deleted.
@@ -663,18 +670,21 @@ actions, and the hot volume would fill meanwhile.
   the reserve is free again.
   Every 16 ticks those whose last try is the longest ago may move again. Any failure in such a retry counts as a try, one
   of the archive or the index too, so in a later retry the others have their turn, also while new segments go on failing.
-  How long that takes depends on how many failed: at worst (one action per tick) 17 ticks for each that waits longer.
+  A retry lets in one group, those last tried in the same tick, and a tick plans again at most twice, so at most three
+  groups. A repaired segment therefore waits up to 17 ticks for each group before it, and more actions do not shorten
+  this in proportion.
 - *Known limits.* The counts are in memory: restarts every few ticks, for hours, keep an archive that deletes nothing
   from being given up. When quarantine and video there both refuse, they are given up one after the other, so the hot
   volume gets free after about 21 ticks instead of 10. Whether quarantined files of the hot volume can restore its floor
   is judged with all its video, because what refuses to be deleted can still move. If it can do neither, quarantined files
   (never video) can go for a floor out of reach. A file that refuses for the first time is not known before: good
-  quarantined files may have gone by then. After 10 ticks in which only refusals happened, the good quarantined files of
-  the hot volume wait for the retry too, also below the emergency reserve: at most 16 ticks. If then every retry finds as
-  many new quarantined files that refuse as it has actions, those that refused before wait as long as this goes on. With one action per tick and
-  a new segment every second tick, an archive at its floor needs every action (one deletion and one move for each
-  segment). Then none is left for refusals, and the hot volume can fill before the archive is given up. With a segment
-  every third tick nothing was lost in the tests. The default is 64 actions.
+  quarantined files may have gone by then. How long a good quarantined file of the hot volume waits depends on how many
+  files that refuse are older and not yet tried. Below the emergency reserve, and in the first 10 ticks of refusals, half
+  of the actions of each tick go to them (with one action: every second tick). After that only each retry does, so with
+  thousands of them it can take hours. Files that refused before wait as long as every retry finds as many new ones that
+  refuse. With one action per tick and a new segment every second tick, an archive at its floor needs every action (one
+  deletion and one move for each segment). Then none is left for refusals, and the hot volume can fill before the archive
+  is given up. With a segment every third tick nothing was lost in the tests. The default is 64 actions.
 - *Skipped.* After a deletion on the archive was skipped (it went away, or the index failed), nothing more is deleted
   there in that tick.
 

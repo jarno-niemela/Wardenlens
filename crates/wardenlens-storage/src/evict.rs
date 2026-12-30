@@ -227,7 +227,7 @@ impl HotEviction {
             floor
         } else if with >= floor && self.free >= reserve {
             // The free space alone is below the floor too.
-            if self.for_video && self.sure.bytes > 0 {
+            if self.for_video {
                 return None;
             }
             return self.doubtful.next();

@@ -59,7 +59,8 @@ fn good_quarantined_files_free_the_reserve_however_long_others_refused() {
         }
         for round in 0..4 {
             leave_free(&w, 4_100);
-            let took = (1..=17).find(|_| {
+            // The first of them may still refuse.
+            let took = (1..=2).find(|_| {
                 w.tick();
                 w.hot_free() >= 5_000
             });
@@ -72,33 +73,33 @@ fn good_quarantined_files_free_the_reserve_however_long_others_refused() {
     }
 }
 
-/// In a due retry below the reserve the good file goes in that very tick, whatever refuses.
+/// The floor needs the file that refused. Below the reserve a good file goes all the same, in the
+/// first tick of the retry; exactly at the reserve the one that refused is tried first.
 #[test]
 fn in_a_retry_below_the_reserve_a_good_file_goes_first() {
-    let env = Env::new();
-    quarantine(&env.hot, 10);
-    let start = Start {
-        hot_free: 5_500,
-        hot_floor: 45,
-        arch_free: 50_000,
-        actions: 1,
-        ..SMALL
-    };
-    let mut w = World::over_with(env, &start, 0, |mut cfg| {
-        cfg.policy.emergency_reserve_bytes = 5_000;
-        cfg
-    });
-    refuse(&w, 1);
-    for _ in 0..16 {
-        assert_eq!(w.tick().quarantine_evicted, 0);
+    for (free, evicted) in [(4_100, 1), (5_000, 0)] {
+        let env = Env::new();
+        quarantine(&env.hot, 10);
+        let start = Start {
+            hot_free: 5_500,
+            hot_floor: 45,
+            arch_free: 50_000,
+            actions: 1,
+            ..SMALL
+        };
+        let mut w = World::over_with(env, &start, 0, |mut cfg| {
+            cfg.policy.emergency_reserve_bytes = 5_000;
+            cfg
+        });
+        refuse(&w, 1);
+        for _ in 0..16 {
+            assert_eq!(w.tick().quarantine_evicted, 0);
+        }
+        assert_eq!(count(&w.state, Op::Unlink(Tier::Hot)), 1);
+        leave_free(&w, free);
+        assert_eq!(w.tick().quarantine_evicted, evicted, "{free} free");
+        assert_eq!(count(&w.state, Op::Unlink(Tier::Hot)), 2, "{free} free");
     }
-    assert_eq!(count(&w.state, Op::Unlink(Tier::Hot)), 1);
-    leave_free(&w, 4_100);
-    assert_eq!(w.tick().quarantine_evicted, 1);
-    // Above it, the one that refused goes first again.
-    leave_free(&w, 8_192);
-    assert_eq!(w.tick().quarantine_evicted, 0);
-    assert_eq!(count(&w.state, Op::Unlink(Tier::Hot)), 3);
 }
 
 /// More files refuse than it takes to give up the quarantine, then come good ones. The floor is out
@@ -200,7 +201,7 @@ fn quarantined_files_that_refuse_never_stop_the_deletion_of_video() {
             let mut w = World::over(env, &start, 60);
             w.state.lock().unwrap().pinned = vec![(Tier::Hot, "_quarantine")];
             let what = format!("{actions} actions, {free} free");
-            let mut idle = 0;
+            let (mut idle, mut last, mut both) = (0, 0, false);
             // The rolling buffer keeps what is there in its first tick.
             w.tick();
             for t in 0..60 {
@@ -215,10 +216,116 @@ fn quarantined_files_that_refuse_never_stop_the_deletion_of_video() {
                     usize::try_from(tries).unwrap() <= actions.div_ceil(2),
                     "{what}, tick {t}: {tries} refusals"
                 );
+                both |= tries > 0 && last > 0;
+                last = tries;
                 idle = if short && r.deleted == 0 { idle + 1 } else { 0 };
                 assert!(idle <= usize::from(actions == 1), "{what}, tick {t}: {r:?}");
             }
             assert_eq!(w.lost, 0, "{what}");
+            // Only one action has to rest. Where the floor is in reach every second tick needs nothing.
+            assert!(
+                !both || actions > 1,
+                "{what}: refusals in two ticks in a row"
+            );
+            assert!(both || actions == 1 || free > 8_500, "{what}: it rested");
         }
     }
+}
+
+/// Files that were never tried wait for the retry once the quarantine was given up, but not below
+/// the reserve: whether the floor is in reach, or a plan gives up video for the reserve.
+#[test]
+fn only_below_the_reserve_are_files_tried_after_the_quarantine_was_given_up() {
+    for hot_floor in [10, 85] {
+        for (free, least, most) in [(4_999, 10, 21), (5_000, 1, 3)] {
+            let env = Env::new();
+            for n in 0..60 {
+                env.add("cam-1", n, SEG, Tier::Hot);
+            }
+            quarantine(&env.hot, 40);
+            no_archive(&env);
+            let start = Start {
+                hot_cap: 400_000,
+                hot_free: 5_000,
+                hot_floor,
+                arch_free: 50_000,
+                actions: 1,
+                ..SMALL
+            };
+            let mut w = World::over_with(env, &start, 60, |mut cfg| {
+                cfg.policy.emergency_reserve_bytes = 5_000;
+                cfg
+            });
+            w.state.lock().unwrap().pinned = vec![(Tier::Hot, "_quarantine")];
+            let mut tries = 0;
+            for t in 0..64 {
+                w.record(SEG);
+                leave_free(&w, if t < 24 { 4_999 } else { free });
+                let before = count(&w.state, Op::Unlink(Tier::Hot));
+                let r = w.tick();
+                if t >= 24 {
+                    tries += count(&w.state, Op::Unlink(Tier::Hot)) - before - r.deleted;
+                }
+            }
+            assert!(
+                (least..=most).contains(&tries),
+                "{hot_floor} %, {free} free: {tries}"
+            );
+        }
+    }
+}
+
+/// The archive takes the video, so no plan gives up any: the files that refused are tried again.
+#[test]
+fn a_given_up_quarantine_is_repaired_although_no_video_is_given_up() {
+    let env = Env::new();
+    quarantine(&env.hot, 23);
+    let start = Start {
+        hot_cap: 200_000,
+        hot_free: 8_500,
+        hot_floor: 40,
+        arch_cap: 2_000_000,
+        arch_free: 1_900_000,
+        actions: 3,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 0);
+    refuse(&w, 21);
+    for _ in 0..300 {
+        w.record(SEG);
+        w.tick();
+    }
+    assert!(quarantined(&w) > 21, "all good ones went");
+    refuse(&w, 0);
+    for _ in 0..60 {
+        w.record(SEG);
+        assert_eq!(w.tick().deleted, 0);
+    }
+    assert!(w.hot_free() >= 80_000, "{}", w.hot_free());
+}
+
+/// Without video there is no plan to wait for.
+#[test]
+fn a_given_up_quarantine_beside_no_video_is_tried_again_at_once() {
+    let env = Env::new();
+    quarantine(&env.hot, 10);
+    let start = Start {
+        hot_free: 4_040,
+        hot_floor: 45,
+        arch_free: 50_000,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 0);
+    w.state.lock().unwrap().pinned = vec![(Tier::Hot, "_quarantine")];
+    let mut last = 0;
+    // The tenth try is the one after which it is given up.
+    for t in 0..200 {
+        let before = count(&w.state, Op::Unlink(Tier::Hot));
+        w.tick();
+        if count(&w.state, Op::Unlink(Tier::Hot)) > before {
+            last = t;
+        }
+    }
+    let tries = count(&w.state, Op::Unlink(Tier::Hot));
+    assert_eq!(tries, 12, "one in 17 ticks, the last in tick {last}");
 }
