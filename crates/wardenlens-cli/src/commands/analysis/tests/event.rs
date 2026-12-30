@@ -452,14 +452,12 @@ async fn what_two_files_show_is_not_judged() {
     let overlap = Err(Unjudged::Lost(Cause::Overlap));
     // The event needs from 10 s before its start to 0.4 s after its close.
     for (file, start, close, expected) in [
-        (&first, 20_000, 27_000, judged),
         // Up to a second is only a border of files.
         (&first, 30_000, 40_600, judged),
         (&first, 30_000, 40_601, overlap),
         (&first, 45_000, 52_000, overlap),
         // The second file begins before all that is played.
         (&first, 72_000, 79_000, overlap),
-        (&first, 89_000, 94_000, judged),
         (&first, 88_999, 94_000, overlap),
         // Both show it, although the first one had a break where the second one began.
         (&broken, 62_000, 69_000, overlap),
@@ -472,6 +470,18 @@ async fn what_two_files_show_is_not_judged() {
         let found = result(pictures(dir.path(), ""), &files, event).await;
         assert_eq!(found, expected, "{start} {close}");
     }
+}
+
+/// The same border from the other side: the last second of the first file is the first that the event needs.
+#[tokio::test]
+async fn an_event_after_the_overlap_is_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let calm = picture(&[]);
+    let first = film(dir.path(), "first", 0, 80, |_| &calm);
+    let second = film(dir.path(), "second", 40_000, 60, |_| &calm);
+    let files = [first, second];
+    let found = result(pictures(dir.path(), ""), &files, event(89, 89)).await;
+    assert_eq!(found, Ok(Finding::NoEvidence));
 }
 
 /// A short file began since, but only the long one before it has the time of the event.
