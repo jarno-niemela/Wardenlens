@@ -205,6 +205,19 @@ fn bursts_count_by_the_length_of_their_video() {
     }
 }
 
+/// A pause does not make less of the time that was counted before it.
+#[test]
+fn a_slow_write_before_a_pause_still_counts() {
+    for (last, want) in [(100, None), (101, Some(10))] {
+        let mut bench = Bench::new(600);
+        bench.write(0, 700, 0);
+        bench.fragment(1001, 0);
+        assert_eq!(bench.unseen(), None);
+        bench.fragment(last, 0);
+        assert_eq!(bench.unseen(), want, "{last}");
+    }
+}
+
 #[test]
 fn a_lost_frame_went_unseen_itself_and_the_next_one_did_not() {
     let mut bench = Bench::new(600);

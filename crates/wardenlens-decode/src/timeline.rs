@@ -303,6 +303,23 @@ mod tests {
         }
     }
 
+    /// The last picture before the gap is at 0.3 s, and the frame of 0.4 s is the first that shows it.
+    #[test]
+    fn the_first_frame_after_the_last_picture_is_no_copy() {
+        let mut line = Timeline::default();
+        for start in [0, 100, 200, 300, 3300] {
+            line.feed(start * 90, 9000, MonoMs::from_millis(start));
+            if start == 300 {
+                (0..2).for_each(|_| assert!(!line.next_frame(false).unwrap().after_gap));
+            }
+        }
+        let frames = [400, 600].map(|_| line.next_frame(false).unwrap());
+        assert_eq!(
+            frames.map(|f| (f.after_gap, f.lost)),
+            [(true, true), (true, false)]
+        );
+    }
+
     #[test]
     fn damaged_video_is_lost_only_before_a_gap_or_the_end() {
         for ends in [false, true] {

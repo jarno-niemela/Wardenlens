@@ -573,3 +573,23 @@ async fn the_last_frames_of_the_decoder_renew_the_lease_for_a_camera_with_its_ow
         assert_eq!(leases.count(), expected, "{source:?}: {told:?}");
     }
 }
+
+/// The loss is over with the first valid frame. What the decoder misses later says nothing of a closed event from before it.
+#[tokio::test(start_paused = true)]
+async fn video_that_goes_unseen_after_the_return_is_no_doubt_about_the_loss() {
+    for is_back in [false, true] {
+        let mut desk = Desk::decoding().await;
+        let (id, at) = (EventId::new(7).unwrap(), desk.now());
+        desk.notices.try_send(Notice::Closed { id, at }).unwrap();
+        desk.play(&plant(3)).await;
+        tokio::time::sleep(ms(5_000)).await;
+        assert_eq!(desk.words(), [COMPLETE]);
+        if is_back {
+            desk.play(&plant(1)).await;
+        }
+        desk.decoder(|video| video.unseen_after = Some(video.frames));
+        tokio::time::sleep(ms(1)).await;
+        let expected = if is_back { vec![] } else { vec![SHOWN] };
+        assert_eq!(desk.words(), expected, "{is_back}");
+    }
+}

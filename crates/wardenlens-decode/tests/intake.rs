@@ -254,6 +254,36 @@ async fn a_sound_video_leaves_nothing_unseen_when_it_ends() {
     }
 }
 
+/// The last picture but one is corrupt. ffmpeg gives a frame for every fifth of a second all the same, so only the mark on the last ones says so.
+#[tokio::test]
+async fn a_damaged_end_of_the_video_is_unseen_when_the_input_ends() {
+    let Some(fake) = ffmpeg() else { return };
+    let (init, clip) = clip();
+    let mut steps = Vec::new();
+    let mut video = live(&clip, 26, 25);
+    video.extend(live(&clip, 27, 27).split_off(52));
+    for step in video {
+        // At the speed of the decoder instead of the pace of the camera.
+        steps.push(match step {
+            Step::Silence(_) => fake.settled(),
+            fragment => fragment,
+        });
+    }
+    steps.push(Step::End(LiveEndReason::SourceLost));
+    let mut video = Some(FakeVideo::new(init, steps));
+    let (mut decoder, work) = supervise(fake.command(), Ticking::new(200), move || {
+        let video = video.take().ok_or(LiveError::SourceUnavailable);
+        async move { video }
+    });
+    let work = tokio::spawn(work);
+    let intake = decoder.intake();
+    let (frames, ended) = session(&mut decoder).await;
+    let last = *intake.borrow();
+    work.abort();
+    assert_eq!(frames.len(), 27, "{ended:?}");
+    assert!(last.unseen_after.is_some(), "{last:?}");
+}
+
 /// The camera is silent for 3 s and then goes on in the same session. Its last video before that comes out only now, too late to be judged.
 #[tokio::test]
 async fn the_end_of_the_video_before_a_silence_goes_unseen_when_the_camera_goes_on() {
