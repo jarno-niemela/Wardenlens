@@ -240,18 +240,21 @@ where
         // answered as if it was not.
         let user = self.users.find(id).await;
         let user = user.map_err(|e| Box::new(store_failed(e)))?;
+        let mut user = user.ok_or_else(|| Box::new(not_found()))?;
         let logins = self.logins().await?.get(&id).copied().unwrap_or(0);
         let made = self.apply(&by, id, change.clone()).await?;
-        // `apply` refuses an unknown user, after it looked at who asks.
-        let mut user = user.ok_or_else(|| Box::new(not_found()))?;
-        let mut ended = made == UserChangeOutcome::Changed;
+        // A real change ends every login, and a user who is enabled had none.
+        let logins = if made == UserChangeOutcome::Changed {
+            0
+        } else {
+            logins
+        };
         match change {
             UserChange::Role(role) => user.role = role,
             UserChange::Disable => user.disabled = true,
-            // It ends no login.
-            UserChange::Enable => (user.disabled, ended) = (false, false),
+            UserChange::Enable => user.disabled = false,
             UserChange::Delete | UserChange::Password { .. } => {}
         }
-        Ok(UserDto::new(&user, if ended { 0 } else { logins }))
+        Ok(UserDto::new(&user, logins))
     }
 }
