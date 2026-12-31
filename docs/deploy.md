@@ -373,6 +373,24 @@ allowed_origins = ["https://nvr.example"]
 
 (An origin without a port means the scheme's default port, 443 for `https`.)
 
+**Add an address for a phone.** The address the phone opens must be in the list, exactly as the browser's address bar shows it, without the
+path: a phone that opens `https://192.0.2.10:8080/live` needs `https://192.0.2.10:8080`, also when the host name is already in the list.
+
+1. Add the address to `allowed_origins`. It must be `https`.
+2. The certificate must name the same host name or address (see above), and the phone must accept the certificate.
+3. Restart the container (`docker compose restart wardenlens`): the list is read at start only.
+
+On an address that is not in the list the login page says "Signing in is not allowed from this address", and the service logs
+
+```text
+WARN ... login refused before the password check (sampled) peer=192.0.2.30 reason=Origin origin="https://192.0.2.10:8080"
+```
+
+`origin` is the address to add, if it is yours. Without quotes it is a word: `absent`, `several` or `unreadable`. The other values of `reason` are
+`Transport` (plain HTTP from another host), `ContentType`, `Length`, `TooLarge`, `BodyTimeout`, `BodyBroken` and `BodyNotALogin`: something other
+than the address was wrong with the request. The first refusal after a start is logged and then one in 64, so restart before you
+try again if the line is missing. A wrong name or password is the line `login failed (sampled)`, with a count of its own.
+
 ### Upgrading a deployment from before ADR 0009
 
 A deployment whose `/etc/wardenlens/wardenlens.toml` was copied before ADR 0009 has no TLS keys and no origins, and the current image
