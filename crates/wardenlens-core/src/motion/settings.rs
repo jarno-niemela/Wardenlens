@@ -168,7 +168,8 @@ impl MotionSettings {
         let (method, method_fallback) = match self.method {
             MotionMethod::Difference => (BuiltMethod::Difference, None),
             MotionMethod::Average => (BuiltMethod::Average, None),
-            MotionMethod::Mixture | MotionMethod::Census | MotionMethod::Flow => {
+            MotionMethod::Census => (BuiltMethod::Census, None),
+            MotionMethod::Mixture | MotionMethod::Flow => {
                 (BuiltMethod::Average, Some(Fallback::NotBuilt))
             }
         };
@@ -217,6 +218,8 @@ pub enum BuiltMethod {
     Difference,
     /// [`Average`](super::Average).
     Average,
+    /// [`Census`](super::Census).
+    Census,
 }
 
 /// A device that this build can use.

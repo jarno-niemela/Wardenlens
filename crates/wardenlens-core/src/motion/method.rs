@@ -1,5 +1,6 @@
 //! What the analyser asks of a method, and what a method answers.
 
+use super::constants::{SETTLING_RATE, STEADY_RATE};
 use super::grid::CellSet;
 use super::smooth::Smooth;
 
@@ -17,6 +18,25 @@ pub enum Order {
     Settle,
     /// The background is known: learn slowly.
     Steady,
+}
+
+impl Order {
+    /// The picture that replaces the background before the frame is looked at.
+    pub(super) fn new_background(self, picture: &Smooth) -> Option<&[f32]> {
+        match self {
+            Self::Start => Some(picture.levels()),
+            Self::Reseed => Some(picture.before()),
+            Self::Settle | Self::Steady => None,
+        }
+    }
+
+    /// The share of the difference that a running average takes over.
+    pub(super) const fn rate(self) -> f32 {
+        match self {
+            Self::Start | Self::Reseed | Self::Settle => SETTLING_RATE,
+            Self::Steady => STEADY_RATE,
+        }
+    }
 }
 
 /// Finds the active cells of a frame: a model of the background, and the rule

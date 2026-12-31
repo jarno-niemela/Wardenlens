@@ -96,7 +96,7 @@ which bounds the time. Sources: [Jain and Jain 1981](https://doi.org/10.1109/TCO
 |---|---|---|---|---|---|
 | **CPU per frame, mean over 42 scenes** | 0.9 ms | **0.7 ms** | 2.1 ms | 1.2 ms | 1.1 ms; 7.7 ms with 115 blocks searched |
 | = share of a core at 5 fps | 0.4 % | 0.3 % | 1.0 % | 0.6 % | 0.5 %; 3.8 % |
-| still, normal and night noise: false events | 0 | 0 | 0 | 0 | 0 |
+| still, noise of 3 and of 8 levels, both as bright as day: false events | 0 | 0 | 0 | 0 (dark: see the note) | 0 |
 | swaying texture, 70x70 pixels: false events at low, medium, high | 1 that never ends | 1 that never ends | **0, 0, 11** | 1 that never ends | 0, 0, 1 that never ends |
 | person-size, 8 pixels per frame: seen; event | 43 of 43; 0.4 s | 43; 0.4 s | 43; 0.4 s | 43; 0.4 s | 39; 1.2 s |
 | the same with weak contrast | 42 of 43; 0.6 s | 42; 0.6 s | 42; 0.6 s | 42; 0.6 s | 39; 1.2 s |
@@ -118,11 +118,16 @@ which bounds the time. Sources: [Jain and Jain 1981](https://doi.org/10.1109/TCO
 | at 10 %: person; torch | **missed**; 0.6 s | **missed**; 0.6 s | **missed**; 0.6 s | **missed**; 0.6 s | 1.4 s; 1.2 s |
 | at 10 % with one street lamp in the middle, person comes in from the dark side | 3.0 s | 2.8 s | 2.8 s | 2.8 s | 1.4 s |
 
+**Note on noise (#852):** the scene with 8 levels of noise is as bright as day. In a dark picture the band of the census is narrow: with 8 levels of raw noise a still picture starts events at 60 levels of brightness (medium and high) and at 30 (all), and with 10 levels at 30 every frame
+is a light step, so the warm-up never ends. The average is calm in both. Difference, mixture and flow, and the same after H.264, were not tried.
+
+**Note on light (#852):** the lamps and the cloud fade out over the picture. A shadow with an edge of 8 pixels over half of it (30 % darker) starts an event for the census; the average takes it for a light step.
+
 **Note on "slow" (#850):** the figure of the difference comes from hard edges on whole pixels: the object jumps one pixel in every second frame. With soft edges, as a lens shows them, a person 45 levels from the wall is not seen below about 0.7 pixels per frame.
 
 After an H.264 round trip (100 kbit/s at 5 fps) the same events were found and missed at medium, up to 0.4 s earlier or later except where the table says more and for the spots 30 apart (average 18.6 s). Beside the swaying texture mixture and flow gave 1 false event each. For the mixture it is new, the price of joining blobs over an empty cell.
 
-- **Average stays the default, but not because it is best everywhere.** Census gave no false event for any light change, sees a flashing picture better and finds small things at low. But an even surface on an even wall took it 2.8 s after
+- **Average stays the default, but not because it is best everywhere.** Census gave no false event for any light change of these scenes (see the notes on noise and light), sees a flashing picture better and finds small things at low. But an even surface on an even wall took it 2.8 s after
   H.264, over the 2 s of R7, and at low it missed it. A visible false event can be hidden; a late or missed person cannot be repaired. The average took 0.6 s there, is the cheapest, and is the judge anyway.
   The price: **a small lamp, a cloud or a lamp that fades in gives one false event each**, and the filter does not remove it outside the mask.
 - **A clock text** is one visible event per `max_open`, all day, until it is learned. The remedy exists: add its area by hand (ADR 0017 section 4), which works at once, or switch the text off in the camera.
@@ -381,7 +386,7 @@ Cameras live in the registry, not in the TOML file, so the settings per camera a
 | #819 | 4 | crash window of 30 s + `hold` + 127 s for rows with source `analysis` |
 | #820, #824 | 4 | R4 with `min(2, s)` only for `{analysis}`, tested with a camera event at `high`; doubt (a) and (b); complete evidence. Scenes: plant or clock in `E` and a person only flow sees; a person under a lamp that toggles every frame for 9 s |
 | #850, #852, #851, #853 | 2 | build in this order; #853 (flow) last. #851: "becomes background" means under 15 % of the frames active, not none |
-| #854 | 7 | add the visible false events after the filter, all scenes of section 2, the counts, and the decision about flow; the plant events that stay visible because R4 found no track |
+| #854 | 7 | add the visible false events after the filter, all scenes of section 2, the counts, and the decision about flow; the plant events that stay visible because R4 found no track; a dark noisy scene after H.264, for the band of the census |
 | #855 | 5 | record approvals 1 to 3; needs 4 to 6; first step is CUDA in the sandbox; measure where the GPU wins |
 | #856 | 6 | add blocked by #857 (API); flow is marked as experimental |
 | #857 | 6 | API, rules of ADR 0017 section 8: `GET /api/v1/cameras/{id}/motion-detection` (viewer), `PUT` (admin, logged), and `GET .../motion-detection/cells` (viewer): the newest cell set with its time. The server allows one a second per principal and camera, else 429 |

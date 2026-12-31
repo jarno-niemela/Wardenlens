@@ -597,7 +597,7 @@ pub(crate) struct CameraMotionArgs {
     /// Detect motion in the video: `auto` does so if the camera sends no motion events itself.
     #[arg(long, value_name = "auto|on|off")]
     pub(crate) detect: Option<String>,
-    /// How movement is found. `average` is the default; `difference` can miss slow movement.
+    /// How movement is found. `average` is the default; `difference` can miss slow movement, `census` somebody who hardly stands out, and it can take noise at night for movement.
     #[arg(long, value_name = "difference|average|mixture|census|flow")]
     pub(crate) method: Option<String>,
     /// How large something must be to count: `high` finds the smallest. `medium` is the default.
