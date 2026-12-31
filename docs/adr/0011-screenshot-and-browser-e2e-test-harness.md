@@ -827,6 +827,9 @@ The harness sets all of the following before each shot; M2 measures each.
 - **The in-flight set** is keyed by `(session, requestId)`, bounded at 10 000 with a **sticky per-session overflow** (a session that overflowed keeps the set non-empty until it detaches); a target that detaches, and every request of a refused target, leave it out. A repeat of an id
   with an excluded URL (a redirect to a stream) removes it. **Measured (#494): a `fetch` whose response body the page never reads stays in the set**
   (`Network.loadingFinished` does not arrive; six requests, six runs), so the wait fails and names the URL. The UI's client reads every body.
+  **Amended (#908): a document that is replaced takes its requests with it.** Chrome sends neither `loadingFinished` nor `loadingFailed` for a request that
+  was still open when its document went away, although the server had answered it; so on `Page.frameNavigated` the set drops what the frame had open (for the
+  top frame: what the whole session had open), except the requests of the new document (`loaderId`) and one for a document that the frame is to show next.
 - **The re-wait** is `Session::set_view(width, theme)`. The view applied last is kept per browser; when it is unknown (before the first call, or after a failed change) the page's own `innerWidth`, `innerHeight` and `prefers-color-scheme` are read first, and a page already at the view skips only the removal and the wait for the attribute (the Emulation calls are still sent: the probe cannot see the scale factor or reduced motion): a step that changes neither width nor theme sends no
   removal and no Emulation call and goes straight to the loop (#469); a change that failed half way is forgotten, so it is redone, never skipped.
   `wait_for` has a page-side deadline equal to the guard (so a failed wait leaves no frame loop running) and the harness cuts the answer off
