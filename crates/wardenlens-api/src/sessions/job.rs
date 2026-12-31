@@ -157,11 +157,9 @@ where
     // A disabled user is verified against the dummy like an unknown one.
     let usable = user.as_ref().filter(|u| !u.disabled);
     let stored = usable.map(|u| u.password_hash.clone());
-    // A new password is hashed after the check, never beside it, so the larger of the two counts.
-    let mut units = svc.codec.units_for(stored.as_ref());
-    if matches!(purpose, Purpose::OwnPassword { .. }) {
-        units = units.max(svc.codec.units_for(None));
-    }
+    // A new password is hashed after the check, never beside it, and takes one unit
+    // (`Cost::CURRENT`), which every stored hash takes at least.
+    let units = svc.codec.units_for(stored.as_ref());
     let Some(permit) = svc.acquire_units(units).await else {
         reservation.resolve(Resolution::Release);
         return Outcome::Unavailable;

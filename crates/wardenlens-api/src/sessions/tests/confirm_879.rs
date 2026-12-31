@@ -240,6 +240,18 @@ async fn an_own_password_ends_every_login_and_starts_one_for_this_page() {
     assert_eq!(good.status(), StatusCode::OK);
 }
 
+/// The hash that is about to be replaced is not made anew at the present cost first.
+#[tokio::test]
+async fn an_own_password_does_not_upgrade_the_hash_that_it_replaces() {
+    let h = harness();
+    let app = full_app(&h, ROUTES);
+    let alice = log_in(&h, "alice").await;
+    h.fake.with(|d| d.users[0].password_hash = old_cost_hash());
+    let resp = to(&app, own(&alice, PW, NEW_PW)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(h.fake.with(|d| d.rehashes), 0);
+}
+
 /// A password that cannot be the new one costs no hash and no guess, whatever `current` is.
 #[tokio::test]
 async fn an_unusable_new_password_is_422_before_any_password_is_looked_at() {

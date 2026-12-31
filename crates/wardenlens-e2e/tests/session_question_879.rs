@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{GUARD, click};
+use common::{GUARD, click, two_frames};
 use serde_json::json;
 use wardenlens_core::user::Role;
 use wardenlens_e2e::{Fixture, World, dist, password};
@@ -44,6 +44,22 @@ async fn log_in_elsewhere(f: &Fixture) {
         .await
         .unwrap();
     assert_eq!(status, 200, "the login");
+}
+
+/// Fills the form as a user does (the page reads the `input` event) and sends it.
+async fn log_in_by_the_form(f: &Fixture) {
+    let page = f.page();
+    for (id, value) in [
+        ("login-username", "viewer-1"),
+        ("login-password", password()),
+    ] {
+        page.evaluate(&format!(
+            "(() => {{ const e = document.getElementById({id:?}); e.value = {value:?}; e.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"
+        ))
+        .await
+        .unwrap();
+    }
+    click(&page, f.browser().layers(), "#login-submit").await;
 }
 
 /// Signed in and at the settings, a page that asks nothing by itself.
@@ -144,7 +160,66 @@ async fn a_401_from_a_session_that_still_lives_shows_the_login_and_does_not_go_r
     .expect("the test hung");
 }
 
-/// A confirmed logout asks nothing.
+/// Two requests of the old session: the first is refused only while the question is under way, and does not bring the
+/// login either.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_second_401_during_the_question_does_not_show_the_login() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            at_settings(f).await;
+            log_in_elsewhere(f).await;
+            let page = f.page();
+            page.evaluate(&format!(
+                "(() => {{
+                    const real = window.fetch.bind(window);
+                    const refused = () => new Response('{{\"error\":\"unauthorized\"}}',
+                        {{ status: 401, headers: {{ 'Content-Type': 'application/json' }} }});
+                    let lists = 0;
+                    window.wlAsked = [];
+                    window.fetch = (url, init) => {{
+                        const path = new URL(url, location.href).pathname;
+                        if (path === '{CAMERAS}' && lists < 2) {{
+                            lists += 1;
+                            if (lists === 2) return Promise.resolve(refused());
+                            return new Promise((r) => {{ window.wlLate = () => r(refused()); }});
+                        }}
+                        if (path !== '{SESSION}') return real(url, init);
+                        if (!window.wlAsked) return real(url, init);
+                        return new Promise((r) => window.wlAsked.push(() => r(real(url, init))));
+                    }};
+                }})()"
+            ))
+            .await
+            .unwrap();
+            go_to_cameras(f).await;
+            f.wait_for("!!window.wlLate").await.unwrap();
+            click(&page, f.browser().layers(), "nav a[href='/live']").await;
+            f.wait_for("window.wlAsked.length > 0").await.unwrap();
+            page.evaluate("window.wlLate()").await.unwrap();
+            two_frames(&page).await;
+            assert_eq!(location(f).await, "/live");
+            // The event connection of the page may have asked as well, so all of them get their answer.
+            page.evaluate(
+                "(() => { const asked = window.wlAsked; window.wlAsked = null; asked.forEach((go) => go()); })()",
+            )
+            .await
+            .unwrap();
+            f.wait_for(&format!(
+                "{READY} === 'live' && document.body.textContent.includes('Garage')"
+            ))
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A confirmed logout asks nothing, and only that logout.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_logout_shows_the_login_without_a_question() {
@@ -158,6 +233,17 @@ async fn a_logout_shows_the_login_without_a_question() {
             // The one request is the logout itself.
             assert_eq!(questions(f, from), 1);
             assert_eq!(f.world().session_count(), 0);
+            // It counts for that logout only: the end of the next login is asked about.
+            log_in_by_the_form(f).await;
+            // Back to the page of the logout.
+            f.wait_for(&format!("{READY} === 'settings'"))
+                .await
+                .unwrap();
+            assert_eq!(f.world().end_sessions(), 1);
+            let from = f.world().requests().len();
+            go_to_cameras(f).await;
+            f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+            assert_eq!(questions(f, from), 1);
         })
         .await
         .unwrap();

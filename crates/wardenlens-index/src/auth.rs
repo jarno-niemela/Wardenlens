@@ -229,7 +229,7 @@ impl Index {
     }
 
     /// How many sessions have not ended at `now`, for each user who has any (at most
-    /// [`MAX_USERS`](wardenlens_core::user::MAX_USERS) rows).
+    /// [`MAX_USERS`] rows).
     ///
     /// # Errors
     /// [`IndexError::CorruptAuthRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
