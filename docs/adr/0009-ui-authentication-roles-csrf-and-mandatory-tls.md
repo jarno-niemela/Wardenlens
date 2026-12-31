@@ -740,7 +740,9 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
   every `last_seen` touch would trigger a reload. The generation row is bumped by triggers on `users`, `sessions` and
   `api_tokens` only for changes that matter to authentication, section 2.7. **On `users` it fires on every update, a preferences `PUT`
   included, and stays so (decided in #418):** the poll joins all changes of one second into one reload, so a client that saves
-  preferences in a loop costs at most one reload per second. A list of columns would fail open: the first new column that matters and is
+  preferences in a loop costs at most one reload per second. **With #878 (ADR 0020 section 2) each move also wakes every
+  re-validation**, at most once a second: up to 128 open streams then look up their credential every second, in form A through the 16
+  permits. That is accepted with it: an early look that fails is not a failed period. A list of columns would fail open: the first new column that matters and is
   forgotten in it, such as `must_change_password` of ADR 0020, would be a change that no snapshot sees. Test:
   `the_auth_generation_moves_on_every_change_that_matters_and_on_nothing_else`.) The rows and the generation they belong to are
   read in **one** read transaction, so a snapshot carries the generation it reflects. The reader is a second read-only handle of the index crate (task #291 adds it; **ADR 0005 section 5's same-process
@@ -781,8 +783,8 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      negative, and counts toward the 3 failed periods (1011).
 - **Timeouts (two figures, not one).** **A write step on the authentication path** (the login's rehash and insert, the logout
   delete, the preferences `PUT`, the flusher's batch) has a **2.5 s** budget made of the **2 s timed lock wait** (the helper of 5.2, injected clock) and the
-  **0.5 s `busy_timeout` of the auth write path** (ADR 0005 section 5's 5000 ms stays the default for every other caller; #291 records
-  the back-reference line there). **A credential lookup and the authentication step of a WebSocket upgrade have the 2 s deadline** that
+  **0.5 s `busy_timeout` of the auth write path** (ADR 0005 section 5's 5000 ms is left only to background callers that take the bare lock and to the command line: every
+  request-path read and write has 0.5 s, rule 4 and amendment #420; #291 records the back-reference line there). **A credential lookup and the authentication step of a WebSocket upgrade have the 2 s deadline** that
   ADR 0007 section 9 cites ("Timeouts"): they read the snapshot and need no store step. A timeout answers `503 unavailable` with
   `Retry-After: 5` (a `SQLITE_BUSY` is the same `503`, never a counted failure). The rehash is best effort and answers nothing (5.2).
   A wedged cache or lock answers `503` before an upgrade, never a hung connection, and holds no permit (the order of ADR 0007
@@ -834,8 +836,10 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      each store step (amended by #418): 2 s for permit and lock, the 0.5 s busy timeout, one transaction. Without the
      busy timeout a write behind a CLI command would wait ADR 0005's 5 s for the writer lock with the shared lock held, and the 2 s of
      every other caller would pass meanwhile. A route with more than one step, such as a camera
-     change, gives each step its own start and holds neither permit nor lock while it waits for a camera; a step that times out is the
-     failed journal transaction of ADR 0012 section 9.3. **Only with rule 4 is 26 the bound for the request-path index closures whatever
+     change, gives each step its own start and holds neither permit nor lock while it waits for a camera; a step that times out
+     before the camera was written ends the change without a write; after that the step that ends the change is tried again until it is stored, each
+     try with its own start and at most 30 s apart. Only a permanent error or the end of the service leaves it for the next start (ADR 0012
+     section 9.3). **Only with rule 4 is 26 the bound for the request-path index closures whatever
      the route.** The case that made it necessary: any holder of one credential could loop request-then-close on an index route, every
      request left a closure queued on the `Mutex<Index>` (a prototype passed 512 at 200 requests per second with a 20 ms lock hold), and the
      full blocking pool stopped the authentication path too. What remains is open risk 11. Tests: `writes_take_the_same_sixteen_permits`,
@@ -1145,9 +1149,16 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
     `503` after 2 s; the event writer, which takes the same permits, tries again with a backoff (an open event's write is dropped after three
     attempts, its close writes the row); the storage tick and the set-up and index writes of a recorder that restarts take no permit, but wait
     without a deadline for the same lock. The blocking pool no longer fills, so they lose time and not their threads.
-    **Accepted, without a cap per principal:** every credential is given out by an admin and can be revoked, the harm ends when the requests
-    end, and a cap of 1 or 2 would make one page that sends several requests at once wait for itself. If a real household shows the
-    effect, the cap belongs where the permits are taken (`IndexCell::acquire`).
+    In form A, which runs today, every authentication needs a permit as well, so the harm has two more effects. (1) **Streams of other people
+    end:** the 30 s re-validations miss their 2 s, and after three failed periods in a row (about 90 s) event sockets, live tiles, clips and
+    downloads close, the staging restream included; the attempts to connect again get `503`. (2) **An admin may not be able to revoke the
+    credential in the browser.** With 64 requests in flight this takes about 31 ms of lock time per request (2 s / 64, not measured), so a slow
+    disk or very heavy requests. Recording goes on.
+    **Remedy: the command line on the host**, `wardenlens token revoke <id>` or `wardenlens user disable <name>`: another process, which takes no
+    permit and waits only for SQLite's writer lock. The next request of that credential is `401`, and the streams of the others come back.
+    **Accepted, without a cap per principal:** the home network is trusted, the users are few, every credential is given out by an admin, and a
+    cap of 1 or 2 would make one page that sends several requests at once wait for itself. **It is looked at again when the service is
+    opened to the internet** (remote access, ADR 0015); the cap belongs where the permits are taken (`IndexCell::acquire`).
 
 ## Owner actions
 

@@ -885,7 +885,10 @@ is used:
     The test, on a paused clock: a permit at 1.9 s and a lookup that never returns give the `503` at 2.0 s. (Today
     `IndexCell::run` in `wardenlens-cli` uses the one deadline for the permit and for the index lock, but awaits the closure
     without a timer: a statement that already holds the lock can answer later, by the 0.5 s busy timeout of ADR 0009 amendment
-    #420, or by as long as the disk hangs, up to the 30 s request timeout.)
+    #420, or by as long as the disk hangs, up to the 30 s request timeout. And **a session cookie makes two reads**, the session and
+    then its user (`authenticate_cookie` in `wardenlens-api`), each with its own 2 s: two waits of 1.9 s answer at 3.8 s.) **The one deadline
+    covers both reads:** the second gets what the first left. Test, on a paused clock: a first read of 1.9 s and a second that never returns
+    give the `503` at 2.0 s.
     A healthy lookup that merely waits behind a normal lock hold (9 to 126 ms, M5) therefore **waits and succeeds**; **it is
     not refused** (an earlier round used `try_acquire` and a `503` at once, which would have refused healthy traffic). The request
     answers `503` with `Retry-After: 5` **only when the 2 s deadline passes** without a permit or an answer.
@@ -1567,7 +1570,7 @@ cost every writer pays, and the checkpoint-off runs were worse, not equal (amend
     alive meanwhile (no close before the third failed period, then 1011 at `L + 90` to `L + 95 s` after each socket's last
     successful check, about 60 to 95 s after the stall), but new connections and revocations wait on the store (a request waits for one of the 16 lookup permits inside its 2 s deadline and answers `503` only when the deadline passes; the
     outstanding blocking lookups stay at most 16, re-validations included, because they take the authenticated share of the same
-    permits, #490; that guarantee covers **unauthenticated** floods, an authenticated flood is left to the per-principal and rate limits). The durable fix is ADR 0009 section
+    permits, #490; that guarantee covers **unauthenticated** floods, an authenticated flood can take all 16 and is accepted without a cap per principal: ADR 0009 open risk 11 names the effects and the remedy). The durable fix is ADR 0009 section
     7's in-memory principal and revocation snapshot; with it, **a revocation takes up to 300 s for new requests and up to about
     390 s for an open socket (closed with 1011, not 4401) while the refresher is stalled** (ADR 0009 section 7 rule 4 and its
     open risk 7 give the 300 s; the three failed periods add at most 90 s), and a store stall fails re-validation only once the

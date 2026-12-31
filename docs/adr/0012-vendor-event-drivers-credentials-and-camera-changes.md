@@ -39,6 +39,7 @@
   The largest: a change supersedes the `applied` row of its camera and feature whatever its id, and an index allows only one; an old `failed`
   change cannot be recovered until every one applied after it is reverted; T8 freezes the whole change, T9 to T12 guard the inserts; a refusal whose
   fingerprint cannot be checked counts as equal.
+- **Amended by #418:** section 9.3 (which journal errors are tried again and which wait for the next start-up) and the 9.3a table.
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -816,10 +817,27 @@ slot stays held (a new proposal is `409 change_in_progress` until it is resolved
 at which rule 1 allows it. The ends that need no contact (`wrote = 0`, `camera_replaced`, `identity_changed`, `vendor_unavailable`) are not gated. Test: a copy
 of an index with an `applying` (`wrote = 1`) and a `reverting` row on cameras that are not lent: a fake camera counts **zero** connections and bytes, the
 rows are unchanged, the health flag is set; lend the camera, restart: the row resolves by one read.
-**When the journal transaction of a resolution fails** (an aborting trigger, a full disk), it rolls back as a whole and `serve` starts all the
+**When a journal transaction fails: which error waits for the next start-up (amended by #418).** It rolls back as a whole. What follows
+depends on the error and on the step:
+- **Transient** (`Unavailable`: no permit or lock within its 2 s; `Busy`: another process holds the writer lock for more than 0.5 s; ADR
+  0009 section 7 rule 4). A transaction that **ends** the change (out of `applying` or `reverting`, the resolution at start-up included) is
+  **tried again, each try with its own start, after a wait that begins at 100 ms, doubles and is never more than 30 s**, as the event writer
+  does. The number of tries has no limit, and they go on when the client has left. The camera is not contacted again for it. A try that finds
+  its own transition already in the log is done. Meanwhile health shows `degraded: change_unresolved` and the slot stays held. Reason: the
+  camera has the value already, so giving up would turn a wait of 2 s into `409 change_in_progress` until a restart.
+- **Transient, before the write to the camera.** A start of an apply or revert (the compare-and-set of step 2, `applied` or `failed` to
+  `reverting`) is not tried again: `503`, state unchanged. If step 3a times out, `write(after)` does not run and the change ends
+  `failed(interrupted)`, `503`; that end is a transaction of the first kind.
+- **Permanent** (every other error: an aborting trigger, a full disk, a constraint), **or the service stops:** no more tries, the row waits
+  for the next start-up.
+
+Test (task `cli: wiring`): the index lock is held for 3 s at the last step of an apply: the change ends `applied` without a restart, with one write
+to the camera and one log row; the same for a revert; the lock held for 3 s at step 3a: no write to the camera, `failed(interrupted)`, and a new
+proposal is accepted.
+**When the transaction of a resolution fails for good,** `serve` runs all the
 same: the row stays `applying` or `reverting` with its `wrote`, an error is logged, health shows `degraded: change_unresolved`, the slot stays held, and
-the next start-up tries again. Nothing is written to the camera, because the journal could not record it. The same holds for the last
-transaction of a running apply or revert: its row waits for the next start-up. Test: a journal that fails once: `serve` runs, the row is
+the next start-up tries again. Nothing is written to the camera, because the journal could not record it. The same holds for a permanent error in the last
+transaction of a running apply or revert. Test: a journal that fails once with an aborting trigger: `serve` runs, the row is
 unchanged, and the next start resolves it. **Amended by #574.**
 
 **9.3a Recovery from `failed` (a route back to the camera's old value).** A failure can leave `after` on the camera with the journal saying
@@ -851,7 +869,7 @@ that row (`409 camera_replaced` or `camera_identity_changed`, nothing written). 
 |---|---|---|
 | `stale` | 0 | refused (`not_applied`) |
 | `camera_replaced`, `identity_changed` | 0 or 1 | refused (identity check) |
-| `credentials_refused`, `unreachable`, `write_refused`, `vendor_unavailable` (an apply, any phase before step 3a), `interrupted` (start-up, a crash before step 3a) | 0 | refused (`not_applied`) |
+| `credentials_refused`, `unreachable`, `write_refused`, `vendor_unavailable` (an apply, any phase before step 3a), `interrupted` (a crash before step 3a, found at start-up, or a time-out of step 3a) | 0 | refused (`not_applied`) |
 | `verify_mismatch`, `verify_timeout`, `interrupted`, `credentials_refused`, `unreachable`, `write_refused`, **`vendor_unavailable` (start-up resolution)** | 1 | re-read equals `after`: reverting; equals `before` **and the log holds a `reverting` entry**: reverted without a write; **equals `before` without one, or neither: `not_applied`** |
 | `drifted` (only a revert sets it) | 1 | as the row above |
 | `credentials_refused`, `unreachable`, `write_refused`, `verify_mismatch`, `verify_timeout`, `interrupted`, `vendor_unavailable`, **during a revert, before or after its own write** | 1 | as the row above; the log holds a `reverting` entry |

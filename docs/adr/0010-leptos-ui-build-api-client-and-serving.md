@@ -588,11 +588,28 @@ and then every tab reloads once and shows the banner for ever.
   carries the id as `ui_bundle`.
 - **Client.** It compares its own tag with the `ui_bundle` of **every bootstrap body it reads**: at page load, at the login that
   follows a `401`, and at each re-fetch or re-check of the session. It also reads `GET /api/v1/session` again at **every `hello`
-  of the event WebSocket except the tab's first**: a new UI needs a restart of `serve`, which drops that socket, so the
-  reconnect is the first sign of an update. A `null` id (no UI loaded) is not compared. A page without that socket (Archive,
-  Settings) learns of the update at its next bootstrap body. On a different id the client reloads the page
-  once; if the page load was itself a reload (`performance` navigation type `reload`) and the id still differs, it shows a
-  "reload required" banner instead, so there is never a reload loop and no web storage is used.
+  of the event WebSocket, the first included**: a new UI needs a restart of `serve`, which drops that socket, so the
+  reconnect is the first sign of an update; and the first `hello` can come long after the page load, when a tab opened on Archive goes
+  to Live. The cost is one small request per connection and tab: one more at a page load with the socket, and one per open tab after a
+  restart, spread by the jitter of the reconnects. A `null` id (no UI loaded) is not compared. A page without that socket (Archive,
+  Settings) learns of the update at its next bootstrap body. A failed read says nothing.
+- **On a different id** the client reloads the page or shows a "reload required" banner with a button. The first row that fits decides:
+
+  | the document | action |
+  |---|---|
+  | plays a recording or has an open form (a live tile does not count: the restart of `serve` cut it anyway, and a wall display has nobody to press a button) | banner: it asks and never reloads by itself (#927) |
+  | was not made by a reload (`performance` navigation type) | reloads |
+  | was made by a reload, and no answer has matched its tag yet | banner: the reload did not help |
+  | was made by a reload, an answer has matched, and it is at least 10 minutes old | reloads: this is a later update |
+  | the same, but younger | banner, and it reads the session again when it is 10 minutes old |
+
+  The banner goes when an answer matches again. **It cannot loop:** the first automatic reload makes a document of type `reload`, and
+  such a document reloads itself only after 10 minutes and one match. No web storage is used.
+- **The cases.** *Two updates and a wall display:* on Live or Recent it reloads at the first, and at the second too (after 10 minutes at the latest);
+  the grid is in the preferences of the user, so it comes back as it was. *F5 before an update:* the document is of
+  type `reload` but its ids matched, so the update reloads it. *A tab opened on Archive:* the first `hello` on Live finds the difference, and the page reloads. *The server goes back to the old version:* that is a different id like any other; the page reloads and gets the old bundle.
+  *Two servers with different bundles behind one address* (not a supported set-up: one process owns the index): the answers alternate, and
+  a tab reloads itself at most once per 10 minutes after the first time; the banner comes and goes.
 - **Shared test vector.** Inputs of `scripts/ui-build`: a `wardenlens_ui_bg.wasm` of the 8 bytes `\0asm\x01\0\0\0`, a
   `wardenlens_ui.js` of `export default function init() {}\n` and an `app.css` of `body{}\n`; `boot.js` follows from step 5.
   The sorted lines (each with its `\n`) and the id:
@@ -607,7 +624,7 @@ and then every tab reloads once and shows the banner for ever.
 
   The tooling test (#283) gets the id from the script with fake tools that write these files; the unit test (#288) gets it
   from `UiAssets` with the entries in this order **and reversed**, and shows a refusal for a wrong, a missing and a doubled tag. #297
-  tests the client rule: each trigger, the reload, the banner and `null`.
+  (#927) tests the client rule: each trigger, each row of the table on both sides of the 10 minutes, `null`, and answers that alternate (at most one reload).
 
 Built so far: the script, the tag, and `ui_bundle` in the bootstrap. Not yet: `UiAssets` hashes in manifest order (the same id for
 every bundle of `scripts/ui-build`, which lists the files sorted) and does not read the tag, and the client only shows

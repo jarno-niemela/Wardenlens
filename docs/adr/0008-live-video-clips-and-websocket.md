@@ -424,8 +424,9 @@ the camera has no sub stream configured** (the response says which in `Wardenlen
   message names, and this ADR depends on none of them. A write the peer does not take within the write timeout is handled by the R9 connection abort above.
   **The number of skipped boxes has no bound (decided in #396).** An endless run of unknown boxes keeps the player reading,
   but a skipped box is dropped as soon as it is complete, so the reader holds at most one box and the chunk in hand, and
-  closing the tile aborts the `fetch`. A bound would protect against nobody: this server never sends an unknown box, and a
-  hostile one also serves the page's own code. Test: after 1000 unknown boxes the reader's buffer holds only the incomplete
+  closing the tile aborts the `fetch`. For the player a bound would protect against nobody: this server never sends an unknown box,
+  and a hostile one also serves the page's own code. That reason does not hold for the other reader of this endpoint, the staging
+  restream; there the idle limit, which counts frames, ends such a stream (ADR 0013 section 3.5). Test: after 1000 unknown boxes the reader's buffer holds only the incomplete
   box (`crates/wardenlens-ui/src/stream/boxes_tests.rs`).
 
 ### 5. WebSocket transport (internet): video only

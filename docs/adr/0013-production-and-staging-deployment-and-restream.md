@@ -5,6 +5,7 @@
 - Ticket: #279 (epic #17)
 - Amended by ADR 0020 (#876): Decision 8 (which commands take the lock after #569; new tables in `state diff`; a restore deletes all sessions).
 - Amended by #559 (2026-12-07): Decision 8 (promote's pending marker and the first promote; `state snapshot` holds the `index.db` `flock` and runs the holder check; the holder check is a `/proc` scan by the `state` subcommand that identifies files by `(st_dev, st_ino)`, host only, no `sudo`, no `fuser`; `state diff` and restore agree on one digest and both run with the newer image; the vault lock path; `state prune` by timestamp, without locks). Every other rule stands. Round 4 adds the marker consistency rule while a rollback is pending, the completed-rollback final write, `state verify-state`, `state open-check`, `state recover`, `state prune --sweep-only`, snapshot hygiene, and the diff's private vault copy and false-positive rules. The change note is at the end of Decision 8.
+- Amended by #396 (2026-12-31): section 3.5 (the idle limit counts frames, not bytes).
 - Amended by #579 (2026-12-31): Decision 8 (a partly applied migration has a named refusal and a manual restore; readers open read-only and take no lock, and a lock for the `camera` writers is an open decision of the owner; the scripts check `.env` before they trust it; `state open-check` and `state recover` follow the hygiene rules; one definition of the kept quarantines; a "retry" choice in the manual clear) and Owner action 3. The change note is "Round 6" at the end of Decision 8.
 - Amends: ADR 0002 "Consequences" (what the camera-side client count is after cut-over), ADR 0004 section 8 (one new adapter crate,
   `restream`, and the `tls` row of the crate map), ADR 0005 sections 6, 8 and 11 (an optional archive, a byte cap and an age limit on the
@@ -311,7 +312,7 @@ healthy**: with a stalled refresher a revocation can take up to 300 s to reach a
 | `wlnd` | size exactly 9 and code 1 to 5; **after it only EOF**: a trailing byte of any kind, a size other than 9 or a code outside 1 to 5 is a protocol failure |
 | EOF without `wlnd` | `source_lost` (a connection abort, R9, or a crash) |
 | buffering | the reader holds at most one box plus the chunk in hand; never the body |
-| time | connect (TCP, TLS and response head together) at most `connect_timeout = restream.production_sub_start_secs + 7 s` (default 8 + 7 = **15 s**; at most 22 s, because the largest restreamable production value is 15 (derived below); `cli` sets `SupervisorConfig::connect_timeout`; the default 10 s is too short for a first `stream=sub` request, because production waits up to its `live.sub_start_secs` for its sub session before it sends the response head, ADR 0008 section 1, and the margin covers the TLS handshake and scheduling); no byte for the supervisor's `idle_timeout` (10 s, `FrameTimeout`) reconnects |
+| time | connect (TCP, TLS and response head together) at most `connect_timeout = restream.production_sub_start_secs + 7 s` (default 8 + 7 = **15 s**; at most 22 s, because the largest restreamable production value is 15 (derived below); `cli` sets `SupervisorConfig::connect_timeout`; the default 10 s is too short for a first `stream=sub` request, because production waits up to its `live.sub_start_secs` for its sub session before it sends the response head, ADR 0008 section 1, and the margin covers the TLS handshake and scheduling); **no complete frame (`moof` + `mdat`) for the supervisor's `idle_timeout`** (10 s, `FrameTimeout`; counted from the response head, then from the last frame) reconnects. It counts frames, not bytes (amended by #396): an endless run of unknown boxes, or one frame sent a byte at a time, would otherwise hold the source for ever without a picture. Test, on a paused clock: only unknown boxes, one per second, end as `IdleTimeout` at 10 s |
 
 **Constants live in core, not in the adapters.** `core::mp4box::live` cannot import `wardenlens_mp4::TIMESCALE` or `MAX_SAMPLE_LEN`, or
 `ingest`'s `MAX_PARAM_SET_BYTES`/`MAX_FRAME_BYTES` (the dependency direction forbids it). Core therefore defines
@@ -366,7 +367,7 @@ capacity (Decision 1, memory bullet).
 |---|---|---|---|
 | TCP connect refused or reset, no route | `Unreachable` | `restream_unreachable` | `Refused` |
 | connect, TLS or response head not done in time | `ConnectTimeout` | `restream_unreachable` | `Timeout` |
-| no byte for the idle timeout | `IdleTimeout` | `restream_source_lost` | `Timeout` |
+| no complete frame for the idle timeout (3.5) | `IdleTimeout` | `restream_source_lost` | `Timeout` |
 | TLS: pinned leaf mismatch, bad signature | `PinMismatch` | `restream_pin_mismatch` | `Auth` (no request byte was sent) |
 | token or pin file unreadable, wrong owner or mode, over the cap, malformed | `Secret` | `restream_config` | `Other` |
 | `401`, or `wlnd` 4 (`auth`) | `Auth` | `restream_auth` | `Auth` |
