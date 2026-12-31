@@ -137,17 +137,20 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
   * **Across the picture:** a person who stands out moderately is missed if crossing the whole picture would take more than about 90 s at best, and about a minute in a soft picture. One who hardly
     stands out is missed already from about 20 s on.
   * **Towards the camera:** the outline moves slowly even at a normal pace, so the person is noticed much later than with `average`, at sensitivity `low` only a few metres away. In a
-    calculated scene (a camera 2.5 m up that sees 90 degrees, walking up from 12 m) that was at 3.3 m instead of 9.2 m at `low`, and at 7.0 m instead of 10.3 m at `medium` and `high`.
+    calculated scene (a camera 2.5 m up that sees 90 degrees; a person 45 levels from the wall walks up from 12 m at 1.4 m/s) that was at 3.3 m instead of 9.2 m at `low`, and at 7.0 m instead of 10.3 m at `medium` and `high`.
   * **Away from the camera:** somebody who walks away and is already some metres off may not be noticed at all. In the same scene, starting at 8 m, no event started at any sensitivity; with `average` one did.
   * **A camera that sends 2 pictures per second or fewer:** `difference` starts no event, however fast somebody moves.
-* `census` compares the texture of the picture and not its brightness. So a cloud or a lamp that changes the light on one side only is no movement for it, while `average` starts an
-  event. But **it misses somebody who hardly stands out from an even wall**, and no sensitivity removes that:
-  * **Sharp outline:** a person in an even coat is missed up to 8 levels (of 255) from a dark wall, 12 from a brighter one and 14 from a white one. `average` sees them from 11 levels on.
-  * **Soft outline**, as from a cheap lens, strong compression or something close to the camera: on the brighter wall a person is missed up to about 16 levels if the outline is 4 pixels
-    wide, and up to about 28 if it is 8 pixels wide.
-  * **Far away** such a person is seen later. In the calculated scene above, but only 15 levels from the wall, that was at 2.8 m instead of 8.1 m at `low`, and at 7.8 m instead of 8.9 m
-    at `medium` and `high`.
-  * Light that becomes so weak or so strong that the texture disappears does count as movement. At half and at twice the brightness that does not happen yet.
+* `census` compares the texture of the picture and not its brightness. So light that changes evenly, or on one side and fading out across the picture, is no movement for it. For the second kind,
+  as from a cloud, `average` starts an event. Whoever stops stays marked for about 1 s to some seconds, less than with `average`. What speaks against it:
+  * **Noise in a dark picture counts as movement**, so expect false events at night. With strong noise the method never gets ready, and the camera is not watched. `average` stays calm in both cases.
+    This was calculated with raw noise; the compression in the camera takes some of it away.
+  * **It misses somebody who hardly stands out from an even wall**, and no sensitivity removes that. With a sharp outline that is up to 8 levels (of 255) from a dark wall, 12 from a brighter
+    one and 14 from a white one; `average` sees them from 11 levels on. A soft outline, as from a cheap lens, strong compression or something close to the camera, needs more: on the brighter wall
+    a person is missed up to about 16 levels if the outline is 4 pixels wide, and up to about 28 if it is 8 pixels wide.
+  * **Far away** such a person is seen later or not at all. In the calculated scene above, but 15 levels from the wall, that was at 2.8 m instead of 8.1 m at `low`, and at 7.8 m instead of 8.9 m
+    at `medium` and `high`. At half the pace, in a soft picture or walking away from 6 m on, no event started; with `average` one did. These figures were measured once and have no test.
+  * **Light with a visible edge** counts as movement, as a shadow, a window or a beam. So does light that takes the texture away: at half the brightness that does not happen yet, but brighter light does it as
+    soon as something becomes white.
 * For `auto` the command also looks whether the vault has a password for the camera. If the vault cannot be read, showing and changing still work, and the output says that the catalogue
   lists motion events and that the password was not checked. ONVIF is asked without a password too, so there a missing one is shown but is not taken for a fault.
 * An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.

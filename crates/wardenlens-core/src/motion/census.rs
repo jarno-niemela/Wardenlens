@@ -24,9 +24,21 @@ type Line<T> = [T; FRAME_WIDTH];
 /// darker than the pixel. If the answer changed for 2 of them, the pixel moves.
 /// What counts as similar grows with the brightness.
 ///
-/// So a change of light is no movement, also on one side of the picture only, as
-/// from a cloud or a lamp. The [`Average`](super::Average) marks that. It learns
-/// as the average does, so whoever stops is still marked for some seconds.
+/// So a change of light is no movement if it is even or fades out across the
+/// picture, as from a cloud or a lamp. The [`Average`](super::Average) marks the
+/// second kind. Whoever stops stays marked for about 1 s to some seconds, less than
+/// with the average.
+///
+/// # What it takes for movement
+///
+/// * **Noise in a dark picture.** The band is narrow there. With 8 levels of noise
+///   a still picture of 30 levels starts events; with 10 levels each frame is a
+///   light step, so the warm-up never ends and nobody is watched. The average is
+///   calm in both. This is raw noise, a codec takes some of it away.
+/// * *The visible edge of a light,* as of a shadow, a window or a beam.
+/// * *Light that takes the texture away:* a place that gets so dark that nothing
+///   stands out in it any more, or that becomes white. At half the brightness
+///   nothing happens yet, but a bright wall is white well before twice.
 ///
 /// # What it misses
 ///
@@ -41,14 +53,8 @@ type Line<T> = [T; FRAME_WIDTH];
 /// * *A soft outline,* as from a cheap lens, strong compression or something close
 ///   to the camera, needs more. If it takes 4 pixels, somebody 16 levels from a
 ///   wall of 160 is missed, and if it takes 8 pixels, somebody 28 levels from it.
-/// * *Far away* the same person is seen later than with the average: only a few
-///   cells have an outline.
-///
-/// # What it takes for movement
-///
-/// Light that takes the texture away: a place that gets so dark that nothing
-/// stands out in it any more, or so bright that it is white. At half and at
-/// twice the brightness nothing happens yet.
+/// * *Far away* the same person is seen later than with the average or not at all:
+///   only a few cells have an outline.
 ///
 /// # Cost
 ///

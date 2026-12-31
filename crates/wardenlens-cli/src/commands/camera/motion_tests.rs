@@ -266,7 +266,7 @@ fn the_weakness_of_a_method_is_told_whenever_it_is_in_use() {
     for method in values::<MotionMethod>() {
         let parts: &[&str] = match method {
             "difference" => &["slow movement", "towards or away from the camera"],
-            "census" => &["hardly stands out", "outline is soft"],
+            "census" => &["noise at night", "hardly stands out"],
             _ => &[],
         };
         for args in [&["yard", "--method", method][..], &["yard"]] {
@@ -284,7 +284,11 @@ fn the_weakness_of_a_method_is_told_whenever_it_is_in_use() {
     let motion = cli.find_subcommand_mut("camera").unwrap();
     let motion = motion.find_subcommand_mut("motion").unwrap();
     let help = motion.render_long_help().to_string();
-    for part in ["`difference` can miss slow movement", "hardly stands out"] {
+    for part in [
+        "`difference` can miss slow movement",
+        "noise at night",
+        "hardly stands out",
+    ] {
         assert!(help.contains(part), "{part}: {help}");
     }
 }

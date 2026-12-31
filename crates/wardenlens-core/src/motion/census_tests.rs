@@ -78,9 +78,9 @@ fn a_neighbour_counts_if_it_leaves_the_band_by_more_than_the_band() {
         ([100, 109], [0, 16], true),
     ] {
         for is_upright in [true, false] {
-            let (before, _) = halves(before, is_upright);
-            let (now, place) = halves(now, is_upright);
-            let is_seen = moving(&before, &now).contains(&place);
+            let (old_picture, _) = halves(before, is_upright);
+            let (new_picture, place) = halves(now, is_upright);
+            let is_seen = moving(&old_picture, &new_picture).contains(&place);
             assert_eq!(is_seen, is_moving, "{before:?} {now:?} {is_upright}");
         }
     }
@@ -345,24 +345,24 @@ fn each_sensitivity_starts_an_event_from_its_own_size() {
     }
 }
 
-/// The brightness of the wall in percent, from the column.
-fn lit(percent: impl Fn(usize) -> usize) -> Picture {
-    let wall = Picture::wall();
+/// The brightness of `wall` in percent, from the column. It ends at white.
+fn lit(wall: &Picture, percent: impl Fn(usize) -> usize) -> Picture {
     let level = |x: usize, y: usize| usize::from(wall.frame().luma()[y * 320 + x]);
-    Picture::painted(|x, y| (level(x, y) * percent(x) + 50) / 100)
+    Picture::painted(|x, y| ((level(x, y) * percent(x) + 50) / 100).min(255))
 }
 
 /// Light that is gone by so many percent at the left side, by less and less to the
 /// right, and not at all at the right side.
 fn shadow(percent: usize) -> Picture {
-    lit(|x| 100 - percent * (320 - x) / 320)
+    lit(&Picture::wall(), |x| 100 - percent * (320 - x) / 320)
 }
 
-/// How many cells the frames after the first one have in all, and the events
-/// that start.
+/// How many cells the pictures have in all after a warm-up in front of the first
+/// one, and the events that start. None of them may be a light step: that has no
+/// cells, although nearly all were active.
 fn watch<M: Method + Default>(pictures: &[Picture]) -> (u32, [u32; 3]) {
     let mut camera = Camera::<M>::at(&pictures[0]);
-    let cells = |picture| camera.see(picture).map_or(0, |cells| cells.len());
+    let cells = |picture| camera.see(picture).unwrap().len();
     (pictures.iter().map(cells).sum(), camera.starts)
 }
 
@@ -375,7 +375,7 @@ fn even_and_gradual_changes_of_brightness_are_no_movement() {
     let at_once = [0, -80, 124, 0, 60, -60].map(|change| wall.brighter(change));
     let drift = (0..25).map(|n| wall.brighter(5 * n - 60));
     // As a lamp or the exposure does it.
-    let factor = [100, 190, 100, 50].map(|percent| lit(|_| percent));
+    let factor = [100, 190, 100, 50].map(|percent| lit(&wall, |_| percent));
     let pictures: Vec<_> = at_once.into_iter().chain(drift).chain(factor).collect();
     assert_eq!(watch::<Census>(&pictures), CALM);
 }
@@ -388,8 +388,8 @@ fn only_the_average_sees(pictures: &[Picture]) {
     assert!(cells > 0 && starts == [1; 3], "{cells} {starts:?}");
 }
 
-/// Its strength: light that changes on one side only. It is no light step for
-/// either method.
+/// Its strength: light that changes on one side only, by less and less across the
+/// picture. It is no light step for either method.
 #[test]
 fn a_cloud_over_one_side_is_no_movement_unlike_for_the_average() {
     let cloud: Vec<_> = (0..15).map(|n| shadow(3 * n)).collect();
@@ -407,6 +407,18 @@ fn a_lamp_at_one_side_is_no_movement_unlike_for_the_average() {
 fn a_shadow_that_swallows_the_texture_is_movement() {
     for (percent, starts) in [(50, [0; 3]), (80, [1; 3])] {
         let pictures = [0, percent, percent, percent, percent].map(shadow);
+        assert_eq!(watch::<Census>(&pictures).1, starts, "{percent}");
+    }
+}
+
+/// The same where it gets white: on a bright wall (140 to 191) long before twice the
+/// brightness.
+#[test]
+fn a_light_that_makes_the_wall_white_is_movement() {
+    let wall = Picture::wall().brighter(60);
+    for (percent, starts) in [(20, [0; 3]), (80, [1; 3])] {
+        let lamp = |percent| lit(&wall, |x| 100 + percent * (320 - x) / 320);
+        let pictures = [0, percent, percent, percent, percent].map(lamp);
         assert_eq!(watch::<Census>(&pictures).1, starts, "{percent}");
     }
 }
@@ -457,6 +469,25 @@ fn a_faint_person_is_an_event_for_the_average_and_none_for_the_census() {
         let walk = (0..4).map(|frame| coat(160, contrast, soft, frame));
         let pictures: Vec<_> = [coat(160, 0, soft, 0)].into_iter().chain(walk).collect();
         only_the_average_sees(&pictures);
+    }
+}
+
+/// Whoever stops is marked until the background has taken over so much of the
+/// contrast that the rest is in the band. A coat that stands out a lot from a dark
+/// wall is a texture for the background too after a few frames.
+#[test]
+fn whoever_stops_is_marked_for_a_shorter_time_than_by_the_average() {
+    fn marked<M: Method + Default>(wall: u8, coat: u8) -> usize {
+        let mut picture = Picture::flat(wall);
+        let mut eye = Eye::<M>::new();
+        eye.see(&picture, Order::Start);
+        picture.fill(100, 90, 24, 60, coat);
+        let is_marked = |_: &usize| !eye.see(&picture, Order::Steady).is_empty();
+        (0..30).take_while(is_marked).count()
+    }
+    for (wall, coat, frames) in [(20, 250, 4), (160, 20, 10)] {
+        assert_eq!(marked::<Census>(wall, coat), frames, "{wall} {coat}");
+        assert_eq!(marked::<Average>(wall, coat), 30, "{wall} {coat}");
     }
 }
 
