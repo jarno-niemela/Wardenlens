@@ -191,6 +191,11 @@ fn a_press_sends_the_other_position_and_everything_else_as_it_was_read() {
     assert_eq!(page.change_text(), "Switching on\u{2026}");
     page.press_ended(Ok(changed(true)), NOW);
     assert_eq!(page.change_text(), "Saved: the filter is on.");
+
+    // Saved, but the server cannot say more just now.
+    let _ = page.press().expect("a request");
+    page.press_ended(Ok(unknown(MaskState::Loading)), NOW);
+    assert_eq!((page.change_name(), page.is_on()), ("saved", Some(false)));
 }
 
 #[test]
@@ -292,6 +297,14 @@ fn a_conflict_reads_the_newest_state_and_asks_again() {
     );
     read(&mut page, Ok(mask()));
     assert_eq!(page.change_name(), "ask-again");
+
+    // Without a connection it does not ask again and again without a pause.
+    let mut page = conflict();
+    read(&mut page, Err(ReadFailure::NoConnection));
+    assert_eq!(
+        (page.change_name(), page.next()),
+        ("outdated", Next::ReadLater)
+    );
 
     let mut page = conflict();
     read(&mut page, Ok(unknown(MaskState::AreasUnreadable)));
