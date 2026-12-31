@@ -35,6 +35,12 @@ const CONTAINERS: &[(&str, &str, &[&str])] = &[
         "<div class=\"live-full-media\"",
         &["class=\"live-full-video\""],
     ),
+    // The filter page: the live picture under the ignored areas (#832).
+    (
+        "src/mask_overlay.rs",
+        "<div class=\"mask-live\"",
+        &["class=\"mask-video\""],
+    ),
 ];
 
 mod pin637;
@@ -171,6 +177,16 @@ fn the_containers_have_a_fixed_css_size() {
     assert!(
         video.contains("flex: 1") && video.contains("width: 100%"),
         "{video}"
+    );
+    let areas = rule(".mask-box {");
+    assert!(
+        areas.contains("width: 100%") && areas.contains("aspect-ratio: 16 / 9"),
+        "{areas}"
+    );
+    let fills = rule(".mask-live {");
+    assert!(
+        fills.contains("position: absolute") && fills.contains("inset: 0"),
+        "{fills}"
     );
 }
 

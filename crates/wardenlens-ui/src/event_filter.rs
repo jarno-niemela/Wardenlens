@@ -35,6 +35,14 @@ pub mod hooks {
     pub const SWITCH: &str = "filter-switch";
     /// How the latest change went: always present for an admin, with `data-change`.
     pub const CHANGE: &str = "filter-change";
+    /// The part with the ignored areas over the picture.
+    pub const MASK: &str = "filter-mask";
+    /// The box of the picture. Carries `data-picture`, what there is of it.
+    pub const MASK_BOX: &str = "filter-mask-box";
+    /// The areas over the picture, an `<svg>`: only while they are shown.
+    pub const MASK_GRID: &str = "filter-mask-grid";
+    /// The switch that shows and hides them, a `<button role="switch">`.
+    pub const MASK_SWITCH: &str = "filter-mask-switch";
     /// How far the learning is.
     pub const PROGRESS: &str = "filter-progress";
     /// The counts of the events.

@@ -3,7 +3,7 @@
 //!
 //! Everything that is a decision lives in the pure [`crate::event_filter`] and is tested natively; this file fetches and draws.
 //! The page reads the filter once, and again by itself only while something is under way ([`Page::next`]). Of the camera it
-//! keeps the name alone: its address and its streams are not stored.
+//! keeps the name and whether there is a sub stream: its address is not stored. The picture is in [`crate::mask_overlay`].
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,6 +21,8 @@ use crate::event_filter::{
     ANSWER_TIMEOUT_MS, NAME, Next, POLL_MS, Page, ReadFailure, StateText, also_off, count_facts,
     hooks, may_switch, progress_lines, since_text, state_text,
 };
+use crate::mask_areas::View;
+use crate::mask_overlay::mask_picture;
 use crate::routes::Section;
 use crate::session::{SessionState, authed_client, authed_client_abortable};
 use crate::settings::Fact;
@@ -33,6 +35,8 @@ struct Ctx {
     session: RwSignal<SessionState>,
     camera: StoredValue<String>,
     page: RwSignal<Page>,
+    /// Whether the camera has a sub stream; `None` until the camera was read.
+    has_sub: RwSignal<Option<bool>>,
 }
 
 impl Ctx {
@@ -125,8 +129,9 @@ impl Ctx {
     }
 }
 
-/// Reads the name of the camera into `name`, and nothing else of it. Without one the page shows the id.
-fn read_name(ctx: Ctx, name: RwSignal<Option<String>>, load: RwSignal<Load>) {
+/// Reads the name of the camera into `name` and whether it has a sub stream, and nothing else of it. Without a name the page
+/// shows the id, and the picture is that of the main stream.
+fn read_camera(ctx: Ctx, name: RwSignal<Option<String>>, load: RwSignal<Load>) {
     spawn_local(async move {
         let Some(id) = ctx.camera.try_get_value() else {
             return;
@@ -134,12 +139,15 @@ fn read_name(ctx: Ctx, name: RwSignal<Option<String>>, load: RwSignal<Load>) {
         let result = authed_client(ctx.session)
             .get::<CameraDto>(&GET_CAMERA, &[("id", &id)], &[])
             .await;
-        let read = result.map(|camera| camera.display_name).ok();
+        let camera = result.ok();
+        let has_sub = camera.as_ref().is_some_and(|c| c.streams.sub.is_some());
+        let read = camera.map(|camera| camera.display_name);
         let next = if read.is_some() {
             Load::Ready
         } else {
             Load::Failed
         };
+        let _ = ctx.has_sub.try_set(Some(has_sub));
         let _ = name.try_set(read);
         let _ = load.try_set(next);
     });
@@ -156,11 +164,12 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
         session,
         camera: StoredValue::new(camera.clone()),
         page: RwSignal::new(Page::default()),
+        has_sub: RwSignal::new(None),
     };
     let page = ctx.page;
     let (name, name_load) = (RwSignal::new(None), RwSignal::new(Load::Loading));
     ctx.read();
-    read_name(ctx, name, name_load);
+    read_camera(ctx, name, name_load);
     if let Some(CamerasReady(shown)) = use_context::<CamerasReady>() {
         Effect::new(move |_| {
             let is_loading = page.with(Page::is_loading) || name_load.get() == Load::Loading;
@@ -233,6 +242,7 @@ fn Known(ctx: Ctx) -> impl IntoView {
                 .map(|m| (since_text(&m.counts), count_facts(&m.counts)))
         })
     });
+    let areas = Memo::new(move |_| page.with(|p| p.mask().map(|m| (View::of(m), m.state))));
     let is_admin = Memo::new(move |_| {
         ctx.session
             .with(|s| matches!(s, SessionState::Active(user) if may_switch(&user.role)))
@@ -253,7 +263,8 @@ fn Known(ctx: Ctx) -> impl IntoView {
             }}
             <p class="filter-hint">"The camera records whether the filter is on or off."</p>
         </div>
-        // The picture with the ignored areas (#832) and its editing (#833) come here.
+        // Its editing (#833) comes here.
+        {mask_picture(ctx.session, ctx.camera.get_value(), ctx.has_sub, areas)}
         <div class="filter-part" id=hooks::PROGRESS>
             <h2>"What it has learned"</h2>
             <p class="filter-hint">

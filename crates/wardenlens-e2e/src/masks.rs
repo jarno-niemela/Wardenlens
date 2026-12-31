@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::VerdictCounts;
 use wardenlens_core::motion::{
-    AreasEdit, EditableAreas, LearningProgress, MaskEdit, MaskEffect, MaskError, MaskState,
-    MaskView, Mode, MotionMask, MotionMasks, NotAnalysed,
+    AreaMark, AreasEdit, CellSet, EditableAreas, LearnedArea, LearningProgress, MaskEdit,
+    MaskEffect, MaskError, MaskState, MaskView, Mode, MotionMask, MotionMasks, NotAnalysed,
 };
 use wardenlens_core::time::Timestamp;
 
@@ -27,6 +27,12 @@ pub enum NextWrite {
 #[derive(Debug, Clone)]
 pub struct SeededMask {
     mask: MotionMask,
+    /// What is learned by day, instead of 24 hours of video that teach it to the real mask.
+    pub learned_by_day: CellSet,
+    /// The same in infrared.
+    pub learned_in_infrared: CellSet,
+    /// The mode of the camera.
+    pub mode: Option<Mode>,
     /// The write without a result.
     open: Option<AreasEdit>,
     /// The areas cannot be read.
@@ -49,6 +55,9 @@ impl SeededMask {
         Self {
             progress: Some(mask.progress()),
             mask,
+            learned_by_day: CellSet::default(),
+            learned_in_infrared: CellSet::default(),
+            mode: Some(Mode::Day),
             open: None,
             is_unreadable: false,
             is_loading: false,
@@ -75,6 +84,31 @@ impl SeededMask {
         format!("1-{}", self.mask.areas().revision())
     }
 
+    /// What the filter does with the seeded learned cells: the rule of ADR 0017 section 5, which the real mask cannot apply to
+    /// cells that it has not learned.
+    fn effect(&self) -> MaskEffect {
+        let mode = self.mode.unwrap_or(Mode::Day);
+        let of_mask = MaskEffect::of(self.not_analysed, &self.mask, mode);
+        if matches!(of_mask, MaskEffect::NotAnalysed(_) | MaskEffect::Off) {
+            return of_mask;
+        }
+        let areas = self.mask.areas();
+        let learned = match mode {
+            Mode::Day => self.learned_by_day,
+            Mode::Infrared => self.learned_in_infrared,
+        };
+        let ignored = learned
+            .union(areas.cells(AreaMark::Added))
+            .grown()
+            .difference(areas.cells(AreaMark::Removed))
+            .difference(areas.cells(AreaMark::Locked));
+        match ignored.len() {
+            0 => MaskEffect::Learning,
+            1..=192 => MaskEffect::Active,
+            _ => MaskEffect::TooLarge,
+        }
+    }
+
     fn view(&self, since: Timestamp) -> MaskView {
         let state = if self.is_loading {
             MaskState::Loading
@@ -82,7 +116,7 @@ impl SeededMask {
             MaskState::AreasUnreadable
         } else {
             MaskState::Known(
-                MaskEffect::of(self.not_analysed, &self.mask, Mode::Day),
+                self.effect(),
                 Box::new(EditableAreas {
                     revision: self.revision(),
                     read_in_block: 0,
@@ -91,11 +125,20 @@ impl SeededMask {
             )
         };
         let is_known = !self.is_loading;
+        let learned = |cells: CellSet| {
+            let area = LearnedArea {
+                cells,
+                is_new: false,
+            };
+            Vec::from_iter((is_known && !cells.is_empty()).then_some(area))
+        };
         MaskView {
             counts: self.counts,
             counts_since: Some(since),
             progress: self.progress.filter(|_| is_known),
-            ..MaskView::new(state, Some(Mode::Day), &self.mask)
+            learned_by_day: learned(self.learned_by_day),
+            learned_in_infrared: learned(self.learned_in_infrared),
+            ..MaskView::new(state, self.mode, &self.mask)
         }
     }
 

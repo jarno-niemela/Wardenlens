@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::api::client::TransportError;
-use crate::api::types::{Cell, CountsDto, FilteredDto, ModeProgressDto, ProgressDto};
+use crate::api::types::{
+    Cell, CountsDto, FilteredDto, LearnedDto, MaskMode, ModeProgressDto, ProgressDto,
+};
 
 const NOW: i64 = 1_768_478_400_000;
 
@@ -18,8 +20,15 @@ pub(super) fn mask() -> MotionMaskDto {
         most_hours,
     };
     MotionMaskDto {
+        columns: 32,
+        rows: 24,
         state: MaskState::Active,
         cause: None,
+        mode: Some(MaskMode::Day),
+        learned: LearnedDto {
+            day: Vec::new(),
+            infrared: Vec::new(),
+        },
         revision: Some("4-7".to_owned()),
         read_in_block: Some(3),
         filter: Some(true),

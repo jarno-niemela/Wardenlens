@@ -777,13 +777,51 @@ api_type! {
     }
 }
 
+api_enum! {
+    /// How the camera films.
+    MaskMode {
+        /// By day.
+        Day = "day",
+        /// In infrared, at night.
+        Infrared = "infrared",
+    }
+}
+
 api_type! {
-    /// The filter of a camera, as far as a page uses it so far.
+    /// Connected learned cells.
+    LearnedAreaDto = "LearnedAreaDto" {
+        /// The cells.
+        cells: Vec<Cell>,
+        /// No administrator has seen all of them yet.
+        new: bool,
+    }
+}
+
+api_type! {
+    /// What is learned.
+    LearnedDto = "LearnedDto" {
+        /// By day.
+        day: Vec<LearnedAreaDto>,
+        /// In infrared.
+        infrared: Vec<LearnedAreaDto>,
+    }
+}
+
+api_type! {
+    /// The filter of a camera.
     MotionMaskDto = "MotionMaskDto" {
+        /// The width of the grid in cells.
+        columns: u32,
+        /// Its height.
+        rows: u32,
         /// What it does.
         state: MaskState,
         /// Only for [`MaskState::NotAnalysed`].
         cause: Option<NotAnalysed>,
+        /// The mode in use; `None` before the first picture.
+        mode: Option<MaskMode>,
+        /// What is learned.
+        learned: LearnedDto,
         /// What a change must send back.
         revision: Option<String>,
         /// The same.
@@ -867,6 +905,8 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<CountsDto>(),
     TypeInfo::of::<ModeProgressDto>(),
     TypeInfo::of::<ProgressDto>(),
+    TypeInfo::of::<LearnedAreaDto>(),
+    TypeInfo::of::<LearnedDto>(),
     TypeInfo::of::<MotionMaskDto>(),
     TypeInfo::of::<MotionMaskRequest>(),
 ];
@@ -922,5 +962,9 @@ pub const ENUMS: &[EnumInfo] = &[
     EnumInfo {
         schema: "NotAnalysedDto",
         values: NotAnalysed::VALUES,
+    },
+    EnumInfo {
+        schema: "ModeDto",
+        values: MaskMode::VALUES,
     },
 ];

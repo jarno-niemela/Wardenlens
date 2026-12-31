@@ -26,6 +26,35 @@ pub const MAX_BOX: usize = MAX_SAMPLE_LEN + 4096;
 /// behind it), see `queue::MAX_QUEUE_BYTES`.
 pub const MAX_UNIT: usize = 2 * MAX_BOX;
 
+/// Where a stream is, for the page and for the browser tests (`data-stream-state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Not streaming: the tile is out of view, covered, offline, or the page is hidden.
+    Stopped,
+    /// A request or a socket is open and no media has arrived yet.
+    Connecting,
+    /// Media is arriving.
+    Playing,
+    /// The stream ended; the next attempt waits out its backoff.
+    Retrying,
+    /// The stream cannot work and is not retried: refused by the server, no MSE, an unplayable codec.
+    Failed,
+}
+
+impl Status {
+    /// The `data-stream-state` value.
+    #[must_use]
+    pub const fn attribute(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Connecting => "connecting",
+            Self::Playing => "playing",
+            Self::Retrying => "retrying",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// A value that is set once: the first [`Latch::settle`] wins and later ones are ignored. It is how the one task that
 /// waits for a connection learns how it ended, whichever of the several callbacks (a message, the close, a stop) comes
 /// first.

@@ -27,7 +27,7 @@ use crate::event_link::EventLink;
 use crate::event_stream::{LinkState, Step};
 use crate::layout::{Layout, Viewport, layout, more_count};
 use crate::motion::{ListingRead, Motion, MotionStore, RecapLedger, RecapStatus, recap_attribute};
-use crate::player::{Status, TileStream, page_capabilities, when_capabilities_known};
+use crate::player::{TileStream, page_capabilities, when_capabilities_known};
 use crate::preferences_owner::PreferencesOwner;
 use crate::ready::live_data_ready;
 use crate::recap::{RecapPlayer, RecapSignals};
@@ -39,7 +39,7 @@ use crate::session::{
 };
 use crate::stream::capabilities_cache::RETRY_BACKOFF_MS;
 use crate::stream::plan::{Profile, is_swipe_down};
-use crate::stream::{Mode, Role};
+use crate::stream::{Mode, Role, Status};
 use crate::tiles::{
     FocusKey, GridPrefs, Load, Notice, TileState, click_is_keyboard, dedupe_by_id, dom_slots, flag,
     focus_step, hooks, keyboard_fresh, may_start_refresh, offline_time_text, order, press_is_of,

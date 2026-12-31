@@ -764,6 +764,27 @@ a.event-link:hover { background: var(--bg); }
 .filter-switch[aria-checked="true"] .filter-position { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
 .filter-switch[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
 
+/* The ignored areas over the live picture (#832). The size of the box never comes from the stream. The colours lie on a video
+   and not on the page, so both themes have the same ones; the kinds differ by pattern as well. */
+.mask-box { position: relative; width: 100%; max-width: 60rem; aspect-ratio: 16 / 9; overflow: hidden; background: #000; }
+.mask-live { position: absolute; inset: 0; }
+.mask-video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.mask-grid { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.mask-patterns { position: absolute; }
+.mask-pattern { color: #ffb000; }
+.mask-pattern[data-kind="added"] { color: #5ce1ff; }
+.mask-pattern[data-kind="removed"] { color: #fff; }
+.mask-pattern[data-kind="locked"] { color: #ff8ad8; }
+.mask-pattern rect { fill: currentColor; fill-opacity: 0.12; }
+.mask-pattern path { fill: none; stroke-linecap: round; }
+.mask-line-edge { stroke: #000; stroke-width: 2; stroke-opacity: 0.5; }
+.mask-line { stroke: currentColor; stroke-width: 1; }
+.mask-pattern[data-kind="around"] .mask-line-edge { stroke-width: 2.75; }
+.mask-pattern[data-kind="around"] .mask-line { stroke-width: 1.5; }
+.filter-part .mask-legend { padding: 0; list-style: none; }
+.mask-legend li { display: flex; align-items: flex-start; gap: 0.75rem; }
+.mask-sample { flex: none; background: #3a3f47; border-radius: 0.25rem; }
+
 /* Reduced motion (ADR 0011 section 5 item 4, also right for users who ask for it): nothing animates or eases. The browser
    tests emulate the preference, and this rule is what the shell shows under it. */
 @media (prefers-reduced-motion: reduce) {

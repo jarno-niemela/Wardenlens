@@ -45,39 +45,11 @@ use crate::stream::plan::{
 };
 use crate::stream::queue::AppendQueue;
 use crate::stream::socket::{Event, MAX_TEXT, Session};
-use crate::stream::{EndReason, Latch, MAX_BOX, MediaClock, Unit};
+use crate::stream::{EndReason, Latch, MAX_BOX, MediaClock, Status, Unit};
 use crate::web::{monotonic_ms, page_origin, sleep_ms};
 
 /// The subprotocol of the live video socket (ADR 0008 section 5).
 const SUBPROTOCOL: &str = "wardenlens.v1";
-
-/// Where a stream is, for the page and for the browser tests (`data-stream-state`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Status {
-    /// Not streaming: the tile is out of view, covered, offline, or the page is hidden.
-    Stopped,
-    /// A request or a socket is open and no media has arrived yet.
-    Connecting,
-    /// Media is arriving.
-    Playing,
-    /// The stream ended; the next attempt waits out its backoff.
-    Retrying,
-    /// The stream cannot work and is not retried: refused by the server, no MSE, an unplayable codec.
-    Failed,
-}
-
-impl Status {
-    /// The `data-stream-state` value.
-    pub(crate) const fn attribute(self) -> &'static str {
-        match self {
-            Status::Stopped => "stopped",
-            Status::Connecting => "connecting",
-            Status::Playing => "playing",
-            Status::Retrying => "retrying",
-            Status::Failed => "failed",
-        }
-    }
-}
 
 /// A one-shot call for the capabilities document (`when_capabilities_known`).
 type Watcher = Box<dyn FnOnce(Capabilities)>;
