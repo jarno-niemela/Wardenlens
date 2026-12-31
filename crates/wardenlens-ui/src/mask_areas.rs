@@ -8,6 +8,7 @@
 //! A cell is shown as one kind: the mark of the user first, then learned, then "around", the neighbours that are ignored too.
 
 use crate::api::types::{Cell, MaskMode, MaskState, MotionMaskDto};
+use crate::recent::start_text;
 
 /// The width of the grid in cells.
 pub const COLUMNS: u32 = 32;
@@ -195,6 +196,8 @@ pub struct Areas {
     added: CellSet,
     removed: CellSet,
     locked: CellSet,
+    /// Whether the server could read the marks; if not, the three sets above are empty.
+    are_marks_known: bool,
 }
 
 /// What the page can show of a mask.
@@ -251,6 +254,7 @@ impl Areas {
             added: marked(&mask.added)?,
             removed: marked(&mask.removed)?,
             locked: marked(&mask.locked)?,
+            are_marks_known: mask.state != MaskState::AreasUnreadable,
         })
     }
 
@@ -291,40 +295,80 @@ impl Areas {
         }
     }
 
-    /// How large the ignored part is in each mode, and where: what the picture shows, for who does not see it.
+    /// The legend and the areas in words. What is not known, or is so in the other mode only, is never said to be nothing.
     #[must_use]
-    pub fn summary(&self) -> [String; 2] {
-        [MaskMode::Day, MaskMode::Infrared].map(|mode| {
-            let (name, ignored) = (mode_name(mode), self.ignored(mode));
-            if ignored.is_empty() {
-                return format!("{name}: no ignored areas.");
-            }
-            let warning = if ignored.len() > MOST_IGNORED {
-                " That is more than a quarter, so nothing is hidden as usual movement."
-            } else {
-                ""
+    pub fn words(&self) -> Words {
+        let sets = [
+            self.by_day,
+            self.in_infrared,
+            self.added,
+            self.removed,
+            self.locked,
+        ];
+        if self.are_marks_known && sets.iter().all(CellSet::is_empty) {
+            return Words {
+                empty: "There are no areas yet: nothing is learned, and none was set by hand.",
+                ..Words::default()
             };
+        }
+        let legend = Kind::ALL
+            .into_iter()
+            .filter_map(|kind| Some((kind, self.line(kind)?)));
+        let legend: Vec<_> = legend.collect();
+        let empty = match self.mode() {
+            _ if !legend.is_empty() => "",
+            MaskMode::Day => "Nothing is learned by day yet.",
+            MaskMode::Infrared => "Nothing is learned in infrared yet.",
+        };
+        let summary = [MaskMode::Day, MaskMode::Infrared].map(|mode| self.summary(mode));
+        Words {
+            empty,
+            legend,
+            summary: summary.into(),
+        }
+    }
+
+    /// How large the ignored part is in `mode`, and where: what the picture shows, for who does not see it.
+    fn summary(&self, mode: MaskMode) -> String {
+        let (name, ignored) = (mode_name(mode), self.ignored(mode));
+        let size = || {
             format!(
-                "{name}: the ignored areas cover {} of the picture, {}.{warning}",
+                "{} of the picture, {}.",
                 share(ignored.len()),
                 place(&ignored)
             )
-        })
+        };
+        match (self.are_marks_known, ignored.is_empty()) {
+            (true, true) => format!("{name}: no ignored areas."),
+            (true, false) if ignored.len() > MOST_IGNORED => format!(
+                "{name}: the ignored areas cover {} That is more than a quarter, so nothing is hidden as usual movement.",
+                size()
+            ),
+            (true, false) => format!("{name}: the ignored areas cover {}", size()),
+            (false, true) => format!("{name}: nothing is learned yet."),
+            (false, false) => {
+                format!(
+                    "{name}: what is learned covers, with what lies around it, {}",
+                    size()
+                )
+            }
+        }
     }
 
-    /// Which learned cells the picture shows.
+    /// Which learned cells the picture shows, as it was at `read_at`: the camera may have changed since.
     #[must_use]
-    pub fn mode_text(&self) -> &'static str {
+    pub fn mode_text(&self, read_at: i64) -> String {
+        let time = start_text(read_at);
         match self.mode {
-            None => {
-                "The camera has not sent a picture to the filter yet. What is learned by day is shown."
-            }
+            None => format!(
+                "At {time} the camera had not sent a picture to the filter yet. What is learned by day is shown."
+            ),
             Some(MaskMode::Day) => {
-                "The camera films by day now, so what is learned by day is shown."
+                format!("At {time} the camera filmed by day, so what is learned by day is shown.")
             }
-            Some(MaskMode::Infrared) => {
-                "The camera films in infrared now, so what is learned in infrared is shown."
-            }
+            Some(MaskMode::Infrared) => format!(
+                "At {time} the camera filmed in infrared, so what is learned in infrared is shown."
+            ),
         }
     }
 
@@ -341,8 +385,16 @@ impl Areas {
     }
 }
 
-/// Instead of the legend when no cell is of any kind.
-pub const NO_AREAS: &str = "There are no areas yet: nothing is learned, and none was set by hand.";
+/// What the page says about the areas themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Words {
+    /// Instead of the legend, if that has no line.
+    pub empty: &'static str,
+    /// The kinds that the picture shows, each with its count and place.
+    pub legend: Vec<(Kind, String)>,
+    /// The ignored part in each mode. Empty if there are no areas at all; then the mode does not matter either.
+    pub summary: Vec<String>,
+}
 
 /// Whether what is shown is used now, and if not, why.
 #[must_use]

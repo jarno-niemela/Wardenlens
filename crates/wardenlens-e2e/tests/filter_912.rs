@@ -544,7 +544,7 @@ async fn an_expired_login_says_so_and_a_sign_out_does_not() {
 
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
-async fn the_filter_page_matches_its_ten_baselines() {
+async fn the_filter_page_matches_its_baselines_at_two_places() {
     with_user("admin-1", async |f| {
         open(f, PAGE).await;
         let baselines = f.baselines().unwrap();
@@ -561,6 +561,17 @@ async fn the_filter_page_matches_its_ten_baselines() {
                 json!({ "width": width, "overflow": false, "parts": 4, "controls": 2 }),
                 "the page at {width} px"
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // The picture takes the window: what was learned and the counts lie below it.
+        f.matrix("filter-learned", &baselines, async |f, _width, _theme| {
+            let seen = f
+                .page()
+                .evaluate("(() => { document.getElementById('filter-progress').scrollIntoView({ block: 'start' }); return ['filter-progress', 'filter-counts'].map((id) => { const r = document.getElementById(id).getBoundingClientRect(); return r.top >= -0.5 && r.bottom <= innerHeight + 0.5; }); })()")
+                .await?;
+            assert_eq!(seen, json!([true, true]), "both are in the picture");
             Ok(())
         })
         .await

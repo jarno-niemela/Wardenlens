@@ -13,8 +13,8 @@ use leptos::prelude::*;
 use crate::api::types::MaskState;
 use crate::event_filter::hooks;
 use crate::layout::Viewport;
-use crate::mask_areas::{Areas, Kind, NO_AREAS, View, use_text};
-use crate::mask_picture::{Picture, Place, path, pattern_scale, place_in};
+use crate::mask_areas::{Areas, Kind, View, Words, use_text};
+use crate::mask_picture::{Picture, Place, SubStream, path, pattern_scale, place_in};
 use crate::player::TileStream;
 use crate::session::SessionState;
 use crate::stream::Status;
@@ -71,7 +71,7 @@ fn Patterns(place: Memo<Place>) -> impl IntoView {
 fn Live(
     session: RwSignal<SessionState>,
     camera: String,
-    has_sub: RwSignal<Option<bool>>,
+    sub: RwSignal<SubStream>,
     status: RwSignal<Status>,
     size: RwSignal<[u32; 2]>,
 ) -> impl IntoView {
@@ -83,8 +83,8 @@ fn Live(
     }));
     let stream = StoredValue::new_local(None::<TileStream>);
     Effect::new(move |_| {
-        // Which stream to ask for is known with the camera.
-        let (Some(video), Some(has_sub)) = (video_ref.get(), has_sub.get()) else {
+        // The main stream is right only for a camera that is known to have no other.
+        let (Some(video), Some(has_sub)) = (video_ref.get(), sub.get().known()) else {
             return;
         };
         let is_visible = visible.get();
@@ -139,38 +139,55 @@ fn Live(
     }
 }
 
-/// The part of the filter page with the picture. `known` is what can be shown and what the filter does.
+/// What the page knows, for the part with the picture.
+#[derive(Clone, Copy)]
+pub(crate) struct Known {
+    /// Which picture the filter watches.
+    pub(crate) sub: RwSignal<SubStream>,
+    /// What can be shown, and what the filter does.
+    pub(crate) mask: Memo<Option<(View, MaskState)>>,
+    /// When that was read.
+    pub(crate) read_at: Memo<i64>,
+    /// Becomes whether there is a picture.
+    pub(crate) has_picture: RwSignal<bool>,
+}
+
+/// The part of the filter page with the picture.
 pub(crate) fn mask_picture(
     session: RwSignal<SessionState>,
     camera: String,
-    has_sub: RwSignal<Option<bool>>,
-    known: Memo<Option<(View, MaskState)>>,
+    known: Known,
 ) -> impl IntoView {
-    view! { <MaskPicture session camera has_sub known /> }
+    view! { <MaskPicture session camera known /> }
 }
 
 #[component]
-fn MaskPicture(
-    session: RwSignal<SessionState>,
-    camera: String,
-    has_sub: RwSignal<Option<bool>>,
-    known: Memo<Option<(View, MaskState)>>,
-) -> impl IntoView {
+fn MaskPicture(session: RwSignal<SessionState>, camera: String, known: Known) -> impl IntoView {
+    let Known {
+        sub,
+        mask,
+        read_at,
+        has_picture,
+    } = known;
     let status = RwSignal::new(Status::Stopped);
     let size = RwSignal::new([0, 0]);
     let outer = RwSignal::new(Viewport::new(0, 0));
     let place = Memo::new(move |_| place_in(outer.get(), size.get()));
     let picture = Memo::new(move |before: Option<&Picture>| {
-        before.copied().unwrap_or_default().after(status.get())
+        before
+            .copied()
+            .unwrap_or_default()
+            .after(sub.get(), status.get())
     });
+    Effect::new(move |_| has_picture.set(picture.get() == Picture::Shown));
     let is_on = RwSignal::new(true);
-    let areas = Memo::new(move |_| match known.get() {
+    let areas = Memo::new(move |_| match mask.get() {
         Some((View::Areas(areas), _)) => Some(*areas),
         _ => None,
     });
     let has_areas = Memo::new(move |_| areas.with(Option::is_some));
-    let problem = move || known.get().map_or("", |(view, _)| view.text());
-    let used = move || known.get().map_or("", |(_, state)| use_text(state));
+    let problem = move || mask.get().map_or("", |(view, _)| view.text());
+    let used = move || mask.get().map_or("", |(_, state)| use_text(state));
 
     let box_ref = NodeRef::<leptos::html::Div>::new();
     let observer = StoredValue::new_local(None::<SizeObserver>);
@@ -197,7 +214,7 @@ fn MaskPicture(
                 node_ref=box_ref
                 data-picture=move || picture.get().name()
             >
-                <Live session camera has_sub status size />
+                <Live session camera sub status size />
                 {move || {
                     (is_on.get() && has_areas.get())
                         .then(|| view! { <Grid areas place /> })
@@ -211,12 +228,12 @@ fn MaskPicture(
                 {move || picture.get().text()}
             </p>
             {move || has_areas.get().then(|| view! { <Switch is_on /> })}
-            {move || areas.get().map(|areas| view! { <Words areas /> })}
+            {move || areas.get().map(|areas| view! { <InWords areas read_at /> })}
         </div>
     }
 }
 
-/// The areas over the picture. A screen reader gets the [`Words`] instead.
+/// The areas over the picture. A screen reader gets the [`InWords`] instead.
 #[component]
 fn Grid(areas: Memo<Option<Areas>>, place: Memo<Place>) -> impl IntoView {
     let one = move |kind: Kind| {
@@ -260,10 +277,14 @@ fn Switch(is_on: RwSignal<bool>) -> impl IntoView {
 
 /// The legend, and the areas in words: how large and roughly where.
 #[component]
-fn Words(areas: Areas) -> impl IntoView {
-    let lines = Kind::ALL.into_iter().filter_map(|kind| {
-        let line = areas.line(kind)?;
-        Some(view! {
+fn InWords(areas: Areas, read_at: Memo<i64>) -> impl IntoView {
+    let Words {
+        empty,
+        legend,
+        summary,
+    } = areas.words();
+    let lines = legend.into_iter().map(|(kind, line)| {
+        view! {
             <li data-kind=kind.name()>
                 <svg class="mask-sample" width="32" height="32" aria-hidden="true">
                     <rect width="32" height="32" fill=fill(kind)></rect>
@@ -273,19 +294,23 @@ fn Words(areas: Areas) -> impl IntoView {
                     <p class="filter-hint">{kind.meaning()}</p>
                 </div>
             </li>
-        })
+        }
     });
     let lines: Vec<_> = lines.collect();
-    if lines.is_empty() {
-        view! { <p>{NO_AREAS}</p> }.into_any()
+    let legend = if lines.is_empty() {
+        view! { <p>{empty}</p> }.into_any()
     } else {
+        view! { <ul class="mask-legend" aria-label="Kinds of areas">{lines}</ul> }.into_any()
+    };
+    let summary = (!summary.is_empty()).then(|| {
+        let lines = summary.into_iter().map(|line| view! { <li>{line}</li> });
         view! {
-            <ul class="mask-legend" aria-label="Kinds of areas">{lines}</ul>
-            <ul class="mask-summary">
-                {areas.summary().map(|line| view! { <li>{line}</li> }).into_iter().collect_view()}
-            </ul>
-            <p class="filter-hint">{areas.mode_text()}</p>
+            <ul class="mask-summary">{lines.collect_view()}</ul>
+            <p class="filter-hint">{move || areas.mode_text(read_at.get())}</p>
         }
-        .into_any()
+    });
+    view! {
+        {legend}
+        {summary}
     }
 }

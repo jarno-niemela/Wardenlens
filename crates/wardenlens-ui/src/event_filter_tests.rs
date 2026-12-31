@@ -638,3 +638,34 @@ fn only_an_admin_gets_the_switch() {
         assert!(!may_switch(role), "{role:?}");
     }
 }
+
+/// Ruling 2 of #832: the areas belong to the live picture over which they lie, also after dusk.
+#[test]
+fn an_idle_page_reads_again_under_a_live_picture_and_when_it_is_seen_again() {
+    const AGE: i64 = 180_000;
+    let mut page = page();
+    assert_eq!(page.read_at(), NOW);
+    assert!(page.may_refresh());
+    for (age, has_picture, is_visible, is_due) in [
+        (AGE, true, true, true),
+        (AGE - 1, true, true, false),
+        (AGE, false, true, false),
+        (AGE, true, false, false),
+        // The clock was set back.
+        (-AGE, true, true, true),
+        (1 - AGE, true, true, false),
+    ] {
+        let is = page.is_due(NOW + age, has_picture, is_visible);
+        assert_eq!(is, is_due, "{age} {has_picture} {is_visible}");
+    }
+    // A failure does not end it.
+    read(&mut page, Err(ReadFailure::NoConnection));
+    assert!(page.is_due(NOW + AGE, true, true));
+    // What is under way goes on by itself.
+    read(&mut page, Ok(unknown(MaskState::Loading)));
+    assert!(!page.may_refresh() && !page.is_due(NOW + AGE, true, true));
+    // Nothing is known, or there is no such camera.
+    assert!(!Page::default().may_refresh());
+    read(&mut page, Err(ReadFailure::UnknownCamera));
+    assert!(!page.may_refresh() && !page.is_due(NOW + AGE, true, true));
+}

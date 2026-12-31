@@ -102,6 +102,36 @@ pub const fn pattern_scale(place: Place) -> &'static str {
     }
 }
 
+/// What the page knows of the smaller stream of the camera. The filter watches that one, so the areas belong to its picture:
+/// that of the main stream can show another part of the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubStream {
+    /// The server was not asked yet, or has not answered.
+    #[default]
+    NotRead,
+    /// It gave no answer; the page asks again.
+    NotKnown,
+    /// Whether there is one.
+    Known(bool),
+}
+
+impl SubStream {
+    /// The answer to a read of the camera: whether it has one, or `None` if there was no answer.
+    #[must_use]
+    pub fn of(has_sub: Option<bool>) -> Self {
+        has_sub.map_or(Self::NotKnown, Self::Known)
+    }
+
+    /// Whether there is one, if that is known. Without that no stream may be shown.
+    #[must_use]
+    pub const fn known(self) -> Option<bool> {
+        match self {
+            Self::Known(has_sub) => Some(has_sub),
+            Self::NotRead | Self::NotKnown => None,
+        }
+    }
+}
+
 /// What there is of the picture under the grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Picture {
@@ -114,12 +144,18 @@ pub enum Picture {
     Lost,
     /// It will not come.
     Refused,
+    /// Which stream to show is not known; the page asks again.
+    NotKnown,
 }
 
 impl Picture {
-    /// The player is in `status` now. A new attempt does not take the message about the last one away.
+    /// The player is in `status` now, for a camera of which `sub` is known. A new attempt does not take the message about the
+    /// last one away.
     #[must_use]
-    pub const fn after(self, status: Status) -> Self {
+    pub const fn after(self, sub: SubStream, status: Status) -> Self {
+        if matches!(sub, SubStream::NotKnown) {
+            return Self::NotKnown;
+        }
         match status {
             Status::Connecting if matches!(self, Self::Lost) => Self::Lost,
             Status::Stopped | Status::Connecting => Self::Waiting,
@@ -137,6 +173,7 @@ impl Picture {
             Self::Shown => "shown",
             Self::Lost => "lost",
             Self::Refused => "refused",
+            Self::NotKnown => "not-known",
         }
     }
 
@@ -151,6 +188,9 @@ impl Picture {
             }
             Self::Refused => {
                 "The live picture of this camera cannot be shown here. The areas are at the right place without it."
+            }
+            Self::NotKnown => {
+                "The server has not said which picture of this camera the filter watches, so none is shown. This page keeps asking. The areas are at the right place without it."
             }
         }
     }

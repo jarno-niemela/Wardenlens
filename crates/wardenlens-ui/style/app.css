@@ -787,6 +787,8 @@ a.event-link:hover { background: var(--bg); }
 .mask-line { stroke: currentColor; stroke-width: 1; }
 .mask-pattern[data-kind="around"] .mask-line-edge { stroke-width: 2.75; }
 .mask-pattern[data-kind="around"] .mask-line { stroke-width: 1.5; }
+.mask-pattern[data-kind="removed"] .mask-line-edge { stroke-width: 3.5; stroke-opacity: 0.7; }
+.mask-pattern[data-kind="removed"] .mask-line { stroke-width: 1.75; }
 .filter-part .mask-legend { padding: 0; list-style: none; }
 .mask-legend li { display: flex; align-items: flex-start; gap: 0.75rem; }
 .mask-sample { flex: none; background: #3a3f47; border-radius: 0.25rem; }

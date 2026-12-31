@@ -133,18 +133,39 @@ fn the_picture_is_told_until_it_is_there() {
         (Picture::Shown, S::Retrying, Picture::Lost),
         (Picture::Shown, S::Stopped, Picture::Waiting),
         (Picture::Lost, S::Stopped, Picture::Waiting),
+        (Picture::NotKnown, S::Stopped, Picture::Waiting),
     ];
     for (before, status, after) in rows {
-        assert_eq!(before.after(status), after, "{before:?} {status:?}");
+        for sub in [
+            SubStream::NotRead,
+            SubStream::Known(false),
+            SubStream::Known(true),
+        ] {
+            assert_eq!(before.after(sub, status), after, "{before:?} {status:?}");
+        }
+        let is = before.after(SubStream::NotKnown, status);
+        assert_eq!(is, Picture::NotKnown, "{before:?} {status:?}");
     }
     let all = [
         Picture::Waiting,
         Picture::Shown,
         Picture::Lost,
         Picture::Refused,
+        Picture::NotKnown,
     ];
     let texts: std::collections::BTreeSet<_> = all.map(Picture::text).into();
     let names: std::collections::BTreeSet<_> = all.map(Picture::name).into();
-    assert_eq!((texts.len(), names.len()), (4, 4));
+    assert_eq!((texts.len(), names.len()), (5, 5));
     assert_eq!(Picture::Shown.text(), "");
+}
+
+/// No answer is not the answer that there is no smaller stream.
+#[test]
+fn a_camera_that_was_not_read_gets_no_stream() {
+    assert_eq!(SubStream::default().known(), None);
+    assert_eq!(SubStream::of(None).known(), None);
+    assert_ne!(SubStream::of(None), SubStream::default());
+    for has_sub in [true, false] {
+        assert_eq!(SubStream::of(Some(has_sub)).known(), Some(has_sub));
+    }
 }

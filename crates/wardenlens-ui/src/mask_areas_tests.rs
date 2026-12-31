@@ -140,7 +140,12 @@ fn the_learned_cells_of_the_mode_in_use_are_shown() {
     let night = (MaskMode::Infrared, set(&[[30, 20]]));
     assert_eq!(learned(Some(MaskMode::Infrared)), night);
     let texts = [None, Some(MaskMode::Day), Some(MaskMode::Infrared)]
-        .map(|mode| areas(&MotionMaskDto { mode, ..answer() }).mode_text());
+        .map(|mode| areas(&MotionMaskDto { mode, ..answer() }).mode_text(1_768_478_400_000));
+    assert!(
+        texts
+            .iter()
+            .all(|t| t.starts_with("At 2026-01-15 12:00:00 UTC the camera"))
+    );
     assert!(texts[0].contains("not sent"));
     assert!(texts[1].ends_with("learned by day is shown."));
     assert!(texts[2].ends_with("learned in infrared is shown."));
@@ -244,9 +249,14 @@ fn learned(cells: &[[u32; 2]]) -> Areas {
     })
 }
 
+/// The summary of both modes.
+fn both(areas: &Areas) -> [String; 2] {
+    areas.words().summary.try_into().unwrap()
+}
+
 #[test]
 fn the_summary_says_how_large_the_ignored_part_is_and_where() {
-    let [day, night] = areas(&answer()).summary();
+    let [day, night] = both(&areas(&answer()));
     // 11 + 9 + 7 cells of 768.
     assert_eq!(
         day,
@@ -256,7 +266,7 @@ fn the_summary_says_how_large_the_ignored_part_is_and_where() {
         night,
         "In infrared, at night: the ignored areas cover about 2 % of the picture, at the bottom right and on the left."
     );
-    let [day, night] = learned(&[[0, 0]]).summary();
+    let [day, night] = both(&learned(&[[0, 0]]));
     assert_eq!(
         day,
         "By day: the ignored areas cover about 1 % of the picture, at the top left."
@@ -268,14 +278,14 @@ fn the_summary_says_how_large_the_ignored_part_is_and_where() {
 fn more_than_a_quarter_is_warned_of() {
     let warning = "so nothing is hidden as usual movement";
     // 16 x 12 cells after growing: exactly a quarter.
-    let [day, _] = learned(&block(0..15, 0..11)).summary();
+    let [day, _] = both(&learned(&block(0..15, 0..11)));
     assert!(
         day.contains("about 25 %") && !day.contains(warning),
         "{day}"
     );
     let mut cells = block(0..15, 0..11);
     cells.push([15, 0]);
-    let [day, _] = learned(&cells).summary();
+    let [day, _] = both(&learned(&cells));
     assert!(
         day.contains("about 25 %") && day.ends_with("usual movement."),
         "{day}"
@@ -359,4 +369,83 @@ fn the_legend_names_the_kinds_that_there_are() {
     }
     let empty = learned(&[]);
     assert!(Kind::ALL.iter().all(|kind| empty.line(*kind).is_none()));
+}
+
+/// Every combination of what can be there: "nothing" is said only of what is known to be nothing.
+#[test]
+fn nothing_is_said_to_be_missing_that_is_there_or_not_known() {
+    const NOTHING: &str = "There are no areas yet: nothing is learned, and none was set by hand.";
+    let modes = [None, Some(MaskMode::Day), Some(MaskMode::Infrared)];
+    for case in 0..48_usize {
+        let [day, night, marked, unreadable] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+        let mode = modes[case >> 4];
+        let marks =
+            |is_there: bool| (!unreadable).then(|| list(if is_there { &[[20, 20]] } else { &[] }));
+        let of = |is_there: bool, cell| Vec::from_iter(is_there.then(|| area(&[cell])));
+        let words = areas(&MotionMaskDto {
+            mode,
+            state: if unreadable {
+                MaskState::AreasUnreadable
+            } else {
+                MaskState::Learning
+            },
+            learned: LearnedDto {
+                day: of(day, [2, 2]),
+                infrared: of(night, [30, 20]),
+            },
+            added: marks(false),
+            removed: marks(false),
+            locked: marks(marked),
+            ..answer()
+        })
+        .words();
+        let has_marks = marked && !unreadable;
+        let is_infrared = mode == Some(MaskMode::Infrared);
+        let is_shown = has_marks || if is_infrared { night } else { day };
+        assert_eq!(words.legend.is_empty(), !is_shown, "{case}");
+        let empty = match (is_shown, unreadable || day || night) {
+            (true, _) => "",
+            (false, false) => NOTHING,
+            (false, true) if is_infrared => "Nothing is learned in infrared yet.",
+            (false, true) => "Nothing is learned by day yet.",
+        };
+        assert_eq!(words.empty, empty, "{case}");
+        if empty == NOTHING {
+            assert_eq!(words.summary, [""; 0]);
+            continue;
+        }
+        let [by_day, at_night] = words.summary.try_into().unwrap();
+        for (line, name, is_learned) in [
+            (by_day, "By day", day),
+            (at_night, "In infrared, at night", night),
+        ] {
+            let is = match (unreadable, is_learned) {
+                (false, false) => ": no ignored areas.",
+                (false, true) => ": the ignored areas cover about 1 % of the picture, ",
+                (true, false) => ": nothing is learned yet.",
+                (true, true) => {
+                    ": what is learned covers, with what lies around it, about 1 % of the picture, "
+                }
+            };
+            assert!(line.starts_with(&format!("{name}{is}")), "{case}: {line}");
+        }
+    }
+}
+
+/// A door that was locked may lie inside: whether it is too large to be used is not known then.
+#[test]
+fn an_unreadable_mask_is_not_called_too_large() {
+    let large = MotionMaskDto {
+        learned: LearnedDto {
+            day: vec![area(&block(0..20, 0..20))],
+            infrared: Vec::new(),
+        },
+        added: None,
+        removed: None,
+        locked: None,
+        state: MaskState::AreasUnreadable,
+        ..answer()
+    };
+    let [day, _] = both(&areas(&large));
+    assert!(!day.contains("quarter"), "{day}");
 }

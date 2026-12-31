@@ -396,3 +396,177 @@ async fn the_areas_over_the_picture_match_their_ten_baselines() {
     })
     .await;
 }
+
+/// A still picture in place of the video, which the harness blacks out: bright and dark, with lines and small things, so that
+/// one can see what lies under a cell.
+const STILL: &str = r"(() => {
+  const c = document.createElement('canvas');
+  [c.width, c.height] = [1280, 720];
+  const g = c.getContext('2d');
+  const fill = (colour, x, y, w, h) => { g.fillStyle = colour; g.fillRect(x, y, w, h); };
+  fill('#cfe6ff', 0, 0, 1280, 260);
+  fill('#8fbf6a', 0, 260, 1280, 460);
+  for (let y = 260; y < 720; y += 20) for (let x = (y / 20) % 2 * 20; x < 1280; x += 40) fill('#7aa957', x, y, 20, 20);
+  fill('#b9b4aa', 440, 90, 560, 110);
+  for (let x = 440; x < 1000; x += 40) fill('#ffffff', x, 140, 20, 8);
+  fill('#6b4a2b', 160, 200, 40, 120);
+  for (let y = 80; y < 260; y += 12) for (let x = 80; x < 280; x += 12) fill((x + y) % 24 ? '#2f6b2f' : '#5da04a', x, y, 10, 10);
+  fill('#e8dcc8', 640, 300, 320, 300);
+  for (let y = 300; y < 600; y += 20) fill('#c9b99c', 640, y, 320, 2);
+  fill('#7a2f22', 740, 380, 100, 220);
+  fill('#ffd75e', 820, 490, 10, 10);
+  fill('#1c1c1c', 1100, 420, 30, 120);
+  fill('#e0b090', 1100, 390, 30, 30);
+  Object.assign(c.style, { position: 'absolute', inset: '0', width: '100%', height: '100%' });
+  c.id = 'still';
+  document.querySelector('.mask-live').after(c);
+  return true;
+})()";
+
+/// The mask must not hide the picture: what lies under each kind of cell, also on a phone.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn what_lies_under_the_areas_is_seen_in_ten_baselines() {
+    let hub = LiveHub::endless().unwrap();
+    run(Some(&hub), async |f| {
+        f.world().change_mask("cam-a", a_garden).unwrap();
+        open(f, PAGE).await;
+        picture(f, "shown").await;
+        eval(f, STILL).await;
+        let baselines = f.baselines().unwrap();
+        f.matrix("filter-mask-still", &baselines, async |f, width, _theme| {
+            f.wait_for(&format!("{PICTURE} === 'shown'")).await?;
+            f.page().evaluate("(() => { document.getElementById('filter-mask-box').scrollIntoView({ block: 'center' }); return true; })()").await?;
+            let is_between = f
+                .page()
+                .evaluate("(() => { const of = (id) => document.getElementById(id); const [s, b] = [of('still').getBoundingClientRect(), of('filter-mask-box').getBoundingClientRect()]; return s.width === b.width && s.height === b.height && of('still').nextElementSibling === of('filter-mask-grid'); })()")
+                .await?;
+            assert_eq!(is_between, true, "the picture is under the areas at {width} px");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+fn set_visibility(state: &str) -> String {
+    format!(
+        "(() => {{ Object.defineProperty(document, 'visibilityState', {{ configurable: true, get: () => '{state}' }}); document.dispatchEvent(new Event('visibilitychange')); return true; }})()"
+    )
+}
+
+/// Runs `source` in every document before the page.
+async fn before_the_page(f: &Fixture, source: &str) {
+    f.page()
+        .send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source }),
+        )
+        .await
+        .unwrap();
+}
+
+/// How often the server was asked for the mask.
+fn mask_reads(f: &Fixture) -> usize {
+    let requests = f.world().requests();
+    requests
+        .iter()
+        .filter(|r| r.contains("motion-mask"))
+        .count()
+}
+
+/// Dusk falls while the page is open: the areas and the sentence follow the picture. Not in a hidden page.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn the_areas_follow_the_live_picture_and_a_page_that_is_seen_again() {
+    let hub = LiveHub::endless().unwrap();
+    run(Some(&hub), async |f| {
+        // The page looks each 50 ms; its clock stands until the test moves it.
+        before_the_page(f, "(() => { const wait = window.setTimeout; const now = Date.now; window.__later = 0; window.__looks = 0; window.setTimeout = (run, ms, ...rest) => wait.call(window, (...a) => { if (ms === 30000) window.__looks += 1; run(...a); }, ms === 30000 ? 50 : ms, ...rest); Date.now = () => now() + window.__later; })();").await;
+        let turn = |mode: Mode| f.world().change_mask("cam-a", |m| m.mode = Some(mode)).unwrap();
+        let films = |how: &str| format!("{TEXT}.includes('the camera filmed {how}')");
+        open(f, PAGE).await;
+        picture(f, "shown").await;
+        wait(f, &films("by day")).await;
+        turn(Mode::Infrared);
+        let before = mask_reads(f);
+        wait(f, "window.__looks >= 3").await;
+        assert_eq!(mask_reads(f), before, "what it shows is new enough");
+        eval(f, "(() => { window.__later = 180000; return true; })()").await;
+        wait(f, &films("in infrared")).await;
+        wait(f, "document.querySelector('#filter-mask-grid path[data-kind=\"learned\"]').getBoundingClientRect().width > 20").await;
+        assert_eq!(eval(f, PICTURE).await, "shown", "the stream goes on");
+        assert_eq!(hub.snapshot().asked("cam-a", Stream::Sub), 1);
+
+        eval(f, &set_visibility("hidden")).await;
+        turn(Mode::Day);
+        let before = mask_reads(f);
+        eval(f, "(() => { window.__later = 720000; window.__looks = 0; return true; })()").await;
+        wait(f, "window.__looks >= 3").await;
+        assert_eq!(mask_reads(f), before, "a hidden page asks for nothing");
+        // At once, not at the next look.
+        eval(f, "(() => { window.__later = 180000; return true; })()").await;
+        eval(f, &set_visibility("visible")).await;
+        wait(f, &films("by day")).await;
+        assert_eq!(mask_reads(f), before + 1);
+    })
+    .await;
+}
+
+/// Which stream the camera has is not known: a failed or a hanging read is told, no other picture is shown, and the page asks
+/// again.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn a_camera_that_cannot_be_read_gets_no_picture_until_it_can() {
+    let hub = LiveHub::endless().unwrap();
+    run(Some(&hub), async |f| {
+        before_the_page(f, "(() => { const wait = window.setTimeout; window.setTimeout = (run, ms, ...rest) => wait.call(window, run, ms === 10000 || ms === 15000 ? 200 : ms, ...rest); const real = window.fetch; window.__asked = 0; window.__mode = sessionStorage.getItem('mode'); window.fetch = (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; if (!url.endsWith('/cameras/cam-a') || window.__mode === 'real') return real(...a); window.__asked += 1; return window.__mode === 'hangs' ? new Promise(() => {}) : Promise.resolve(new Response('', { status: 503 })); }; })();").await;
+        for (round, mode) in ["fails", "hangs"].into_iter().enumerate() {
+            eval(f, &format!("(() => {{ sessionStorage.setItem('mode', '{mode}'); return true; }})()")).await;
+            open(f, PAGE).await;
+            picture(f, "not-known").await;
+            wait(f, "window.__asked >= 3").await;
+            let text = eval(f, TEXT).await;
+            assert!(text.as_str().unwrap().contains("so none is shown. This page keeps asking."), "{mode}: {text}");
+            assert_eq!(eval(f, "document.querySelector('#filter-mask-grid path[data-kind=\"locked\"]').getBoundingClientRect().width > 1").await, true, "{mode}");
+            assert_eq!([Stream::Main, Stream::Sub].map(|s| hub.snapshot().asked("cam-a", s)), [0, round], "{mode}: no guess");
+            // Nobody sees it, so it asks for nothing.
+            eval(f, &set_visibility("hidden")).await;
+            eval(f, "(() => { window.__still = [-1, 0]; return true; })()").await;
+            wait(f, "(() => { const [n, since] = window.__still; if (n !== window.__asked) { window.__still = [window.__asked, performance.now()]; return false; } return performance.now() - since > 1000; })()").await;
+            eval(f, "(() => { window.__mode = 'real'; return true; })()").await;
+            eval(f, &set_visibility("visible")).await;
+            picture(f, "shown").await;
+            assert_eq!(eval(f, "document.querySelector('#filter-page h1').textContent").await, "False-alarm filter: Garden path");
+            assert_eq!([Stream::Main, Stream::Sub].map(|s| hub.snapshot().asked("cam-a", s)), [0, round + 1], "{mode}");
+        }
+    })
+    .await;
+}
+
+/// The sign-in ends while only the live picture asks the server for something.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn an_expired_login_that_the_live_picture_finds_leads_to_the_login_page() {
+    let hub = LiveHub::endless().unwrap();
+    run(Some(&hub), async |f| {
+        open(f, PAGE).await;
+        picture(f, "shown").await;
+        eval(f, &set_visibility("hidden")).await;
+        streams(&hub, "a hidden page", [0, 0]).await;
+        f.world().end_sessions();
+        // The read of the areas, which begins with it, gets no answer.
+        eval(f, "(() => { const real = window.fetch; window.fetch = (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; return url.endsWith('/motion-mask') ? new Promise(() => {}) : real(...a); }; return true; })()").await;
+        eval(f, &set_visibility("visible")).await;
+        wait(f, &format!("{READY} === 'login'")).await;
+        assert_eq!(
+            eval(f, "[document.getElementById('login-ended')?.textContent, location.pathname + location.search]").await,
+            json!([
+                "Your sign-in has ended. Sign in again to go on where you were.",
+                "/login?next=%2Fcameras%2Fcam-a%2Ffilter"
+            ])
+        );
+    })
+    .await;
+}
