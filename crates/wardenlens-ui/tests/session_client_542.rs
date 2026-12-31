@@ -24,8 +24,9 @@ use wardenlens_ui::api::client::{
     ApiError, CSRF_HEADER, Request, Response, Transport, TransportError,
 };
 use wardenlens_ui::api::ops::{
-    GET_PREFERENCES, GET_SESSION, GET_STORAGE, HEALTH, LIST_CAMERAS, LIST_EVENTS, LIST_RECORDINGS,
-    LOGOUT, Method, OPS, Op, OpKind, PUT_PREFERENCES,
+    GET_CAMERA, GET_MOTION_MASK, GET_PREFERENCES, GET_SESSION, GET_STORAGE, HEALTH, LIST_CAMERAS,
+    LIST_EVENTS, LIST_RECORDINGS, LOGOUT, Method, OPS, Op, OpKind, PUT_MOTION_MASK,
+    PUT_PREFERENCES,
 };
 use wardenlens_ui::api::resilience::{SessionClient, SessionLink};
 use wardenlens_ui::api::types::Bootstrap;
@@ -175,7 +176,19 @@ fn page_operations() -> Vec<Row> {
         ),
         ("event socket re-check: session", &GET_SESSION, vec![]),
         ("logout", &LOGOUT, vec![]),
+        ("filter: name of the camera", &GET_CAMERA, vec![]),
+        ("filter: read", &GET_MOTION_MASK, vec![]),
+        ("filter: switch", &PUT_MOTION_MASK, vec![]),
     ]
+}
+
+/// The camera of an operation whose path names one.
+fn params(op: &Op) -> &'static [(&'static str, &'static str)] {
+    if op.path_params.is_empty() {
+        &[]
+    } else {
+        &[("id", "c1")]
+    }
 }
 
 /// A 500 answers: one request, no recovery, so the first request is the one under test.
@@ -185,7 +198,7 @@ fn every_page_operation_carries_the_csrf_header_exactly_once() {
         let script = Script::new(vec![reply(500, "{}")]);
         let session = cell("TOKEN-1");
         let client = SessionClient::new(&script, session);
-        let _ = block_on(client.call::<serde_json::Value, ()>(op, &[], &query, None));
+        let _ = block_on(client.call::<serde_json::Value, ()>(op, params(op), &query, None));
         assert_eq!(script.count(), 1, "{page}");
         assert_eq!(script.headers_of(0), vec!["TOKEN-1".to_owned()], "{page}");
     }
@@ -225,7 +238,7 @@ fn a_get_that_fails_csrf_recovers_with_one_refetch_and_one_repeat() {
         let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, CAMERAS)]);
         let session = cell("OLD");
         let client = SessionClient::new(&script, session.clone());
-        let result = block_on(client.get::<serde_json::Value>(op, &[], &query));
+        let result = block_on(client.get::<serde_json::Value>(op, params(op), &query));
         // A body that does not decode as the operation's type is still a recovered call: the replay was answered 200.
         assert!(
             matches!(result, Ok(_) | Err(ApiError::Decode)),
@@ -542,10 +555,10 @@ fn every_operation_a_page_names_is_in_the_table() {
         "get_recap",
         "events_ws",
     ];
-    // Operations no page of the scanned sources calls through the client at all: `get_camera` has no page yet, and the login
+    // An operation no page of the scanned sources calls through the client: the login
     // form builds its own client (`LoginPage`, pinned by `api_401_scan.rs`, because a 401 there means wrong
     // credentials). Listed so the scan skips the word, not because they are URLs.
-    let not_client_calls = ["get_camera", "login"];
+    let not_client_calls = ["login"];
     let mut named = 0;
     for file in [
         "live.rs",
@@ -553,6 +566,7 @@ fn every_operation_a_page_names_is_in_the_table() {
         "recorded.rs",
         "archive_view.rs",
         "cameras_page.rs",
+        "filter_page.rs",
         "preferences_owner.rs",
         "settings_page.rs",
         "session.rs",

@@ -330,7 +330,7 @@ async fn the_cameras_page_matches_its_ten_baselines() {
                     .await?;
                 assert_eq!(
                     layout,
-                    json!({ "width": width, "overflow": false, "cards": 4, "links": 8 }),
+                    json!({ "width": width, "overflow": false, "cards": 4, "links": 12 }),
                     "the Cameras page at {width} px"
                 );
                 Ok(())

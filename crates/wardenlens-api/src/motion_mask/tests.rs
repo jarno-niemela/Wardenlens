@@ -15,6 +15,7 @@ use wardenlens_core::motion::{
     MaskEdit, MaskEffect, MaskError, MaskState, MaskView, Mode, ModeProgress, MotionMask,
     MotionMasks, NotAnalysed,
 };
+use wardenlens_core::time::Timestamp;
 use wardenlens_core::user::Role;
 
 use super::MAX_BODY;
@@ -110,6 +111,7 @@ pub(crate) fn view() -> MaskView {
             none: 2,
             filtered: [3, 4, 5],
         },
+        counts_since: Some(Timestamp::from_unix_millis(1_768_478_400_123)),
         progress: Some(LearningProgress {
             blocks: 91,
             hours: 7,
@@ -192,7 +194,7 @@ async fn a_viewer_reads_the_whole_mask() {
         },
         "revision": "4-8", "read_in_block": 91, "filter": false,
         "added": [[0, 0], [31, 23]], "removed": [[5, 6]], "locked": [[7, 8]],
-        "counts": {"real": 1, "none": 2, "filtered": {"usual_motion": 3, "streak": 4, "light_change": 5}},
+        "counts": {"since": 1_768_478_400_123_i64, "real": 1, "none": 2, "filtered": {"usual_motion": 3, "streak": 4, "light_change": 5}},
         "progress": {
             "blocks": 91, "hours": 7, "slots": 11,
             "day": {"learned_cells": 3, "moved_cells": 12, "most_hours": 336},
@@ -250,6 +252,7 @@ async fn without_known_areas_there_is_nothing_to_send_back() {
         state: MaskState::AreasUnreadable,
         mode: Some(Mode::Day),
         progress: None,
+        counts_since: None,
         ..view()
     };
     let (app, _, viewer) = app(Some(&FakeMasks::new(Ok(unknown))));
@@ -265,6 +268,7 @@ async fn without_known_areas_there_is_nothing_to_send_back() {
     ] {
         assert_eq!(body.get(name), Some(&Value::Null), "{name}");
     }
+    assert_eq!(body["counts"].get("since"), Some(&Value::Null));
     assert_eq!(body["mode"], "day");
 }
 

@@ -16,7 +16,7 @@ use tower::ServiceExt as _;
 use wardenlens_api::{
     ClipSettings, CsrfKey, EventSettings, EventSocketSettings, LiveSettings, SessionConfig,
     SessionPorts, UiAssets, router_with_sessions, with_clips, with_event_socket, with_events,
-    with_live, with_remote_status,
+    with_live, with_motion_masks, with_remote_status,
 };
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::session::SessionLimits;
@@ -327,6 +327,11 @@ fn build_keyed_router(
                 ),
             )
         }
+        None => router,
+    };
+    // Only for a world with masks (task #912): without them both routes answer `503`.
+    let router = match world.masks_port() {
+        Some(masks) => with_motion_masks(router, masks),
         None => router,
     };
     // Last, on the finished router, as `serve` does (ADR 0015 section 10).

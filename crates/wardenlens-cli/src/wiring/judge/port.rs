@@ -19,9 +19,11 @@ use wardenlens_core::events::VerdictCounts;
 use wardenlens_core::motion::{
     MaskEdit, MaskError, MaskState, MaskView, Mode, MotionMasks, NotAnalysed,
 };
+use wardenlens_core::time::{Clock as _, Timestamp};
 use wardenlens_index::Registration;
 use wardenlens_ingest::CancelToken;
 
+use super::super::SystemClock;
 use super::super::analysis::State;
 use super::edit::{Asked, Look};
 use super::kept::Kept;
@@ -132,9 +134,11 @@ pub(in super::super) struct MaskPort {
     desks: Arc<BTreeMap<CameraId, Desk>>,
     masks: Masks,
     counts: Arc<Counts>,
+    since: Timestamp,
 }
 
 impl MaskPort {
+    /// Made when the service starts: `counts` counts from now on.
     pub(super) fn new(
         desks: Arc<BTreeMap<CameraId, Desk>>,
         masks: Masks,
@@ -145,6 +149,7 @@ impl MaskPort {
             desks,
             masks,
             counts,
+            since: SystemClock.now(),
         }
     }
 
@@ -163,6 +168,7 @@ impl MaskPort {
     fn with_counts(&self, camera: &CameraId, look: Look) -> Look {
         look.map(|view| MaskView {
             counts: (self.counts)(camera),
+            counts_since: Some(self.since),
             ..view
         })
     }

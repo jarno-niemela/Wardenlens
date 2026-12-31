@@ -164,9 +164,11 @@ fn the_links_name_the_camera_and_an_id_that_is_no_segment_has_none() {
     let good = row(cam("cam-a"));
     assert_eq!(good.live.as_deref(), Some("/live/cam-a"));
     assert_eq!(good.archive.as_deref(), Some("/archive/cam-a"));
+    assert_eq!(good.filter.as_deref(), Some("/cameras/cam-a/filter"));
     for id in ["", "..", "a/b", "a b", "a?t=1", "a#b"] {
         let bad = row(cam(id));
-        assert_eq!((bad.live, bad.archive), (None, None), "{id:?}");
+        let links = (bad.live, bad.archive, bad.filter);
+        assert_eq!(links, (None, None, None), "{id:?}");
     }
 }
 

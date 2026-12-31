@@ -63,6 +63,7 @@ mod cgi_784;
 mod close_601;
 mod events_315;
 pub(super) mod events_ws_300;
+mod filter_912;
 mod keepalive_704;
 mod lease_302;
 mod limits_598;

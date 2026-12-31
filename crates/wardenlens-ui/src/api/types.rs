@@ -26,6 +26,8 @@ pub enum Kind {
     Object,
     /// A string restricted to these values.
     Enum(&'static [&'static str]),
+    /// Only used as [`Field::items`]: each item is an array of exactly two `u32` ([`Cell`]).
+    PairOfUnsigned,
     /// Only used as [`Field::items`]: the items are `Option<T>`, so a `null` item decodes. The wrapped kind is the
     /// kind of `T`.
     Nullable(&'static Kind),
@@ -138,6 +140,15 @@ impl ApiField for Secret {
 impl ApiField for bool {
     const KIND: Kind = Kind::Boolean;
 }
+
+/// A cell of the motion mask: its column and its row. The page sends them back as it got them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Cell(pub [u32; 2]);
+
+impl ApiField for Cell {
+    const KIND: Kind = Kind::PairOfUnsigned;
+}
+
 impl<T: ApiField> ApiField for Vec<T> {
     const KIND: Kind = Kind::Array;
     const REFERENCE: Option<&'static str> = T::REFERENCE;
@@ -670,6 +681,146 @@ api_type! {
     }
 }
 
+api_enum! {
+    /// What the false-alarm filter of a camera does now (ADR 0017 section 8).
+    MaskState {
+        /// The server does not know yet what is stored.
+        Loading = "loading",
+        /// What is stored cannot be read.
+        AreasUnreadable = "areas_unreadable",
+        /// The video is not analysed.
+        NotAnalysed = "not_analysed",
+        /// Switched off.
+        Off = "off",
+        /// The ignored areas cover over a quarter of the picture.
+        TooLarge = "too_large",
+        /// No area is ignored yet.
+        Learning = "learning",
+        /// Usual movement is filtered.
+        Active = "active",
+    }
+}
+
+api_enum! {
+    /// Why the video of a camera is not analysed (ADR 0017 section 9).
+    NotAnalysed {
+        /// The configuration says so.
+        Disabled = "disabled",
+        /// The camera has no sub stream.
+        NoSubStream = "no_sub_stream",
+        /// The sub stream has another codec.
+        CodecUnsupported = "codec_unsupported",
+        /// No video arrives.
+        SourceDown = "source_down",
+        /// The decoder is not installed.
+        DecoderMissing = "decoder_missing",
+        /// The decoder cannot be locked in.
+        SandboxUnavailable = "sandbox_unavailable",
+        /// The decoder has ended.
+        DecoderFailed = "decoder_failed",
+        /// It has just begun.
+        WarmingUp = "warming_up",
+    }
+}
+
+api_type! {
+    /// The filtered events by reason.
+    FilteredDto = "FilteredDto" {
+        /// Movement that is usual there.
+        usual_motion: u64,
+        /// Something close to the lens.
+        streak: u64,
+        /// Only the light changed.
+        light_change: u64,
+    }
+}
+
+api_type! {
+    /// The motion events of a camera that have ended, by verdict.
+    CountsDto = "CountsDto" {
+        /// When the counting began, in UTC Unix milliseconds.
+        since: Option<i64>,
+        /// No false alarm.
+        real: u64,
+        /// Shown without a judgement.
+        none: u64,
+        /// The filtered ones.
+        filtered: FilteredDto,
+    }
+}
+
+api_type! {
+    /// What is learned by day or in infrared.
+    ModeProgressDto = "ModeProgressDto" {
+        /// The learned cells.
+        learned_cells: u32,
+        /// The others that have moved.
+        moved_cells: u32,
+        /// The most hours with movement of one of those.
+        most_hours: u32,
+    }
+}
+
+api_type! {
+    /// How far the learning is, in analysed video.
+    ProgressDto = "ProgressDto" {
+        /// Whole blocks of 8 hours.
+        blocks: u32,
+        /// Whole hours of the running block.
+        hours: u32,
+        /// Whole slots of 5 minutes of the running hour.
+        slots: u32,
+        /// By day.
+        day: ModeProgressDto,
+        /// In infrared.
+        infrared: ModeProgressDto,
+    }
+}
+
+api_type! {
+    /// The filter of a camera, as far as a page uses it so far.
+    MotionMaskDto = "MotionMaskDto" {
+        /// What it does.
+        state: MaskState,
+        /// Only for [`MaskState::NotAnalysed`].
+        cause: Option<NotAnalysed>,
+        /// What a change must send back.
+        revision: Option<String>,
+        /// The same.
+        read_in_block: Option<u32>,
+        /// The switch.
+        filter: Option<bool>,
+        /// Areas of the user.
+        added: Option<Vec<Cell>>,
+        /// The same.
+        removed: Option<Vec<Cell>>,
+        /// The same.
+        locked: Option<Vec<Cell>>,
+        /// The events so far.
+        counts: CountsDto,
+        /// How far the learning is.
+        progress: Option<ProgressDto>,
+    }
+}
+
+api_type! {
+    /// The switch and the areas that replace those of a camera.
+    MotionMaskRequest = "MotionMaskRequest" {
+        /// As it was read.
+        revision: String,
+        /// As it was read.
+        read_in_block: u32,
+        /// The switch.
+        filter: bool,
+        /// Areas of the user.
+        added: Vec<Cell>,
+        /// The same.
+        removed: Vec<Cell>,
+        /// The same.
+        locked: Vec<Cell>,
+    }
+}
+
 /// A type's schema description, for the registry below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -712,6 +863,12 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<Preferences>(),
     TypeInfo::of::<LiveCapabilityLimits>(),
     TypeInfo::of::<LiveCapabilities>(),
+    TypeInfo::of::<FilteredDto>(),
+    TypeInfo::of::<CountsDto>(),
+    TypeInfo::of::<ModeProgressDto>(),
+    TypeInfo::of::<ProgressDto>(),
+    TypeInfo::of::<MotionMaskDto>(),
+    TypeInfo::of::<MotionMaskRequest>(),
 ];
 
 /// A string enum's name and values, for the registry below.
@@ -757,5 +914,13 @@ pub const ENUMS: &[EnumInfo] = &[
     EnumInfo {
         schema: "StorageTierDto",
         values: StorageTier::VALUES,
+    },
+    EnumInfo {
+        schema: "MaskStateDto",
+        values: MaskState::VALUES,
+    },
+    EnumInfo {
+        schema: "NotAnalysedDto",
+        values: NotAnalysed::VALUES,
     },
 ];

@@ -2022,7 +2022,7 @@ const API_FORBIDDEN_PREFIXES: &[&str] = &["fetch_with"];
 /// `pub fn raw(&self) -> &T { &self.transport }`) or a changed count is reported.
 const API_TRANSPORT_READS: &[(&str, &str, usize)] = &[
     ("api/client.rs", "send_detailed", 1),
-    ("api/resilience.rs", "call", 1),
+    ("api/resilience.rs", "call_detailed", 1),
     ("api/resilience.rs", "recover_csrf", 1),
 ];
 

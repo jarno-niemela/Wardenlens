@@ -77,6 +77,8 @@ struct Resolved {
     /// The schema bounds the number of array items (`minItems` or `maxItems`). A response array of any length decodes
     /// into a `Vec`; a request array the client builds could break the bound, which this test cannot prove.
     item_bounds: bool,
+    /// The bounds themselves, `minItems` and `maxItems`, of the schema or its `$ref` target (not of a branch).
+    item_count: [Option<u64>; 2],
 }
 
 fn load_spec() -> Value {
@@ -117,10 +119,15 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
     if let Some(items) = obj.get("items") {
         out.items = Some(items.clone());
     }
-    for key in ["minItems", "maxItems"] {
+    for (key, bound) in ["minItems", "maxItems"]
+        .into_iter()
+        .zip(&mut out.item_count)
+    {
         if let Some(n) = obj.get(key) {
-            n.as_u64()
+            let n = n
+                .as_u64()
                 .ok_or_else(|| format!("`{key}` is not a non-negative integer"))?;
+            *bound = Some(n);
             out.item_bounds = true;
         }
     }
@@ -337,6 +344,9 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
     if let Kind::Nullable(_) = kind {
         return Err("Kind::Nullable is only valid as the item kind of an array".into());
     }
+    if kind == Kind::PairOfUnsigned {
+        return Err("Kind::PairOfUnsigned is only valid as the item kind of an array".into());
+    }
     let decodes = |spec_kind: &str| match kind {
         Kind::String | Kind::Enum(_) => spec_kind == "string",
         Kind::Integer | Kind::Unsigned(_) => spec_kind == "integer",
@@ -344,7 +354,7 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
         Kind::Boolean => spec_kind == "boolean",
         Kind::Array => spec_kind == "array",
         Kind::Object => spec_kind == "object",
-        Kind::Nullable(_) => false,
+        Kind::Nullable(_) | Kind::PairOfUnsigned => false,
     };
     if let Kind::Unsigned(bits) = kind
         && !matches!(bits, 32 | 64)
@@ -363,7 +373,7 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
                 Kind::Boolean => &["boolean"],
                 Kind::Array => &["array"],
                 Kind::Object => &["object"],
-                Kind::Nullable(_) => &[],
+                Kind::Nullable(_) | Kind::PairOfUnsigned => &[],
             };
             sendable.iter().any(|k| p.kinds.contains(*k))
         }
@@ -435,6 +445,25 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
         _ => {}
     }
     Ok(())
+}
+
+/// Whether `pair` is exactly an array of two integers that a `u32` holds: the client decodes and sends nothing else.
+fn pair_ok(spec: &Value, pair: &Resolved, dir: Direction) -> Res {
+    if !pair.kinds.iter().eq(["array"]) || pair.nullable {
+        return Err(format!("a pair over the spec kinds {:?}", pair.kinds));
+    }
+    if pair.item_count != [Some(2); 2] {
+        return Err(format!(
+            "a pair over an array of {:?} items",
+            pair.item_count
+        ));
+    }
+    let number = pair.items.as_ref().ok_or("the spec pair has no `items`")?;
+    let number = resolve(spec, number, 0)?;
+    if number.nullable {
+        return Err("a number of the pair may be null".into());
+    }
+    kind_ok(Kind::Unsigned(32), &number, dir)
 }
 
 /// Checks the client type `name` (with `fields`) against the spec schema of the same name.
@@ -523,6 +552,9 @@ fn check_fields(
                 return Err(format!("{label}: nested arrays are not supported"));
             }
             match item_kind {
+                Kind::PairOfUnsigned => {
+                    pair_ok(spec, &ir, dir).map_err(|e| format!("{label}: {e}"))?;
+                }
                 // `Vec<Option<T>>`: a null item decodes, so the spec may or may not allow it.
                 Kind::Nullable(inner) => {
                     kind_ok(*inner, &ir, dir).map_err(|e| format!("{label}: {e}"))?;
@@ -3426,4 +3458,55 @@ fn the_verdicts_and_reasons_the_ui_reads_are_the_specifications() {
             "{verdict}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The cells of the motion mask (#912): the one nested array that is known, a pair of numbers.
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_pair_is_an_array_of_exactly_two_unsigned_numbers_in_both_directions() {
+    let fields = [Field {
+        name: "x",
+        kind: Kind::Array,
+        required: true,
+        reference: None,
+        items: Some(Kind::PairOfUnsigned),
+    }];
+    let number = json!({"type": "integer", "format": "int32", "minimum": 0});
+    let pair = |change: Value| {
+        let mut pair = json!({"type": "array", "items": number, "minItems": 2, "maxItems": 2});
+        for (key, value) in change.as_object().expect("an object") {
+            pair[key] = value.clone();
+        }
+        prop_spec(&json!({"type": "array", "items": pair}))
+    };
+    let both = [Direction::Response, Direction::Request];
+    for dir in both {
+        check_type(&pair(json!({})), &[], "T", &fields, dir).expect("the pair");
+        for drift in [
+            json!({"minItems": 1}),
+            json!({"maxItems": 3}),
+            json!({"minItems": 3, "maxItems": 3}),
+            json!({"type": ["array", "null"]}),
+            json!({"type": "object"}),
+            json!({"items": {"type": "string"}}),
+            json!({"items": {"type": ["integer", "null"], "format": "int32", "minimum": 0}}),
+        ] {
+            assert!(
+                check_type(&pair(drift.clone()), &[], "T", &fields, dir).is_err(),
+                "{drift} {dir:?}"
+            );
+        }
+        for unbounded in [json!({"type": "array", "items": number}), number.clone()] {
+            let spec = prop_spec(&json!({"type": "array", "items": unbounded}));
+            assert!(check_type(&spec, &[], "T", &fields, dir).is_err());
+        }
+        // Not as the kind of a field itself.
+        let field = [Field::new("x", Kind::PairOfUnsigned, true)];
+        let spec = prop_spec(&json!({"type": "array", "items": number}));
+        assert!(check_type(&spec, &[], "T", &field, dir).is_err());
+    }
+    let signed = json!({"items": {"type": "integer", "format": "int32"}});
+    assert!(check_type(&pair(signed), &[], "T", &fields, Direction::Response).is_err());
 }
