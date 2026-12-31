@@ -841,6 +841,9 @@ The harness sets all of the following before each shot; M2 measures each.
   **Amended (#908): a document that is replaced takes its requests with it.** Chrome sends neither `loadingFinished` nor `loadingFailed` for a request that
   was still open when its document went away, although the server had answered it; so on `Page.frameNavigated` the set drops what the frame had open (for the
   top frame: what the whole session had open), except the requests of the new document (`loaderId`) and one for a document that the frame is to show next.
+  **Amended (#931): "is to show next" means a document that was not shown yet and was asked for after the one that is shown now.** A load that another one
+  overtook gets no end from Chrome once its page was shown (measured), so it goes at the next `Page.frameNavigated`. It does not go when the later request is sent:
+  a load that ends as a download or with 204 shows nothing, and the older page goes on loading (measured), so the page would look settled too early.
   A `keepalive` request or a beacon of the replaced document is dropped too although it goes on, so no wait sees it end; the UI sends neither.
 - **The re-wait** is `Session::set_view(width, theme)`. The view applied last is kept per browser; when it is unknown (before the first call, or after a failed change) the page's own `innerWidth`, `innerHeight` and `prefers-color-scheme` are read first, and a page already at the view skips only the removal and the wait for the attribute (the Emulation calls are still sent: the probe cannot see the scale factor or reduced motion): a step that changes neither width nor theme sends no
   removal and no Emulation call and goes straight to the loop (#469); a change that failed half way is forgotten, so it is redone, never skipped.

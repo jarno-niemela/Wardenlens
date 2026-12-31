@@ -10,6 +10,10 @@
 //! open when its document went away: neither `loadingFinished` nor `loadingFailed` comes, although the server has answered
 //! (#908). So [`InFlight::navigated`] drops them when the next document is there.
 //!
+//! **The load of a page that another one overtook goes then too** (#931): the request for a document that was already shown,
+//! or that was sent before the request for the one that is shown now. It does not go as soon as the later request is sent:
+//! a download, a 204 or an abort shows nothing, and the older page goes on loading.
+//!
 //! **Long-lived requests are excluded**, because they never finish: by URL **path** (the query is ignored) and by
 //! resource type. [`EXCLUDED_PATHS`] and [`EXCLUDED_TYPES`] are the one list; a new streaming route adds itself
 //! to it in the same change (M18: an `EventSource` and a streaming `fetch` both stayed in the set for ever).
@@ -108,6 +112,10 @@ struct Open {
     frame: String,
     /// The document that sent it. The request for a document itself has the id of its own loader here.
     loader: String,
+    /// Its place among all requests; a redirect keeps it.
+    order: u64,
+    /// The request for a document that its frame has shown.
+    is_shown: bool,
 }
 
 #[derive(Debug, Default)]
@@ -146,12 +154,13 @@ impl InFlight {
             let n = s.overflow.entry(session.to_owned()).or_insert(0);
             *n = n.saturating_add(1);
         } else {
+            s.inserted = s.inserted.saturating_add(1);
             let request = Open {
                 url: peer_text(url),
+                order: s.inserted,
                 ..Open::default()
             };
             s.open.insert(key, request);
-            s.inserted = s.inserted.saturating_add(1);
         }
     }
 
@@ -165,11 +174,21 @@ impl InFlight {
     }
 
     /// `Page.frameNavigated`: `frame` shows the document `loader` now, and what the one before it had open is over. With the
-    /// top frame every frame inside it went away. A request for a document that `frame` is to show later stays.
+    /// top frame every frame inside it went away. A request for a document that `frame` is to show later stays: one that
+    /// was not shown yet and was sent after the request for `loader`, when that one is still known.
     pub(crate) fn navigated(&self, session: &str, frame: &str, loader: &str, is_top: bool) {
-        self.lock().open.retain(|(owner, id), request| {
+        let mut s = self.lock();
+        let shown = s.open.get_mut(&(session.to_owned(), loader.to_owned()));
+        let shown_order = shown.map_or(0, |request| {
+            request.is_shown = true;
+            request.order
+        });
+        s.open.retain(|(owner, id), request| {
             let is_inside = owner == session && (is_top || request.frame == frame);
-            let is_next = request.frame == frame && request.loader == *id;
+            let is_next = request.frame == frame
+                && request.loader == *id
+                && !request.is_shown
+                && request.order > shown_order;
             !is_inside || request.loader == loader || is_next
         });
     }
