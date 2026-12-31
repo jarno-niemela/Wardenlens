@@ -13,7 +13,7 @@ use super::super::measure::Measures;
 use super::super::reader::{Piece, play};
 use super::{START, clip, recording, write};
 
-/// One wrong bit in the time of one GOP, any of the 64, in the middle of a file of 40 s: that GOP may be lost and the next
+/// One wrong bit in the time of one GOP, any of the 64, in a file of 40 s, the last GOP too: that GOP may be lost and the next
 /// one with it, but not the rest of the file, and nothing is shown twice.
 #[test]
 fn a_wrong_bit_in_a_time_costs_two_gops_at_most() {
@@ -28,7 +28,7 @@ fn a_wrong_bit_in_a_time_costs_two_gops_at_most() {
     };
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
-    for which in [0, 3, 10, 18] {
+    for which in [0, 3, 10, 18, 19] {
         for bit in 0..64 {
             let mut bytes = good.clone();
             bytes[place(which) + 7 - bit / 8] ^= 1 << (bit % 8);

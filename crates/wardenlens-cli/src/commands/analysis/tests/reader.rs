@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use super::super::input::Segment;
-use super::super::reader::{Cause, Hole, Piece, play};
+use super::super::reader::{Cause, Hole, Piece, play, stretches};
 use super::{START, clip, clips, recording, write};
+use crate::test_support::ThreadLog;
 
 /// What became of the files, in short: `(is new, first arrival, last arrival, pictures)` or the hole, times after START.
 #[derive(Debug, PartialEq, Eq)]
@@ -382,7 +383,44 @@ fn a_gop_in_the_place_of_the_next_one_is_damage() {
         Lost(8000, 9000, Cause::DamagedFile),
         Gop(true, 9000, 11_900, 30),
     ];
+    let log = ThreadLog::start();
     assert_eq!(told(&files), expected);
+    assert_eq!(log.matching(&["damaged_file"]).len(), 1);
+}
+
+/// A GOP that begins after a gap and ends more than a second after the next file begins has a wrong time. At a second it is
+/// played, since files overlap a little.
+#[test]
+fn a_last_gop_that_a_wrong_time_pushes_into_the_next_file_is_damage() {
+    for (late, is_played) in [(2000, true), (2001, false)] {
+        let mut gops = clips(2);
+        gops[1].0 += late;
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (write(dir.path(), "1", &recording(&gops)), 0),
+            (write(dir.path(), "2", &recording(&clips(1))), 7000),
+        ];
+        let log = ThreadLog::start();
+        let pieces = told(&files);
+        let expected = if is_played {
+            vec![
+                Gop(true, 0, 2900, 30),
+                Lost(3000, 5000, Cause::Gap),
+                Gop(true, 5000, 7900, 30),
+                Gop(false, 7900, 9900, 30),
+            ]
+        } else {
+            vec![
+                Gop(true, 0, 2900, 30),
+                Lost(3000, 6000, Cause::DamagedFile),
+                Lost(6000, 7000, Cause::Gap),
+                Gop(true, 7000, 9900, 30),
+            ]
+        };
+        assert_eq!(pieces, expected, "{late}");
+        let warnings = log.matching(&["damaged_file"]);
+        assert_eq!(warnings.len(), usize::from(!is_played), "{late}");
+    }
 }
 
 /// How far after `from` the box is.
@@ -645,4 +683,29 @@ fn a_read_only_directory_is_enough_and_stays_as_it_is() {
     mode(dir.path(), 0o700);
     assert_eq!(told, vec![Gop(true, 0, 2900, 30)]);
     assert_eq!(before, after);
+}
+
+/// Times that go back in one file are no second file, and no file is longer than 600 s, whatever its last GOP says.
+#[test]
+fn the_stretches_of_a_file_are_in_order_and_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = clip().1[0];
+    let gop = |at: u64, pictures: usize| (at, 200, vec![picture; pictures]);
+    let gops = [
+        gop(0, 10),
+        gop(1000, 1),
+        gop(4000, 10),
+        gop(2500, 1),
+        gop(6000, 10),
+        gop(599_000, 10),
+    ];
+    let stretches = |path: PathBuf| {
+        let found = stretches(&Segment { path, start: START }).into_iter();
+        let after = found.map(|(from, to)| (from - START, to - START));
+        after.collect::<Vec<_>>()
+    };
+    let expected = [(0, 2000), (2500, 2700), (4000, 8000), (599_000, 600_000)];
+    let file = write(dir.path(), "file", &recording(&gops));
+    assert_eq!(stretches(file), expected);
+    assert_eq!(stretches(dir.path().join("none")), []);
 }
