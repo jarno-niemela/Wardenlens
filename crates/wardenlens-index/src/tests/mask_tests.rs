@@ -126,9 +126,9 @@ fn a_build_of_an_older_version_refuses_a_version_9_index_and_leaves_it_alone() {
     }
 }
 
-/// Going back without a snapshot, to a build of version 9, 8, 7 or 6 (for a system that got several in one
-/// update): the mark "must change the password", before 9 also the motion settings, before 8 also the masks, and before 7 also the verdicts are lost, and
-/// the rest stays.
+/// Going back without a snapshot, to a build of version 9, 8, 7 or 6 (for a system that got several in
+/// one update). Lost are the mark "must change the password", before 9 also the motion settings,
+/// before 8 also the masks and before 7 also the verdicts; the rest stays.
 /// These are the statements of the pull request.
 #[test]
 fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
