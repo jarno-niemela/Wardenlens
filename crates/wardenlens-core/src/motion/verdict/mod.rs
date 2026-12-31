@@ -57,6 +57,8 @@ mod adversary_830_tests;
 #[cfg(test)]
 mod adversary_847_tests;
 #[cfg(test)]
+mod adversary_917_tests;
+#[cfg(test)]
 mod adversary_r2_tests;
 #[cfg(test)]
 mod adversary_tests;

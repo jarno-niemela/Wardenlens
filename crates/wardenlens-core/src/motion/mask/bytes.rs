@@ -12,13 +12,14 @@
 //!
 //! A cell: 42 hour counts of 4 bits, the newest first and in the low half of
 //! its byte; the usual size in 1/256 cells (2 bytes); the blocks since the last
-//! hour with motion; the slots of the running hour in the low 4 bits, and bit 7
-//! when the cell is learned; the blocks since the last slot that hit the cell. All
-//! numbers are little endian.
+//! hour with motion; the slots of the running hour in bits 0 to 3, and bit 7 when
+//! the cell is learned; the blocks since the size was last renewed in bits 0 to 6.
+//! The largest smaller hit since then has 4 bits: the lower 3 are bits 4 to 6 of the
+//! byte before, the highest is bit 7 of this one. All numbers are little endian.
 //!
-//! Version 1 had the first 25 bytes of each cell. It is still read. The last hit is then
-//! the last one those bytes prove: in the running hour, or in the last hour with motion.
-//! A size in an added area that rests on less counts as measured long ago.
+//! Version 1 had the first 25 bytes of each cell, without smaller hits. It is still read.
+//! The size was then renewed by the last hit those bytes prove: in the running hour, or in
+//! the last hour with motion. A size in an added area that rests on less is long ago.
 
 use thiserror::Error;
 
@@ -81,8 +82,9 @@ pub(super) fn to_bytes(history: &History) -> Vec<u8> {
             } else {
                 0
             };
-            cells.push(history.slots | learned);
-            cells.push(history.since_hit);
+            let (low, high) = (history.smaller & 0x07, history.smaller >> 3);
+            cells.push(history.slots | (low << 4) | learned);
+            cells.push(history.since_hit | (high << 7));
         }
     }
     bytes.extend(check_sum(&bytes, &cells).to_le_bytes());
@@ -149,9 +151,14 @@ fn read_mode<const N: usize>(
         }
         history.size = u16::from_le_bytes([size0, size1]);
         history.idle = idle;
-        history.slots = last & !LEARNED;
-        let proven = if history.slots > 0 { 0 } else { idle };
-        history.since_hit = rest.first().copied().unwrap_or(proven);
+        if let [age, ..] = *rest {
+            history.slots = last & 0x0f;
+            history.since_hit = age & 0x7f;
+            history.smaller = ((last >> 4) & 0x07) | ((age >> 7) << 3);
+        } else {
+            history.slots = last & !LEARNED;
+            history.since_hit = if history.slots > 0 { 0 } else { idle };
+        }
         let is_learned = last & LEARNED != 0;
         if !is_possible(history, is_learned, hour, slot) {
             return Err(MaskBytesError::ImpossibleValue);
@@ -174,8 +181,11 @@ fn is_possible(history: &CellHistory, is_learned: bool, hour: u8, slot: u8) -> b
     history.hours.iter().all(|&hours| hours <= BLOCK_HOURS)
         && history.size <= u16::from(LARGEST_USUAL_BLOB).saturating_mul(SIZE_PARTS)
         && history.idle <= CellHistory::LONG_AGO
-        && history.since_hit <= history.idle
-        && (history.slots == 0 || history.since_hit == 0)
+        && history.since_hit <= CellHistory::LONG_AGO
+        && history.smaller <= CellHistory::LARGEST_SMALLER
+        // Without a smaller hit, the last one renewed the size.
+        && (history.smaller > 0 || history.since_hit <= history.idle)
+        && (history.smaller > 0 || history.slots == 0 || history.since_hit == 0)
         && history.slots <= slot
         && whole_hours <= hour
         && (history.slots < MOTION_SLOTS || running > 0)

@@ -410,7 +410,7 @@ pub(super) fn restarted(mask: &MotionMask) -> MotionMask {
 
 /// It is less than the default of 10, so it also stays after 90 blocks without a hit.
 #[test]
-fn a_measured_size_in_an_added_area_stays_until_the_area_is_removed() {
+fn a_measured_size_below_the_default_stays_until_the_area_is_removed() {
     let place = block(5, 10, 5, 4);
     let cell = Cell::new(6, 11).unwrap();
     let size = |mask: &MotionMask| MODES.map(|mode| mask.usual_size(mode, cell));
@@ -509,11 +509,12 @@ fn cells_that_are_not_added_age_as_before() {
             (expected.hours[0], expected.slots) = (0, 0);
             expected.idle += 1;
             expected.since_hit = 91.min(expected.since_hit + 1);
-            let since_hit = expected.since_hit;
+            let (since_hit, smaller) = (expected.since_hit, expected.smaller);
             if expected.idle > 90 {
                 expected = CellHistory::EMPTY;
                 if added.contains(cell) {
                     (expected.size, expected.since_hit) = (was.size, since_hit);
+                    expected.smaller = smaller;
                     kept += u32::from(was.size > 0);
                 } else {
                     cleared += u32::from(was.size > 0);

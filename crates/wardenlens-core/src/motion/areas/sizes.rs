@@ -13,9 +13,10 @@ const LEAST_SIZE: f32 = 3.0;
 pub(in crate::motion) enum Measured {
     /// Nothing hit the cell yet.
     Never,
-    /// Something did in the last 90 blocks.
+    /// Something did, and something of at least half this size in the last 90 blocks.
     Lately(f32),
-    /// Nothing did for 90 whole blocks. It may have been somebody who worked there once.
+    /// Nothing as large did for 90 whole blocks. It may have been somebody who worked there
+    /// once.
     LongAgo(f32),
 }
 
@@ -29,12 +30,12 @@ impl AddedSizes {
         Self(Box::new([[0.0; COLUMNS]; ROWS]))
     }
 
-    /// A cell that was hit lately has its own size. The others of its connected area expect
+    /// A cell whose size was renewed lately has its own. The others of its connected area expect
     /// no more than the largest of these, or somebody who touches one of them could be as
     /// large as half the area.
     ///
-    /// A cell that was hit long ago is one of these others, but keeps its size if that is
-    /// less. If nothing in the area was hit lately, the smallest size counts instead of the
+    /// A cell with a size from long ago is one of these others, but keeps its size if that is
+    /// less. If no size in the area is from lately, the smallest size counts instead of the
     /// largest: else a large one that small cloth had replaced would be back when the cloth
     /// rests. So **time alone never raises a size**.
     pub(in crate::motion) fn update(

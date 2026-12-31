@@ -6,7 +6,8 @@ use super::super::constants::{COLUMNS, ROWS};
 use super::super::grid::{Cell, CellSet};
 use super::super::picture::Mode;
 use super::constants::{
-    BLOCK_HOURS, FORGET_BLOCKS, HOUR_SLOTS, KEPT_BLOCKS, LEARN_APART, LEARN_HOURS, MOTION_SLOTS,
+    BLOCK_HOURS, FORGET_BLOCKS, HOUR_SLOTS, KEPT_BLOCKS, LARGEST_USUAL_BLOB, LEARN_APART,
+    LEARN_HOURS, MOTION_SLOTS,
 };
 use super::slot::Hits;
 
@@ -24,14 +25,19 @@ pub(super) struct CellHistory {
     pub(super) idle: u8,
     /// Slots of the running hour that hit the cell.
     pub(super) slots: u8,
-    /// Blocks since the last slot that hit the cell, at most [`Self::LONG_AGO`]. One slot
-    /// is no hour with motion, so this is never more than `idle`.
+    /// Blocks since the last hit that renewed the size: of at least half of it. At most
+    /// [`Self::LONG_AGO`].
     pub(super) since_hit: u8,
+    /// The largest hit since then, in whole cells; 0 if there was none. It did not renew
+    /// the size, so it is less than half of it and at most [`Self::LARGEST_SMALLER`].
+    pub(super) smaller: u8,
 }
 
 impl CellHistory {
     /// More blocks than a cell stays learned, and also "never".
     pub(super) const LONG_AGO: u8 = FORGET_BLOCKS.saturating_add(1);
+
+    pub(super) const LARGEST_SMALLER: u8 = (LARGEST_USUAL_BLOB - 1) / 2;
 
     pub(super) const EMPTY: Self = Self {
         hours: [0; KEPT_BLOCKS],
@@ -39,18 +45,31 @@ impl CellHistory {
         idle: Self::LONG_AGO,
         slots: 0,
         since_hit: Self::LONG_AGO,
+        smaller: 0,
     };
 
     /// Counts a slot that hit the cell with a blob of `peak` cells. Returns
     /// whether the cell has now moved often enough to be learned.
-    fn hit(&mut self, peak: u8) -> bool {
+    ///
+    /// Only a hit of at least half the size renews it, or a leaf would keep the size of a
+    /// person. One that was not renewed for too long is gone and not averaged with, unless
+    /// the cell is learned: such a cell keeps its size for as long as it stays learned.
+    fn hit(&mut self, peak: u8, is_learned: bool) -> bool {
+        if self.since_hit > FORGET_BLOCKS && !is_learned {
+            self.size = 0;
+        }
+        let cells = peak;
         let peak = u16::from(peak).saturating_mul(SIZE_PARTS);
+        if peak.saturating_mul(2) >= self.size {
+            (self.since_hit, self.smaller) = (0, 0);
+        } else {
+            self.smaller = self.smaller.max(cells);
+        }
         let usual = u32::from(self.size)
             .saturating_mul(9)
             .saturating_add(u32::from(peak));
         self.size = u16::try_from(usual / 10).unwrap_or(u16::MAX).max(peak);
 
-        self.since_hit = 0;
         self.slots = self.slots.saturating_add(1);
         if self.slots != MOTION_SLOTS {
             return false;
@@ -69,7 +88,10 @@ impl CellHistory {
     /// Begins another block. A cell that was idle for too long starts anew. If a user
     /// added it, the usual size and its age stay: it is used although the cell is not
     /// learned.
-    fn next_block(&mut self, is_added: bool) {
+    ///
+    /// A size that is too old is replaced by what the smaller hits since then give. If there
+    /// were none it stays, for [`Measured::LongAgo`].
+    fn next_block(&mut self, is_added: bool, is_learned: bool) {
         self.hours.rotate_right(1);
         let [running, ..] = &mut self.hours;
         *running = 0;
@@ -79,8 +101,14 @@ impl CellHistory {
             let before = *self;
             *self = Self::EMPTY;
             if is_added {
-                (self.size, self.since_hit) = (before.size, before.since_hit);
+                self.size = before.size;
+                (self.since_hit, self.smaller) = (before.since_hit, before.smaller);
             }
+        }
+        let is_learned = is_learned && self.idle <= FORGET_BLOCKS;
+        if self.since_hit > FORGET_BLOCKS && self.smaller > 0 && !is_learned {
+            let smaller = u16::from(self.smaller).saturating_mul(SIZE_PARTS);
+            self.size = self.size.min(smaller);
         }
     }
 }
@@ -106,14 +134,16 @@ impl ModeHistory {
         let hits = hits.as_flattened().iter();
         let cells = Cell::all().zip(&mut self.cells).zip(hits);
         let learned = cells.filter_map(|((cell, history), &peak)| {
-            (peak > 0 && history.hit(peak) && !self.learned.contains(cell)).then_some(cell)
+            let is_learned = self.learned.contains(cell);
+            (peak > 0 && history.hit(peak, is_learned) && !is_learned).then_some(cell)
         });
         let learned = learned.collect();
         self.learned.add(&learned);
         learned
     }
 
-    /// The usual size of what moves on a cell, and whether that is long ago.
+    /// The usual size of what moves on a cell, and whether that is long ago. For a learned
+    /// cell it never is.
     pub(super) fn measured(&self, cell: Cell) -> Measured {
         let before = usize::from(cell.row()).saturating_mul(COLUMNS);
         let history = self
@@ -123,7 +153,7 @@ impl ModeHistory {
             return Measured::Never;
         };
         let size = f32::from(history.size) / f32::from(SIZE_PARTS);
-        if history.since_hit > FORGET_BLOCKS {
+        if history.since_hit > FORGET_BLOCKS && !self.learned.contains(cell) {
             Measured::LongAgo(size)
         } else {
             Measured::Lately(size)
@@ -132,7 +162,7 @@ impl ModeHistory {
 
     fn next_block(&mut self, added: &CellSet) {
         for (cell, history) in Cell::all().zip(&mut self.cells) {
-            history.next_block(added.contains(cell));
+            history.next_block(added.contains(cell), self.learned.contains(cell));
         }
         let cells = Cell::all().zip(&self.cells);
         self.learned = cells

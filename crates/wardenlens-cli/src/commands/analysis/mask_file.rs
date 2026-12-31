@@ -127,8 +127,8 @@ pub(super) fn load(path: &Path) -> Result<Vec<(String, Taught)>, MaskFileError> 
         let kept = parse(text).ok_or(MaskFileError::Line(line))?;
         let mask = MotionMask::from_bytes(&kept.mask);
         let mask = mask.map_err(|source| MaskFileError::Mask { line, source })?;
-        // It could judge what it learned from.
-        if kept.saw.0.is_empty() && kept.mask != MotionMask::new().to_bytes() {
+        // It could judge what it learned from. An empty mask of an older version has other bytes than a new one, so the masks are compared.
+        if kept.saw.0.is_empty() && mask.to_bytes() != MotionMask::new().to_bytes() {
             return Err(MaskFileError::Line(line));
         }
         let mut taught = Taught::restored(mask, kept.saw);

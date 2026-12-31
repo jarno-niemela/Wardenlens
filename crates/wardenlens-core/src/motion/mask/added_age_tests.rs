@@ -203,3 +203,126 @@ fn time_alone_never_raises_a_size_whatever_was_hit_before() {
     }
     assert!(fell.iter().all(|count| *count > 100), "{fell:?}");
 }
+
+/// A leaf must not keep the size of a person: only something at least half as large does.
+#[test]
+fn a_hit_of_less_than_half_the_size_lowers_it_but_does_not_renew_it() {
+    // What hits the area 60 blocks after 24 cells did, the size then, 31 blocks later (91
+    // after the 24), and 60 more later (91 after the second hit). The default is 22.
+    for (second, then, at_91, at_151) in [
+        (12, 22.8, 22.8, 22.0),
+        (11, 22.7, 11.0, 11.0),
+        (4, 22.0, 4.0, 4.0),
+        (1, 21.7, 1.0, 1.0),
+    ] {
+        for mode in MODES {
+            let area = block(4, 4, 11, 4);
+            let mut mask = with_added(&area);
+            slot(&mut mask, mode, &area, 24);
+            pass_blocks(&mut mask, 60);
+            slot(&mut mask, mode, &area, second);
+            let mut check = |blocks, expected: f32| {
+                pass_blocks(&mut mask, blocks);
+                for mask in [&mask, &restarted(&mask)] {
+                    let found = size(mask, mode, (4, 4));
+                    let is_right = (found - expected).abs() < 0.01;
+                    assert!(is_right, "{second} {mode:?} +{blocks}: {found}, {expected}");
+                }
+                mask = restarted(&mask);
+            };
+            check(0, then);
+            check(30, then);
+            check(1, at_91);
+            check(59, at_91);
+            check(1, at_151);
+        }
+    }
+}
+
+/// 4 cells on one cell about every 90 blocks, after somebody of 24: the case of the ADR.
+#[test]
+fn seldom_small_motion_does_not_keep_an_old_size() {
+    for width in [4, 11] {
+        let area = block(4, 4, width, 4);
+        let mut mask = with_added(&area);
+        slot(&mut mask, Mode::Day, &area, 24);
+        for _ in 0..5 {
+            pass_blocks(&mut mask, 90);
+            slot(&mut mask, Mode::Day, &block(4, 4, 1, 1), 4);
+            pass_blocks(&mut mask, 1);
+            for at in [(4, 4), (5, 5)] {
+                assert_eq!(size(&mask, Mode::Day, at), 4.0, "{width} {at:?}");
+            }
+        }
+    }
+}
+
+/// The size of a learned cell goes on as before, whatever is smaller than half of it.
+#[test]
+fn a_learned_cell_keeps_its_size_while_small_hits_keep_it_learned() {
+    let area = block(4, 4, 4, 4);
+    for is_added in [false, true] {
+        let mut mask = mask_from(&[hit(&area, 24)], &SEVEN_HOURS, 3);
+        if is_added {
+            mask.edit_areas(&edit(&[(Added, area)]));
+        }
+        let mut expected = 24.0;
+        for round in 0..3 {
+            pass_blocks(&mut mask, 60);
+            for _ in 0..3 {
+                slot(&mut mask, Mode::Day, &area, 1);
+                expected = 0.9 * expected + 0.1;
+            }
+            mask = restarted(&mask);
+            let found = size(&mask, Mode::Day, (5, 5));
+            assert!((found - expected).abs() < 0.05, "{round}: {found}");
+        }
+        pass_blocks(&mut mask, 91);
+        assert!(mask.learned(Mode::Day).is_empty());
+        let after = mask.usual_size(Mode::Day, Cell::new(5, 5).unwrap());
+        assert_eq!(after, is_added.then_some(1.0), "it was small hits only");
+    }
+}
+
+/// Any hits at any time against the rule as it is written, for an area hit as a whole.
+#[test]
+fn any_order_of_hits_gives_the_size_of_the_rule() {
+    let area = block(4, 4, 4, 4); // the default is 8
+    let mut kinds = [0; 4];
+    for seed in 0..4 {
+        let mut dice = Dice::new(9170 + seed);
+        let mut mask = with_added(&area);
+        // The size in 1/256 cells, and the hits since it was last renewed with their block.
+        let (mut size_now, mut since): (u32, Vec<(u32, u32)>) = (0, Vec::new());
+        let mut now = 0;
+        for step in 0..40 {
+            let peak = [1, 2, 3, 5, 8, 11, 12, 24][usize::try_from(dice.roll(8)).unwrap()];
+            slot(&mut mask, Mode::Day, &area, u8::try_from(peak).unwrap());
+            if since.first().is_none_or(|(_, renewed)| now - renewed > 90) {
+                size_now = 0;
+            }
+            if 512 * peak >= size_now {
+                since.clear();
+            }
+            since.push((peak, now));
+            size_now = (256 * peak).max((9 * size_now + 256 * peak) / 10);
+            let blocks = [0, 1, 30, 45, 60, 91][usize::try_from(dice.roll(6)).unwrap()];
+            pass_blocks(&mut mask, blocks);
+            now += blocks;
+            let own = f32::from(u16::try_from(size_now).unwrap()) / 256.0;
+            let small = since.iter().skip(1).map(|(peak, _)| *peak).max();
+            let is_late = now - since[0].1 <= 90;
+            let expected = match small {
+                _ if is_late => own,
+                Some(small) => own.min(f32::from(u16::try_from(small).unwrap())).min(8.0),
+                None => own.min(8.0),
+            };
+            kinds[usize::from(is_late) * 2 + usize::from(small.is_some())] += 1;
+            assert_eq!(size(&mask, Mode::Day, (5, 5)), expected, "{seed} {step}");
+            if dice.roll(3) == 0 {
+                mask = restarted(&mask);
+            }
+        }
+    }
+    assert!(kinds.iter().all(|count| *count > 10), "{kinds:?}");
+}

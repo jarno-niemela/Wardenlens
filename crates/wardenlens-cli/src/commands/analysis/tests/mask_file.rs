@@ -1,8 +1,9 @@
+use std::fmt::Write as _;
 use std::fs::File;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
-use wardenlens_core::motion::MotionMask;
+use wardenlens_core::motion::{Mode, MotionMask};
 
 use super::super::input::{CameraFiles, Segment};
 use super::super::mask_file::{MaskFileError, append, create, line, load};
@@ -49,6 +50,50 @@ fn masks_come_back_as_they_were_stored() {
     }
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// The mask as version 1 of its stored form: 25 instead of 26 bytes per cell, without the smaller hits.
+fn version_1(mask: &[u8]) -> Vec<u8> {
+    let mut head = mask[..12].to_vec();
+    head[3] = 1;
+    let mut cells = Vec::new();
+    for cell in mask[16..].chunks(26) {
+        cells.extend(&cell[..24]);
+        cells.push(cell[24] & 0x8f);
+    }
+    let sum = head.iter().chain(&cells).fold(2_166_136_261_u32, |sum, b| {
+        (sum ^ u32::from(*b)).wrapping_mul(16_777_619)
+    });
+    [&head[..], &sum.to_le_bytes(), &cells].concat()
+}
+
+/// A file from before #917. A mask that saw nothing is there when all video of a camera was held out.
+#[test]
+fn masks_of_version_1_are_read_and_a_learned_one_must_say_what_it_saw() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masks");
+    let new = MotionMask::new().to_bytes();
+    let read = |mask: &[u8], saw: &str| {
+        let mut hex = String::new();
+        for byte in version_1(mask) {
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        assert_eq!(hex.len(), 2 * 38_416);
+        let json =
+            format!("{{\"camera\":\"door\",\"saw\":{saw},\"complete\":true,\"mask\":\"{hex}\"}}");
+        let text = format!("wardenlens replay masks 1\n{}\n", line(&json));
+        std::fs::write(&path, text).unwrap();
+        load(&path)
+    };
+    let areas = |mask: &MotionMask| [Mode::Day, Mode::Infrared].map(|mode| mask.area(mode));
+    for (mask, saw) in [(&new[..], "[]"), (&new, "[[1,5]]"), (learned(), "[[1,5]]")] {
+        let masks = read(mask, saw).unwrap();
+        let kept = MotionMask::from_bytes(&masks[0].1.to_keep().0).unwrap();
+        let expected = MotionMask::from_bytes(mask).unwrap();
+        assert_eq!((masks.len(), areas(&kept)), (1, areas(&expected)), "{saw}");
+    }
+    let refused = read(learned(), "[]");
+    assert!(matches!(refused, Err(MaskFileError::Line(2))));
 }
 
 #[test]

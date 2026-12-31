@@ -37,6 +37,8 @@ mod adversary_830_r2_tests;
 #[cfg(test)]
 mod adversary_830_tests;
 #[cfg(test)]
+mod adversary_917_tests;
+#[cfg(test)]
 mod adversary_tests;
 #[cfg(test)]
 mod areas_tests;
@@ -344,8 +346,8 @@ impl MotionMask {
     /// `None` for a cell that is neither learned nor added, and for a locked one. In an
     /// added cell in which nothing moved yet it is half of the connected added area, at
     /// least 3, and no more than the largest size measured in that area, if there is one.
-    /// What was measured there counts for 90 whole blocks after the last hit; from then on
-    /// it can only lower the size that the cell would have without it.
+    /// What was measured there counts for 90 whole blocks after the last hit of at least half
+    /// that size; from then on it can only lower the size the cell would have without it.
     pub fn usual_size(&self, mode: Mode, cell: Cell) -> Option<f32> {
         if self.areas.cells(AreaMark::Locked).contains(cell) {
             return None; // else it would excuse somebody large beside it

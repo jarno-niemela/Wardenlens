@@ -70,7 +70,8 @@ fn the_layout_is_the_documented_one() {
         size: 0x0403,
         idle: 1,
         slots: 2,
-        since_hit: 0,
+        since_hit: 5,
+        smaller: 11,
     };
     history.infrared.learned = Cell::new(31, 23).into_iter().collect();
     let stored = bytes::to_bytes(&history);
@@ -83,7 +84,8 @@ fn the_layout_is_the_documented_one() {
     assert_eq!(stored[16..42], empty);
     let mut cell = [0; 26];
     (cell[0], cell[1], cell[20]) = (0x80, 0x01, 0x60);
-    (cell[21], cell[22], cell[23], cell[24]) = (0x03, 0x04, 1, 0x82);
+    (cell[21], cell[22], cell[23], cell[24]) = (0x03, 0x04, 1, 0xb2);
+    cell[25] = 0x85;
     assert_eq!(stored[MASK_BYTES - 26..], cell);
     let mut sealed = stored.clone();
     seal(&mut sealed);
@@ -103,7 +105,10 @@ fn version_1(history: &History) -> Vec<u8> {
     let stored = bytes::to_bytes(history);
     let mut old = stored[..16].to_vec();
     old[3] = 1;
-    old.extend(stored[16..].chunks(26).flat_map(|cell| &cell[..25]));
+    for cell in stored[16..].chunks(26) {
+        old.extend(&cell[..24]);
+        old.push(cell[24] & 0x8f);
+    }
     seal(&mut old);
     old
 }
@@ -122,6 +127,7 @@ fn version_1_is_read_with_the_last_hit_that_it_proves() {
         .chain(&mut history.infrared.cells)
     {
         let proven = if cell.slots > 0 { 0 } else { cell.idle };
+        cell.smaller = 0;
         kinds[usize::from(cell.slots > 0)] += 1;
         kinds[2] += u32::from(cell.since_hit < proven);
         cell.since_hit = proven;
@@ -140,6 +146,11 @@ fn version_1_is_read_with_the_last_hit_that_it_proves() {
         other.resize(length, 0);
         assert_eq!(read(&other), Err(MaskBytesError::WrongLength(length)));
     }
+    // It had nothing in the bits of the smaller hits.
+    let mut flag = old.clone();
+    flag[16 + 24] |= 0x10;
+    seal(&mut flag);
+    assert_eq!(read(&flag), Err(MaskBytesError::ImpossibleValue));
     let mut damaged = old;
     damaged[38_415] ^= 1;
     assert_eq!(read(&damaged), Err(MaskBytesError::WrongCheckSum));
@@ -206,6 +217,7 @@ fn one_cell() -> Vec<u8> {
         idle: 3,
         slots: 2,
         since_hit: 0,
+        smaller: 0,
     };
     bytes::to_bytes(&history)
 }
@@ -238,7 +250,7 @@ fn check(cases: &[(&str, Changes, bool)]) {
 /// Bytes with a good check sum can still hold values that no mask reaches.
 #[test]
 fn impossible_values_are_refused_at_their_limits() {
-    let cases: [(&str, Changes, bool); 22] = [
+    let cases: [(&str, Changes, bool); 21] = [
         (
             "8 hours in hour 7, its third slot hit",
             &[(8, 7), (16, 8), (39, 0), (40, 5)],
@@ -276,7 +288,6 @@ fn impossible_values_are_refused_at_their_limits() {
             false,
         ),
         ("idle for 92 blocks", &[(17, 0), (39, 92)], false),
-        ("an unknown flag", &[(40, 0x42)], false),
     ];
     check(&cases);
 }
@@ -301,6 +312,13 @@ fn an_impossible_last_hit_is_refused() {
             &[(17, 0), (39, 91), (40, 0), (41, 92)],
             false,
         ),
+        // Smaller hits: 1 has bit 4 of byte 40, and 8 bit 7 of byte 41.
+        ("a smaller hit this hour", &[(40, 0x12), (41, 1)], true),
+        ("one after 3 blocks", &[(40, 0x10), (41, 4)], true),
+        ("91 blocks before it", &[(40, 0x10), (41, 91)], true),
+        ("92 blocks before it", &[(40, 0x10), (41, 92)], false),
+        ("one of 11 cells", &[(40, 0x32), (41, 0x80)], true),
+        ("one of 12 cells", &[(40, 0x42), (41, 0x80)], false),
     ]);
 }
 
