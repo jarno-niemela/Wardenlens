@@ -9,8 +9,8 @@ use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::user::{PasswordHash, Role, Username};
 use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
 
-/// The command line without `--force`.
-const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
+/// The command line with `--force`: these tests are not about the last admin.
+const HOST: Actor = Actor::CommandLine(LastAdmin::MayGo);
 
 /// Serialises the tests that read the log (see `ui_289::LOGS`).
 static LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
