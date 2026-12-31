@@ -138,15 +138,15 @@ pub(super) fn play(segments: &[Segment], stop: &AtomicBool, send: impl FnMut(Pie
     }
 }
 
-/// The stretches of wall clock that a file has video of, as its table says: in order, and none touches the next. Nothing for a file
-/// that cannot be read; playing it tells why.
-pub(super) fn stretches(segment: &Segment) -> Vec<(i64, i64)> {
+/// The stretches of wall clock that a file has video of, as its table says: in order, and apart by more than a step between two
+/// pictures. A file that cannot be read can have had all the time up to `next`, where the next one starts, and one that is cut off all
+/// after its last GOP.
+pub(super) fn stretches(segment: &Segment, next: Option<i64>) -> Vec<(i64, i64)> {
     let recording = open_regular_nofollow(&segment.path).ok();
     let recording = recording.and_then(|(file, _)| Recording::open(file).ok());
-    let Some(recording) = recording else {
-        return Vec::new();
-    };
-    let entries = &recording.table.fragments;
+    let has_lost = recording.as_ref().is_none_or(|it| it.is_cut_off);
+    let entries = recording.map_or(Vec::new(), |it| it.table.fragments);
+    let entries = entries.as_slice();
     let base = first_ticks(entries);
     let longest = segment.start.saturating_add(LONGEST_FILE_MS);
     let on_the_wall = |ticks: u64| segment.start.saturating_add(to_ms(ticks, base));
@@ -155,11 +155,19 @@ pub(super) fn stretches(segment: &Segment) -> Vec<(i64, i64)> {
         (on_the_wall(entry.tfdt), end.min(longest))
     });
     let mut gops: Vec<_> = gops.collect();
+    if has_lost {
+        let end = gops.iter().map(|(_, end)| *end).max();
+        let end = end.unwrap_or(segment.start);
+        let until = next.unwrap_or(i64::MAX).min(longest);
+        gops.push((end, until));
+    }
     gops.sort_unstable();
     let mut apart: Vec<(i64, i64)> = Vec::new();
     for (from, to) in gops {
         match apart.last_mut() {
-            Some((_, last)) if from <= *last => *last = to.max(*last),
+            Some((_, last)) if from.saturating_sub(*last) <= LONGEST_STEP_MS => {
+                *last = to.max(*last);
+            }
             _ => apart.push((from, to)),
         }
     }

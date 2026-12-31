@@ -13,7 +13,7 @@ use crate::events::{
     RawSignal, SignalState, Transition, Verdict,
 };
 
-const OURS: EventSource = EventSource::Cgi;
+const OURS: EventSource = EventSource::Analysis;
 
 struct Random(u64);
 
@@ -133,6 +133,7 @@ impl World {
                 id,
                 camera: Self::camera(),
                 verdict: Verdict::Filtered(FilterReason::UsualMotion),
+                complete: false,
                 at: at(now),
             });
         }
@@ -567,5 +568,98 @@ mod round_2 {
         let expected = behind(1_800);
         assert_eq!(expected.len(), 1);
         assert_eq!(behind(2_200), expected);
+    }
+}
+
+mod round_3 {
+    use super::*;
+
+    /// The signals of `frames` (when each arrives and what it shows), each read `delay` after its
+    /// arrival or right after the one before it. The clock ticks at random, at least once a second,
+    /// and says whether a frame that has arrived still waits: the truth if `is_told`, else always no. Also the tick of the first
+    /// silence.
+    fn read(
+        frames: &[(u64, Shot)],
+        mut delay: impl FnMut(usize) -> u64,
+        is_told: bool,
+        dice: &mut Random,
+        until: u64,
+    ) -> (Vec<MotionSignal>, Option<u64>) {
+        let (mut rules, mut out, mut silent) = (MotionRules::new(HOLD), vec![], None);
+        let (mut next, mut tick) = (0, 0);
+        let mut due = frames[0].0 + delay(0);
+        while tick <= until {
+            if next < frames.len() && due <= tick {
+                let (arrived, shot) = frames[next];
+                let report = clear(shot).report(u64::try_from(next).unwrap());
+                rules.observe(&report, at(arrived), Sensitivity::Medium, &mut out);
+                next += 1;
+                if let Some((arrives, _)) = frames.get(next) {
+                    due = due.max(arrives + delay(next));
+                }
+                continue;
+            }
+            let waits = frames
+                .get(next)
+                .is_some_and(|(arrived, _)| *arrived <= tick);
+            let reports = if waits && is_told {
+                Reports::Waiting
+            } else {
+                Reports::AllRead
+            };
+            rules.tick(at(tick), reports, &mut out);
+            if next > 0 && rules.watch() == Watch::NotWatching(NotWatching::NoFrames) {
+                silent = silent.or(Some(tick));
+            }
+            tick += 1 + dice.roll(1_000);
+        }
+        // The first `Lost` has the time of the first call.
+        (out.split_off(1), silent)
+    }
+
+    /// A few events, too few for the hourly limit, and then no more video.
+    fn video(dice: &mut Random) -> Vec<(u64, Shot)> {
+        let mut shots = vec![];
+        for _ in 0..4 {
+            for (most, share) in [(40, 0), (40, 90), (12, 40)] {
+                for _ in 0..5 + dice.roll(most) {
+                    let moves = dice.roll(100) < share;
+                    shots.push(if moves { moving() } else { STILL });
+                }
+            }
+        }
+        let arrivals = (1..).map(|frame| frame * FRAME_MS);
+        arrivals.zip(shots).collect()
+    }
+
+    #[test]
+    fn however_late_frames_are_read_the_signals_stay_the_same() {
+        let mut dice = Random(0x0847_0003_ADE5_A12B);
+        let (mut starts, mut losses) = (0, 0);
+        for run in 0..100 {
+            let frames = video(&mut dice);
+            let last = frames.last().unwrap().0;
+            let (expected, on_time) = read(&frames, |_| 0, true, &mut dice, last + 40_000);
+            assert!((last + 2_000..=last + 3_000).contains(&on_time.unwrap()));
+            // Constant, and nobody notices, or changing with every stretch of 20 frames.
+            let is_constant = run % 2 == 0;
+            let mut behind = 0;
+            let mut other = Random(run + 1);
+            let delay = |frame: usize| {
+                if frame == 0 || (!is_constant && frame.is_multiple_of(20)) {
+                    behind = other.roll(9_000);
+                }
+                behind
+            };
+            let (signals, silent) = read(&frames, delay, !is_constant, &mut dice, last + 40_000);
+            assert_eq!(signals, expected, "run {run}");
+            let limit = last + 9_000 + 3_000;
+            assert!(silent.is_some_and(|tick| (last + 1_000..=limit).contains(&tick)));
+            for signal in &signals {
+                starts += u32::from(matches!(signal, MotionSignal::Active(_)));
+                losses += u32::from(matches!(signal, MotionSignal::Lost(_)));
+            }
+        }
+        assert!(starts > 200 && losses > 7, "{starts} {losses}");
     }
 }

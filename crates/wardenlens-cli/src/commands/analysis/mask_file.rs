@@ -52,7 +52,7 @@ pub(super) fn create(path: &Path, cameras: &[CameraFiles]) -> Result<File, MaskF
         if day == last {
             continue;
         }
-        day.clone_into(&mut last);
+        let as_listed = day;
         // One that cannot be found has no recordings.
         let Ok(day) = day.canonicalize() else {
             continue;
@@ -61,6 +61,10 @@ pub(super) fn create(path: &Path, cameras: &[CameraFiles]) -> Result<File, MaskF
         // another way, or begin it in the middle.
         let file = day.join(segment.path.file_name().unwrap_or_default());
         let is_recorders = recorder_start(&file.to_string_lossy()).is_some();
+        // A file of another name says nothing about the next one in the same directory.
+        if is_recorders {
+            as_listed.clone_into(&mut last);
+        }
         let root = day.ancestors().nth(if is_recorders { 2 } else { 0 });
         if target.starts_with(root.unwrap_or(&day)) {
             return Err(MaskFileError::AmongRecordings);

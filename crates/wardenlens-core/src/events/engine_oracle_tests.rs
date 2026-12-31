@@ -40,15 +40,25 @@ struct Open {
     v: V,
     om: u64,
     look: bool,
+    /// The judge saw everything up to the lost video (ADR 0019 section 4).
+    full: bool,
     seen: u8,
     sw: i64,
     sm: u64,
     hold: Option<(u64, i64)>,
 }
 
+/// The stored bit of the analysis.
+const OURS: u8 = 8;
+
 impl Open {
-    /// When the verdict changes by itself, with the newest frame `frame`.
-    fn runs_out(&self, frame: Option<u64>) -> Option<u64> {
+    /// Whether it stays filtered although nothing is analysed.
+    fn stays(&self) -> bool {
+        self.v.0 == 3 && self.full && self.seen == OURS
+    }
+
+    /// When the verdict changes by itself, with the newest frame `frame`, and video that is `back`.
+    fn runs_out(&self, frame: Option<u64>, back: Option<u64>) -> Option<u64> {
         let lease = frame.map_or(0, |f| f.saturating_add(5000));
         match self.v.0 {
             1 => Some(
@@ -57,6 +67,7 @@ impl Open {
                         .saturating_add(if self.look { 30_000 } else { 10_000 }),
                 ),
             ),
+            3 if self.stays() => back.map(|b| b + 10_000),
             3 => Some(lease),
             _ => None,
         }
@@ -122,6 +133,8 @@ struct Key {
     burst: u64,
     opened: usize,
     shut: Vec<Shut>,
+    /// The first sign of video since the newest valid frame.
+    back: Option<u64>,
 }
 
 impl Key {
@@ -136,6 +149,7 @@ impl Key {
             burst,
             opened: 0,
             shut: Vec::new(),
+            back: None,
         }
     }
     fn refill(&mut self, t: u64) {
@@ -210,6 +224,7 @@ impl Oracle {
             },
             om: now.0,
             look: false,
+            full: false,
             seen: srcs,
             sw,
             sm,
@@ -232,7 +247,7 @@ impl Oracle {
         if let Some(mut e) = k.ev.take() {
             let at = now.0.max(e.om);
             let seen_to_end = now.1.is_some_and(|f| at.saturating_sub(f) <= 2000);
-            if e.v.0 == 3 && !seen_to_end {
+            if e.v.0 == 3 && !seen_to_end && !e.stays() {
                 e.v = NONE;
             }
             let end = clamp(end, e.sw);
@@ -260,7 +275,8 @@ impl Oracle {
 
     /// Sets `None` where the verdict has run out at instant `t`.
     fn run_out(k: &mut Key, id: (char, u8), t: u64, frame: Option<u64>, out: &mut Vec<Rec>) {
-        let over = |e: &Open| e.runs_out(frame).is_some_and(|x| x <= t);
+        let back = k.back;
+        let over = |e: &Open| e.runs_out(frame, back).is_some_and(|x| x <= t);
         for s in &mut k.shut {
             if (s.e.v == PENDING || s.alive(t)) && over(&s.e) {
                 s.e.v = NONE;
@@ -284,14 +300,15 @@ impl Oracle {
             let frame = self.frames.get(&id.0).copied().filter(|_| id.1 == 1);
             loop {
                 // The verdict goes first when several deadlines are at one instant.
+                let back = k.back;
                 let soon = k
                     .shut
                     .iter()
                     .filter_map(|s| {
-                        let x = s.e.runs_out(frame)?;
+                        let x = s.e.runs_out(frame, back)?;
                         (s.e.v == PENDING || s.alive(x)).then_some(x)
                     })
-                    .chain(k.ev.as_ref().and_then(|e| e.runs_out(frame)))
+                    .chain(k.ev.as_ref().and_then(|e| e.runs_out(frame, back)))
                     .min();
                 // (deadline, type): 0 hold, 1 max, 2 token
                 let mut due: Option<(u64, u8)> = None;
@@ -406,6 +423,7 @@ impl Oracle {
                 // Nothing is analysed any more: closed events first, then the open one closes as none.
                 self.frames.clear();
                 for (id, k) in &mut self.keys {
+                    Self::forget_full(k);
                     let open = k.ev.take();
                     Self::run_out(k, *id, m, None, out);
                     k.ev = open;
@@ -418,6 +436,7 @@ impl Oracle {
                     k.shut.clear();
                     k.pend.clear();
                     k.active = 0;
+                    k.back = None;
                 }
             }
         }
@@ -429,10 +448,70 @@ impl Oracle {
         self.step(In::Tick, wall, mono, out);
         let f = self.frames.entry(cam).or_insert(mono);
         *f = mono.max(*f);
+        if let Some(k) = self.keys.get_mut(&(cam, 1)) {
+            Self::forget_full(k);
+            k.back = None;
+        }
+        self.show_the_unwatched(cam, out);
+    }
+
+    /// Video of `cam` arrives again.
+    pub(super) fn video(&mut self, cam: char, (wall, mono): (i64, u64), out: &mut Vec<Rec>) {
+        self.step(In::Tick, wall, mono, out);
+        let (m, burst) = (self.last, self.burst);
+        let k = self.keys.entry((cam, 1)).or_insert_with(|| Key::new(burst));
+        k.back = k.back.or(Some(m));
+    }
+
+    /// Nobody judges the events of `cam` any more.
+    pub(super) fn no_judge(&mut self, cam: char, (wall, mono): (i64, u64), out: &mut Vec<Rec>) {
+        self.step(In::Tick, wall, mono, out);
+        if let Some(k) = self.keys.get_mut(&(cam, 1)) {
+            Self::forget_full(k);
+        }
+        self.show_the_unwatched(cam, out);
+    }
+
+    fn forget_full(k: &mut Key) {
+        for e in k.shut.iter_mut().map(|s| &mut s.e).chain(&mut k.ev) {
+            e.full = false;
+        }
+    }
+
+    /// Without analysis no event stays filtered, unless the evidence is complete.
+    fn show_the_unwatched(&mut self, cam: char, out: &mut Vec<Rec>) {
+        let (m, frame) = (self.last, self.frames.get(&cam).copied());
+        if let Some(k) = self.keys.get_mut(&(cam, 1)).filter(|_| lost(frame, m)) {
+            Self::run_out(k, (cam, 1), m, frame, out);
+        }
     }
 
     /// A verdict for the event that is `back` events before the newest one the key has opened.
     pub(super) fn judge(
+        &mut self,
+        id: (char, u8),
+        back: usize,
+        (to, full): (V, bool),
+        at: (i64, u64),
+        out: &mut Vec<Rec>,
+    ) {
+        let opened = self.keys.get(&id).map_or(0, |k| k.opened);
+        let refused = self.ignored[2];
+        self.judge_alone(id, back, to, at, out);
+        let m = self.last;
+        if id.1 == 1
+            && let Some(k) = self.keys.get_mut(&id)
+            && let Some(nth) = opened.checked_sub(back + 1)
+        {
+            let shut = k.shut.iter_mut().filter(|s| s.alive(m)).map(|s| &mut s.e);
+            for e in shut.chain(&mut k.ev).filter(|e| e.nth == nth) {
+                e.full = full && self.ignored[2] == refused;
+            }
+            self.show_the_unwatched(id.0, out);
+        }
+    }
+
+    fn judge_alone(
         &mut self,
         id: (char, u8),
         back: usize,
@@ -515,6 +594,9 @@ impl Oracle {
             e.hold = None;
             if e.seen & b != b {
                 e.seen |= b;
+                if e.v.0 == 3 && lost(frame, m) {
+                    e.v = NONE; // it was complete, but not for this source
+                }
                 out.push(e.rec(id, UPDATED));
             }
         } else if !k.pend.is_empty() {

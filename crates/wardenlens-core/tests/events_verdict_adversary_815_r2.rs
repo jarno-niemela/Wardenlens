@@ -112,6 +112,7 @@ impl Watch {
                     id: EventId::new(newest.saturating_sub(back).max(1)).unwrap(),
                     camera: cam(),
                     verdict,
+                    complete: false,
                     at: at(now),
                 }
             }
@@ -366,6 +367,7 @@ fn two_days_of_wind_leave_no_gap_and_still_show_a_person() {
                 id,
                 camera: cam(),
                 verdict: USUAL,
+                complete: false,
                 at: at(t),
             };
             e.step(input, &mut out);
@@ -381,6 +383,7 @@ fn two_days_of_wind_leave_no_gap_and_still_show_a_person() {
         id,
         camera: cam(),
         verdict: Verdict::Real,
+        complete: false,
         at: at(end * 1_000 - 1),
     };
     e.step(real, &mut out);

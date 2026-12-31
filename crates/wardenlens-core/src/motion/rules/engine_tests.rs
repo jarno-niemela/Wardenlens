@@ -1,8 +1,7 @@
 //! The rules against the real event engine (ADR 0007), wired as the service will
 //! do it. The first 15 tests are those of the prototype in
 //! `spikes/software-motion/rules`: 6 of the adversary of round 1 of #845, and from
-//! round 2 on his too. `Cgi` stands in for the source `analysis` (#849): the engine
-//! treats every channel alike.
+//! round 2 on his too.
 #![expect(
     clippy::arithmetic_side_effects,
     reason = "test code over synthetic data; an overflow is a failing test"
@@ -115,7 +114,7 @@ impl Task {
     }
 
     fn signal(&mut self, state: SignalState, at: Arrival) {
-        let (kind, source) = (EventKind::Motion, EventSource::Cgi);
+        let (kind, source) = (EventKind::Motion, EventSource::Analysis);
         self.step(EngineInput::Signal(RawSignal::new(
             camera(),
             kind,
@@ -134,7 +133,7 @@ impl Task {
                 MotionSignal::Inactive(at) => self.signal(SignalState::Inactive, at),
                 MotionSignal::Lost(at) => self.step(EngineInput::Lost {
                     camera: camera(),
-                    source: EventSource::Cgi,
+                    source: EventSource::Analysis,
                     at,
                 }),
                 MotionSignal::Connected(_) => {}
@@ -659,6 +658,7 @@ impl Judge {
                 id,
                 camera: camera(),
                 verdict: Verdict::Filtered(FilterReason::UsualMotion),
+                complete: false,
                 at: at(now),
             });
         }

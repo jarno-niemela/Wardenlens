@@ -420,7 +420,7 @@ fn every_kind_source_set_and_reason_round_trips_through_core_codes() {
     let (_f, mut idx) = open_new();
     let mut id = 0;
     for kind in EventKind::ALL.into_iter().filter(|k| k.is_event_kind()) {
-        for bits in 1u8..=7 {
+        for bits in 1u8..=15 {
             for reason in EndReason::ALL {
                 id += 1;
                 let e = Event::new(EventParts {

@@ -119,6 +119,8 @@ pub(crate) struct SessionService<U, S> {
     cookie: &'static str,
     failures_seen: AtomicU64,
     refusals_seen: AtomicU64,
+    refused_origins_seen: AtomicU64,
+    early_refusals_seen: AtomicU64,
     flush_failures_seen: AtomicU64,
 }
 
@@ -167,6 +169,8 @@ impl<U, S> SessionService<U, S> {
             log_key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             failures_seen: AtomicU64::new(0),
             refusals_seen: AtomicU64::new(0),
+            refused_origins_seen: AtomicU64::new(0),
+            early_refusals_seen: AtomicU64::new(0),
             flush_failures_seen: AtomicU64::new(0),
         })
     }
@@ -200,6 +204,17 @@ impl<U, S> SessionService<U, S> {
     /// True for the first of every [`LOG_EVERY`] refusals.
     pub(crate) fn sample_refusal(&self) -> bool {
         sampled(&self.refusals_seen)
+    }
+
+    /// True for the first of every [`LOG_EVERY`] logins refused for their origin. A count of its own: refused origins must
+    /// not hide failed logins, nor any other refusal the refused origins (#919).
+    pub(crate) fn sample_refused_origin(&self) -> bool {
+        sampled(&self.refused_origins_seen)
+    }
+
+    /// True for the first of every [`LOG_EVERY`] logins refused before the password check for another reason.
+    pub(crate) fn sample_early_refusal(&self) -> bool {
+        sampled(&self.early_refusals_seen)
     }
 
     pub(crate) fn clearing(&self) -> String {

@@ -147,9 +147,9 @@ exhaustively on a `non_exhaustive` foreign enum. `CHECK (kind BETWEEN 1 AND 8)` 
 editing this one. `EventKind::ALL` does not exist today: the core ticket adds it, with a table test over it (TEST-9) proving
 `event_code`, `from_event_code`, `as_str` and the CHECK range agree.
 
-**Sources.** The channel set is the catalogue's `EventSource` (`onvif`, `baichuan`, `cgi`). Stored as a bitmask:
-`onvif` = 1, `baichuan` = 2, `cgi` = 4, 8 is reserved for the Phase 3 analysis source (out of this ADR). The bitmask is
-`CHECK (sources BETWEEN 1 AND 15)`.
+**Sources.** The channel set is the catalogue's `EventSource` (`onvif`, `baichuan`, `cgi`, `analysis`). Stored as a bitmask:
+`onvif` = 1, `baichuan` = 2, `cgi` = 4, `analysis` = 8 (the video analysis of this service, ADR 0019 section 3; a catalogue
+entry cannot name it). The bitmask is `CHECK (sources BETWEEN 1 AND 15)`.
 
 **No cross-kind merge.** A person event is not folded into the motion event that is open at the same time: the cameras
 send them as separate signals with separate lifetimes (ADR 0002 section 4: Tapo `IsMotion` and `IsPeople` are
