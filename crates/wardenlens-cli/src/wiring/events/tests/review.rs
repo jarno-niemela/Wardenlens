@@ -648,3 +648,5 @@ async fn the_corrections_that_wait_for_the_engine_are_limited() {
     assert_eq!(r.stored_verdict(8), Some(USUAL));
     assert!(!r.store.state(|s| s.log.contains(&"real 8".to_owned())));
 }
+
+mod adversary_841_r2;
