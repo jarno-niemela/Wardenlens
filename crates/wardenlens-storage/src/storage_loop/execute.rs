@@ -111,10 +111,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 run.candidates.take_next(run.relies_on_doubtful(reason))
         {
             if may_refuse && !self.share.open() {
-                // What is left of the actions is for a plan that expects nothing from such files.
-                if run.may_replan() {
-                    return Err(Ended::Replan);
-                }
+                // Whatever counted on it finds no room, and causes a new plan without such files.
                 break;
             }
             let effect = self.take_step(&Step { reason, ..next }, run)?;

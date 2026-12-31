@@ -231,7 +231,7 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         let holds = self.frozen() || !self.failures.is_empty();
         if self.retrying() && self.failed {
             self.waited = 0;
-        } else if self.retrying() || holds {
+        } else if holds {
             self.waited = self.waited.saturating_add(1);
         }
         self.failed = false;
