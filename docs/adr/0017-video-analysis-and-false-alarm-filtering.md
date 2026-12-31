@@ -274,7 +274,8 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
   - **What the cell has afterwards:** the size it would have if it had never been hit, or the largest of the smaller hits since the last renewal, or its own old size, whichever is least. The first of these is, if a size in the same connected area is not
     too old, the largest of those; else the smallest old one; both at least 3 and at most the default. The smallest, because with the largest a worker's 20 cells would be back as soon as the small cloth that had replaced them rests for 90 blocks:
     **time alone never raises a size.**
-  - **The next hit starts from nothing**, as the first one did, and is not averaged with the old size.
+  - **The next hit is not averaged with the old size.** It starts from nothing, as the first one did, or from the largest smaller hit if there was one: a leaf must not undo what cloth gave two blocks before. Such a value hides no more than
+    the size of a cell that was never hit, until a hit of at least half of it makes it a new size.
   - A **learned** cell keeps its size as before for as long as it is learned: until 90 blocks without an *hour* with motion.
 
   | added cells, all hit in one slot by somebody of 24 cells | largest person hidden for 90 blocks | afterwards |
@@ -284,7 +285,8 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
   | 44, and cloth of 4 cells moves there often | 48 | 10 (size 4) |
   | 80 (default 40) | 48 | **48: it does not fall**, since the default hides more |
 
-  **The cost:** cloth that rests for 30 days of video and is larger than R2 allows for the new size is shown again until a slot has trained it. **Way out of a size that is too large** before the 90 blocks: save the area
+  **The cost:** cloth that for 30 days of video rests, or moves only with less than half its size, is shown again when it then moves with more than R2 allows for the new size, until a slot has trained it. Measured: cloth of 20 cells in an area of 20, with 1 to 5 slots of 6 cells between its storms. With a storm every 90 blocks or less 0 of 10 were shown, with one every 93, 120 or 180 blocks all 10,
+  so about one event a month at most. Without the light motion 0 of 10, since the default of 10 hides it; with 30 light slots between the storms it is shown at every distance, as before, because the size follows them. **Way out of a size that is too large** before the 90 blocks: save the area
   as removed and then add it again, which gives it the default until the next hit, or lock it. With more than 48 cells the default hides more than any measured size: lock it, or add it again as smaller areas that do not touch.
 - **A part that is cut off** from an area by a lock, a removal or an edit, and has no hit of its own, has its own default again: half of its cells, at least 3. The hits on the other side no longer lower it.
 - **A stored value of version 1** does not say when a size was renewed. That counts as done in the running hour, if a slot of it hit the cell, else in its last hour with motion, else as long ago. So after the update a size that came from single

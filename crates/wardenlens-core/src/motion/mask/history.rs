@@ -52,10 +52,12 @@ impl CellHistory {
     /// whether the cell has now moved often enough to be learned.
     ///
     /// Only a hit of at least half the size renews it, or a leaf would keep the size of a
-    /// person. One that was not renewed for too long is gone and not averaged with, unless
-    /// the cell is learned: such a cell keeps its size for as long as it stays learned.
+    /// person. One that was not renewed for too long is gone and not averaged with. If there
+    /// were smaller hits, [`Self::next_block`] has put the largest of them in its place, and
+    /// that one goes on: a leaf must not undo what cloth gave a few blocks ago. A learned cell
+    /// keeps its size for as long as it stays learned.
     fn hit(&mut self, peak: u8, is_learned: bool) -> bool {
-        if self.since_hit > FORGET_BLOCKS && !is_learned {
+        if self.since_hit > FORGET_BLOCKS && self.smaller == 0 && !is_learned {
             self.size = 0;
         }
         let cells = peak;

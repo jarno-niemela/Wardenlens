@@ -284,6 +284,25 @@ fn a_learned_cell_keeps_its_size_while_small_hits_keep_it_learned() {
     }
 }
 
+/// Cloth that is learned is never from long ago for the rest of its area, although only
+/// small hits kept it learned for the last 90 blocks.
+#[test]
+fn a_learned_cell_counts_for_its_area_also_when_its_size_was_not_renewed() {
+    let (cloth, area) = (block(4, 4, 4, 4), block(4, 4, 11, 4));
+    let mut mask = mask_from(&[hit(&cloth, 24)], &SEVEN_HOURS, 3);
+    mask.edit_areas(&edit(&[(Added, area)]));
+    for _ in 0..2 {
+        pass_blocks(&mut mask, 60);
+        for _ in 0..3 {
+            slot(&mut mask, Mode::Day, &cloth, 1);
+        }
+    }
+    slot(&mut mask, Mode::Day, &block(12, 4, 1, 1), 3);
+    let [learned, small, never] = [(4, 4), (12, 4), (14, 7)].map(|at| size(&mask, Mode::Day, at));
+    assert!(learned > 12.0, "{learned}");
+    assert_eq!((small, never), (3.0, learned));
+}
+
 /// Any hits at any time against the rule as it is written, for an area hit as a whole.
 #[test]
 fn any_order_of_hits_gives_the_size_of_the_rule() {
@@ -299,7 +318,8 @@ fn any_order_of_hits_gives_the_size_of_the_rule() {
             let peak = [1, 2, 3, 5, 8, 11, 12, 24][usize::try_from(dice.roll(8)).unwrap()];
             slot(&mut mask, Mode::Day, &area, u8::try_from(peak).unwrap());
             if since.first().is_none_or(|(_, renewed)| now - renewed > 90) {
-                size_now = 0;
+                let small = since.iter().skip(1).map(|(peak, _)| *peak).max();
+                size_now = size_now.min(256 * small.unwrap_or(0));
             }
             if 512 * peak >= size_now {
                 since.clear();
