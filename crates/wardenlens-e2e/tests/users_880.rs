@@ -530,6 +530,7 @@ async fn a_new_password_shows_what_else_lets_the_user_in_and_keeps_it_by_default
             assert!(said.contains("This cannot be undone."), "{said}");
             assert_eq!(said.contains("phone") && said.contains("script") && said.contains("Added 2026-01-09"), listed);
             assert_eq!(said.contains("could not be read"), failed);
+            assert_eq!(said.contains("can also get in"), listed);
             assert_eq!(said.to_lowercase().contains("passkey"), listed || failed, "{said}");
             assert_eq!(eval(f, "document.querySelectorAll('#users-dialog input:checked').length").await, 0);
             if let Some(hook) = tick {

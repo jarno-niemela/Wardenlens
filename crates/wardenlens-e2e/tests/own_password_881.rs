@@ -199,7 +199,10 @@ async fn every_refusal_says_what_to_do_and_the_next_try_works() {
     with(world(), async |f| {
         open_page(f).await;
         fill_in(f, "not my password", NEW, NEW).await;
+        // Shown passwords are hidden again when the form goes out.
+        tap(f, "#own-password-reveal").await;
         assert_eq!(refused(f).await, "That is not your current password. Try again.");
+        assert_eq!(eval(f, "document.querySelectorAll('#own-password-form input[type=password]').length").await, 3);
         assert_eq!(active(f).await, "own-password-current");
         let values = "['current', 'new', 'repeat'].map((n) => document.getElementById(`own-password-${n}`).value)";
         assert_eq!(eval(f, values).await, json!(["", NEW, NEW]));
@@ -317,6 +320,7 @@ async fn passkeys_and_keys_are_shown_with_dates_and_stay_unless_the_user_ticks_t
         open_page(f).await;
         let words = text(f, "main").await.to_lowercase();
         assert!(!words.contains("passkey") && !words.contains("api key"), "{words}");
+        assert_eq!(eval(f, "document.querySelectorAll('.access').length").await, 0);
         for tick in [None, Some("remove-passkeys"), Some("remove-keys")] {
             tap(f, "nav a[href='/cameras']").await;
             ready(f, "cameras").await;
