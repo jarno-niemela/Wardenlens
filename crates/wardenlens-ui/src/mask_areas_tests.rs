@@ -329,6 +329,12 @@ fn the_nine_parts_of_the_picture_have_their_names() {
     let text = "at the top left, at the top and at the top right";
     assert_eq!(place(&set(&four)), text, "a rest of a fifth");
     assert_eq!(place(&set(&four[1..])), format!("mostly {text}"));
+    let five = [[0, 0], [16, 0], [31, 0], [0, 12], [16, 12]];
+    assert_eq!(
+        place(&set(&five)),
+        format!("mostly {text}"),
+        "three of five"
+    );
     let half = [[0, 0], [16, 0], [31, 0], [0, 12], [16, 12], [31, 12]];
     assert_eq!(place(&set(&half)), "in many places");
     // A rest of a fifth is not named, a larger one is.
