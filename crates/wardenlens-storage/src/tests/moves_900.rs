@@ -1031,6 +1031,7 @@ mod adv_906;
 mod adv_906_r2;
 mod adv_906_r3;
 mod adv_906_r4;
+mod adv_906_r5;
 mod adv_r2;
 mod adv_r3;
 mod leftovers;

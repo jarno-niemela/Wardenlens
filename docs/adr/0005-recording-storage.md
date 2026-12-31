@@ -705,7 +705,9 @@ actions, and the hot volume would fill meanwhile.
   files that refuse are older and not yet tried. In the first 10 ticks of refusals up to half of the actions of each
   tick go to them (with one action: every second tick). After that only each retry does, so with thousands of them it
   can take hours, also below the emergency reserve while video goes. Files that refused before wait as long as every
-  retry finds as many new ones that refuse. With one action per tick and a new segment every second tick, an archive at
+  retry finds as many new ones that refuse. Good video waits too when everything older refuses, quarantined files and
+  video as one block: with 64 actions, 3,000 such files and 200 such segments it was reached after 51 ticks (13 before
+  #906), and a disk with room for less loses new segments; with 640 files nothing was lost (#925). With one action per tick and a new segment every second tick, an archive at
   its floor needs every action (one deletion and one move for each segment). Then none is left for refusals, and the hot
   volume can fill before the archive is given up. With a segment every third tick nothing was lost in the tests. The
   default is 64 actions.
