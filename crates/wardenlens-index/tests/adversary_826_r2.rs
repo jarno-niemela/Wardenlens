@@ -133,7 +133,12 @@ fn child_service() {
                 return;
             }
             match idx.save_learned_mask(&of, view.as_bytes()) {
-                Ok(()) => saved += 1,
+                Ok(()) => {
+                    saved += 1;
+                    if saved == 1 {
+                        println!("SAVED");
+                    }
+                }
                 Err(IndexError::CameraNotRegistered) => {
                     refused += 1;
                     break;
@@ -186,7 +191,18 @@ fn a_running_service_never_gives_the_mask_of_one_view_to_another() {
     };
     let mut previous = registration(&idx, "cam1");
     let mut masks = 0_u32;
-    for n in 1..=300_usize {
+    // The rounds alone give the service no turn on a busy host (#908): they go on until it has saved.
+    let begin = std::time::Instant::now();
+    let mut has_saved = false;
+    for n in 1_usize.. {
+        has_saved |= rx.try_iter().any(|line| line.contains("SAVED"));
+        if n > 300 && has_saved {
+            break;
+        }
+        if begin.elapsed() > guard {
+            let _ = child.kill();
+            panic!("the service saved nothing in {n} rounds");
+        }
         let view = VIEWS[n % 3];
         // Every way to another view: a path, the caller's word, and remove and add.
         match n % 4 {
