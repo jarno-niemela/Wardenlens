@@ -541,7 +541,8 @@ SEC-11's set (the pinned files, the pin file, the code that checks them) gains, 
 3. the provenance check code: **all of `scripts/verify`** (not only its `provenance` subcommand: the trust rule and `check` decide the merge), the `owner-record` subcommand of `scripts/agents`, the ledger functions of `scripts/agents` (and any `scripts/lib/` file that they or `scripts/verify` source), the mapping table in `scripts/tests/lib/hook-pairing.sh`, and the tests `scripts/tests/verify.test.sh` and `scripts/tests/agents.test.sh`;
 4. the `scripts/gate` line that runs the provenance step and the tooling-test loop that covers it;
 5. `scripts/lib/mode.sh`, the owner-installed binary path `/usr/local/bin/wardenlens` it executes and the fixed environment and config path of its call (section 8);
-6. the launcher source **`scripts/verify-entry`** in the repository and its installed copy `/usr/local/libexec/wardenlens/verify-entry` (9.6).
+6. the launcher source **`scripts/verify-entry`** in the repository and its installed copy `/usr/local/libexec/wardenlens/verify-entry` (9.6);
+7. `docs/drivers/not-drivers.txt` (9.9, #763).
 
 A new shell file in the set must be added to the shellcheck lists of `scripts/gate` **and** of `ci.yml` (which only the owner edits). The text of SEC-11 in `docs/CODING_GUIDELINES.md` is updated by #369.
 
@@ -552,16 +553,22 @@ A new shell file in the set must be added to the shellcheck lists of `scripts/ga
 **Problem.** Sections 9.1 to 9.8 say who wrote a commit. They do not say what a driver was built **from**, and a clean-room driver (ADR 0012 5.1) is only as good as its inputs. The check is item 5 of 9.5: #764 builds it
 inside #367's `scripts/verify provenance check`. The rules on files (scope, note content, rulings) read git trees only, so they also run, and fail the gate, on a host without a ledger once main is fetched (9.6); the rules on commits and briefs need the ledger.
 
-**Scope.** A **driver crate** is a `wardenlens-*` name in the first column of `docs/drivers/README.md`, at MAIN **or** at HEAD (a PR cannot drop its own crate from the list; `scripts/tests/camera-driver-docs.test.sh` fails for a vendor crate that has no row).
-For each driver crate that the PR changes and that exists at HEAD:
+**Scope.** A **driver crate** is a directory below `crates/` that the first column of `docs/drivers/README.md` names, at MAIN **or** at HEAD. A row on main whose crate still exists may not go away, or the next PR would find no driver.
 
-- **Both documents exist at HEAD**: `docs/drivers/<crate>.md`, and the note that its `Protocol note:` line names. "Changed here" and "already on main" are both met by that, and a PR that deletes one is not.
-- **A PR that changes `crates/<crate>/src/` declares its effect on the wire**, because no tool can see it: a line `Wire-change: <crate> <value>` in a commit message of the PR. With several lines for one crate the strongest counts.
-  The line is a claim (9.1): it only adds duties, and the reviewer checks it against the diff (skill, section 6).
+- **A new crate is refused until it is classified.** A `crates/*` directory that is not on main is a driver (it has a README row, and then all of this section holds for it) or it is named in `docs/drivers/not-drivers.txt` **at MAIN**, one directory name per line (a line that starts with `#` is a comment). That file is in the enforcement set (9.8), so the owner merges the PR that adds a name,
+  before the PR that adds the crate. Crates already on main need no entry. The check does this itself: `scripts/tests/camera-driver-docs.test.sh` knows a fixed list of vendors, so a crate for another vendor with no row passes it.
+- **The vendor module of the binary counts as driver source.** `crates/wardenlens-cli/src/wiring/events/vendor.rs` and everything below `vendor/` hold the login retries, the credential gate and the choice of the channel (#783, #784). A change there is a change of the source of **every** driver crate that the module names at MAIN or HEAD
+  (`wardenlens_baichuan` and `wardenlens_dahua` today), because they share the code. A test fails when the path is gone from the tree, so a move of the module also moves the constant.
+
+For each driver crate that the PR changes, in its directory or in that module, and that exists at HEAD:
+
+- **Both documents exist at HEAD**: `docs/drivers/<crate>.md`, and the note that its `Protocol note:` line names, a path of the form `docs/protocols/[a-z0-9-]+.md`. Both are regular files in the git tree (mode 100644; no symlink). "Changed here" and "already on main" are both met by that, and a PR that deletes one is not.
+- **A PR that changes the driver's source (`crates/<crate>/src/` or the vendor module) declares its effect on the wire**, because no tool can see it: a line `Wire-change: <crate> <value>` in a commit message of the PR. With several lines for one crate the strongest counts.
+  The line is a claim (9.1). `none` frees the PR from the duties of this table and from the brief rule below, so the check prints each `none` and the reviewer checks it against the diff first (skill, section 6).
 
 | Value | Meaning | The PR must also change |
 |---|---|---|
-| `none` | same bytes sent, same input accepted | nothing |
+| `none` | same bytes sent, same input accepted, same number and timing of logins and requests | nothing |
 | `known` | the wire behaviour changes, and the note on main already has every fact | the driver doc |
 | `new-fact` | the driver sends, accepts or relies on something the note on main lacks | the driver doc and the note |
 
@@ -569,7 +576,7 @@ For each driver crate that the PR changes and that exists at HEAD:
   A forced edit of the note would carry no fact. This is the skill's change rule (its section 4).
 - **Transition.** A crate that the README **at MAIN** marks `**missing**` (`wardenlens-onvif` and `wardenlens-agentdvr`, #771) passes without documents while its value is `none`. A new crate cannot use this: its row is not on main.
 
-**Content of a note.** Checked for each `docs/protocols/*.md` that the PR changes, except `README.md`. The sections `Sources` (columns key, source, licence, how used; no empty licence) and `Open questions` exist.
+**Content of a note.** Below `docs/protocols/` a PR may add or change only `README.md` and notes: regular files `docs/protocols/[a-z0-9-]+.md`. A subdirectory, a symlink or another name is refused, so no note can stand where these rules do not look. In each changed note the sections `Sources` (columns key, source, licence, how used; no empty licence) and `Open questions` exist.
 
 - **A fact unit** is one table row (not the header row), one list item with its continuation lines, or one paragraph that holds a confidence label. A table row or list item needs no label to count: it is a fact unit wherever it stands, except in a `##` section whose title starts with
   Provenance, Confidence scale, Scope, Test-vector, Open questions, Sources or Follow-ups.
@@ -581,22 +588,24 @@ For each driver crate that the PR changes and that exists at HEAD:
   each line is numbers and separators (`[0-9A-Fa-fx, ]`), and the fact unit directly before it cites a key. An unclosed fence and an HTML `<pre>` or `<code>` are refused.
 - **What stays the reviewer's judgement** (skill, section 6): that a citation resolves and says what the note says, that `2S` states a shared lineage, a fact in a paragraph with no label or under an exempt title, and **whether prose, a short fence or an indented block is copied**. The fence rule stops a pasted function, not a pasted idea; the check never prints "no copied code", only what it counted.
 
-**Who wrote the note (ledger, 9.4).** A commit that changes a note passes in one of these ways, and otherwise is refused:
+**Who wrote the note (ledger, 9.4).** A commit that changes anything below `docs/protocols/`, `README.md` included, passes in one of these ways, and otherwise is refused:
 
 1. it has a `researcher` row and no row of another author role, and **every** path it changes is under `docs/protocols/`;
 2. it is an `owner` commit (9.4);
-3. it has a `controller` row and the `Status:` line is all it changes in the note (the controller sets `reviewed`; skill, section 6 item 9);
-4. it is a merge with a qualifying `merge` row, or a merge resolved by hand in which each note equals the note of one parent.
+3. it has a `controller` row and the `Status:` line is all it changes below `docs/protocols/` (the controller sets `reviewed`; skill, section 6 item 9);
+4. it is a merge with a qualifying `merge` row, or a merge resolved by hand in which each file below `docs/protocols/` equals that of one parent.
 
 One agent id may not have both `researcher` and `implementer` rows for the ticket. **The allow-list has no `researcher` role today**: until the owner adds it (downstream table), only ways 2 to 4 can pass, which is the fail-closed side.
 
-**What the implementer was given (ledger, 9.4).** For each agent whose `implementer` row lists a commit that changes a driver crate, the check takes the brief whose hash is in that agent's `record` row. It looks at the files `<agent>.prompt*` of the state directory (`scripts/agents done` renames them) and uses the regular file with that sha256;
-none is a refusal. In the brief:
+**What the implementer was given (ledger, 9.4).** This rule holds for each agent whose `implementer` row lists a commit that changes the source of a driver crate for which the PR says `known` or `new-fact`. A change with `none`, or one outside the driver's source (a lint setting, `Cargo.toml`), needs nothing here.
+**Every `record` row of that agent is judged, whatever its REF, and one that fails is a refusal**: `scripts/agents done` drops the in-flight row, so the same id can be recorded again with a clean brief, and the agent still knows what the first one said. For each row the check looks at the files `<agent>.prompt*` of the state directory
+(`done` renames them) and uses the regular file with the recorded sha256; none is a refusal. In each brief:
 
-- exactly one line `Protocol inputs: <paths>` names the note and the driver doc of each driver crate that the agent changed, and nothing else (`none` for a crate in transition). ADRs are design, not protocol inputs, and are named elsewhere in the brief;
-- no `http://` or `https://` URL, except of this repository or a loopback host, and no source URL of the note with its scheme cut off. The usual way in is a ticket body pasted into the brief. A namespace URI is given as a section of the note.
+- exactly one line `Protocol inputs: <paths>` **includes** the note and the driver doc of each such crate whose source the agent changed. It may name other files below `docs/protocols/` and `docs/drivers/`, because a brief cannot foresee every crate that a rename touches; any other path is refused. ADRs are design, not protocol inputs, and are named elsewhere in the brief;
+- no outside address: no `http://` or `https://` URL except of this repository or a loopback host (the parsed host and path are compared, and a URL with user information is refused), no `git@`, `ssh://` or `git://` at all, in any case of letters, and no source URL of the note with its scheme cut off. The usual way in is a ticket body pasted
+  into the brief. A namespace URI is given as a section of the note.
 
-A brief that only points at another file has no such line and is refused, so the file given to `scripts/agents record` is the real brief. A `controller` commit has no brief: the check lists each one that changes a driver crate, for the reviewer.
+A brief that only points at another file has no such line and is refused, so the file given to `scripts/agents record` is the real brief. **The way out of an honest mistake:** a recorded brief cannot be corrected, so a new agent with a right brief makes the change again, as a new commit. A `controller` commit has no brief: the check lists each one that changes a driver's source, for the reviewer.
 
 **Rulings.** A ruling on sources is the owner's own message, quoted on a ticket by the controller (skill, section 2). The note's Provenance section has a paragraph with the word "ruling", its date (`YYYY-MM-DD`) and its ticket (`#N`). The ruling of 2026-12-20 on #316 covers public material for every driver protocol. A source that is not public
 needs its own: its `Sources` row has the licence `owner capture` and, in "how used", `ruling YYYY-MM-DD, #N`. The check reads the date and the number. That the ticket holds the owner's words is the reviewer's to confirm: the controller posts from the owner's account (9.4), so an API answer would prove nothing more.
@@ -605,17 +614,20 @@ needs its own: its `Sources` row has the licence `owner capture` and, in "how us
 
 | Message | Test |
 |---|---|
-| `<crate>: docs/drivers/<crate>.md is missing` or `<crate>: protocol note <path> is missing` | `driver_docs_crate_needs_both_documents` (accepted: both already on main; refused: the PR deletes one, or drops the README row) |
-| `<crate>: src changed without a Wire-change line` or `<crate>: bad Wire-change value` | `driver_docs_src_change_needs_wire_line` (also: a line for another crate does not count, the strongest of two counts) |
+| `crates/<name>: new crate is not classified as a driver or not a driver` | `driver_docs_new_crate_must_be_classified` (refused: a vendor that no list knows, with no row; a name that only HEAD's `not-drivers.txt` has. Accepted: a README row with both documents; a name in main's list) |
+| `<crate>: its row in docs/drivers/README.md was removed` | `driver_docs_readme_row_stays` (accepted: the crate is removed too) |
+| `<crate>: docs/drivers/<crate>.md is missing`, `<crate>: protocol note <path> is missing` or `<crate>: <path> is not a note` | `driver_docs_crate_needs_both_documents` (accepted: both already on main; refused: the PR deletes one, makes it a symlink, or names a note in a subdirectory) |
+| `<crate>: source changed without a Wire-change line` or `<crate>: bad Wire-change value` | `driver_docs_src_change_needs_wire_line` (also: a line for another crate does not count, the strongest of two counts) and `driver_docs_vendor_wiring_counts_as_source` (a change of only `vendor/gate.rs` or `vendor.rs` needs a line for both crates; the path exists in the tree) |
 | `<crate>: Wire-change known needs a change of <driver doc>` or `<crate>: Wire-change new-fact needs a change of <file>` | `driver_docs_wire_change_touches_documents` (accepted: `known` with the note unchanged, the shape of #318) |
 | `<crate>: documents are missing (#771) and the wire changes` | `driver_docs_transition_only_for_rows_on_main` |
+| `<path>: only notes and README.md belong in docs/protocols/` | `driver_docs_note_path_and_type` (a subdirectory, a symlink, an upper-case name, a `.txt`) |
 | `<note>: no section <name>` or `<note>: source <key> has no licence` | `driver_docs_note_sections_and_licence` |
 | `<note>:<line>: fact without a confidence label`, `... without a citation`, `... 2S needs two sources` or `... unknown source key <key>` | `driver_docs_fact_unit_format` (table over the three units and three labels; accepted: an old unit that the PR does not touch) |
 | `<note>:<line>: code fence of <n> lines (limit 20)`, `... info string <tag>`, `... fence not closed` or `... HTML code block` | `driver_docs_fence_limits` (20 and 21 lines, tildes, indented, two adjacent fences, a cited and an uncited constant table) |
-| `<sha>: changes <note> without a researcher or owner row` or `<sha>: researcher commit changes <path>` | `driver_docs_note_commit_needs_researcher` (accepted: the owner, a `Status:` line by the controller, both merge shapes) |
+| `<sha>: changes <path> without a researcher or owner row` or `<sha>: researcher commit changes <path>` | `driver_docs_note_commit_needs_researcher` (refused also: an implementer's change of `docs/protocols/README.md`; accepted: the owner, a `Status:` line by the controller, both merge shapes) |
 | `agent <id> is researcher and implementer on #N` | `driver_docs_roles_are_separate_agents` |
-| `agent <id>: no brief with the recorded hash` | `driver_docs_brief_hash_bound` (an edited brief; accepted: one renamed by `done`) |
-| `agent <id>: brief needs one Protocol inputs line with exactly <paths>` or `agent <id>: brief holds a URL at line <n>` (never the URL itself) | `driver_docs_brief_inputs_and_urls` |
+| `agent <id>: no brief with the recorded hash` | `driver_docs_brief_hash_bound` (an edited brief; accepted: one renamed by `done`) and `driver_docs_every_record_row_is_judged` (one id recorded twice, a bad brief first and then a clean one, and the reverse: both refused) |
+| `agent <id>: brief needs one Protocol inputs line that includes <paths>`, `... names <path>, which is no driver document` or `agent <id>: brief holds an outside address at line <n>` (never the address itself) | `driver_docs_brief_inputs_and_addresses` (table over `http`, `https`, `git@`, `ssh://`, `git://`, user information and a host that only starts like an allowed one; accepted: more documents than needed, and no line at all with `none` or a `Cargo.toml` change) |
 | `<note>: no dated ruling with a ticket` or `<note>: source <key> is an owner capture without a ruling` | `driver_docs_ruling_date_and_ticket` |
 
 ## Decision
@@ -630,7 +642,7 @@ needs its own: its `Sources` row has the licence `owner capture` and, in "how us
 7. **Exposure:** health `mode`, `wardenlens status`, `GET` and `PUT /api/v1/mode`, the bootstrap key `mode`, the UI badge and Settings section.
 8. **Agent tooling:** the root-owned `/usr/local/bin/wardenlens` (refused unless it and its parents are root-owned and not caller-writable) and fixed config path, fail closed to `privacy`, `scripts/ops` the only path, redaction via `vault redact` from `agents`, mode governs deployments (not the public repository).
 9. **Provenance:** tiered allow-list at `.claude/hooks/provenance/allowlist.json` read from main's verified SHA in the launcher's temporary repository (9.6), hash-chained ledger with published head, `verify/provenance`, owner-authored commits exempt and recorded (decision 2026-12-12; an `owner` row only by the explicit `owner-record` act, never inferred; the three `verify/*` statuses still required), the check code taken from main's verified SHA by the hardened launcher (clean environment, absolute tools, fresh repository, SHAs as arguments; 9.6) and run in `scripts/gate` and `scripts/verify check`
-   (no CI-only check), local models `assist` only; a driver PR also proves its documents: a cited note by a `researcher`, and an implementer's brief that names only the note and the driver doc (9.9, #763).
+   (no CI-only check), local models `assist` only; a driver PR also proves its documents: a cited note by a `researcher`, and an implementer's brief that names the note and the driver doc and no outside address; a new crate is classified first (9.9, #763).
 
 ## Downstream tickets
 
@@ -646,7 +658,7 @@ What changes for each ticket this ADR amends. #317, #318, #319, #322, #323 and #
 | #324 (wire drivers into `serve`) | Builds the one `TokioConnector`, seeded and updated from the mode watch of section 5, and gives it to every source and configurator. The driver registry does not start a vendor-account driver unless the mode is `full` (health `vendor_accounts: "disabled_by_mode"`, camera `degraded: vendor_account_unavailable`). Config is checked against the effective mode before any bind or dial (#357). The vendor-account PUT is the route of #322 and obeys its refusal. |
 | #327 | The vendor-accounts Settings section is disabled below `full` with "needs mode full"; its routes answer `409 {"error":"mode_forbids"}` (ADR 0012 section 8.2, confirmed); `DELETE` and `GET` work in every mode. |
 | owner action | Changes agents cannot make, drafted in the scratchpad and installed by the owner after a full `diff -u` review (SEC-11): (1) the guard rule refusing `scripts/agents owner-record` for agents, and a guard rule plus a `settings.json` deny for writes to `ledger.tsv` other than through `scripts/agents` (9.4); (2) the launcher (source `scripts/verify-entry`), installed root-owned at `/usr/local/libexec/wardenlens/verify-entry` from a reviewed main commit, and the guard rule naming that absolute path before `gh pr merge` (9.6); (3) the guard and Read/Grep hooks of section 8; (4) the `hook-pairing.sh` mapping entry of 9.3; (5) on a Docker deployment, a host binary at `/usr/local/bin/wardenlens`, root-owned and able to read the index (otherwise tooling reports `privacy`, section 8); (6) **optional, the owner's choice, not decided here:** a hardware-touch signing key (`ssh-keygen -Y sign` with an `-sk` key, public key in the allow-list), after which the check verifies the signature on the owner row. |
-| #764 | Builds 9.9 with its named tests, once #365 (the ledger, with `agent` and `brief`) and #367 (the check) exist. It also puts the `Wire-change:` and `Protocol inputs:` lines into the skills `camera-driver-docs` and `work`, and makes item 8 of the skill's checklist say what its section 4 says (the note changes where a fact is new). **Role `researcher`:** the schema and the fixed role list in `scripts/tests/hooks-staged.test.sh` and the staged allow-list with its pin gain it (minimum `large`; listed for `claude-opus-5-5`, as `docs/WORKFLOW.md` says); **the owner installs the list** (9.3), after the check knows the role, because an unknown role fails the parse. |
+| #764 | Builds 9.9 with its named tests, once #365 (the ledger, with `agent` and `brief`) and #367 (the check) exist. It also puts the `Wire-change:` and `Protocol inputs:` lines into the skills `camera-driver-docs` and `work`, and makes item 8 of the skill's checklist say what its section 4 says (the note changes where a fact is new). It adds `docs/drivers/not-drivers.txt`, empty but for a comment line that starts with `#`. **Role `researcher`:** the schema and the fixed role list in `scripts/tests/hooks-staged.test.sh` and the staged allow-list with its pin gain it (minimum `large`; listed for `claude-opus-5-5`, as `docs/WORKFLOW.md` says); **the owner installs the list** (9.3), after the check knows the role, because an unknown role fails the parse. |
 | #358 | Also: the inbound lowering tests of section 3, including the row for an undeterminable forwarded client (in `full`, a proxied WebSocket, then a lowering to `privacy`, and it is aborted) and the accept-versus-sweep race. |
 | #353 | Also: rows E4 and E4b per bind class (E4b: `Public`, `full` only), including a health probe to a link-local listen address, which is refused before any dial with the reason `health_unreachable_link_local` (a test asserts zero connects). |
 | #352 | Also: the `ApprovedAddr` lease and revocation handle (4.4), the retina entry-point list and the one `ingest` URL function (4.6), the process-spawn bans and the bind helpers (4.7); `TeardownPolicy::Never` and the `control()` authority finding `foreign_base_url` (4.4), **the `third_party/retina-0.4.22.patch` change (named here, **not made here**): three edit sites** (`Host::Domain` an error in `Connection::connect` and in `connect_bound`, and the `RtspConnection::connect` check refusing any target but the approved `SocketAddr`) **plus the one `SessionOptions` field** that carries that `SocketAddr`, and the pin test of callers and spawns (4.6). **Test:** the one `ingest` URL/transport function never builds `Transport::Udp` (4.6; a test asserts it, because retina's UDP SETUP sends to the `Transport source=` address the camera names). **Test:** a fake camera answers DESCRIBE with a foreign `Content-Base` and, in a second run, a foreign `Content-Location` (another port); after a drop and after a revocation the fake at that port sees zero accepts (seeded from the round-3 probe `retina-teardown`, which has `POLICY` and `HDR` switches), and ingest logs `foreign_base_url` and keeps the session. |
@@ -682,7 +694,7 @@ What changes for each ticket this ADR amends. #317, #318, #319, #322, #323 and #
 12. **The purpose of an `EgressRequest` is chosen by the calling crate** (2.2 notes): a mislabelled request gets the wrong row. Review and the table test are the control; the type system cannot say what a request means.
 13. **The lint is a pass-list of known dial paths** (4.7), so a path nobody listed, or an unmeasured entry (4.7 names which), is covered only by the other layers of 4.8.
 14. **`Cgnat` egress in `privacy`.** The TAILNET rows (cameras E1, ICE E6, the health probe E4) allow `Cgnat` in `privacy`. On a host behind ISP carrier-grade NAT, a `100.64.0.0/10` address can belong to another ISP customer, and the classifier cannot tell the tailnet from it (ADR 0015 section 2). A camera or ICE server configured at such an address is reachable by that customer. The control is configuration, not a mechanism: the owner enters only addresses they mean.
-15. **The brief is what the controller recorded, not all that an agent read** (9.9, #763). A message sent to a running agent, a page it fetched and what its model already knew are not in the brief, and `Wire-change: none` is a claim. The verifier's checklist and the implementer's list of consulted sources are the control.
+15. **The brief is what the controller recorded, not all that an agent read** (9.9, #763). A message sent to a running agent, a page it fetched and what its model already knew are not in the brief. **A brief may name a local path** (a checkout of a source in a scratch folder), and the check does not see it: which local files are sources is a question of meaning. `Wire-change: none` is a claim, and it also switches the brief rule off. Driver behaviour outside the scope of 9.9 (another module of an existing crate, a package outside `crates/`) is not seen. The verifier reads the brief for local paths and checks these points by the skill's checklist, beside the implementer's list of consulted sources.
 
 ## Owner answers (2026-12-12)
 

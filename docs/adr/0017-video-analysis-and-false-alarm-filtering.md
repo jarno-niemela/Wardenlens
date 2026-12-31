@@ -281,7 +281,7 @@ area or `seen` never makes an open page outdated. A stored value out of its boun
 main or sub path** of a camera changes, as an import can do: the id may then stand for another camera or another channel. The camera, its recordings and its events stay. Another
 name, login, model or Basic setting keeps the mask. **The cost:** a camera that only got a new address learns again, often for one to four days, and areas drawn by hand must be drawn
 again; the import says for which cameras (only `updated` if an earlier run was interrupted after it had dropped the mask). `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
-`registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. The host is only in the
+`registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. Whether they keep working beside it is an open decision of the owner, to be made before #569 is built (ADR 0013, "Follow-up #569"); until then it holds. The host is only in the
 vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. It drops it **once more after**
 that, for a service that started in between with the old host (#827). It does so also when a vault write fails; if the index refuses the second drop twice, the import
 stops and names `camera learn-again`. A host in the vault that cannot be decrypted counts as another one, is replaced, and the import says so. Not covered: a host changed

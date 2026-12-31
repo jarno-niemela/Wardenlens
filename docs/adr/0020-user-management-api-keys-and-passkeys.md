@@ -159,7 +159,8 @@ New errors: `409 last_admin`, `409 own_account`, `409 name_taken`, `409 user_lim
 - **Command line.** It stays the way back in. New: `user enable`, and `--force` for a change that takes away the last active admin (without it: refused). `user passwd` also switches the password on
   again and clears "must change"; `--remove-passkeys` and `--revoke-keys` are optional.
 - **At the same time as `serve` (#569).** `user`, `token` and `auth` commands must work while the service runs, or the rescue path needs an outage. Each is one short transaction, which SQLite
-  orders by itself. So #569 does **not** make them take `wardenlens.lock`. The holder check of ADR 0013 stays their guard; `import` and the `camera` commands that write do take the lock.
+  orders by itself. So #569 does **not** make them take `wardenlens.lock`. The holder check of ADR 0013 stays their guard; whether `import` and the `camera` commands that write
+  take a lock is an open decision of the owner (ADR 0013, "Follow-up #569").
   **Residual:** such a command that opens the index between the last holder check and the first rename of a restore (microseconds to the length of a copy) can write into the file that is replaced, and its change is
   lost. `docs/deploy.md`: no such command during a restore; check with `user list` afterwards.
 - **Generated password:** always generated, never chosen by the admin. 20 characters from `0-9 a-z` without `i l o u` (32 characters, so 5 random bits each and no bias), 100 bits from
