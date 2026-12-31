@@ -247,9 +247,18 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "since": {
+            "description": "When the counting began, in UTC Unix milliseconds; null if it is not known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
+          "since",
           "real",
           "none",
           "filtered"

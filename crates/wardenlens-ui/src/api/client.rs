@@ -172,7 +172,7 @@ pub struct CallFailure {
 }
 
 impl CallFailure {
-    fn bare(error: ApiError) -> Self {
+    pub(in crate::api) fn bare(error: ApiError) -> Self {
         Self {
             error,
             code: None,

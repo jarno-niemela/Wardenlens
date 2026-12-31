@@ -23,6 +23,7 @@ use wardenlens_core::motion::{
     AreaMark, AreasEdit, Cell, CellSet, FilterSwitch, LearnedArea, LearningProgress, MaskEdit,
     MaskEffect, MaskError, MaskState, MaskView, Mode, ModeProgress, MotionMasks, NotAnalysed,
 };
+use wardenlens_core::time::Timestamp;
 
 use crate::auth::{Caller, Principal};
 use crate::error::{ErrorBody, coded_response, error_response};
@@ -106,6 +107,9 @@ struct FilteredDto {
 /// The closed `motion` events of the camera since the service started, each once, by the verdict of the analysis.
 #[derive(Debug, Serialize, ToSchema)]
 struct CountsDto {
+    /// When the counting began, in UTC Unix milliseconds; null if it is not known.
+    #[schema(required = true)]
+    since: Option<i64>,
     real: u64,
     /// Shown without a judgement.
     none: u64,
@@ -213,10 +217,11 @@ impl From<NotAnalysed> for NotAnalysedDto {
     }
 }
 
-impl From<VerdictCounts> for CountsDto {
-    fn from(counts: VerdictCounts) -> Self {
+impl CountsDto {
+    fn new(counts: VerdictCounts, since: Option<Timestamp>) -> Self {
         let [usual_motion, streak, light_change] = counts.filtered;
         Self {
+            since: since.map(Timestamp::as_unix_millis),
             real: counts.real,
             none: counts.none,
             filtered: FilteredDto {
@@ -286,7 +291,7 @@ impl From<MaskView> for MotionMaskDto {
             added: marked(AreaMark::Added),
             removed: marked(AreaMark::Removed),
             locked: marked(AreaMark::Locked),
-            counts: view.counts.into(),
+            counts: CountsDto::new(view.counts, view.counts_since),
             progress: view.progress.map(Into::into),
         }
     }

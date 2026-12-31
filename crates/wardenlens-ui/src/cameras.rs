@@ -6,7 +6,7 @@
 
 use crate::api::types::{CameraDto, ConnectionDto, ConnectionState, EventSourceState, StreamsDto};
 use crate::recent::start_text;
-use crate::routes::{archive_path, fullscreen_path};
+use crate::routes::{archive_path, filter_path, fullscreen_path};
 use crate::tiles::{Notice, OfflineReason, dedupe_by_id, offline_duration};
 use crate::timeline::rfc3339;
 
@@ -32,6 +32,8 @@ pub mod hooks {
     pub const HOOK_LIVE: &str = "camera-live";
     /// `data-hook` of the link to the camera's archive.
     pub const HOOK_ARCHIVE: &str = "camera-archive";
+    /// `data-hook` of the link to the page with the camera's false-alarm filter.
+    pub const HOOK_FILTER: &str = "camera-filter";
 }
 
 /// The command that adds a camera, with every option it requires.
@@ -81,6 +83,8 @@ pub struct Row {
     pub live: Option<String>,
     /// The address of its archive; `None` when its id is not a path segment.
     pub archive: Option<String>,
+    /// The address of the page with its false-alarm filter; `None` when its id is not a path segment.
+    pub filter: Option<String>,
 }
 
 impl Row {
@@ -89,6 +93,7 @@ impl Row {
         Self {
             live: fullscreen_path(&camera.id),
             archive: archive_path(&camera.id),
+            filter: filter_path(&camera.id),
             model: format!("{}/{}", camera.model.vendor, camera.model.model),
             streams: streams_text(&camera.streams),
             connection: connection.map_or("unknown", |c| state_attribute(c.state)),

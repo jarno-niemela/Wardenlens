@@ -82,10 +82,9 @@ fn failure_text(error: &ApiError) -> &'static str {
     }
 }
 
-/// The address of the page that shows what is learned of `camera` as usual motion. `None` while there is no such page (#912), so
-/// that no card has a dead link.
-pub const fn mask_link(_camera: &str) -> Option<String> {
-    None
+/// The address of the page that shows what is learned of `camera` as usual motion. `None` for a text that is no id of a camera.
+pub fn mask_link(camera: &str) -> Option<String> {
+    crate::routes::filter_path(camera)
 }
 
 #[cfg(test)]

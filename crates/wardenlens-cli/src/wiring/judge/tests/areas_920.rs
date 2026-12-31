@@ -349,8 +349,12 @@ async fn areas_that_cannot_be_read_are_told_and_stay() {
     assert_eq!(refused, Err(MaskError::AreasUnreadable));
     world.stop().await;
     assert_eq!(
-        log.matching(&["WARN", "drawn by hand cannot be read"])
-            .len(),
+        log.matching(&[
+            "WARN",
+            "drawn by hand cannot be read",
+            "use the version that wrote them, or `camera learn-again`"
+        ])
+        .len(),
         1
     );
     // What was learned is saved all the same.

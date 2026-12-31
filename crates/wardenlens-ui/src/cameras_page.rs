@@ -1,5 +1,5 @@
 //! The Cameras page (wasm only, task #780): a read-only list of the cameras with their connection state, whether they have an
-//! event source, and links to their live view and archive.
+//! event source, and links to their live view, archive and false-alarm filter.
 //!
 //! Everything that is a decision lives in the pure [`crate::cameras`] and is tested natively; this file fetches and draws. The
 //! camera list is turned into rows, which hold no host and no stream path, before anything is stored. The list is read once
@@ -13,13 +13,14 @@ use crate::api::ops::LIST_CAMERAS;
 use crate::api::types::CameraList;
 use crate::app::ArchiveMemory;
 use crate::cameras::{ADD_COMMAND, AFTER_ADD, EMPTY_WHY, Row, hooks, notice_text, rows};
+use crate::event_filter::NAME as FILTER_NAME;
 use crate::recent::start_text;
 use crate::session::{SessionState, authed_client};
 use crate::tiles::{Load, Notice};
 use crate::web::now_ms;
 
-/// The Cameras page's part of the readiness signal (`crate::ready`): the shell provides it and the page says how far
-/// its camera list has come.
+/// The part of the readiness signal (`crate::ready`) of the Cameras page and of the pages of one camera under it: the shell
+/// provides it and the page shown says how far its first data load has come.
 #[derive(Clone, Copy)]
 pub(crate) struct CamerasReady(pub(crate) RwSignal<Load>);
 
@@ -150,6 +151,7 @@ fn card(row: Row) -> impl IntoView {
     };
     let live = link(row.live.clone(), hooks::HOOK_LIVE, "Live view");
     let archive = link(row.archive.clone(), hooks::HOOK_ARCHIVE, "Archive");
+    let filter = link(row.filter.clone(), hooks::HOOK_FILTER, FILTER_NAME);
     view! {
         <li
             class="camera-card"
@@ -182,7 +184,7 @@ fn card(row: Row) -> impl IntoView {
                         </p>
                     }
                 })}
-            <p class="camera-links">{live} {archive}</p>
+            <p class="camera-links">{live} {archive} {filter}</p>
         </li>
     }
 }

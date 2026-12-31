@@ -9,6 +9,7 @@ use super::picture::Mode;
 use super::verdict::MaskUse;
 use crate::camera::CameraId;
 use crate::events::VerdictCounts;
+use crate::time::Timestamp;
 
 /// What is known of the areas of the user, and what the mask then does with the events of the camera.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,8 +90,10 @@ pub struct MaskView {
     pub learned_by_day: Vec<LearnedArea>,
     /// What is learned in infrared. Empty while it is not known.
     pub learned_in_infrared: Vec<LearnedArea>,
-    /// The closed motion events since the service started.
+    /// The closed motion events since `counts_since`.
     pub counts: VerdictCounts,
+    /// When the counting began: with the service. `None` if it is not known.
+    pub counts_since: Option<Timestamp>,
     /// `None` if it is not known.
     pub progress: Option<LearningProgress>,
 }
@@ -120,6 +123,7 @@ impl MaskView {
             state,
             mode,
             counts: VerdictCounts::default(),
+            counts_since: None,
             progress: None,
         }
     }
