@@ -253,14 +253,14 @@ impl Index {
         const OP: &str = "set own password";
         let id = new.session.user_id;
         let expected = new.expected_password_changed_at;
-        if new.session.digest.ct_eq(session) {
-            // The old row goes in this transaction, so the insert would not notice; a copied cookie
-            // would live on.
-            return Err(IndexError::Constraint { op: OP });
-        }
         let done = sql::write_tx_opt(&mut self.conn, OP, |w| {
             if !is_own_session(w, OP, session, id, Some(expected), now)? {
                 return Ok(None);
+            }
+            if new.session.digest.ct_eq(session) {
+                // The old row goes in this transaction, so the insert would not notice; a copied
+                // cookie would live on.
+                return Err(IndexError::Constraint { op: OP });
             }
             set_password(w, OP, id, &new.hash, PasswordOrigin::Chosen, now)?;
             let inserted = insert_session(w, OP, &new.session, None)?;
