@@ -13,57 +13,71 @@ fn ms(n: u64) -> Duration {
 }
 
 /// The main stream is lost, so the analysis gives its session up. A viewer has the sub stream too, and it may go on.
-#[tokio::test]
-async fn a_session_that_is_given_up_while_video_arrives_leaves_some_unseen() {
-    for is_silent in [false, true] {
-        let decoder = FakeDecoder::new(LOCKSTEP);
-        let mut camera = Lockstep::new(&decoder);
-        camera.second().await;
-        let _viewer = camera.bench.sub.acquire().await.unwrap();
-        if is_silent {
-            tokio::time::sleep(ms(1100)).await;
+///
+/// On paused time: a busy host may need a second for what lies between the last video and the loss (#908).
+#[test]
+fn a_session_that_is_given_up_while_video_arrives_leaves_some_unseen() {
+    guarded(true, || async {
+        for is_silent in [false, true] {
+            let still = StandStill::new();
+            let decoder = FakeDecoder::new(LOCKSTEP);
+            let mut camera = Lockstep::new(&decoder);
+            camera.second().await;
+            let _viewer = camera.bench.sub.acquire().await.unwrap();
+            tokio::time::advance(ms(if is_silent { 1000 } else { 999 })).await;
+            camera.bench.main.send_replace(DOWN);
+            ended(&decoder.starts()[0]).await;
+            drop(still);
+            settle().await;
+            let video = *camera.bench.view.reports.video().borrow();
+            assert_eq!(video.frames, 5);
+            assert_eq!(video.unseen_after.is_some(), !is_silent, "{video:?}");
+            camera.bench.stop().await;
         }
-        let child = Path::new("/proc").join(&decoder.starts()[0]);
-        camera.bench.main.send_replace(DOWN);
-        eventually("the child ends", || async { !child.exists() }).await;
-        tokio::time::sleep(ms(100)).await;
-        let video = *camera.bench.view.reports.video().borrow();
-        assert_eq!(video.frames, 5);
-        assert_eq!(video.unseen_after.is_some(), !is_silent, "{video:?}");
-        camera.bench.stop().await;
-    }
+    });
 }
 
 /// The first decoder gives frames without end, and the supervisor throws the one away that is ahead of the video. Whoever
 /// counts the reports must not wait for it, or no loss of this camera would be complete again.
-#[tokio::test]
-async fn a_loss_is_complete_again_after_a_decoder_that_gave_too_much() {
-    let body = format!("[ $(wc -l < \"$dir/starts\") -gt 1 ] || exec cat /dev/zero\n{LOCKSTEP}");
-    let decoder = FakeDecoder::new(&body);
-    let mut camera = Lockstep::new(&decoder);
-    camera.send();
-    eventually("the second decoder starts", || async {
-        decoder.starts().len() == 2
-    })
-    .await;
-    let mut reports = 0;
-    for _ in 0..3 {
+///
+/// On paused time, and each decoder waits for its video: how soon a child gets its turn says nothing here (#908).
+#[test]
+fn a_loss_is_complete_again_after_a_decoder_that_gave_too_much() {
+    guarded(true, || async {
+        let still = StandStill::new();
+        let flood = "[ $(wc -l < \"$dir/starts\") -gt 1 ] || exec cat /dev/zero";
+        let body = LOCKSTEP.replace("then head", &format!("then {flood}; head"));
+        let decoder = FakeDecoder::new(&body);
+        let mut camera = Lockstep::new(&decoder);
         camera.send();
-        while let Ok(read) = tokio::time::timeout(ms(400), camera.reader.next()).await {
-            assert!(matches!(read, Some(Read::Report(_))), "{read:?}");
-            reports += 1;
+        // One second of video allows for frames up to one second after it.
+        for n in 0..FLOOD {
+            let read = camera.reader.next().await;
+            assert!(matches!(read, Some(Read::Report(_))), "{n}: {read:?}");
         }
-    }
-    assert!(reports > 15, "{reports}: those of the first decoder too");
-    tokio::time::sleep(ms(1100)).await;
-    let video = *camera.bench.view.reports.video().borrow();
-    assert_eq!(video.frames, reports);
-    assert_eq!(camera.reader.silence(), Silence::Complete, "{video:?}");
-    camera.bench.stop().await;
+        ended(&decoder.starts()[0]).await;
+        // The wait before the second decoder.
+        tokio::time::advance(secs(1)).await;
+        for _ in 0..3 {
+            camera.second().await;
+        }
+        drop(still);
+        tokio::time::sleep(ms(1100)).await;
+        assert_eq!(decoder.starts().len(), 2);
+        let video = *camera.bench.view.reports.video().borrow();
+        assert_eq!(video.frames, FLOOD + 3 * 5);
+        assert_eq!(camera.reader.silence(), Silence::Complete, "{video:?}");
+        // The time also stands still while the second child is killed.
+        let _still = StandStill::new();
+        camera.bench.stop().await;
+    });
 }
 
+/// The frames of the decoder that gives too much: those of its 1 s of video, and those of the second after it.
+const FLOOD: u64 = 11;
+
 /// The plant moves for 14 s in front of a camera, and then the connection breaks. The analysis alone reports it. Returns
-/// the verdict from before that and from 7 s after it, when the lease has run out.
+/// the verdict from before the last two pictures, and from 7 s after the loss, when the lease has run out.
 ///
 /// On paused time, which stands still while the decoder works: how fast the host is says nothing about the video (#908).
 async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
@@ -87,7 +101,12 @@ async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
     let mut view = service.views[0].1.clone();
     let mut video = view.reports.video();
     let mut world = World::watching(view.clone(), clock).await;
+    let mut before = String::new();
     for n in 0..140 {
+        if n == 138 {
+            // Before the damaged picture: the decoder may complain of it sooner than it gives the frames before it.
+            before = world.verdict(1).await;
+        }
         let mut frame = picture_of(PLANT, n);
         // The hub keeps the last picture, so this is the last one that the decoder gets.
         if is_damaged && n == 138 {
@@ -107,7 +126,6 @@ async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
         drop(still);
         tokio::time::sleep(ms(100)).await;
     }
-    let before = world.verdict(1).await;
     drop(camera);
     let lost = Instant::now();
     // The analysis gives the lease up after two connections that failed. The decoder then puts out what it held back.
