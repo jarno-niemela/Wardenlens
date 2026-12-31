@@ -55,9 +55,10 @@ impl CellHistory {
     /// person. One that was not renewed for too long is gone and not averaged with. If there
     /// were smaller hits, [`Self::next_block`] has put the largest of them in its place, and
     /// that one goes on: a leaf must not undo what cloth gave a few blocks ago. A learned cell
-    /// keeps its size for as long as it stays learned.
-    fn hit(&mut self, peak: u8, is_learned: bool) -> bool {
-        if self.since_hit > FORGET_BLOCKS && self.smaller == 0 && !is_learned {
+    /// keeps its size for as long as it stays learned: it was hit in the last 90 blocks, so
+    /// there is a smaller hit if none of them renewed the size.
+    fn hit(&mut self, peak: u8) -> bool {
+        if self.since_hit > FORGET_BLOCKS && self.smaller == 0 {
             self.size = 0;
         }
         let cells = peak;
@@ -137,7 +138,7 @@ impl ModeHistory {
         let cells = Cell::all().zip(&mut self.cells).zip(hits);
         let learned = cells.filter_map(|((cell, history), &peak)| {
             let is_learned = self.learned.contains(cell);
-            (peak > 0 && history.hit(peak, is_learned) && !is_learned).then_some(cell)
+            (peak > 0 && history.hit(peak) && !is_learned).then_some(cell)
         });
         let learned = learned.collect();
         self.learned.add(&learned);

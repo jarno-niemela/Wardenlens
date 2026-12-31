@@ -284,6 +284,28 @@ fn a_learned_cell_keeps_its_size_while_small_hits_keep_it_learned() {
     }
 }
 
+/// The first hit after the 90 blocks is measured like the first one ever, also when it is
+/// large enough to renew the size. One block earlier it is averaged with the old size.
+#[test]
+fn the_next_hit_after_90_blocks_is_not_averaged_with_the_old_size() {
+    let area = block(4, 4, 11, 4); // the default is 22
+    for mode in MODES {
+        for (next, at_90, at_91) in [(12, 22.8, 12.0), (4, 22.0, 4.0)] {
+            for (blocks, expected) in [(90, at_90), (91, at_91), (200, at_91)] {
+                let mut mask = with_added(&area);
+                slot(&mut mask, mode, &area, 24);
+                pass_blocks(&mut mask, blocks);
+                for mut mask in [mask.clone(), restarted(&mask)] {
+                    slot(&mut mask, mode, &area, next);
+                    let found: f32 = size(&mask, mode, (4, 4));
+                    let is_right = (found - expected).abs() < 0.01;
+                    assert!(is_right, "{next} {mode:?} {blocks}: {found}, {expected}");
+                }
+            }
+        }
+    }
+}
+
 /// Cloth that is learned is never from long ago for the rest of its area, although only
 /// small hits kept it learned for the last 90 blocks.
 #[test]
