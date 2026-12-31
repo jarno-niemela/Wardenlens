@@ -191,13 +191,13 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
             tuning,
         };
         match tls {
-            None => serve_on(listener, parts).await,
+            None => Box::pin(serve_on(listener, parts)).await,
             Some((files, loaded)) => {
                 // Registered here, in the runtime, before the first request: the default action of SIGHUP ends the process.
                 let hup = signal(SignalKind::hangup()).map_err(CommandError::Runtime)?;
                 let listener = TlsListener::start(listener, loaded, files, (RELOAD_POLL, hup))
                     .map_err(CommandError::TlsConfig)?;
-                serve_on(listener, parts).await
+                Box::pin(serve_on(listener, parts)).await
             }
         }
     });

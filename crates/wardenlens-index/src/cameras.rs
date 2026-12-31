@@ -127,6 +127,14 @@ pub struct Registration {
     pub(crate) number: i64,
 }
 
+impl Registration {
+    /// What tells it from every other one, for a page: a name that means nothing by itself.
+    #[must_use]
+    pub fn text(&self) -> String {
+        format!("{:016x}", self.number)
+    }
+}
+
 /// What a change of a camera did to its stored motion mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskFate {

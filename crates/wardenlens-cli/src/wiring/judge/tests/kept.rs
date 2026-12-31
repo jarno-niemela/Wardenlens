@@ -5,13 +5,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Semaphore;
-use wardenlens_index::IndexError;
+use wardenlens_core::motion::UserAreas;
+use wardenlens_index::{AreasRevision, IndexError, MaskAreas};
 
 use super::super::kept::{Done, LAST_START};
-use super::super::store::{Answer, Areas, LONGEST_TURN, StoreError, Stored, stored};
+use super::super::store::{Answer, Areas, LONGEST_TURN, Place, StoreError, Stored, stored};
 use super::*;
 
 mod adversary_827;
+mod edits_920;
 
 const SLOT: Duration = Duration::from_mins(5);
 
@@ -29,6 +31,10 @@ struct FakeStore {
     loads: Mutex<VecDeque<Result<Stored, StoreError>>>,
     saves: Mutex<VecDeque<StoreError>>,
     gate: Arc<Semaphore>,
+    /// The areas that were stored, and how the next writes of them fail. They wait for `areas_gate`.
+    areas: Mutex<Vec<UserAreas>>,
+    area_failures: Mutex<VecDeque<StoreError>>,
+    areas_gate: Arc<Semaphore>,
 }
 
 type Fake = Arc<FakeStore>;
@@ -40,6 +46,9 @@ impl FakeStore {
             loads: Mutex::new(loads.into()),
             saves: Mutex::new(saves.into()),
             gate: Arc::new(Semaphore::new(1_000_000)),
+            areas: Mutex::default(),
+            area_failures: Mutex::default(),
+            areas_gate: Arc::new(Semaphore::new(1_000_000)),
         })
     }
 
@@ -76,6 +85,32 @@ impl MaskStore for Fake {
             let failure = store.saves.lock().unwrap().pop_front();
             failure.map_or(Ok(()), Err)
         })
+    }
+
+    fn save_areas(
+        &self,
+        _of: &Registration,
+        expected: AreasRevision,
+        areas: Vec<u8>,
+    ) -> Answer<AreasRevision> {
+        let store = Arc::clone(self);
+        Box::pin(async move {
+            store.areas_gate.acquire().await.unwrap().forget();
+            if let Some(failure) = store.area_failures.lock().unwrap().pop_front() {
+                return Err(failure);
+            }
+            let areas = UserAreas::from_bytes(&areas).unwrap();
+            store.areas.lock().unwrap().push(areas);
+            Ok(AreasRevision::new(expected.get() + 1))
+        })
+    }
+
+    fn is_registered(&self, _of: &Registration) -> Answer<bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn has_camera(&self, _id: &CameraId) -> Answer<bool> {
+        Box::pin(async { Ok(true) })
     }
 }
 
@@ -165,7 +200,10 @@ pub(in crate::wiring) async fn unsaved() -> (Service, impl Fn() -> usize) {
     desk.slot(false).await;
     let kept = desk.kept;
     let task = tokio::spawn(async { Some(kept) });
-    let service = Service(vec![(cam("cam-a"), task)]);
+    let service = Service {
+        tasks: vec![(cam("cam-a"), task)],
+        ..Service::default()
+    };
     (service, move || store.saved().len())
 }
 
@@ -307,7 +345,7 @@ async fn a_damaged_mask_is_told_once_and_replaced_by_the_next_save() {
     flipped[5000] ^= 1;
     newer[3] = 9;
     let row = IndexError::CorruptMaskRow { field: "learned" };
-    let damage = stored(Err(row), Ok(false)).unwrap();
+    let damage = stored(Err(row), Ok(None)).unwrap();
     for (what, damaged) in [
         ("wrong check sum", stored_mask(flipped)),
         ("unknown version 9", stored_mask(newer)),
@@ -334,9 +372,17 @@ async fn a_damaged_mask_is_told_once_and_replaced_by_the_next_save() {
 async fn with_areas_that_cannot_be_read_nothing_is_filtered_but_learning_goes_on() {
     let mask = || Ok(Some(learned().to_bytes()));
     let damage = |field| Err(IndexError::CorruptMaskRow { field });
-    for has_areas in [Ok(true), damage("areas"), damage("areas_revision")] {
+    let nonsense = MaskAreas {
+        bytes: b"areas".to_vec(),
+        revision: AreasRevision::new(1),
+    };
+    for areas in [
+        Ok(Some(nonsense)),
+        damage("areas"),
+        damage("areas_revision"),
+    ] {
         let log = ThreadLog::start();
-        let store = FakeStore::new(vec![Ok(stored(mask(), has_areas).unwrap())], vec![]);
+        let store = FakeStore::new(vec![Ok(stored(mask(), areas).unwrap())], vec![]);
         let mut desk = Desk::new(&store).await;
         desk.wait(FRAME).await;
         assert!(desk.kept.usable().area(Mode::Day).is_empty());
@@ -353,7 +399,7 @@ async fn with_areas_that_cannot_be_read_nothing_is_filtered_but_learning_goes_on
 fn an_error_of_the_index_is_no_empty_mask() {
     let busy = || IndexError::Busy { op: "test" };
     assert!(matches!(
-        stored(Err(busy()), Ok(false)),
+        stored(Err(busy()), Ok(None)),
         Err(IndexError::Busy { .. })
     ));
     assert!(matches!(
@@ -387,7 +433,8 @@ async fn a_read_that_waits_for_the_events_gives_the_turn_back() {
     has_events.store(false, Ordering::SeqCst);
     let of = registration().await;
     let begin = Instant::now();
-    masks.save(&of, vec![1]).await.unwrap();
+    let place = Place::new((masks, of));
+    place.save(None, vec![1]).await.unwrap();
     assert_eq!(begin.elapsed(), Duration::ZERO);
     has_events.store(true, Ordering::SeqCst);
     desk.wait(SLOT * 2).await;

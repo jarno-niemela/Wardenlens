@@ -7,7 +7,8 @@
 //! ```
 //!
 //! One task per camera, with the mask and the judge of that camera only. The mask outlives a restart in the index:
-//! [`kept`] says when it is read and saved, and [`store`] how that stays behind the events.
+//! [`kept`] says when it is read and saved, and [`store`] how that stays behind the events. A user reads and changes it
+//! through [`port`], also for a camera that is not analysed: a keeper then holds its mask instead of a judge.
 //!
 //! **Whatever goes wrong, the event is shown.** The task renews the lease of the engine only with a valid frame in its
 //! hand. No valid frame, a decoder that hangs, a judge that hangs or has ended: the lease runs out 5 s after the
@@ -32,18 +33,23 @@
 //! [`Service::stop`] saves. If that happens, or if it panics, while the
 //! service runs, one warning names the camera. (The release build ends with the first panic anywhere.)
 
+mod edit;
 mod kept;
 mod log;
+mod port;
 mod store;
 #[cfg(test)]
 pub(super) mod tests;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until};
 use wardenlens_core::camera::CameraId;
+use wardenlens_core::events::VerdictCounts;
 use wardenlens_core::motion::{
     Activity, Judgement, Mode, MotionJudge, MotionMask, RaisedBy, Sensitivity,
 };
@@ -52,8 +58,10 @@ use wardenlens_decode::Intake;
 use wardenlens_index::Registration;
 use wardenlens_ingest::CancelToken;
 
-use self::kept::Kept;
+use self::kept::{Done, Kept};
 use self::log::Lines;
+pub(super) use self::port::MaskPort;
+use self::port::{Desk, Requests};
 pub(super) use self::store::Masks;
 use super::analysis::{Arrived, PAUSE, Read, Silence, View};
 use super::events::{FromJudge, NOTICE_CAPACITY, Notice};
@@ -77,8 +85,12 @@ pub(super) struct Input {
     pub(super) home: Option<(Masks, Registration)>,
 }
 
-/// The running judges. Each gives back its mask.
-pub(super) struct Service(Vec<(CameraId, JoinHandle<Option<Kept>>)>);
+/// The running judges and keepers. Each gives back its mask.
+#[derive(Default)]
+pub(super) struct Service {
+    tasks: Vec<(CameraId, JoinHandle<Option<Kept>>)>,
+    desks: BTreeMap<CameraId, Desk>,
+}
 
 /// Starts a judge for each camera. `engine` is [`events::Service::judges`](super::events::Service::judges); a judge that
 /// ends before `stop` is cancelled is reported.
@@ -87,10 +99,13 @@ pub(super) fn start(
     engine: &mpsc::Sender<FromJudge>,
     stop: &CancelToken,
 ) -> Service {
+    let mut desks = BTreeMap::new();
     let tasks = cameras.into_iter().map(|input| {
         let id = input.camera.clone();
+        let (desk, requests) = Desk::new(input.home.clone());
+        desks.insert(id.clone(), desk);
         let video = tell_of_video(id.clone(), input.view.reports.video(), engine.clone());
-        let work = Box::pin(run(input, engine.clone()));
+        let work = Box::pin(run(input, engine.clone(), requests));
         let work = watched(id.clone(), work, stop.clone());
         let both = async move {
             // In a task of its own: it goes on when the judge hangs, and ends with it.
@@ -100,7 +115,8 @@ pub(super) fn start(
         };
         (id, tokio::spawn(both))
     });
-    Service(tasks.collect())
+    let tasks = tasks.collect();
+    Service { tasks, desks }
 }
 
 /// Does the `work` of a judge in a task of its own, which ends with this one, and says so if it ends too early.
@@ -159,7 +175,35 @@ impl Service {
             }
             None
         });
-        Self(vec![(CameraId::new("cam-a").unwrap(), task)])
+        Self {
+            tasks: vec![(CameraId::new("cam-a").unwrap(), task)],
+            ..Self::default()
+        }
+    }
+
+    /// Holds the mask of a camera that is not analysed until `stop` is cancelled. Nothing judges its events.
+    pub(super) fn keep(&mut self, input: Input, stop: &CancelToken) {
+        let Input {
+            camera,
+            view,
+            mask,
+            home,
+        } = input;
+        let (desk, requests) = Desk::new(home.clone());
+        let kept = Kept::new(camera.clone(), mask, home);
+        let work = port::keep(kept, view.state, requests, stop.clone());
+        let task = tokio::spawn(async move { Some(work.await) });
+        self.desks.insert(camera.clone(), desk);
+        self.tasks.push((camera, task));
+    }
+
+    /// The masks of all cameras started so far, for the routes. `counts` tells how the events of a camera ended.
+    pub(super) fn port(
+        &mut self,
+        masks: Masks,
+        counts: impl Fn(&CameraId) -> VerdictCounts + Send + Sync + 'static,
+    ) -> MaskPort {
+        MaskPort::new(Arc::new(std::mem::take(&mut self.desks)), masks, counts)
     }
 
     /// Waits for every task until `deadline`, and aborts those that overran it. They end when the analysis has. Then saves
@@ -167,7 +211,7 @@ impl Service {
     /// not count as an overrun.
     pub(super) async fn stop(self, deadline: Instant) -> bool {
         let (mut on_time, mut masks) = (true, Vec::new());
-        for (id, task) in self.0 {
+        for (id, task) in self.tasks {
             let abort = task.abort_handle();
             if let Some(kept) = within(deadline, task).await {
                 masks.extend(kept);
@@ -184,7 +228,7 @@ impl Service {
     }
 }
 
-async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
+async fn run(input: Input, engine: mpsc::Sender<FromJudge>, mut asked: Requests) -> Kept {
     let (notices, mut told) = mpsc::channel(NOTICE_CAPACITY);
     let mut reports = input.view.reports.reader();
     let mut video = input.view.reports.video();
@@ -206,7 +250,8 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
                 Some(notice) => judge.heed(notice, &mut out),
                 None => return judge.kept,
             },
-            done = judge.kept.job() => judge.kept.take(done),
+            // Before the reports: what a user was told to be changed holds for the next frame.
+            done = judge.kept.job() => judge.take(done),
             read = reports.next() => match read {
                 Some(Read::Report(arrived)) => {
                     judge.video = reports.video();
@@ -229,6 +274,10 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
                     Silence::Doubt => judge.doubt_loss(&mut out),
                     Silence::LookAgain(at) => silent_at = Some(at),
                 }
+            }
+            Some(edit) = asked.edits.recv(), if judge.kept.is_free() => judge.kept.begin(edit),
+            Some(view) = asked.views.recv() => {
+                let _ = view.send(judge.look()); // it may have left
             }
         }
     }
@@ -274,6 +323,19 @@ impl Judge {
             lost: None,
             lines: Lines::default(),
         }
+    }
+
+    /// The areas and the switch may be other ones after this.
+    fn take(&mut self, done: Result<Done, JoinError>) {
+        let ended = self.kept.take(done);
+        self.events.heed_areas(self.kept.usable().areas());
+        if let Some(ended) = ended {
+            ended.tell(|| self.look());
+        }
+    }
+
+    fn look(&self) -> edit::Look {
+        port::judged(&self.kept, self.mode, *self.view.state.borrow())
     }
 
     fn heed(&mut self, notice: Notice, out: &mut Vec<FromJudge>) {

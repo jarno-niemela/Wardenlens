@@ -79,7 +79,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wardenlens_api::{
     ClipSettings, EventSettings, EventSocketSettings, with_clips, with_event_socket, with_events,
-    with_remote_status,
+    with_motion_masks, with_remote_status,
 };
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
@@ -513,7 +513,7 @@ where
     )
     .await;
     let judged = (&event_service, &index);
-    let analysis = start_analysis((config, &tuning), &running, mono, judged, &cancel);
+    let (analysis, masks) = start_analysis((config, &tuning), &running, mono, judged, &cancel);
 
     let parts = (session_settings, directory, snapshots_rx);
     let ui = (config.assets_dir(), &tuning);
@@ -522,7 +522,7 @@ where
     let router = layer_routes(
         router,
         (config, &stop_http),
-        event_ports,
+        (event_ports, masks),
         (hubs_of(&running), live_limits),
     );
     let http = tokio::spawn(http::serve(
@@ -615,16 +615,17 @@ fn stop_token(shutdown: impl Future<Output = ()> + Send + 'static) -> (CancelTok
     (stop, watcher)
 }
 
-/// The routes that need the running service: the event socket, the events and the clips (whose recap
+/// The routes that need the running service: the event socket, the events, the masks and the clips (whose recap
 /// reads the same events port) and the live route.
 fn layer_routes(
     router: axum::Router,
     (config, stop_http): (&Config, &CancelToken),
-    event_ports: events::Ports,
+    (event_ports, masks): (events::Ports, judge::MaskPort),
     (hubs, live_limits): (live::Hubs, Option<wardenlens_core::live::LiveLimits>),
 ) -> axum::Router {
     let router = with_event_socket(router, event_socket_settings(config, stop_http));
     let router = with_events(router, EventSettings::new(event_ports.clone()));
+    let router = with_motion_masks(router, masks);
     let router = with_clips(router, clip_settings(config, event_ports));
     // The `remote` field of the health body: no remote-access config exists yet (#380), so it is
     // always `not_configured`.
@@ -633,14 +634,14 @@ fn layer_routes(
 }
 
 /// Starts the video analysis of the cameras that started, and the judges between it and `events`, which keep what they
-/// learn in `index`.
+/// learn in `index`. A camera that is not analysed has a mask too.
 fn start_analysis(
     (config, tuning): (&Config, &Tuning),
     running: &[Running],
     clock: InstantClock,
     (events, index): (&events::Service, &SharedIndex),
     cancel: &CancelToken,
-) -> (analysis::Service, judge::Service) {
+) -> ((analysis::Service, judge::Service), judge::MaskPort) {
     let cameras = running.iter().map(|r| analysis::Input {
         id: r.id.clone(),
         sub: r.sub.as_ref().map(|(sub, _)| sub.clone()),
@@ -661,7 +662,7 @@ fn start_analysis(
         probe.extend(service.views.iter().cloned());
     }
     let masks = judge::Masks::new(index.clone(), events.has_unwritten(), cancel);
-    let inputs = service.analysed().map(|(camera, view)| {
+    let input = |(camera, view): &(CameraId, analysis::View)| {
         let of = running.iter().find(|r| r.id == *camera);
         let of = of.and_then(|r| r.registration.clone());
         judge::Input {
@@ -670,9 +671,13 @@ fn start_analysis(
             mask: MotionMask::new(),
             home: of.map(|of| (masks.clone(), of)),
         }
-    });
-    let judges = judge::start(inputs, events.judges(), cancel);
-    (service, judges)
+    };
+    let mut judges = judge::start(service.analysed().map(input), events.judges(), cancel);
+    for camera in service.not_analysed() {
+        judges.keep(input(camera), cancel);
+    }
+    let port = judges.port(masks.clone(), events.verdict_counts());
+    ((service, judges), port)
 }
 
 /// The live source over the cameras that started: their main hubs, and the sub sessions of those with a sub

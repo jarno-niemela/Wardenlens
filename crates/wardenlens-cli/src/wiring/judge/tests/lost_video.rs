@@ -94,7 +94,7 @@ async fn an_event_of_the_analysis_is_shown_when_the_evidence_is_not_complete() {
                 }
             }
             "bird" => world.play(&bird(plant(10))).await,
-            "judge ends" => world.judges.0[0].1.abort(),
+            "judge ends" => world.judges.tasks[0].1.abort(),
             _ => {}
         }
         world.nothing(1_800).await;

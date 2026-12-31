@@ -294,7 +294,7 @@ async fn a_judge_whose_analysis_ended_is_reported() {
 #[tokio::test(start_paused = true)]
 async fn a_judge_that_overruns_the_stop_is_aborted_and_reported() {
     let service = Service::fake(true);
-    let probe = service.0[0].1.abort_handle();
+    let probe = service.tasks[0].1.abort_handle();
     assert!(!service.stop(Instant::now() + Duration::from_secs(5)).await);
     tokio::task::yield_now().await;
     assert!(probe.is_finished());
@@ -310,7 +310,10 @@ async fn an_aborted_judge_does_no_more_work() {
     };
     let task = tokio::spawn(watched(cam("cam-a"), work, CancelToken::new()));
     tokio::time::sleep(FRAME).await;
-    let service = Service(vec![(cam("cam-a"), task)]);
+    let service = Service {
+        tasks: vec![(cam("cam-a"), task)],
+        ..Service::default()
+    };
     assert!(!service.stop(Instant::now() + FRAME).await);
     assert_eq!(gone.recv().await, None);
 }

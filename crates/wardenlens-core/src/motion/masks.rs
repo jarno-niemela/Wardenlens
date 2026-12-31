@@ -151,8 +151,8 @@ pub enum MaskError {
     /// [`MaskState::AreasUnreadable`]. Only for an edit.
     #[error("the stored areas cannot be read")]
     AreasUnreadable,
-    /// The camera was removed or changed, or told to learn again, since the service started. The
-    /// service has to be started again.
+    /// The camera was added, removed or changed, or told to learn again, since the service started.
+    /// The service has to be started again.
     #[error("the camera shows another view since the service started")]
     OtherView,
     /// The edit names another revision than the present one.

@@ -298,10 +298,12 @@ drawn, switches included (they are on again), and renews the `registration`; the
 |---|---|
 | start | the mask and the areas are read with the `registration` of the listing that started the camera. Until both are known nothing is filtered and nothing is saved, so a mask that could not be read yet is never overwritten. Store busy, or no turn within a minute (below): again after 1 s, doubling to 5 minutes, and one warning. If the read itself breaks off, nothing is filtered or saved until the next start |
 | the learned value is damaged or of an unknown version | one line in the log, the camera learns again, the next save replaces the value |
-| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start or a start-over (section 12); learning and saving go on. Until #920 this holds for every stored areas value |
+| there are areas that cannot be read | they may be locked, so nothing is filtered for the camera until the next start or a start-over (section 12); learning and saving of what is learned go on, and the areas stay as they are |
 | end of a slot with `should_save` | one save. It waits until no event waits to be written, and only one camera saves at a time, so an event waits for one mask at most. After a minute it gives up |
 | a save failed | the mask stays in memory, one attempt at the end of each next slot; one warning per hour and camera |
 | `CameraNotRegistered` | the camera is gone or shows another view: one line, no more saves. What was learned since the start goes on filtering, because this service still shows the old view; if it happens at the read, nothing is filtered |
+| a user changes the areas or the switch (#920) | the new value is written first, beside the saves and without a turn. Then the judge uses it from its next frame on, and what is learned is saved. If the camera has written a newer value of its own meanwhile (a cell became new), it is written again |
+| nobody knows whether the areas were written (the commit failed or the call broke off) | nothing is filtered until they are read again, which begins at once; the state is `loading` |
 | clean stop | after the last event is stored: one save, if a slot ended since the last one. A save that is on its way ends first, so an older mask never replaces a newer one. No save starts in the last 3 s before the deadline of the stop |
 
 **The time while the service is off does not count**, whether that is a minute or a year, and the wall clock is not read at all, so a step of it changes nothing. A slot goes on with

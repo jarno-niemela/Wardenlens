@@ -13,14 +13,14 @@ fn last_slot() -> Vec<Shot> {
 }
 
 impl Base {
-    async fn save(&self, of: &Registration, mask: &MotionMask) {
+    pub(super) async fn save(&self, of: &Registration, mask: &MotionMask) {
         let (of, bytes) = (of.clone(), mask.to_bytes());
         let write = self.index.write(move |i| i.save_learned_mask(&of, &bytes));
         write.await.unwrap().unwrap();
     }
 
     /// `cam-a` starts with this registration. Nothing is known but what is stored.
-    async fn start(&self, of: Registration) -> World {
+    pub(super) async fn start(&self, of: Registration) -> World {
         let cameras = vec![("cam-a", MotionMask::new(), Some(of))];
         World::on(self.clone(), cameras, EnginePolicy::default(), None).await
     }
@@ -28,7 +28,7 @@ impl Base {
 
 impl World {
     /// The verdicts of the first motion of the plant, `frames` after a warm-up.
-    async fn first_motion(&mut self, frames: usize) -> Vec<String> {
+    pub(super) async fn first_motion(&mut self, frames: usize) -> Vec<String> {
         for _ in 0..25 {
             self.show(0, None);
             tokio::time::sleep(FRAME).await;
@@ -135,7 +135,7 @@ async fn a_crash_between_two_saves_loses_one_slot() {
     world.play(&last_slot()).await;
     world.play(&last_slot()[..1400]).await;
     // Nothing is stopped: the tasks are gone in the middle of what they do.
-    let judge = world.judges.0[0].1.abort_handle();
+    let judge = world.judges.tasks[0].1.abort_handle();
     judge.abort();
     drop(world);
     let saved = MotionMask::from_bytes(&base.stored(&of).await.unwrap()).unwrap();
@@ -220,6 +220,23 @@ impl MaskStore for Hangs {
 
     fn save(&self, _of: &Registration, _learned: Vec<u8>) -> Answer<()> {
         Box::pin(std::future::pending())
+    }
+
+    fn save_areas(
+        &self,
+        of: &Registration,
+        expected: wardenlens_index::AreasRevision,
+        areas: Vec<u8>,
+    ) -> Answer<wardenlens_index::AreasRevision> {
+        self.0.as_ref().unwrap().save_areas(of, expected, areas)
+    }
+
+    fn is_registered(&self, of: &Registration) -> Answer<bool> {
+        self.0.as_ref().unwrap().is_registered(of)
+    }
+
+    fn has_camera(&self, id: &CameraId) -> Answer<bool> {
+        self.0.as_ref().unwrap().has_camera(id)
     }
 }
 
