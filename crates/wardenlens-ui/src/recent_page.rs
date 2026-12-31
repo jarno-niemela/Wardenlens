@@ -959,22 +959,29 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
         let is_real = now.with(|e| e.verdict.as_deref() == Some("real"));
         correction.get().shown(is_real)
     });
+    // A card that was never offered the button has nothing of this. Once it was, the block stays: a screen reader says a text only
+    // if its live region was there before.
+    let was_offered = Memo::new(move |was: Option<&bool>| offered.get() || was == Some(&true));
     let is_used = move || offered.get() || shown.get() != Correction::Idle;
-    view! {
-        <div
-            class="event-review"
-            data-correction=move || shown.get().name()
-            hidden=move || !is_used()
-        >
-            {button}
-            <p
-                class="event-review-text"
-                class:recent-error=move || matches!(shown.get(), Correction::Failed(_))
-                role="status"
-            >
-                {move || shown.get().text()}
-            </p>
-        </div>
+    move || {
+        was_offered.get().then(|| {
+            view! {
+                <div
+                    class="event-review"
+                    data-correction=move || shown.get().name()
+                    hidden=move || !is_used()
+                >
+                    {button}
+                    <p
+                        class="event-review-text"
+                        class:recent-error=move || matches!(shown.get(), Correction::Failed(_))
+                        role="status"
+                    >
+                        {move || shown.get().text()}
+                    </p>
+                </div>
+            }
+        })
     }
 }
 

@@ -27,6 +27,8 @@ const IDS: &str =
     "[...document.querySelectorAll('.event-card')].map((e) => e.dataset.eventId).join()";
 /// The cards that have the button.
 const OFFERED: &str = "[...document.querySelectorAll('.event-card')].filter((e) => e.querySelector('[data-hook=event-real]')).map((e) => e.dataset.eventId).join()";
+/// The cards that have the block around the button and its text, hidden or not.
+const WITH_BLOCK: &str = "[...document.querySelectorAll('.event-card')].filter((e) => e.querySelector('.event-review, .event-review-text')).map((e) => e.dataset.eventId).join()";
 const FITS: &str = "document.documentElement.scrollWidth <= innerWidth";
 const FAILED: &str = "No confirmation that it was saved. Try again.";
 const SAVED: &str = "Saved: not a false alarm.";
@@ -256,8 +258,7 @@ async fn a_mouse_click_and_a_tap_do_the_same() {
 async fn a_viewer_has_no_button() {
     on_recent("viewer-1", 360, async |f| {
         assert_eq!(eval(f, OFFERED).await, "");
-        let shown = "[...document.querySelectorAll('.event-review')].some((e) => e.getClientRects().length > 0)";
-        assert_eq!(eval(f, shown).await, false);
+        assert_eq!(eval(f, WITH_BLOCK).await, "", "not even a hidden block");
     })
     .await;
 }
@@ -405,6 +406,32 @@ async fn the_filtered_events_can_be_hidden_while_one_is_saved() {
         wait(f, &format!("{IDS} === '5,4,3,2,1'")).await;
         assert_eq!(eval(f, OFFERED).await, "4,2");
         assert_eq!(corrections(f, 3), 1);
+    })
+    .await;
+}
+
+/// A card has the block only once it was offered the button, and then keeps it: a screen reader says a text only if its live region
+/// was there before.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_block_is_there_only_for_a_false_alarm_and_outlives_its_button() {
+    on_recent("admin-1", 360, async |f| {
+        assert_eq!(eval(f, WITH_BLOCK).await, "4,3,2");
+        eval(f, &format!("window.region = {}.querySelector('[role=status]'); true", card(3))).await;
+        eval(f, &format!("{}.click()", button(3))).await;
+        wait(f, &says(3, SAVED, false)).await;
+        let same = format!("window.region.isConnected && window.region === {}.querySelector('[role=status]') && window.region.getClientRects().length > 0 && window.region.textContent", card(3));
+        assert_eq!(eval(f, &same).await, SAVED, "said in the region that was there before");
+        // One that turns real without a click keeps an empty block that nobody sees.
+        f.world().judge_event(2, Verdict::Real).unwrap();
+        wait(f, &format!("{} === null", button(2))).await;
+        assert_eq!(eval(f, WITH_BLOCK).await, "4,3,2");
+        let seen = format!("{}.querySelector('.event-review').getClientRects().length", card(2));
+        assert_eq!(eval(f, &seen).await, 0);
+        // And a card of its own page load has none.
+        open_recent(f).await;
+        wait(f, &format!("{IDS} === '5,3,2,1'")).await;
+        assert_eq!(eval(f, WITH_BLOCK).await, "");
     })
     .await;
 }
