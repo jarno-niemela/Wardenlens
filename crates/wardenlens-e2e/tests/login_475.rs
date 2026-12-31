@@ -286,7 +286,7 @@ async fn layout(f: &Fixture, width: u32) {
     let got = f
         .page()
         .evaluate(&format!(
-            "(() => {{ const r = (s) => document.querySelector(s).getBoundingClientRect(); const form = r('#login-form'); return {{ width: innerWidth === {width}, noOverflow: document.documentElement.scrollWidth <= innerWidth && form.left >= -0.5 && form.right <= innerWidth + 0.5, labelled: document.getElementById('login-username').labels.length === 1 && document.getElementById('login-password').labels.length === 1, targets: [...document.querySelectorAll('#login-form input, #login-form button, #login-form a')].length === 3 && [...document.querySelectorAll('#login-form input, #login-form button, #login-form a')].every((c) => {{ const b = c.getBoundingClientRect(); return b.height >= 44 && b.width >= 44; }}) }}; }})()"
+            "(() => {{ const r = (s) => document.querySelector(s).getBoundingClientRect(); const form = r('#login-form'); return {{ width: innerWidth === {width}, noOverflow: document.documentElement.scrollWidth <= innerWidth && form.left >= -0.5 && form.right <= innerWidth + 0.5, labelled: document.getElementById('login-username').labels.length === 1 && document.getElementById('login-password').labels.length === 1, targets: [...document.querySelectorAll('#login-form input, #login-form button, #login-form a')].length === 4 && [...document.querySelectorAll('#login-form input, #login-form button, #login-form a')].every((c) => {{ const b = c.getBoundingClientRect(); return b.height >= 44 && b.width >= 44; }}) }}; }})()"
         ))
         .await
         .unwrap();

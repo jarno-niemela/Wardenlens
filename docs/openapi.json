@@ -583,7 +583,7 @@
             "type": "string"
           },
           "username": {
-            "description": "The login name; lowercased by the server.",
+            "description": "The login name; the server ignores spaces and line breaks around it and lowercases it.",
             "type": "string"
           }
         },
