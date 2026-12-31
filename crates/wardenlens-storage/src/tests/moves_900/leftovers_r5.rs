@@ -201,3 +201,81 @@ fn an_archive_is_used_again_after_the_retry_of_the_main_disk_worked() {
         assert!(moved, "{actions} actions");
     }
 }
+
+/// All video of the main disk refused and is repaired, but a large folder of its quarantine goes on
+/// refusing. The retry of the video does not wait for the end of the folder.
+#[test]
+fn a_repaired_main_disk_gets_free_although_its_quarantine_still_refuses() {
+    for (actions, refusing) in [(1, 60), (3, 240), (8, 760)] {
+        let env = Env::new();
+        for n in 0..20 {
+            env.add("cam-1", n, SEG, Tier::Hot);
+        }
+        quarantine(&env.hot, refusing);
+        std::fs::remove_file(env.arch.join(crate::ARCHIVE_MARKER)).unwrap();
+        let start = Start {
+            hot_cap: 4_000_000,
+            hot_free: 10_500,
+            hot_floor: 2,
+            arch_free: 50_000,
+            actions,
+            ..SMALL
+        };
+        let mut w = World::over_with(env, &start, 20, |mut cfg| {
+            cfg.policy.emergency_reserve_bytes = 80_000;
+            cfg
+        });
+        w.state.lock().unwrap().pinned = vec![(Tier::Hot, "_quarantine"), (Tier::Hot, "cam-1")];
+        let mut before = 0;
+        for t in 0..85 {
+            if t == 75 {
+                before = w.state.lock().unwrap().refused;
+            }
+            w.record(SEG);
+            w.tick();
+        }
+        assert!(w.lost > 0, "the main disk is full");
+        let refused = w.state.lock().unwrap().refused - before;
+        assert!(refused >= 5 * actions, "the quarantine is still tried");
+        w.state.lock().unwrap().pinned.pop();
+        let took = (1..=18).find(|_| {
+            w.record(SEG);
+            w.tick().deleted > 0
+        });
+        assert!(took.is_some(), "{actions} actions");
+    }
+}
+
+/// One segment of the main disk goes on refusing. That does not keep a given-up archive, repaired by
+/// now, from being used again.
+#[test]
+fn an_archive_is_used_again_although_a_segment_of_the_main_disk_refuses() {
+    for actions in [3, 8] {
+        let env = Env::new();
+        for n in 0..60 {
+            let tier = if n < 30 { Tier::Archive } else { Tier::Hot };
+            let camera = if n == 30 { "cam-9" } else { "cam-1" };
+            env.add(camera, n, SEG, tier);
+        }
+        let start = Start {
+            hot_cap: 600_000,
+            hot_free: 12_500,
+            hot_floor: 2,
+            actions,
+            ..SMALL
+        };
+        let mut w = World::over(env, &start, 60);
+        w.state.lock().unwrap().pinned = vec![(Tier::Hot, "cam-9"), (Tier::Archive, "cam-1")];
+        for _ in 0..60 {
+            w.record(SEG);
+            w.tick();
+        }
+        w.state.lock().unwrap().pinned.pop();
+        let moved = (0..40).any(|_| {
+            w.record(SEG);
+            w.tick().moved > 0
+        });
+        assert!(moved, "{actions} actions");
+        assert_eq!(w.lost, 0, "{actions} actions");
+    }
+}
