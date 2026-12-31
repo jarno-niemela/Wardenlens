@@ -154,9 +154,13 @@ where
         Ok(())
     }
 
-    /// Answers a refusal before the password check and logs it, sampled by its own count (#919).
+    /// Answers a refusal before the password check and logs it, sampled; a refused origin has its own count (#919).
     fn refuse_early(&self, reason: Early, peer: Option<IpAddr>, origin: &str) -> Response {
-        if self.sample_early_refusal() {
+        let sampled = match reason {
+            Early::Origin => self.sample_refused_origin(),
+            _ => self.sample_early_refusal(),
+        };
+        if sampled {
             tracing::warn!(
                 peer = peer.map(tracing::field::display), ?reason, %origin,
                 "login refused before the password check (sampled)"

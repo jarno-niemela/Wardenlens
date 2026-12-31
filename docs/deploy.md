@@ -380,16 +380,17 @@ path: a phone that opens `https://192.0.2.10:8080/live` needs `https://192.0.2.1
 2. The certificate must name the same host name or address (see above), and the phone must accept the certificate.
 3. Restart the container (`docker compose restart wardenlens`): the list is read at start only.
 
-On an address that is not in the list the login page says "Signing in is not allowed from this address", and the service logs
+On an address that is not in the list the login page says "The server did not accept this address or this browser", and the service logs
 
 ```text
 WARN ... login refused before the password check (sampled) peer=192.0.2.30 reason=Origin origin="https://192.0.2.10:8080"
 ```
 
-`origin` is the address to add, if it is yours. Without quotes it is a word: `absent`, `several` or `unreadable`. The other values of `reason` are
+`origin` is the address to add, if it is yours. `"null"` is no address and cannot be added: the browser hid the address (reload the page to get the
+current version, then try another browser). Without quotes it is a word: `absent`, `several` or `unreadable`. The other values of `reason` are
 `Transport` (plain HTTP from another host), `ContentType`, `Length`, `TooLarge`, `BodyTimeout`, `BodyBroken` and `BodyNotALogin`: something other
-than the address was wrong with the request. The first refusal after a start is logged and then one in 64, so restart before you
-try again if the line is missing. A wrong name or password is the line `login failed (sampled)`, with a count of its own.
+than the address was wrong with the request. The first refused origin after a start is logged and then one in 64, so restart before
+you try again if the line is missing; the other reasons together have a count of their own. A wrong name or password is the line `login failed (sampled)`, with a count of its own.
 
 ### Upgrading a deployment from before ADR 0009
 

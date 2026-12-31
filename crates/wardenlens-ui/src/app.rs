@@ -331,6 +331,10 @@ fn LoginPage(state: RwSignal<SessionState>) -> impl IntoView {
         });
     };
     let on_reveal = move |_| {
+        // Not while a login is pending: the field stays hidden from the submit to the next password.
+        if busy.get_untracked() {
+            return;
+        }
         if let Some(field) = password.get_untracked() {
             reveal_password(&field, shown, !shown.get_untracked());
         }

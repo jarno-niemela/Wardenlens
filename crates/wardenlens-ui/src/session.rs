@@ -290,7 +290,8 @@ pub enum LoginFailure {
     Refused,
     /// [`LoginFailure::Refused`] for a password that begins or ends with white space, which is easy to paste and hard to see.
     RefusedWithEdgeSpace,
-    /// `403 origin_not_allowed` or `insecure_transport`: the password was not looked at.
+    /// `403 origin_not_allowed` or `insecure_transport`: the password was not looked at. The address is not configured, or
+    /// the browser hid it (`Origin: null`); the page cannot tell which.
     Address,
     /// `429`: throttled.
     Throttled,
@@ -311,7 +312,7 @@ impl LoginFailure {
         }
     }
 
-    /// [`Self::Address`] for a `403` whose code says that the address of the page is the cause, else `None`: then
+    /// [`Self::Address`] for a `403` whose code says that the server refused where the request comes from, else `None`: then
     /// [`Self::from_error`] decides.
     pub fn from_address_code(failure: &CallFailure) -> Option<Self> {
         let known = matches!(
@@ -339,7 +340,7 @@ impl LoginFailure {
                  space or a line break."
             }
             Self::Address => {
-                "Signing in is not allowed from this address. Open Wardenlens at one of the addresses configured for it."
+                "The server did not accept this address or this browser. Open Wardenlens at one of the addresses configured for it, or try another browser."
             }
             Self::Throttled => "Too many attempts. Wait a few minutes and try again.",
             Self::Unavailable => "Sign-in unavailable.",
@@ -910,7 +911,7 @@ mod tests {
             assert_eq!(got, want, "{error:?} {code:?}");
         }
         let text = LoginFailure::Address.message();
-        assert!(text.contains("not allowed from this address"), "{text}");
+        assert!(text.contains("this address or this browser"), "{text}");
         for word in ["password", "username", "http", "://"] {
             assert!(!text.contains(word), "{word}: {text}");
         }

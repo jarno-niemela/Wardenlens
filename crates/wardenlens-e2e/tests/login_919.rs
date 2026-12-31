@@ -18,7 +18,7 @@ use wardenlens_e2e::{Fixture, Session, Theme, World, dist, password};
 const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
 const REFUSED: &str = "Sign-in failed. Check the username and password and try again.";
 const EDGE: &str = "Sign-in failed. Check the username and password and try again. The password you entered begins or ends with a space or a line break.";
-const ADDRESS: &str = "Signing in is not allowed from this address. Open Wardenlens at one of the addresses configured for it.";
+const ADDRESS: &str = "The server did not accept this address or this browser. Open Wardenlens at one of the addresses configured for it, or try another browser.";
 const WIDTHS: [u32; 2] = [360, 1280];
 
 /// Keeps the body of every request the page sends in `window.sent`; with `window.answer` set (`[status, body]`) the
@@ -251,6 +251,54 @@ async fn the_fields_do_not_make_a_phone_zoom_in_or_correct_the_text() {
                 "{id}"
             );
         }
+    })
+    .await;
+}
+
+/// While a login is pending the button does nothing, so the next password is not typed in clear after the answer.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_button_does_nothing_while_a_login_is_pending() {
+    on_login(async |f, page| {
+        page.evaluate("(() => { window.fetch = () => new Promise((ok) => { window.release = () => ok(new Response('{}', { status: 401 })); }); return true; })()")
+            .await
+            .unwrap();
+        fill_in(page, "viewer-1", "secret words").await;
+        click(page, f.browser().layers(), "#login-submit").await;
+        f.wait_for("typeof window.release === 'function'").await.unwrap();
+        let hidden = "document.getElementById('login-password').type === 'password' && document.getElementById('login-reveal').getAttribute('aria-pressed') === 'false'";
+        click(page, f.browser().layers(), "#login-reveal").await;
+        assert_eq!(page.evaluate(hidden).await.unwrap(), json!(true), "pending");
+        page.evaluate("(() => { window.release(); return true; })()").await.unwrap();
+        f.wait_for("document.getElementById('login-error') !== null").await.unwrap();
+        assert_eq!(page.evaluate(hidden).await.unwrap(), json!(true), "after the answer");
+        click(page, f.browser().layers(), "#login-reveal").await;
+        assert_eq!(page.evaluate(hidden).await.unwrap(), json!(false), "it works again");
+    })
+    .await;
+}
+
+/// The page's own policy (`no-referrer`) makes a browser that follows the Fetch standard send `Origin: null` with a changing
+/// request. Each such request goes through one function that sets another policy: seen here for the login and the logout.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_changing_request_does_not_take_the_no_referrer_policy_of_the_page() {
+    on_login(async |f, page| {
+        page.evaluate("(() => { const real = window.fetch; window.changes = []; window.fetch = (...a) => { const r = new Request(...a); if (r.method !== 'GET') window.changes.push([r.method, r.mode, r.referrerPolicy]); return real(...a); }; return true; })()")
+            .await
+            .unwrap();
+        fill_in(page, "viewer-1", password()).await;
+        click(page, f.browser().layers(), "#login-submit").await;
+        f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+        click(page, f.browser().layers(), "#logout-button").await;
+        f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+        assert_eq!(
+            page.evaluate("window.changes").await.unwrap(),
+            json!([
+                ["POST", "same-origin", "same-origin"],
+                ["DELETE", "same-origin", "same-origin"]
+            ])
+        );
     })
     .await;
 }

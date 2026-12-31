@@ -218,10 +218,10 @@ async fn a_body_that_never_ends_and_one_that_breaks_are_logged_with_their_own_re
     }
 }
 
-/// One line for the first of 64, with a count of its own: refused origins do not use up the lines of failed logins and
-/// throttle refusals, and those do not use up the lines of refused origins.
+/// One line for the first of 64, with a count of its own: refused origins do not use up the lines of failed logins,
+/// throttle refusals and other early refusals, and those do not use up the lines of refused origins.
 #[tokio::test]
-async fn early_refusals_are_sampled_by_their_own_count() {
+async fn refused_origins_are_sampled_by_their_own_count() {
     crate::tests::capture();
     let h = harness();
     let refused = || sentinel(&["https://phone.example"]).peer("203.0.113.40:1");
@@ -234,11 +234,24 @@ async fn early_refusals_are_sampled_by_their_own_count() {
         h.svc.sample_refusal(),
         "the first throttle refusal is logged"
     );
+    // The other reasons share one count, which the refused origins have not touched.
+    let not_json = || {
+        req(Method::POST, "/api/v1/session")
+            .h("origin", ORIGIN_OK)
+            .peer("203.0.113.43:1")
+    };
+    for _ in 0..64 {
+        send(&h, not_json()).await;
+    }
+    assert_eq!(lines("203.0.113.43:1").len(), 1, "the first of 64");
     send(&h, refused()).await;
     assert_eq!(lines("203.0.113.40:1").len(), 2, "the 65th");
+    send(&h, not_json()).await;
+    assert_eq!(lines("203.0.113.43:1").len(), 2, "the 65th");
 
     let h = harness();
     assert!(h.svc.sample_failure() && h.svc.sample_refusal());
+    send(&h, not_json().peer("203.0.113.44:1")).await;
     send(&h, refused().peer("203.0.113.41:1")).await;
     assert_eq!(lines("203.0.113.41:1").len(), 1);
 }
