@@ -540,3 +540,22 @@ async fn the_rehash_on_login_meets_a_held_writer_and_leaves_the_old_hash() {
     assert_ne!(stored[0].password_hash.expose(), OLD_HASH, "rehashed");
     s.served.stop().await;
 }
+
+/// #879: an admin's list of users does not wait behind callers who are not known yet, and the list
+/// for the snapshot of the logins does not take a place of the known ones.
+#[tokio::test(start_paused = true)]
+async fn the_list_of_an_admin_works_while_the_share_before_the_login_is_taken() {
+    let (fx, _) = stepped();
+    fx.add_user("alice", CURRENT_HASH);
+    let pre = fx.index.cell.preauth_permits();
+    let flood: Vec<_> = (0..pre.available_permits())
+        .map(|_| Arc::clone(&pre).try_acquire_owned().unwrap())
+        .collect();
+    let wait = Duration::from_secs(30);
+    let list = tokio::time::timeout(wait, fx.index.list_authenticated()).await;
+    assert_eq!(list.expect("a place for a known caller").unwrap().len(), 1);
+    let plain = tokio::time::timeout(wait, UserStore::list(&fx.index)).await;
+    assert!(!matches!(plain, Ok(Ok(_))), "{plain:?}");
+    drop(flood);
+    assert_eq!(UserStore::list(&fx.index).await.unwrap().len(), 1);
+}

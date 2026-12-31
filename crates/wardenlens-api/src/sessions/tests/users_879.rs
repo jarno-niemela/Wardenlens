@@ -449,3 +449,78 @@ async fn a_request_refused_for_the_mark_or_the_check_keeps_no_session_alive() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(h.fake.with(|d| d.flushes), 0);
 }
+
+/// The caller is known, so the list does not take a place of those who are not (a flood of logins).
+#[tokio::test]
+async fn the_list_reads_through_the_share_of_known_callers() {
+    let h = harness();
+    let app = full_app(&h, ROUTES);
+    let a = admin(&h, &app).await;
+    let (lists, plain) = h.fake.with(|d| (d.lists, d.plain_lists));
+    assert_eq!(to(&app, a.get(USERS)).await.status(), StatusCode::OK);
+    let after = h.fake.with(|d| (d.lists, d.plain_lists));
+    assert_eq!(after, (lists + 1, plain));
+}
+
+/// A client that goes away while the store works: the change is made and the log has its line.
+#[tokio::test]
+async fn a_client_that_disconnects_does_not_cost_the_line_of_the_log() {
+    capture();
+    for (n, user, line) in [(0, 9001, "user added"), (1, 9002, "user changed")] {
+        let fake = Fake::default();
+        let h = harness_with(fake.clone(), config(true, true, Environment::Production));
+        // An id that no other test has, because all share one log.
+        let hash = h.codec.hash(&SecretString::from(PW)).unwrap();
+        fake.add_user(user, "root", &hash, Role::Admin);
+        fake.add_user(1, "alice", &hash, Role::Viewer);
+        let app = full_app(&h, ROUTES);
+        let a = admin(&h, &app).await;
+        let latch = Arc::new(Notify::new());
+        fake.with(|d| d.change_latch = Some(Arc::clone(&latch)));
+        let request = changes(&a).remove(n);
+        let task = tokio::spawn({
+            let app = app.clone();
+            async move { to(&app, request).await }
+        });
+        fake.reached.notified().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let has_line = || {
+            let by = format!("by={user}");
+            captured()
+                .lines()
+                .any(|l| l.contains(line) && l.contains(&by))
+        };
+        assert!(!has_line());
+        latch.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !has_line() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the line of a change that was made");
+        let made = fake.with(|d| {
+            let carol = d.users.iter().any(|u| u.name.as_str() == "carol");
+            let alice = d.users.iter().find(|u| u.name.as_str() == "alice");
+            [carol, alice.unwrap().role == Role::Admin]
+        });
+        assert!(made[n]);
+    }
+}
+
+/// The count of the logins cannot be read: `503`, and nothing was changed. No read comes after the
+/// change, so nothing but the change itself decides about the answer.
+#[tokio::test]
+async fn a_change_whose_answer_cannot_be_made_is_not_made() {
+    let h = harness();
+    let app = full_app(&h, ROUTES);
+    let a = admin(&h, &app).await;
+    let before = state(&h);
+    h.fake.with(|d| d.fail_count = true);
+    let change = || changes(&a).remove(1);
+    let (status, _) = error_of(to(&app, change()).await).await;
+    assert_eq!((status, state(&h)), (503, before));
+    h.fake.with(|d| d.fail_count = false);
+    assert_eq!(to(&app, change()).await.status(), StatusCode::OK);
+}

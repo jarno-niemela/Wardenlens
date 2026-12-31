@@ -18,14 +18,19 @@ fn with(values: &[&str]) -> HeaderMap {
     h
 }
 
+/// The user of session `n`: eight sessions each, as the store allows.
+fn user(n: usize) -> UserId {
+    UserId::new(i64::try_from((n / MAX_SESSIONS_PER_USER).saturating_add(1)).unwrap()).unwrap()
+}
+
 fn grant(t: &FreshTokens, n: usize) -> String {
-    t.grant(&session(n)).unwrap().fresh_token
+    t.grant(&session(n), user(n)).unwrap().fresh_token
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_token_counts_for_600_seconds_and_not_a_millisecond_more() {
     let t = FreshTokens::default();
-    let check = t.grant(&session(1)).unwrap();
+    let check = t.grant(&session(1), user(1)).unwrap();
     assert_eq!(check.valid_secs, 600);
     let headers = with(&[&check.fresh_token]);
     assert!(t.is_fresh(&session(1), &headers));
@@ -100,10 +105,30 @@ async fn the_map_is_bounded_and_gives_up_the_oldest() {
     assert_eq!(t.entries().len(), 1);
 }
 
+/// The logins of one user, however many, take only the places of that user.
+#[tokio::test(start_paused = true)]
+async fn a_user_with_many_logins_pushes_out_only_their_own_checks() {
+    let t = FreshTokens::default();
+    let (admin, viewer) = (UserId::new(1).unwrap(), UserId::new(2).unwrap());
+    let admins = t.grant(&session(0), admin).unwrap().fresh_token;
+    let mut viewers = Vec::new();
+    for n in 1..=MAX_SESSIONS + 1 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        viewers.push((n, t.grant(&session(n), viewer).unwrap().fresh_token));
+    }
+    assert!(t.is_fresh(&session(0), &with(&[&admins])));
+    assert_eq!(t.entries().len(), 1 + MAX_SESSIONS_PER_USER);
+    // The newest eight are left.
+    let kept = |(n, token): &&(usize, String)| t.is_fresh(&session(*n), &with(&[token]));
+    let kept: Vec<usize> = viewers.iter().filter(kept).map(|(n, _)| *n).collect();
+    let newest: Vec<usize> = (MAX_SESSIONS - 6..=MAX_SESSIONS + 1).collect();
+    assert_eq!(kept, newest);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_server_keeps_no_token_and_debug_shows_none() {
     let t = FreshTokens::default();
-    let check = t.grant(&session(1)).unwrap();
+    let check = t.grant(&session(1), user(1)).unwrap();
     assert_eq!(format!("{check:?}"), "FreshCheck(<redacted>)");
     let raw = URL_SAFE_NO_PAD.decode(&check.fresh_token).unwrap();
     let kept = t.entries().values().next().unwrap().token_sha256;

@@ -160,7 +160,10 @@ where
         .await;
     match checked {
         Err(refusal) => *refusal,
-        Ok(Outcome::Confirmed) => match svc.fresh.grant(&asked.caller.session.digest) {
+        Ok(Outcome::Confirmed) => match svc
+            .fresh
+            .grant(&asked.caller.session.digest, asked.caller.user.id)
+        {
             Ok(check) => {
                 let mut resp = Json(check).into_response();
                 no_store(&mut resp);
@@ -193,7 +196,7 @@ where
         (status = 415, description = "Not `application/json`", body = ErrorBody),
         (status = 422, description = "`invalid_password`: the new password is not 12 to 256 bytes, holds a NUL, or is the name of the user or the current password", body = ErrorBody),
         (status = 429, description = "Throttled together with the logins of this name; `Retry-After`", body = ErrorBody),
-        (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
+        (status = 503, description = "Unavailable; `Retry-After: 5`. The password may have been changed all the same: ask `GET /api/v1/session` again", body = ErrorBody)
     ),
     security(("session_cookie" = []))
 )]

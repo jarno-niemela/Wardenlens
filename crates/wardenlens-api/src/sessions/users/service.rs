@@ -123,42 +123,37 @@ where
             .collect())
     }
 
-    async fn user_dto(&self, id: UserId) -> Result<UserDto, Refusal> {
-        let found = self
-            .users
-            .find(id)
-            .await
-            .map_err(|e| Box::new(store_failed(e)))?;
-        let user = found.ok_or_else(|| Box::new(not_found()))?;
-        let logins = self.logins().await?;
-        Ok(UserDto::new(&user, logins.get(&id).copied().unwrap_or(0)))
-    }
-
-    /// Makes a change in the name of the session of `by`.
+    /// Makes a change in the name of the session of `by`. A task of its own makes it and writes the
+    /// line of the log, so a client that goes away in the middle does not cost the line.
     pub(super) async fn apply(
-        &self,
+        self: &Arc<Self>,
         by: &Authed,
         id: UserId,
         change: UserChange,
-    ) -> Result<(), Refusal> {
+    ) -> Result<UserChangeOutcome, Refusal> {
         let actor = Actor::Session(by.session.digest.clone());
-        let (user, now) = (UserRef::Id(id), self.now_ms()?);
-        let done = self.users.change(&actor, &user, &change, now);
-        match done.await.map_err(|e| Box::new(change_refused(e)))? {
-            UserChangeOutcome::NotFound => Err(Box::new(not_found())),
-            UserChangeOutcome::Same => Ok(()),
-            UserChangeOutcome::Changed => {
-                let (by, user) = (by.user.id.get(), id.get());
-                tracing::info!(by, user, change = word(&change), "user changed");
-                Ok(())
+        let (by, now) = (by.user.id.get(), self.now_ms()?);
+        let svc = Arc::clone(self);
+        let done = tokio::spawn(async move {
+            let user = UserRef::Id(id);
+            let done = svc.users.change(&actor, &user, &change, now).await;
+            if matches!(done, Ok(UserChangeOutcome::Changed)) {
+                let (user, change) = (id.get(), word(&change));
+                tracing::info!(by, user, change, "user changed");
             }
+            done
+        });
+        let done = done.await.map_err(|_| Box::new(unavailable()))?;
+        match done.map_err(|e| Box::new(change_refused(e)))? {
+            UserChangeOutcome::NotFound => Err(Box::new(not_found())),
+            made => Ok(made),
         }
     }
 
     pub(super) async fn list(&self) -> Result<UserList, Refusal> {
         let users = self
             .users
-            .list()
+            .list_authenticated()
             .await
             .map_err(|e| Box::new(store_failed(e)))?;
         let logins = self.logins().await?;
@@ -168,7 +163,8 @@ where
         })
     }
 
-    pub(super) async fn add(&self, req: Request) -> Result<AddedUser, Refusal> {
+    /// Adds a user; in a task of its own like [`Self::apply`].
+    pub(super) async fn add(self: &Arc<Self>, req: Request) -> Result<AddedUser, Refusal> {
         let by = session_of(&req)?;
         let body: NewUserRequest = body_of(req).await?;
         let name = Username::parse(body.name.trim()).map_err(|_| {
@@ -183,18 +179,18 @@ where
             password_origin: PasswordOrigin::Generated,
             now: self.now_ms()?,
         };
-        let actor = Actor::Session(by.session.digest);
-        let id = self
-            .users
-            .add(&actor, &user)
-            .await
-            .map_err(|e| Box::new(add_refused(e)))?;
-        tracing::info!(
-            by = by.user.id.get(),
-            user = id.get(),
-            role = user.role.as_str(),
-            "user added"
-        );
+        let (actor, by) = (Actor::Session(by.session.digest), by.user.id.get());
+        let (svc, new) = (Arc::clone(self), user.clone());
+        let added = tokio::spawn(async move {
+            let added = svc.users.add(&actor, &new).await;
+            if let Ok(id) = &added {
+                let (user, role) = (id.get(), new.role.as_str());
+                tracing::info!(by, user, role, "user added");
+            }
+            added
+        });
+        let added = added.await.map_err(|_| Box::new(unavailable()))?;
+        let id = added.map_err(|e| Box::new(add_refused(e)))?;
         Ok(AddedUser {
             user: UserDto {
                 id: id.get(),
@@ -213,7 +209,7 @@ where
     }
 
     pub(super) async fn reset(
-        &self,
+        self: &Arc<Self>,
         id: UserId,
         req: Request,
     ) -> Result<GeneratedPassword, Refusal> {
@@ -229,14 +225,33 @@ where
         })
     }
 
-    pub(super) async fn change(&self, id: UserId, req: Request) -> Result<UserDto, Refusal> {
+    pub(super) async fn change(
+        self: &Arc<Self>,
+        id: UserId,
+        req: Request,
+    ) -> Result<UserDto, Refusal> {
         let by = session_of(&req)?;
         let change = match body_of(req).await? {
             UserChangeRequest::Role(role) => UserChange::Role(role.into()),
             UserChangeRequest::Disabled(true) => UserChange::Disable,
             UserChangeRequest::Disabled(false) => UserChange::Enable,
         };
-        self.apply(&by, id, change).await?;
-        self.user_dto(id).await
+        // Everything that can fail is read before the change, so that a change that was made is never
+        // answered as if it was not.
+        let user = self.users.find(id).await;
+        let user = user.map_err(|e| Box::new(store_failed(e)))?;
+        let logins = self.logins().await?.get(&id).copied().unwrap_or(0);
+        let made = self.apply(&by, id, change.clone()).await?;
+        // `apply` refuses an unknown user, after it looked at who asks.
+        let mut user = user.ok_or_else(|| Box::new(not_found()))?;
+        let mut ended = made == UserChangeOutcome::Changed;
+        match change {
+            UserChange::Role(role) => user.role = role,
+            UserChange::Disable => user.disabled = true,
+            // It ends no login.
+            UserChange::Enable => (user.disabled, ended) = (false, false),
+            UserChange::Delete | UserChange::Password { .. } => {}
+        }
+        Ok(UserDto::new(&user, if ended { 0 } else { logins }))
     }
 }

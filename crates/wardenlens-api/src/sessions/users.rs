@@ -89,7 +89,7 @@ where
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),
         (status = 422, description = "`invalid_name`", body = ErrorBody),
-        (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
+        (status = 503, description = "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again", body = ErrorBody)
     ),
     security(("session_cookie" = []))
 )]
@@ -123,7 +123,7 @@ where
         (status = 409, description = "`own_account`, or `last_admin` (no active admin would be left)", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),
-        (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
+        (status = 503, description = "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again", body = ErrorBody)
     ),
     security(("session_cookie" = []))
 )]
@@ -157,7 +157,7 @@ where
         (status = 403, description = "`fresh_check_required`, `password_change_required`, `csrf_failed`, `origin_not_allowed`, or `forbidden` (not an admin, or an API token)", body = ErrorBody),
         (status = 404, description = "No such user", body = ErrorBody),
         (status = 409, description = "`own_account`, or `last_admin` (no active admin would be left)", body = ErrorBody),
-        (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
+        (status = 503, description = "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again", body = ErrorBody)
     ),
     security(("session_cookie" = []))
 )]
@@ -179,7 +179,7 @@ where
         Err(refusal) => return *refusal,
     };
     match svc.apply(&by, id, UserChange::Delete).await {
-        Ok(()) => {
+        Ok(_) => {
             let mut resp = StatusCode::NO_CONTENT.into_response();
             no_store(&mut resp);
             resp
@@ -207,7 +207,7 @@ where
         (status = 409, description = "`own_account`", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),
-        (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
+        (status = 503, description = "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again", body = ErrorBody)
     ),
     security(("session_cookie" = []))
 )]

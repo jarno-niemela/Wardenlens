@@ -400,6 +400,7 @@ fn parse(q: ListQuery) -> Result<Parsed, ()> {
         (status = 200, description = "A page of events, newest first", body = EventList),
         (status = 400, description = "A malformed or inconsistent parameter", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
+        (status = 403, description = "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`", body = ErrorBody),
         (status = 500, description = "The listing failed", body = ErrorBody),
         (status = 503, description = "The service has no event source yet, or the credential lookup did not answer in time; `Retry-After: 5` for the latter", body = ErrorBody)
     )

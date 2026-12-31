@@ -16,7 +16,8 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::time::Instant;
 use utoipa::ToSchema;
-use wardenlens_core::session::{MAX_SESSIONS, SessionDigest};
+use wardenlens_core::session::{MAX_SESSIONS, MAX_SESSIONS_PER_USER, SessionDigest};
+use wardenlens_core::user::UserId;
 
 use crate::session_codec::RandomUnavailable;
 
@@ -44,6 +45,7 @@ impl std::fmt::Debug for FreshCheck {
 }
 
 struct Entry {
+    user: UserId,
     token_sha256: [u8; 32],
     since: Instant,
 }
@@ -54,25 +56,45 @@ impl Entry {
     }
 }
 
-/// The valid tokens, one per session and at most [`MAX_SESSIONS`].
+/// Drops the oldest of the entries that `counts` picks when they are `max` or more, so that one more
+/// fits.
+fn make_room(entries: &mut Entries, max: usize, counts: impl Fn(&Entry) -> bool) {
+    let picked = || entries.iter().filter(|(_, e)| counts(e));
+    if picked().count() < max {
+        return;
+    }
+    if let Some(key) = picked().min_by_key(|(_, e)| e.since).map(|(key, _)| *key) {
+        entries.remove(&key);
+    }
+}
+
+type Entries = HashMap<[u8; 32], Entry>;
+
+/// The valid tokens: one per session, at most [`MAX_SESSIONS_PER_USER`] of a user, so that nobody's
+/// logins push out the check of another user, and at most [`MAX_SESSIONS`].
 #[derive(Default)]
 pub(super) struct FreshTokens {
-    entries: Mutex<HashMap<[u8; 32], Entry>>,
+    entries: Mutex<Entries>,
 }
 
 impl FreshTokens {
-    fn entries(&self) -> MutexGuard<'_, HashMap<[u8; 32], Entry>> {
+    fn entries(&self) -> MutexGuard<'_, Entries> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A new token for `session`, in place of the one it had.
+    /// A new token for `session` of `user`, in place of the one it had.
     ///
     /// # Errors
     /// [`RandomUnavailable`] when the OS random source fails; the session keeps what it had.
-    pub(super) fn grant(&self, session: &SessionDigest) -> Result<FreshCheck, RandomUnavailable> {
+    pub(super) fn grant(
+        &self,
+        session: &SessionDigest,
+        user: UserId,
+    ) -> Result<FreshCheck, RandomUnavailable> {
         let mut token = [0u8; TOKEN_BYTES];
         getrandom::fill(&mut token).map_err(|_| RandomUnavailable)?;
         let entry = Entry {
+            user,
             token_sha256: Sha256::digest(token).into(),
             since: Instant::now(),
         };
@@ -80,12 +102,8 @@ impl FreshTokens {
         // The sessions of old entries may be gone; nothing else tells this map.
         entries.retain(|_, e| !e.is_over());
         entries.remove(session.as_bytes());
-        if entries.len() >= MAX_SESSIONS {
-            let oldest = entries.iter().min_by_key(|(_, e)| e.since);
-            if let Some(key) = oldest.map(|(key, _)| *key) {
-                entries.remove(&key);
-            }
-        }
+        make_room(&mut entries, MAX_SESSIONS_PER_USER, |e| e.user == user);
+        make_room(&mut entries, MAX_SESSIONS, |_| true);
         entries.insert(*session.as_bytes(), entry);
         Ok(FreshCheck {
             fresh_token: URL_SAFE_NO_PAD.encode(token),

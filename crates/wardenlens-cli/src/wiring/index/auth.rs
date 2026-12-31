@@ -80,6 +80,10 @@ impl UserStore for SharedIndex {
         self.auth_read_preauth(Index::list_users).await
     }
 
+    async fn list_authenticated(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
+        self.auth_read(Index::list_users).await
+    }
+
     async fn find(&self, id: UserId) -> Result<Option<UserRecord>, AuthStoreError> {
         self.auth_read(move |i| i.find_user(id)).await
     }

@@ -377,6 +377,6 @@ fn respond<U, S>(svc: &SessionService<U, S>, outcome: Outcome) -> Response {
 pub(super) fn granted<U, S>(svc: &SessionService<U, S>, g: &Granted) -> Response {
     let cookie = svc.session_cookie(&g.id, &g.record, g.record.created_at);
     let mut body: Bootstrap = svc.bootstrap(&g.user, &g.id, &g.record);
-    body.fresh = svc.fresh.grant(&g.record.digest).ok();
+    body.fresh = svc.fresh.grant(&g.record.digest, g.user.id).ok();
     bootstrap_response(body, Some(cookie))
 }

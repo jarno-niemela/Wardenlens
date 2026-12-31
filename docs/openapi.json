@@ -1307,6 +1307,16 @@
             },
             "description": "Missing or invalid bearer token"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -1375,6 +1385,16 @@
               }
             },
             "description": "Missing or invalid bearer token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
           },
           "404": {
             "content": {
@@ -1486,6 +1506,16 @@
               }
             },
             "description": "Missing or invalid credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
           },
           "404": {
             "content": {
@@ -1620,7 +1650,7 @@
                 }
               }
             },
-            "description": "A `remote` client may not use HTTP live (`transport_not_allowed`): it uses the WebSocket"
+            "description": "A `remote` client may not use HTTP live (`transport_not_allowed`): it uses the WebSocket; or `password_change_required` (the session's user must change a generated password first)"
           },
           "404": {
             "content": {
@@ -1750,7 +1780,7 @@
                 }
               }
             },
-            "description": "A cookie upgrade without an allowed `Origin`, or a foreign `Origin`"
+            "description": "A cookie upgrade without an allowed `Origin`, or a foreign `Origin`; or `password_change_required` (the session's user must change a generated password first)"
           },
           "404": {
             "content": {
@@ -1874,6 +1904,16 @@
               }
             },
             "description": "Missing or invalid credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
           },
           "404": {
             "content": {
@@ -2043,6 +2083,16 @@
             },
             "description": "Missing or invalid credential"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -2102,7 +2152,7 @@
                 }
               }
             },
-            "description": "A cookie upgrade without an allowed `Origin`, or a foreign `Origin`"
+            "description": "A cookie upgrade without an allowed `Origin`, or a foreign `Origin`; or `password_change_required` (the session's user must change a generated password first)"
           },
           "429": {
             "content": {
@@ -2192,7 +2242,7 @@
                 }
               }
             },
-            "description": "A cookie-authenticated request without the CSRF header (`csrf_failed`)"
+            "description": "A cookie-authenticated request without the CSRF header (`csrf_failed`); or `password_change_required` (the session's user must change a generated password first)"
           },
           "503": {
             "content": {
@@ -2426,7 +2476,7 @@
                 }
               }
             },
-            "description": "Unavailable; `Retry-After: 5`"
+            "description": "Unavailable; `Retry-After: 5`. The password may have been changed all the same: ask `GET /api/v1/session` again"
           }
         },
         "security": [
@@ -2469,7 +2519,7 @@
                 }
               }
             },
-            "description": "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)"
+            "description": "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`); or `password_change_required` (the session's user must change a generated password first)"
           },
           "503": {
             "content": {
@@ -2540,7 +2590,7 @@
                 }
               }
             },
-            "description": "`csrf_failed` or `origin_not_allowed`"
+            "description": "`csrf_failed` or `origin_not_allowed`; or `password_change_required` (the session's user must change a generated password first)"
           },
           "413": {
             "content": {
@@ -2607,6 +2657,16 @@
               }
             },
             "description": "Missing or invalid bearer token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
           },
           "503": {
             "content": {
@@ -2705,6 +2765,16 @@
             },
             "description": "Missing or invalid bearer token"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -2795,6 +2865,16 @@
               }
             },
             "description": "Missing or invalid bearer token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
           },
           "404": {
             "content": {
@@ -3193,6 +3273,16 @@
             },
             "description": "Missing or invalid bearer token"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -3381,7 +3471,7 @@
                 }
               }
             },
-            "description": "Unavailable; `Retry-After: 5`"
+            "description": "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again"
           }
         },
         "security": [
@@ -3468,7 +3558,7 @@
                 }
               }
             },
-            "description": "Unavailable; `Retry-After: 5`"
+            "description": "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again"
           }
         },
         "security": [
@@ -3600,7 +3690,7 @@
                 }
               }
             },
-            "description": "Unavailable; `Retry-After: 5`"
+            "description": "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again"
           }
         },
         "security": [
@@ -3809,7 +3899,7 @@
                 }
               }
             },
-            "description": "Unavailable; `Retry-After: 5`"
+            "description": "Unavailable; `Retry-After: 5`. The change may have been made all the same: read the users again"
           }
         },
         "security": [

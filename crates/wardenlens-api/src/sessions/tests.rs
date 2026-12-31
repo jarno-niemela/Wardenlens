@@ -67,13 +67,19 @@ struct Db {
     find_session_error: Option<AuthStoreError>,
     /// `UserStore::find` fails with this.
     find_user_error: Option<AuthStoreError>,
+    /// `UserStore::list` calls: the share of callers who are not known yet.
+    plain_lists: u32,
     /// `SessionStore::find` calls, and `find_authenticated` calls (#490: a re-validation asks
     /// through the authenticated share).
     plain_finds: u32,
     authenticated_finds: u32,
+    /// `SessionStore::count_active` fails.
+    fail_count: bool,
     /// `UserAdmin::add` and `UserAdmin::change` of an admin fail with this.
     add_error: Option<AddUserError>,
     change_error: Option<UserChangeError>,
+    /// When set, both wait for it.
+    change_latch: Option<Arc<Notify>>,
 }
 
 impl Db {
@@ -141,6 +147,13 @@ impl Fake {
         }
         Ok(self.with(|db| db.sessions.iter().find(|s| s.digest.ct_eq(d)).cloned()))
     }
+    async fn wait_for_change_latch(&self) {
+        let latch = self.with(|d| d.change_latch.clone());
+        if let Some(latch) = latch {
+            self.reached.notify_one();
+            latch.notified().await;
+        }
+    }
     fn sessions(&self) -> usize {
         self.with(|d| d.sessions.len())
     }
@@ -152,6 +165,10 @@ impl Fake {
 )]
 impl UserStore for Fake {
     async fn list(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
+        self.with(|d| d.plain_lists = d.plain_lists.saturating_add(1));
+        self.list_authenticated().await
+    }
+    async fn list_authenticated(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
         if let Some(latch) = &self.list_latch {
             self.reached.notify_one();
             latch.notified().await;
@@ -201,6 +218,7 @@ impl UserStore for Fake {
 )]
 impl UserAdmin for Fake {
     async fn add(&self, actor: &Actor, user: &NewUser) -> Result<UserId, AddUserError> {
+        self.wait_for_change_latch().await;
         self.with(|d| {
             d.acting_admin(actor, user.now)
                 .ok_or(AddUserError::ActorRefused)?;
@@ -233,6 +251,7 @@ impl UserAdmin for Fake {
         change: &UserChange,
         now: UnixMs,
     ) -> Result<UserChangeOutcome, UserChangeError> {
+        self.wait_for_change_latch().await;
         self.with(|d| {
             let by = d
                 .acting_admin(actor, now)
@@ -405,6 +424,9 @@ impl SessionStore for Fake {
         Ok(())
     }
     async fn count_active(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, AuthStoreError> {
+        if self.with(|d| d.fail_count) {
+            return Err(AuthStoreError::Busy);
+        }
         let mut counts = std::collections::BTreeMap::new();
         self.with(|d| {
             for s in d.sessions.iter().filter(|s| !s.has_ended(now)) {

@@ -61,7 +61,7 @@ fn json_prefs(p: UiPreferences) -> Response {
     responses(
         (status = 200, description = "The preferences", body = Preferences),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)", body = ErrorBody),
+        (status = 403, description = "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`); or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
     ),
     security(("session_cookie" = []))
@@ -90,7 +90,7 @@ where
         (status = 200, description = "Saved; the stored preferences", body = Preferences),
         (status = 400, description = "Not JSON of the right shape (unknown or duplicate key, wrong type)", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "`csrf_failed` or `origin_not_allowed`", body = ErrorBody),
+        (status = 403, description = "`csrf_failed` or `origin_not_allowed`; or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 413, description = "Body over 2 KiB", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),
         (status = 422, description = "A value is out of range, not an integer that fits `i64`, or JSON `null` (`invalid_preferences`)", body = ErrorBody),

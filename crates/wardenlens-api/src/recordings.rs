@@ -224,6 +224,7 @@ impl IntoResponse for ListError {
         (status = 200, description = "A page of segments", body = SegmentList),
         (status = 400, description = "A malformed parameter", body = ErrorBody),
         (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 403, description = "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`", body = ErrorBody),
         (status = 500, description = "The listing failed", body = ErrorBody),
         (status = 503, description = "The index could not be reached within the request's deadline; `Retry-After: 5`", body = ErrorBody)
     )
@@ -510,6 +511,7 @@ pub(crate) fn open_error_response(e: SegmentOpenError) -> Response {
         (status = 206, description = "One byte range", content_type = "video/mp4", body = Vec<u8>),
         (status = 400, description = "A malformed id", body = ErrorBody),
         (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 403, description = "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`", body = ErrorBody),
         (status = 404, description = "No such segment", body = ErrorBody),
         (status = 416, description = "The range selects no byte", body = ErrorBody),
         (status = 500, description = "The segment could not be read", body = ErrorBody),

@@ -125,6 +125,18 @@ pub trait UserStore {
     /// [`AuthStoreError`] when the store fails or a row is corrupt.
     fn list(&self) -> impl Future<Output = Result<Vec<UserRecord>, AuthStoreError>> + Send;
 
+    /// [`list`](Self::list) for a caller who **has already authenticated** (the list of users of an
+    /// admin). The default is `list`; an adapter that limits lookups by who asks **must** override
+    /// it, or a flood of logins takes the places of the admin.
+    ///
+    /// # Errors
+    /// [`AuthStoreError`] when the store fails or a row is corrupt.
+    fn list_authenticated(
+        &self,
+    ) -> impl Future<Output = Result<Vec<UserRecord>, AuthStoreError>> + Send {
+        self.list()
+    }
+
     /// One user by id; `Ok(None)` when absent.
     ///
     /// # Errors
