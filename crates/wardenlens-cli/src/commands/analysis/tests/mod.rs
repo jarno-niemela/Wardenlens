@@ -5,12 +5,19 @@
 )]
 
 mod account;
+mod adversary_825;
 mod adversary_866;
 mod adversary_866_r2;
+mod event;
 mod input;
+mod labels;
+mod mask_file;
 mod measure;
 mod reader;
+mod replay;
 mod run;
+mod score;
+mod taught;
 
 use std::path::{Path, PathBuf};
 

@@ -6,7 +6,7 @@
 
 use proptest::prelude::*;
 
-use super::super::grid::Cell;
+use super::super::grid::{Cell, CellSet};
 use super::super::picture::Mode;
 use super::super::scene::Dice;
 use super::bytes::{MASK_BYTES, MaskBytesError};
@@ -38,7 +38,7 @@ fn lived(seed: u32, slots: u32) -> History {
         if dice.roll(3) > 0 {
             history.train(mode, &hits);
         }
-        history.next_slot();
+        history.next_slot(&CellSet::EMPTY);
     }
     history
 }
@@ -298,7 +298,7 @@ proptest! {
                 prop_assert_eq!(bytes::to_bytes(&history), stored);
                 for _ in 0..100 {
                     history.train(Mode::Day, &all_hit(24));
-                    history.next_slot();
+                    history.next_slot(&CellSet::EMPTY);
                 }
                 prop_assert_eq!(read(&bytes::to_bytes(&history)), Ok(history));
             }

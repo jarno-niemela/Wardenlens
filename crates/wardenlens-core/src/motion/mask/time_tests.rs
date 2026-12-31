@@ -86,10 +86,10 @@ fn exactly_the_third_slot_of_the_sixth_hour_teaches_a_place_once() {
         12,
     );
     assert!(history.train(Mode::Day, &hits).is_empty());
-    history.next_slot();
+    history.next_slot(&CellSet::EMPTY);
     assert!(history.train(Mode::Day, &hits).is_empty());
     assert!(history.day.learned.is_empty());
-    history.next_slot();
+    history.next_slot(&CellSet::EMPTY);
     assert_eq!(history.train(Mode::Day, &hits), PLACE());
     assert_eq!(history.day.learned, PLACE());
     // More hours are no news.
@@ -97,14 +97,14 @@ fn exactly_the_third_slot_of_the_sixth_hour_teaches_a_place_once() {
     let mut news = CellSet::EMPTY;
     for _ in 0..12 {
         news.add(&history.train(Mode::Day, &hits));
-        history.next_slot();
+        history.next_slot(&CellSet::EMPTY);
     }
     assert!(news.is_empty());
 }
 
 fn pass_blocks(history: &mut History, blocks: u32) {
     for _ in 0..blocks * 8 * 12 {
-        history.next_slot();
+        history.next_slot(&CellSet::EMPTY);
     }
 }
 
@@ -139,10 +139,10 @@ fn a_place_is_forgotten_after_90_whole_blocks_without_motion() {
     let mut history = learned();
     pass_blocks(&mut history, 89);
     for _ in 0..8 * 12 - 1 {
-        history.next_slot();
+        history.next_slot(&CellSet::EMPTY);
     }
     assert_eq!(history.day.learned, PLACE(), "until the 90th block is over");
-    history.next_slot();
+    history.next_slot(&CellSet::EMPTY);
     assert!(history.day.learned.is_empty());
     assert_eq!(history, {
         let mut new = History::new();
@@ -172,7 +172,7 @@ fn day_and_infrared_are_learned_apart_and_age_together() {
             if slot < 3 && !(3..=24).contains(&hour) {
                 history.train(Mode::Infrared, &elsewhere);
             }
-            history.next_slot();
+            history.next_slot(&CellSet::EMPTY);
         }
     }
     assert_eq!(history.day.learned, PLACE());
@@ -221,7 +221,7 @@ fn slots(mask: &MotionMask) -> [u8; 2] {
 
 fn skip_to_hour(mask: &mut MotionMask, hour: u32) {
     while mask.history.block * 8 + u32::from(mask.history.hour) < hour {
-        mask.history.next_slot();
+        mask.history.next_slot(&CellSet::EMPTY);
     }
 }
 

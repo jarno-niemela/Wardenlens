@@ -54,6 +54,9 @@ impl Cell {
     }
 }
 
+/// The bytes of a stored [`CellSet`]: 4 for each of the 24 rows.
+pub(super) const CELL_SET_BYTES: usize = 96;
+
 /// A set of cells. Small enough to copy, and it never allocates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CellSet {
@@ -75,6 +78,58 @@ impl CellSet {
         Self {
             rows: changed.each_ref().map(word),
         }
+    }
+
+    /// All cells of the picture.
+    pub(super) const FULL: Self = Self {
+        rows: [u32::MAX; ROWS],
+    };
+
+    /// The cells that are in this set, in `other` or in both.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        let mut all = *self;
+        all.add(other);
+        all
+    }
+
+    /// The cells of this set that are not in `other`.
+    #[must_use]
+    pub fn difference(&self, other: &Self) -> Self {
+        let mut left = *self;
+        for (row, taken) in left.rows.iter_mut().zip(&other.rows) {
+            *row &= !taken;
+        }
+        left
+    }
+
+    /// The cells that are in both sets.
+    pub(super) fn intersection(&self, other: &Self) -> Self {
+        let mut common = *self;
+        for (row, own) in common.rows.iter_mut().zip(&other.rows) {
+            *row &= own;
+        }
+        common
+    }
+
+    /// Row by row, little endian; bit `n` of a row is column `n`.
+    pub(super) fn to_bytes(self) -> [u8; CELL_SET_BYTES] {
+        let mut bytes = [0; CELL_SET_BYTES];
+        let (places, _) = bytes.as_chunks_mut();
+        for (place, row) in places.iter_mut().zip(self.rows) {
+            *place = row.to_le_bytes();
+        }
+        bytes
+    }
+
+    /// The set with this [form](Self::to_bytes). All bytes are one.
+    pub(super) fn from_bytes(bytes: &[u8; CELL_SET_BYTES]) -> Self {
+        let mut set = Self::EMPTY;
+        let (rows, _) = bytes.as_chunks();
+        for (row, bytes) in set.rows.iter_mut().zip(rows) {
+            *row = u32::from_le_bytes(*bytes);
+        }
+        set
     }
 
     /// The number of cells, at most 768.
@@ -157,17 +212,13 @@ impl CellSet {
         let mut blob = Self::from_iter([self.iter().next()?]);
         loop {
             let mut next = reach(&blob);
-            for (row, own) in next.rows.iter_mut().zip(&self.rows) {
-                *row &= own;
-            }
+            next = next.intersection(self);
             if next == blob {
                 break;
             }
             blob = next;
         }
-        for (own, taken) in self.rows.iter_mut().zip(&blob.rows) {
-            *own &= !taken;
-        }
+        *self = self.difference(&blob);
         Some(blob)
     }
 }
@@ -262,6 +313,18 @@ mod tests {
         // Nor from the end of a row to the start of the next.
         let mut cells = CellSet::from_iter([cell(31, 3), cell(0, 4)]);
         assert_eq!(cells.take_loose_blob().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn union_difference_and_intersection_in_the_corners_of_the_picture() {
+        let set =
+            |cells: &[(u8, u8)]| -> CellSet { cells.iter().map(|&(c, r)| cell(c, r)).collect() };
+        let (a, b) = (set(&[(0, 0), (31, 23)]), set(&[(31, 23), (31, 0)]));
+        assert_eq!(a.union(&b), set(&[(0, 0), (31, 23), (31, 0)]));
+        assert_eq!(a.difference(&b), set(&[(0, 0)]));
+        assert_eq!(b.difference(&a), set(&[(31, 0)]));
+        assert_eq!(a.intersection(&b), set(&[(31, 23)]));
+        assert_eq!(CellSet::FULL.len(), CELLS);
     }
 
     proptest! {

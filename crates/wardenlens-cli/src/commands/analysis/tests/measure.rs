@@ -170,6 +170,64 @@ fn a_slot_with_a_warm_up_is_told_apart() {
     }
 }
 
+/// The end of every track and the 15 frames that do not train take movement as a warm-up does. A slot with both had the longer
+/// of the two.
+#[test]
+fn a_slot_with_a_light_step_is_told_apart() {
+    let step = Activity::LightStep(LightStep {
+        cause: StepCause::Brightness,
+        changed: nothing(),
+    });
+    let mut stage = Stage::new(MIDNIGHT);
+    stage.frames(700, None);
+    stage.push(step, false);
+    stage.frames(800, None);
+    stage.calm(1);
+    stage.push(step, false);
+    stage.push(Activity::WarmingUp, false);
+    stage.calm(1);
+    // It trains all the same, and says nothing about the next one.
+    stage.push(step, false);
+    stage.windy(1);
+    stage.calm(1);
+    let slots = &stage.json()["slots_of_5_min"];
+    let causes = json!({
+        "too_little_motion": 2,
+        "too_little_motion_and_light_step": 1,
+        "too_little_motion_and_warm_up": 1,
+    });
+    assert_eq!(slots["untrained_by_cause"], causes);
+}
+
+/// The limits of ADR 0017 section 3 can be checked: how near each mode came to them, and how many pictures were plain.
+#[test]
+fn pictures_are_told_by_mode() {
+    let mut stage = Stage::new(MIDNIGHT);
+    let blank = super::event::report(0, &[]);
+    for (mode, is_plain, colour) in [
+        (Mode::Day, false, 512),
+        (Mode::Day, true, 187),
+        (Mode::Day, false, 930),
+        (Mode::Day, false, 600),
+        (Mode::Infrared, true, 0),
+    ] {
+        let report = Report {
+            mode,
+            is_plain,
+            ..blank
+        };
+        stage.measures.picture(&report, colour);
+    }
+    let expected = json!({
+        "day": {"frames": 4, "plain": 1, "colour_from": 1.87, "colour_to": 9.3},
+        "infrared": {"frames": 1, "plain": 1, "colour_from": 0.0, "colour_to": 0.0},
+    });
+    assert_eq!(stage.json()["pictures"], expected);
+    let nothing = json!({"frames": 0, "plain": 0, "colour_from": null, "colour_to": null});
+    let stage = Stage::new(MIDNIGHT).json();
+    assert_eq!(stage["pictures"]["day"], nothing);
+}
+
 /// A place is learned with 6 hours of motion over at least 17 hours. Each day says how large the mask was at its end.
 #[test]
 fn the_mask_is_told_by_day() {
