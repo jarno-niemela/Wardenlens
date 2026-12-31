@@ -800,14 +800,15 @@ async fn a_tossed_duplicate_cookie_revokes_nothing_and_a_single_one_is_revoked()
     assert_eq!(a.fake.sessions(), 2);
 }
 
-/// The submitted name is ASCII-lowercased; anything else that is not the name is an unknown user.
+/// The submitted name is trimmed (#919) and ASCII-lowercased; anything else that is not the name is an unknown user.
 #[tokio::test]
-async fn name_case_folds_but_padding_and_lookalikes_do_not() {
+async fn name_case_and_edge_space_fold_but_inner_space_and_lookalikes_do_not() {
     let a = app();
-    let rows: [(&str, StatusCode); 5] = [
+    let rows: [(&str, StatusCode); 6] = [
         ("ALICE", StatusCode::OK),
         ("Alice", StatusCode::OK),
-        (" alice", StatusCode::UNAUTHORIZED),
+        (" alice", StatusCode::OK),
+        ("al ice", StatusCode::UNAUTHORIZED),
         ("alice\u{0}", StatusCode::UNAUTHORIZED),
         ("\u{0430}lice", StatusCode::UNAUTHORIZED),
     ];
