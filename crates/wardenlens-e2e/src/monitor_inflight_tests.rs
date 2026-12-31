@@ -1,6 +1,8 @@
 //! #494: the monitor keeps the requests in flight (ADR 0011 section 5 item 6) from the `Network` events of the
 //! allowed targets, and the page gets reduced motion emulated from its first document.
 
+use Load::{Asks, AsksElsewhere, Fails, Finishes, Shows, ShowsInside};
+
 use super::*;
 
 fn will_be_sent(session: &str, id: &str, url: &str, kind: &str) -> Value {
@@ -188,6 +190,168 @@ async fn a_new_document_takes_the_requests_of_the_one_before_it_and_only_those()
         fence(&r.cdp).await;
         let urls: Vec<String> = left.iter().map(|id| format!("http://h/{id}")).collect();
         assert_eq!(r.layers.requests_in_flight(), urls, "{frame}");
+        r.done();
+    }
+}
+
+/// One event of a frame's loads. A document is named by its id, which is its `requestId` and its `loaderId`.
+#[derive(Debug, Clone, Copy)]
+enum Load {
+    /// The request for a document of a frame.
+    Asks(&'static str, &'static str),
+    /// The same in the session `S2`.
+    AsksElsewhere(&'static str, &'static str),
+    /// `Page.frameNavigated` of the top frame `F`.
+    Shows(&'static str),
+    /// `Page.frameNavigated` of `G`, a frame inside `F`.
+    ShowsInside(&'static str),
+    Finishes(&'static str),
+    Fails(&'static str),
+}
+
+impl Load {
+    fn event(self) -> Value {
+        let asks = |session: &str, frame: &str, id: &str| {
+            event(
+                "Network.requestWillBeSent",
+                session,
+                &json!({"requestId": id, "type": "Document", "frameId": frame, "loaderId": id,
+                        "request": {"url": id}}),
+            )
+        };
+        let shows = |frame: Value| event("Page.frameNavigated", "S1", &json!({"frame": frame}));
+        match self {
+            Asks(frame, id) => asks("S1", frame, id),
+            AsksElsewhere(frame, id) => asks("S2", frame, id),
+            Shows(id) => shows(json!({"id": "F", "loaderId": id})),
+            ShowsInside(id) => shows(json!({"id": "G", "parentId": "F", "loaderId": id})),
+            Finishes(id) => finished("S1", id),
+            Fails(id) => failed("S1", id),
+        }
+    }
+}
+
+/// The orders of Chrome's events when a load is overtaken by the next one (#931), and what is in flight after them. A row
+/// that leaves too much holds a wait for ever; a row that leaves too little lets a page look settled while it loads.
+const OVERTAKEN: &[(&str, &[Load], &[&str])] = &[
+    (
+        "the failed run: b7 never gets an end",
+        &[
+            Asks("F", "b7"),
+            Asks("F", "end"),
+            Shows("end"),
+            Finishes("end"),
+        ],
+        &[],
+    ),
+    (
+        "the same, b7 was shown and still loading",
+        &[
+            Asks("F", "b7"),
+            Shows("b7"),
+            Asks("F", "end"),
+            Shows("end"),
+            Finishes("end"),
+        ],
+        &[],
+    ),
+    (
+        "the later one is in flight until it ends",
+        &[Asks("F", "a"), Asks("F", "b"), Shows("b")],
+        &["b"],
+    ),
+    (
+        "only the newest of three is left",
+        &[Asks("F", "a"), Asks("F", "b"), Asks("F", "c"), Shows("b")],
+        &["b", "c"],
+    ),
+    (
+        "the order is that of the requests, not of the ids",
+        &[Asks("F", "z"), Asks("F", "a"), Shows("a")],
+        &["a"],
+    ),
+    (
+        "the older one is shown although the later one was asked for",
+        &[Asks("F", "a"), Asks("F", "b"), Shows("a")],
+        &["a", "b"],
+    ),
+    (
+        "the later one was a download or a 204: the older one goes on loading",
+        &[Asks("F", "a"), Shows("a"), Asks("F", "b"), Fails("b")],
+        &["a"],
+    ),
+    (
+        "the same, and the older one is shown last",
+        &[Asks("F", "a"), Asks("F", "b"), Fails("b"), Shows("a")],
+        &["a"],
+    ),
+    (
+        "the later one failed and its error page is shown",
+        &[
+            Asks("F", "a"),
+            Shows("a"),
+            Asks("F", "b"),
+            Fails("b"),
+            Shows("b"),
+        ],
+        &[],
+    ),
+    (
+        "a document without a request (about:blank) replaces the one that was shown",
+        &[Asks("F", "a"), Shows("a"), Shows("blank")],
+        &[],
+    ),
+    (
+        "and leaves the one that is still to come",
+        &[Asks("F", "a"), Shows("blank")],
+        &["a"],
+    ),
+    (
+        "a redirect of the later one keeps its place",
+        &[Asks("F", "a"), Asks("F", "b"), Asks("F", "b"), Shows("b")],
+        &["b"],
+    ),
+    (
+        "a redirect of the older one does not make it the later one",
+        &[Asks("F", "a"), Asks("F", "b"), Asks("F", "a"), Shows("b")],
+        &["b"],
+    ),
+    (
+        "a late end of the one that went changes nothing",
+        &[Asks("F", "a"), Asks("F", "b"), Shows("b"), Finishes("a")],
+        &["b"],
+    ),
+    (
+        "a frame inside overtakes only its own load",
+        &[
+            Asks("F", "f"),
+            Asks("G", "a"),
+            Asks("G", "b"),
+            ShowsInside("b"),
+        ],
+        &["b", "f"],
+    ),
+    (
+        "another session has its own order",
+        &[
+            AsksElsewhere("F", "x"),
+            Asks("F", "a"),
+            Asks("F", "b"),
+            Shows("b"),
+        ],
+        &["b", "x"],
+    ),
+];
+
+#[tokio::test]
+async fn a_load_that_was_overtaken_goes_when_the_frame_shows_a_later_document_and_not_before() {
+    for (name, loads, left) in OVERTAKEN {
+        let r = rig();
+        for load in *loads {
+            r.peer.push(&load.event());
+        }
+        fence(&r.cdp).await;
+        assert_eq!(r.layers.requests_in_flight(), *left, "{name}");
         r.done();
     }
 }
