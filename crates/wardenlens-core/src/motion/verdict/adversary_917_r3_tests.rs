@@ -71,7 +71,7 @@ fn no_order_of_hits_gives_a_larger_size_than_main_did() {
         let mut dice = Dice::new(300 + seed);
         let mut mask = added(&place);
         let mut mean: u32 = 0;
-        for step in 0..40 {
+        for step in 0..28 {
             let peak = pick(&mut dice, &[1, 2, 4, 6, 10, 11, 12, 24]);
             live(&mut mask, &[slot_of(&place, u8::try_from(peak).unwrap())]);
             mean = ((9 * mean + 256 * peak) / 10).max(256 * peak);

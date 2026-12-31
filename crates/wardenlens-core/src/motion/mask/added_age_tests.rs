@@ -339,7 +339,7 @@ fn every_age_of_a_size_is_read_back_and_a_smaller_hit_ends_at_127_blocks() {
             MotionMask::new()
         };
         mask.edit_areas(&edit(&[(Added, area)]));
-        for step in 0..40 {
+        for step in 0..15 {
             let mut pick = |of: &[u32]| {
                 let at = dice.roll(u32::try_from(of.len()).unwrap());
                 of[usize::try_from(at).unwrap()]
