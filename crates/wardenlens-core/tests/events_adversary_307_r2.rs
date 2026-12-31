@@ -213,7 +213,7 @@ fn new_catalogue_items_cite_adr_0007_section_1() {
         "pub fn from_event_code",
         "pub const fn is_event_kind",
         "pub enum EventSource",
-        "pub const ALL: [Self; 3]",
+        "pub const ALL: [Self; 4]",
         "pub const fn source_bit",
     ];
     let items = public_items(&["catalogue/entry.rs"]);

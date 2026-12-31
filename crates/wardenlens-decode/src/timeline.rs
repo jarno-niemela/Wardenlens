@@ -8,6 +8,7 @@ use wardenlens_core::time::MonoMs;
 
 use crate::delay::Delay;
 use crate::frame::FRAMES_PER_SECOND;
+use crate::intake::{Held, MOST_HELD};
 use crate::pace::Pace;
 
 /// The clock of live fragments (ADR 0008 section 1).
@@ -39,6 +40,13 @@ pub(crate) struct Stamp {
     pub(crate) arrival: MonoMs,
     pub(crate) after_gap: bool,
     pub(crate) damaged: bool,
+    /// It is of the last video before a gap or before the end, and nobody can judge it: that video went unseen.
+    pub(crate) lost: bool,
+}
+
+/// How long a fragment lasts.
+pub(crate) fn length(ticks: u32) -> Duration {
+    Duration::from_millis(u64::from(ticks) / (TICKS_PER_SECOND / 1000))
 }
 
 /// The fragments fed to one child, and how many frames it gave.
@@ -57,6 +65,7 @@ pub(crate) struct Timeline {
     delay: Delay,
     /// Frames up to this media time are damaged.
     damaged_to: Option<u64>,
+    input_ended: bool,
 }
 
 impl Timeline {
@@ -81,6 +90,10 @@ impl Timeline {
         if self.fed.len() > MAX_FRAGMENTS {
             self.forget_first();
         }
+    }
+
+    pub(crate) const fn input_ended(&mut self) {
+        self.input_ended = true;
     }
 
     /// The label of the next frame; `None` if no fragment has reached its media time. `complained`: the decoder wrote an error since the last frame.
@@ -110,12 +123,35 @@ impl Timeline {
         }
         let damaged = self.damaged_to.is_some_and(|to| at <= to);
         self.frames = self.frames.saturating_add(1);
+        let after_gap = passed_gap || inside || ahead || late || damaged;
+        // The first frame at or after a picture shows it, and the others are copies.
+        let is_copy = inside && at >= current.start.saturating_add(TICKS_PER_FRAME);
+        let is_last = self.input_ended || self.fed.iter().skip(1).any(|fed| fed.after_gap);
         Some(Stamp {
             media: Duration::from_millis(media_ms),
             arrival: current.arrival,
-            after_gap: passed_gap || inside || ahead || late || damaged,
+            after_gap,
             damaged,
+            lost: after_gap && is_last && !is_copy,
         })
+    }
+
+    /// The video whose frames are still to come, and how much of that the decoder normally holds.
+    pub(crate) fn held(&self) -> Held {
+        let next = self.frames.saturating_mul(TICKS_PER_FRAME);
+        let newest = self.fed.back().map_or(0, |fed| fed.start);
+        let ms = newest.saturating_sub(next) / (TICKS_PER_SECOND / 1000);
+        let longest = self.delay.longest().map(Duration::from_millis);
+        Held {
+            now: Duration::from_millis(ms),
+            normal: longest.map_or(MOST_HELD, |delay| delay.min(MOST_HELD)),
+        }
+    }
+
+    /// Whether the decoder gave all that ffmpeg gives when its input ends well: the frames before the end of the video, rounded to the nearest one.
+    /// So it leaves up to 0.2 s of video out by itself, which cannot be told from here.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.frames >= self.end.saturating_add(TICKS_PER_FRAME / 2) / TICKS_PER_FRAME
     }
 
     /// The next fragment becomes the current one, and its gap the next frame's.
@@ -177,6 +213,24 @@ mod tests {
         (from..to).step_by(100).map(move |t| (t, t + late))
     }
 
+    /// The longest delay of the last frames is normal, and never more than 1.8 s.
+    #[test]
+    fn what_the_decoder_normally_holds_follows_from_its_last_frames() {
+        let ms = Duration::from_millis;
+        for (delay, normal) in [(400, 400), (1800, 1800), (2400, 1800)] {
+            let mut line = Timeline::default();
+            line.feed(0, 9000, MonoMs::from_millis(0));
+            assert_eq!(line.held().normal, MOST_HELD, "nothing is known yet");
+            for at in (100..=delay).step_by(100) {
+                line.feed(at * 90, 9000, MonoMs::from_millis(at));
+            }
+            assert_eq!(line.held().now, ms(delay));
+            line.next_frame(false).unwrap();
+            let held = line.held();
+            assert_eq!((held.now, held.normal), (ms(delay - 200), ms(normal)));
+        }
+    }
+
     #[test]
     fn a_frame_has_the_arrival_of_the_newest_fragment_at_or_before_it() {
         let fed = [(0, 50), (199, 60), (200, 70), (201, 80), (399, 90)];
@@ -224,6 +278,79 @@ mod tests {
         let on_time = steady(1000, 2000, 900);
         let fed: Vec<_> = steady(0, 1000, 0).chain(on_time).collect();
         assert_eq!(gaps(&fed, 10), [0_usize; 0]);
+    }
+
+    /// The camera is silent for 3 s after 2.0 s of video, of which the decoder holds 0.6 s back. The video after the silence pushes that out, too
+    /// late to be judged. The copies that fill the gap show nothing new, so nothing of them is lost.
+    #[test]
+    fn video_that_is_held_back_over_a_gap_is_lost_and_the_copies_of_it_are_not() {
+        for silence in [0, 3000] {
+            let mut line = Timeline::default();
+            let mut lost = Vec::new();
+            let mut frames = 0;
+            for i in 0..20_u64 {
+                let start = i * 200 + if i < 10 { 0 } else { silence };
+                line.feed(start * 90, 18_000, MonoMs::from_millis(start));
+                while frames * 200 + 600 <= start {
+                    let stamp = line.next_frame(false).unwrap();
+                    assert!(stamp.after_gap || !stamp.lost);
+                    lost.extend(stamp.lost.then_some(frames));
+                    frames += 1;
+                }
+            }
+            let expected = if silence == 0 { vec![] } else { vec![7, 8, 9] };
+            assert_eq!(lost, expected, "{silence}");
+        }
+    }
+
+    /// The last picture before the gap is at 0.3 s, and the frame of 0.4 s is the first that shows it.
+    #[test]
+    fn the_first_frame_after_the_last_picture_is_no_copy() {
+        let mut line = Timeline::default();
+        for start in [0, 100, 200, 300, 3300] {
+            line.feed(start * 90, 9000, MonoMs::from_millis(start));
+            if start == 300 {
+                (0..2).for_each(|_| assert!(!line.next_frame(false).unwrap().after_gap));
+            }
+        }
+        let frames = [400, 600].map(|_| line.next_frame(false).unwrap());
+        assert_eq!(
+            frames.map(|f| (f.after_gap, f.lost)),
+            [(true, true), (true, false)]
+        );
+    }
+
+    #[test]
+    fn damaged_video_is_lost_only_before_a_gap_or_the_end() {
+        for ends in [false, true] {
+            let mut line = Timeline::default();
+            for i in 0..5 {
+                line.feed(i * 18_000, 18_000, MonoMs::from_millis(i * 200));
+            }
+            if ends {
+                line.input_ended();
+            }
+            assert!(!line.next_frame(false).unwrap().lost);
+            let stamp = line.next_frame(true).unwrap();
+            assert_eq!((stamp.damaged, stamp.lost), (true, ends));
+        }
+    }
+
+    /// Measured with ffmpeg 8.0.1 in `tests/intake.rs`: a video of 4.29 s gives 21 frames, not 22.
+    #[test]
+    fn nothing_is_left_when_every_frame_before_the_end_came_out() {
+        for (end, frames) in [(200, 1), (299, 1), (300, 2), (400, 2), (4286, 21)] {
+            let mut line = Timeline::default();
+            assert!(line.is_empty(), "nothing was fed");
+            let last = end - 100;
+            line.feed(0, 9000, MonoMs::from_millis(0));
+            line.feed(last * 90, 9000, MonoMs::from_millis(last));
+            for n in 0..frames {
+                assert!(!line.is_empty(), "{end}: after {n} frames");
+                line.next_frame(false).unwrap();
+            }
+            assert!(line.is_empty(), "{end}");
+        }
     }
 
     #[test]

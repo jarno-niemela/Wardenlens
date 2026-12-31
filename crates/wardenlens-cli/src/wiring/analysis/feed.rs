@@ -29,6 +29,7 @@ use wardenlens_core::live::{
 use wardenlens_decode::{DecodeEnd, DecoderCommand, Ended};
 use wardenlens_live::Subscription;
 
+use super::PAUSE;
 use super::status::{State, Status};
 use crate::wiring::live::{Holder, SubCamera, SubFault, SubLease, SubLink};
 
@@ -401,7 +402,7 @@ impl Feed {
             biased;
             _ = given_up.changed() => return Err(LiveError::SourceUnavailable),
             joined = timeout(WAIT_FOR_VIDEO, joined) => match joined {
-                Ok(Ok(inner)) => return Ok(Video { inner, given_up }),
+                Ok(Ok(inner)) => return Ok(Video { inner, given_up, last: None }),
                 Ok(Err(error)) => Miss::from(error),
                 Err(_) => Miss::Silent,
             },
@@ -434,6 +435,8 @@ async fn lost(stream: &mut watch::Receiver<ConnectionState>) {
 pub(super) struct Video {
     inner: Subscription,
     given_up: watch::Receiver<()>,
+    /// When the last fragment came.
+    last: Option<Instant>,
 }
 
 impl LiveSubscription for Video {
@@ -444,8 +447,19 @@ impl LiveSubscription for Video {
     async fn next(&mut self) -> LiveItem {
         tokio::select! {
             biased;
-            _ = self.given_up.changed() => LiveItem::End(LiveEndReason::SourceLost),
-            item = LiveSubscription::next(&mut self.inner) => item,
+            _ = self.given_up.changed() => {
+                // Video that still arrives goes on without the analysis, which is not the end of the video.
+                let arrives = self.last.is_some_and(|last| last.elapsed() < PAUSE);
+                LiveItem::End(if arrives {
+                    LiveEndReason::Restarted
+                } else {
+                    LiveEndReason::SourceLost
+                })
+            }
+            item = LiveSubscription::next(&mut self.inner) => {
+                self.last = Some(Instant::now());
+                item
+            }
         }
     }
 }

@@ -41,9 +41,10 @@ pub(super) use seen::{is_further_step, moving_blobs};
 
 use super::activity::Report;
 use super::constants::LONGEST_STEP_MS;
-use crate::events::{Arrival, EventId, EventSources};
+use crate::events::{Arrival, EventId, EventSource, EventSources};
 use crate::time::{DurationMs, MonoMs};
 use bucket::Bucket;
+pub(super) use constants::{BLIND_SPREAD, CLEAR_SPREAD};
 use constants::{QUIET_FRAMES, SILENCE_MS, START_FRAMES, STILL_FRAMES, WINDOW};
 use seen::Seen;
 use sight::Sight;
@@ -317,7 +318,8 @@ impl MotionRules {
             return; // our own end closed it
         };
         let mut open = open.into_iter();
-        let Some((id, _)) = open.find(|(_, sources)| sources.has_analysis()) else {
+        let Some((id, _)) = open.find(|(_, sources)| sources.contains(EventSource::Analysis))
+        else {
             self.window = [None; WINDOW];
             self.close(ours.end.unwrap_or(End::Calm(ours.last_moving)), out);
             self.joins_until = None;

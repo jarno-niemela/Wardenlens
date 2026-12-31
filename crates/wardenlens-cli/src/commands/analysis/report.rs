@@ -20,6 +20,12 @@ impl Tally {
         *count = count.saturating_add(times);
     }
 
+    pub(super) fn sum(&self) -> u64 {
+        self.0
+            .values()
+            .fold(0, |sum, count| sum.saturating_add(*count))
+    }
+
     pub(super) fn json(&self) -> Value {
         json!(self.0)
     }

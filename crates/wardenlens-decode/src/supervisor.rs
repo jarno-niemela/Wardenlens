@@ -2,31 +2,44 @@
 
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Duration;
 
 use tokio::sync::mpsc::{Receiver, Sender, channel};
-use tokio::time::sleep;
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep};
 use wardenlens_core::live::{LiveError, LiveSubscription};
 use wardenlens_core::time::MonotonicClock;
 
 use crate::command::DecoderCommand;
 use crate::end::{DecodeEnd, Ended};
 use crate::frame::DecoderEvent;
+use crate::intake::{Intake, went_unseen};
 use crate::restart::RestartDelay;
 use crate::session::{self, Report};
 
 /// Frames that wait for the consumer. When both places are taken, the reader waits, then the child, then the subscription lags and ends.
 const QUEUED_EVENTS: usize = 2;
 
+/// A new session whose video is there this soon after it was asked for found it running: some of it went by while there was no decoder.
+const WAS_RUNNING: Duration = Duration::from_secs(1);
+
 /// The frames of one camera. Dropping it ends the supervision, and the child is killed and reaped.
 #[derive(Debug)]
 pub struct Decoder {
     events: Receiver<DecoderEvent>,
+    intake: watch::Receiver<Intake>,
 }
 
 impl Decoder {
     /// The next frame or end; `None` when the supervision future was dropped. Cancel-safe.
     pub async fn next(&mut self) -> Option<DecoderEvent> {
         self.events.recv().await
+    }
+
+    /// What became of the video, always up to date. It changes no more when the supervision future has ended.
+    #[must_use]
+    pub fn intake(&self) -> watch::Receiver<Intake> {
+        self.intake.clone()
     }
 }
 
@@ -49,14 +62,16 @@ where
     Fut: Future<Output = Result<S, LiveError>> + Send,
 {
     let (sender, events) = channel(QUEUED_EVENTS);
-    (Decoder { events }, run(command, clock, subscribe, sender))
+    let (told, intake) = watch::channel(Intake::default());
+    let decoder = Decoder { events, intake };
+    (decoder, run(command, clock, subscribe, (sender, told)))
 }
 
 async fn run<S, C, F, Fut>(
     command: DecoderCommand,
     clock: C,
     mut subscribe: F,
-    events: Sender<DecoderEvent>,
+    (events, intake): (Sender<DecoderEvent>, watch::Sender<Intake>),
 ) where
     S: LiveSubscription + Send,
     C: MonotonicClock + Send + Sync,
@@ -64,16 +79,23 @@ async fn run<S, C, F, Fut>(
     Fut: Future<Output = Result<S, LiveError>> + Send,
 {
     let mut delay = RestartDelay::new();
+    let mut asked = None;
     while let Some(subscription) = unless_closed(&events, subscribe()).await {
+        // The first session has missed nothing: nobody has relied on the video before it.
+        if subscription.is_ok() && asked.is_some_and(|at: Instant| at.elapsed() < WAS_RUNNING) {
+            went_unseen(&intake);
+        }
         let report = match subscription {
             // It notices a consumer that is gone by itself, so that the child is reaped before this returns.
-            Ok(subscription) => session::run(&command, subscription, &clock, &events).await,
+            Ok(subscription) => {
+                session::run(&command, subscription, &clock, &events, &intake).await
+            }
             Err(e) => Report {
                 ended: Some(Ended {
                     cause: DecodeEnd::NoSubscription(e),
                     stderr: String::new(),
                 }),
-                frames_for: std::time::Duration::ZERO,
+                frames_for: Duration::ZERO,
             },
         };
         let Some(ended) = report.ended else { return };
@@ -84,6 +106,7 @@ async fn run<S, C, F, Fut>(
         if unless_closed(&events, wait).await.is_none() {
             return;
         }
+        asked = Some(Instant::now());
     }
 }
 

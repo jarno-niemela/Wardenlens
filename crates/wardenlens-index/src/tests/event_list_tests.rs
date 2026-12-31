@@ -597,7 +597,7 @@ fn a_stored_row_that_breaks_an_invariant_is_a_typed_corrupt_row_error() {
         // (column list and values, field, ...) built below
         ("kind", "9", 0, "kind"),
         ("sources", "0", 0, "sources"),
-        ("sources", "8", 0, "sources"), // the reserved bit no channel owns
+        ("sources", "16", 0, "sources"), // a bit no channel owns
         ("camera_id", "'bad id!'", 0, "camera_id"),
         ("end_reason", "9", 0, "end_reason"),
     ];

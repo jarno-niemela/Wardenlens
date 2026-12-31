@@ -16,6 +16,7 @@ pub(super) const T0: i64 = 1_700_000_000_000;
 pub(super) const A: u8 = 0;
 pub(super) const B: u8 = 1;
 pub(super) const C: u8 = 2;
+pub(super) const ANALYSIS: u8 = 3;
 pub(super) const MOTION: EventKind = EventKind::Motion;
 pub(super) const PERSON: EventKind = EventKind::Person;
 

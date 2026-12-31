@@ -37,6 +37,8 @@ pub enum Untrained {
     TooManyTracks,
     /// Cells moved often enough, but something passed there.
     Passing(Passing),
+    /// Cells were hit, all of them in an area that a user removed.
+    Removed,
 }
 
 /// The cells that something kept from training.

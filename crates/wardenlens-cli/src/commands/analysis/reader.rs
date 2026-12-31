@@ -24,7 +24,7 @@ use super::input::Segment;
 /// A longer step than this between two pictures is a gap, as for the analysis (ADR 0017 section 2, "gap").
 pub(super) const LONGEST_STEP_MS: i64 = 1000;
 /// The longest file the storage takes. Says how much is lost with a file that cannot be read.
-const LONGEST_FILE_MS: i64 = 600_000;
+pub(super) const LONGEST_FILE_MS: i64 = 600_000;
 /// The recorder ends a GOP at 16 MiB.
 const MAX_GOP_BYTES: u64 = 32 * 1024 * 1024;
 const TICKS_PER_MS: i64 = 90;
@@ -35,7 +35,7 @@ const MOST_BOXES: u64 = MAX_FRAGMENTS * 3;
 
 /// Why video is not played.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Cause {
+pub(crate) enum Cause {
     /// No file has it.
     Gap,
     MissingFile,
@@ -138,18 +138,60 @@ pub(super) fn play(segments: &[Segment], stop: &AtomicBool, send: impl FnMut(Pie
     }
 }
 
+/// The stretches of wall clock that a file has video of, as its table says: in order, and apart by more than a step between two
+/// pictures. A file that cannot be read can have had all the time up to `next`, where the next one starts, and one that is cut off all
+/// after its last GOP.
+pub(super) fn stretches(segment: &Segment, next: Option<i64>) -> Vec<(i64, i64)> {
+    let recording = open_regular_nofollow(&segment.path).ok();
+    let recording = recording.and_then(|(file, _)| Recording::open(file).ok());
+    let has_lost = recording.as_ref().is_none_or(|it| it.is_cut_off);
+    let entries = recording.map_or(Vec::new(), |it| it.table.fragments);
+    let entries = entries.as_slice();
+    let base = first_ticks(entries);
+    let longest = segment.start.saturating_add(LONGEST_FILE_MS);
+    let on_the_wall = |ticks: u64| segment.start.saturating_add(to_ms(ticks, base));
+    let gops = entries.iter().map(|entry| {
+        let end = on_the_wall(entry.tfdt.saturating_add(entry.duration_ticks));
+        (on_the_wall(entry.tfdt), end.min(longest))
+    });
+    let mut gops: Vec<_> = gops.collect();
+    if has_lost {
+        let end = gops.iter().map(|(_, end)| *end).max();
+        let end = end.unwrap_or(segment.start);
+        let until = next.unwrap_or(i64::MAX).min(longest);
+        gops.push((end, until));
+    }
+    gops.sort_unstable();
+    let mut apart: Vec<(i64, i64)> = Vec::new();
+    for (from, to) in gops {
+        match apart.last_mut() {
+            Some((_, last)) if from.saturating_sub(*last) <= LONGEST_STEP_MS => {
+                *last = to.max(*last);
+            }
+            _ => apart.push((from, to)),
+        }
+    }
+    apart
+}
+
 /// Where a GOP lies on the wall clock.
 struct Place {
     start: i64,
     end: i64,
     /// Where the next GOP or file begins, or the longest file ends. No gap leads past it.
     limit: i64,
+    /// The same without the next GOP.
+    file_limit: i64,
 }
 
 impl Place {
     /// Files overlap a little, so a second past the limit is allowed.
     const fn is_past(&self, at: i64) -> bool {
         at > self.limit.saturating_add(LONGEST_STEP_MS)
+    }
+
+    const fn is_past_the_file(&self, at: i64) -> bool {
+        at > self.file_limit.saturating_add(LONGEST_STEP_MS)
     }
 }
 
@@ -197,6 +239,12 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
         (self.send)(Piece::Hole(Hole { from, to, why }))
     }
 
+    /// Where a GOP that would lie at `place` up to `end` ends if it follows what was before: its own time is wrong.
+    fn instead(&self, place: &Place, end: i64) -> i64 {
+        let ms = end.saturating_sub(place.start);
+        self.at.saturating_add(ms).min(place.limit)
+    }
+
     /// What lies between `start` and `to` is lost, and what lies before `start` if it is a gap.
     fn lose(&mut self, start: i64, to: i64, why: Cause) -> bool {
         (!self.is_gap(start) || self.hole(start, Cause::Gap)) && self.hole(to, why)
@@ -232,6 +280,7 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
         let nexts = entries.iter().skip(1).map(|next| on_the_wall(next.tfdt));
         // Up to where this file has shown its video.
         let mut own = segment.start;
+        let file_limit = next.unwrap_or(i64::MAX).min(longest);
         for (entry, following) in entries.iter().zip(nexts.chain([i64::MAX])) {
             let is_back = |start: i64| start.saturating_add(LONGEST_STEP_MS) < own;
             // If the following GOP turns the time back, that one is wrong and says nothing about this one.
@@ -243,19 +292,18 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
             let place = Place {
                 start: on_the_wall(entry.tfdt),
                 end: on_the_wall(entry.tfdt.saturating_add(entry.duration_ticks)),
-                limit: next.unwrap_or(i64::MAX).min(longest).min(following),
+                limit: file_limit.min(following),
+                file_limit,
             };
             let goes_on = if is_back(place.start)
                 || (self.is_gap(place.start) && place.is_past(place.start))
             {
                 // If a wrong time were taken for true, all good video up to it would be left out.
-                warn(&segment.path, Cause::DamagedFile);
-                let ms = place.end.saturating_sub(place.start);
-                let end = self.at.saturating_add(ms).min(place.limit);
-                self.hole(end, Cause::DamagedFile)
+                self.damaged(&segment.path, self.instead(&place, place.end))
             } else {
                 own = place.end.min(place.limit).max(own);
-                self.gop(&recording, entry, &place).unwrap_or_else(|why| {
+                let played = self.gop(&segment.path, &recording, entry, &place);
+                played.unwrap_or_else(|why| {
                     warn(&segment.path, why);
                     self.lose(place.start, place.end.min(place.limit), why)
                 })
@@ -271,9 +319,16 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
         true
     }
 
+    /// A wrong time or duration in the file costs everything up to `to`.
+    fn damaged(&mut self, path: &Path, to: i64) -> bool {
+        warn(path, Cause::DamagedFile);
+        self.hole(to, Cause::DamagedFile)
+    }
+
     /// Plays one GOP, or tells why it is not played. An error if nothing was told yet.
     fn gop(
         &mut self,
+        path: &Path,
         recording: &Recording,
         entry: &FragmentEntry,
         place: &Place,
@@ -290,7 +345,7 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
         if place.start.saturating_add(LONGEST_STEP_MS) < self.at {
             if place.start.saturating_add(LONGEST_STEP_MS) >= self.earlier {
                 // The time of the GOP before it in this file is wrong and has taken the place of this one.
-                return Ok(self.hole(end, Cause::DamagedFile));
+                return Ok(self.damaged(path, end));
             }
             // Two files show the same time; the earlier one counts.
             self.is_new = true;
@@ -298,8 +353,14 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
             return Ok((self.send)(Piece::Twice(twice))
                 && (end <= self.at || self.hole(end, Cause::Overlap)));
         }
-        if self.is_gap(place.start) && !self.hole(place.start, Cause::Gap) {
-            return Ok(false);
+        if self.is_gap(place.start) {
+            if place.is_past_the_file(end) {
+                // Its time is a little too late: it would take the place of the first GOP of the next file.
+                return Ok(self.damaged(path, self.instead(place, end)));
+            }
+            if !self.hole(place.start, Cause::Gap) {
+                return Ok(false);
+            }
         }
         let mut pictures = Vec::with_capacity(samples.len());
         let (mut from, mut ticks) = (place.start, 0_u64);
@@ -326,7 +387,7 @@ impl<F: FnMut(Piece) -> bool> Player<F> {
                 }
                 if place.is_past(next) {
                     // The duration is wrong, and with it the time of all that follows.
-                    return Ok(self.hole(place.limit, Cause::DamagedFile));
+                    return Ok(self.damaged(path, place.limit));
                 }
                 if !self.hole(next.min(place.limit), Cause::Gap) {
                     return Ok(false);

@@ -3,7 +3,7 @@
 //!
 //! One [`MotionJudge`] per camera follows the reports of its analyser and the
 //! events the engine opens. For each event it gives [`Judgement`]s: `Real` when
-//! something moved outside the learned mask or was much larger than usual,
+//! something moved outside the mask or was much larger than usual,
 //! `Filtered` when only the usual motion was seen, and `None` in any doubt. Only
 //! `Filtered` hides an event, so every rule here errs towards the other two.
 //!
@@ -37,6 +37,13 @@
 //!    One step can open and close.
 //! 3. Send each judgement to the engine as `EngineInput::Judged`, and log its
 //!    [`Finding`].
+//! 4. When video is lost, call [`pass_time`](MotionJudge::pass_time) and
+//!    [`lose_video`](MotionJudge::lose_video), but only if no video has arrived that was
+//!    not observed. What it gives has to reach the engine before the loss itself does.
+//!    The next frame of new video that is no warm-up has to renew the lease at once. If
+//!    it turns out before that frame that some video went unseen, call
+//!    [`doubt_loss`](MotionJudge::doubt_loss). A warm-up is taken for video after the loss,
+//!    so also call that when the last video before it gives one.
 //!
 //! # Not here
 //!
@@ -51,13 +58,21 @@ mod latest;
 mod way;
 
 #[cfg(test)]
+mod adversary_830_tests;
+#[cfg(test)]
 mod adversary_847_tests;
+#[cfg(test)]
+mod adversary_858_tests;
 #[cfg(test)]
 mod adversary_r2_tests;
 #[cfg(test)]
 mod adversary_tests;
 #[cfg(test)]
 mod analysis_tests;
+#[cfg(test)]
+mod areas_tests;
+#[cfg(test)]
+mod complete_tests;
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]
@@ -78,9 +93,13 @@ use super::activity::Report;
 use super::mask::MotionMask;
 use super::picture::Mode;
 use super::rules::Sensitivity;
-use crate::events::{EventId, EventSources, FRESH_MS, OpenTimes, PENDING_MS, Verdict};
+use crate::events::{
+    EventId, EventSource, EventSources, FRESH_MS, KEEP_MS, OpenTimes, PENDING_MS, Verdict,
+};
 use crate::time::{DurationMs, MonoMs};
-use constants::{INSIDE_CELLS, KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS};
+use constants::{
+    INSIDE_CELLS, KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS, MOST_SETTLED,
+};
 use evidence::Evidence;
 
 const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
@@ -89,7 +108,7 @@ const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MaskUse {
-    /// Nothing is learned yet, so nothing is filtered.
+    /// The mask is empty, so nothing is filtered. Mostly because nothing is learned yet.
     Learning,
     /// Usual motion inside the mask is filtered.
     Active,
@@ -134,7 +153,7 @@ impl RaisedBy {
     pub const fn of(sources: EventSources, sensitivity: Sensitivity) -> Self {
         Self(if sources.is_only_analysis() {
             Origin::Analysis(sensitivity)
-        } else if sources.has_analysis() {
+        } else if sources.contains(EventSource::Analysis) {
             Origin::Both
         } else {
             Origin::Camera
@@ -144,6 +163,11 @@ impl RaisedBy {
     /// Whether the analysis is among the sources.
     fn is_ours(self) -> bool {
         self.0 != Origin::Camera
+    }
+
+    /// Whether nobody else reports the event.
+    const fn is_only_ours(self) -> bool {
+        matches!(self.0, Origin::Analysis(_))
     }
 
     /// Cells of a track inside the mask that count for R4. At high sensitivity one
@@ -164,6 +188,10 @@ pub struct Judgement {
     pub event: EventId,
     /// What was found, which decides the verdict.
     pub finding: Finding,
+    /// Video is lost and the evidence up to there is complete, so that a `Filtered` can
+    /// stand without the analysis (ADR 0019 section 4). Only
+    /// [`lose_video`](MotionJudge::lose_video) says so.
+    pub is_complete: bool,
 }
 
 impl Judgement {
@@ -183,6 +211,13 @@ struct JudgedEvent {
     closed: Option<MonoMs>,
     /// The first frame that belongs to it, once there are frames up to the open.
     first: Option<u64>,
+    /// Frames missing before this one are the video that was lost with complete evidence.
+    resumed: u64,
+    /// The evidence was complete when video was lost, and no frame since then could be
+    /// judged.
+    is_complete: bool,
+    /// The engine was told so, and only frames of the video before the loss came since then.
+    is_named: bool,
     verdict: Verdict,
 }
 
@@ -193,6 +228,10 @@ pub struct MotionJudge {
     /// When the last frames arrived, oldest first.
     arrivals: VecDeque<MonoMs>,
     events: Vec<JudgedEvent>,
+    /// Filtered events that were judged to their end with complete evidence, and when they
+    /// closed, oldest first. While the engine keeps them it would show them when video is
+    /// lost, unless it is told.
+    settled: VecDeque<(EventId, MonoMs)>,
 }
 
 impl Default for MotionJudge {
@@ -209,6 +248,7 @@ impl MotionJudge {
             evidence: Evidence::new(),
             arrivals: VecDeque::with_capacity(KEPT_ARRIVALS),
             events: Vec::with_capacity(MOST_EVENTS),
+            settled: VecDeque::with_capacity(MOST_SETTLED),
         }
     }
 
@@ -235,10 +275,77 @@ impl MotionJudge {
             self.arrivals.pop_front();
         }
         self.arrivals.push_back(at);
+        self.pass_time(at);
         for event in &mut self.events {
+            event.come_back(&self.evidence);
             out.extend(event.judge(&self.evidence, &self.arrivals));
         }
-        self.events.retain(|event| !event.is_over(at));
+        for event in self.events.extract_if(.., |event| event.is_over(at)) {
+            let is_complete = event.is_complete || event.has_complete(&self.evidence);
+            if let Some(closed) = event.closed.filter(|_| is_complete) {
+                if self.settled.len() >= MOST_SETTLED {
+                    self.settled.pop_front();
+                }
+                self.settled.push_back((event.id, closed));
+            }
+        }
+    }
+
+    /// It is `now`, though no frame says so: what the engine no longer keeps is forgotten.
+    pub fn pass_time(&mut self, now: MonoMs) {
+        let kept = DurationMs::from_millis(KEEP_MS);
+        self.settled
+            .retain(|(_, closed)| now < closed.saturating_add(kept));
+    }
+
+    /// Video is lost: no frame comes after the last one that was observed. Appends to `out`
+    /// again what is filtered with complete evidence, so that the engine keeps it
+    /// (ADR 0019 section 4). That can only be an event whose one source is the analysis:
+    /// nobody else reports that something goes on. Its last 25 frames, the look-back
+    /// included, must all be there, with no cell outside the mask, nothing much larger
+    /// than usual and none of the doubts.
+    ///
+    /// Do not call it while a frame that has arrived waits to be observed: what that one
+    /// shows would be left out. Frames of the video before the loss may still come after it.
+    /// Then call [`judge_last_frames`](Self::judge_last_frames) and this again.
+    pub fn lose_video(&mut self, out: &mut Vec<Judgement>) {
+        for event in &mut self.events {
+            event.is_complete |= event.has_complete(&self.evidence);
+        }
+        let open = self.events.iter_mut().filter(|event| event.is_complete);
+        let open = open.map(|event| {
+            event.is_named = true;
+            event.id
+        });
+        let ids = self.settled.iter().map(|(id, _)| *id).chain(open);
+        out.extend(ids.map(|event| Judgement {
+            event,
+            finding: Finding::UsualMotion,
+            is_complete: true,
+        }));
+    }
+
+    /// The last frames of the video before the loss came after [`lose_video`](Self::lose_video),
+    /// and no more will. What is no longer complete with them is shown.
+    pub fn judge_last_frames(&mut self, out: &mut Vec<Judgement>) {
+        for event in &mut self.events {
+            if event.is_named && !event.has_complete(&self.evidence) {
+                out.push(event.found(Finding::NoEvidence));
+            }
+        }
+    }
+
+    /// Some video before or after the loss was not seen. What [`lose_video`](Self::lose_video) named is
+    /// in doubt, also if it has closed.
+    pub fn doubt_loss(&mut self, out: &mut Vec<Judgement>) {
+        out.extend(self.settled.drain(..).map(|(event, _)| Judgement {
+            event,
+            finding: Finding::MissingFrames,
+            is_complete: false,
+        }));
+        for event in self.events.iter_mut().filter(|event| event.waits()) {
+            out.push(event.found(Finding::MissingFrames));
+        }
     }
 
     /// The engine opened motion event `id`. If the frames up to now decide it, the
@@ -267,6 +374,9 @@ impl MotionJudge {
             raised_by,
             closed: None,
             first: None,
+            resumed: 0,
+            is_complete: false,
+            is_named: false,
             verdict: Verdict::Pending,
         };
         // Without a frame from before the start it is not known what is missing.
@@ -286,6 +396,10 @@ impl MotionJudge {
     pub fn join(&mut self, id: EventId, raised_by: RaisedBy, out: &mut Vec<Judgement>) {
         for event in self.events.iter_mut().filter(|event| event.id == id) {
             event.raised_by = raised_by;
+            if !raised_by.is_only_ours() {
+                // The camera says that something went on in the video that was lost.
+                (event.is_complete, event.is_named, event.resumed) = (false, false, 0);
+            }
             out.extend(event.recheck(&self.evidence));
         }
     }
@@ -293,7 +407,8 @@ impl MotionJudge {
     /// The engine closed event `id` at `at`. It is judged up to the first frame
     /// that arrived 0.4 s later or after that, because a frame can be so much older
     /// than its arrival. If the newest frame is over 2 s old, that is doubt at once:
-    /// the engine would not hide the event either.
+    /// the engine would not hide the event either, unless video was lost with complete
+    /// evidence.
     pub fn close(&mut self, id: EventId, at: MonoMs, out: &mut Vec<Judgement>) {
         let is_fresh = self.arrivals.back().is_some_and(|newest| {
             at.saturating_duration_since(*newest) <= DurationMs::from_millis(FRESH_MS)
@@ -301,7 +416,7 @@ impl MotionJudge {
         let Some(place) = self.events.iter().position(|event| event.id == id) else {
             return;
         };
-        if is_fresh {
+        if is_fresh || self.events.get(place).is_some_and(JudgedEvent::waits) {
             for event in self.events.iter_mut().skip(place).take(1) {
                 event.closed = Some(at);
             }
@@ -317,9 +432,41 @@ impl MotionJudge {
 impl JudgedEvent {
     fn found(&mut self, finding: Finding) -> Judgement {
         self.verdict = finding.verdict();
+        // The engine hears the new verdict, and nothing that is shown is complete.
+        (self.is_complete, self.is_named) = (false, false);
         Judgement {
             event: self.id,
             finding,
+            is_complete: false,
+        }
+    }
+
+    /// Whether video was lost with complete evidence, and nothing new came yet.
+    const fn waits(&self) -> bool {
+        self.is_complete || self.is_named
+    }
+
+    /// Whether it is filtered, only the analysis raised it, and the last 25 of its frames
+    /// show nothing against it. A filtered event has no doubt of its own.
+    fn has_complete(&self, evidence: &Evidence) -> bool {
+        let is_filtered = self.verdict.filter_reason().is_some();
+        let first = self.first.map(|first| first.max(self.resumed));
+        is_filtered
+            && self.raised_by.is_only_ours()
+            && first.is_some_and(|first| evidence.is_complete_since(first))
+    }
+
+    /// The last frame came after video was lost with complete evidence. A warm-up only says
+    /// that nobody saw what was in between, which is no news (ADR 0019 section 4). Any other
+    /// frame is judged again as always.
+    fn come_back(&mut self, evidence: &Evidence) {
+        if evidence.is_only_warming_up() {
+            self.is_named = false;
+        }
+        if self.is_complete && evidence.is_only_warming_up() {
+            self.resumed = evidence.frame().saturating_add(1);
+        } else {
+            self.is_complete = false;
         }
     }
 
@@ -343,7 +490,7 @@ impl JudgedEvent {
         let deadline = opened.saturating_add(DurationMs::from_millis(PENDING_MS));
         let is_late = newest >= deadline;
         let is_last = self.is_over(newest);
-        let finding = match evidence.since(first, self.raised_by) {
+        let finding = match evidence.since(first, self.resumed, self.raised_by) {
             None | Some(Finding::UsualMotion) if is_late => Finding::NoEvidence,
             None if is_last => Finding::NoEvidence,
             finding => finding?,
@@ -360,7 +507,7 @@ impl JudgedEvent {
     /// Whether it is still filtered now that its sources have changed.
     fn recheck(&mut self, evidence: &Evidence) -> Option<Judgement> {
         self.verdict.filter_reason()?;
-        let found = evidence.since(self.first?, self.raised_by);
+        let found = evidence.since(self.first?, self.resumed, self.raised_by);
         let finding = found.unwrap_or(Finding::NoEvidence);
         let is_change = self.verdict.may_become(finding.verdict());
         is_change.then(|| self.found(finding))

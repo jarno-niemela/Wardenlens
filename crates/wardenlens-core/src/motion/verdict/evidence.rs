@@ -5,11 +5,11 @@ use super::super::activity::{Activity, Report, ValidFrame};
 use super::super::grid::CellSet;
 use super::super::mask::{CENTRE_PARTS, MotionMask};
 use super::super::picture::Mode;
-use super::super::rules::{Sensitivity, is_further_step, moving_blobs};
+use super::super::rules::{BLIND_SPREAD, CLEAR_SPREAD, Sensitivity, is_further_step, moving_blobs};
 use super::super::track::{JoinedTracks, MOST_TRACKS, TrackId};
 use super::constants::{
-    DOUBT_CELLS, DOUBT_FRAMES, DOUBT_FRAMES_OF_EVENT, DOUBT_WINDOW, INSIDE_CELLS, LARGER_CELLS,
-    LARGER_TIMES, OUTSIDE_CELLS, TRACK_FRAMES,
+    COMPLETE_FRAMES, DOUBT_CELLS, DOUBT_FRAMES, DOUBT_FRAMES_OF_EVENT, DOUBT_WINDOW, INSIDE_CELLS,
+    LARGER_CELLS, LARGER_TIMES, OUTSIDE_CELLS, TRACK_FRAMES,
 };
 use super::finding::{Finding, Findings};
 use super::latest::Latest;
@@ -126,6 +126,13 @@ pub(super) struct Evidence {
     outside: Latest<DOUBT_FRAMES>,
     outside_of_event: Latest<DOUBT_FRAMES_OF_EVENT>,
     findings: Findings,
+    /// The last frame with a cell outside the mask or a blob much larger than usual, however few
+    /// these were, or that was blind. The first two only of frames that are no doubt as a whole.
+    unusual: Option<u64>,
+    /// The last picture was so plain that nothing could be seen in it (ADR 0019 section 3).
+    is_blind: bool,
+    /// The last frame is a warm-up, and no report is missing before it.
+    is_only_warming_up: bool,
     /// [`Finding::UsualMotion`] if one cell is enough. Not one of the findings,
     /// because it does not hold for every event.
     any_usual: Option<u64>,
@@ -140,6 +147,9 @@ impl Evidence {
             outside: Latest::NONE,
             outside_of_event: Latest::NONE,
             findings: Findings::NONE,
+            unusual: None,
+            is_blind: false,
+            is_only_warming_up: false,
             any_usual: None,
         }
     }
@@ -155,11 +165,25 @@ impl Evidence {
         (self.tracks.len(), self.tracks.capacity())
     }
 
-    /// What decides an event of these sources whose frames begin with `first`.
-    pub(super) fn since(&self, first: u64, raised_by: RaisedBy) -> Option<Finding> {
+    /// Whether the camera is just coming back: the last frame is a warm-up, and none is missing.
+    pub(super) const fn is_only_warming_up(&self) -> bool {
+        self.is_only_warming_up
+    }
+
+    /// Whether the last [`COMPLETE_FRAMES`] frames all came with or after `first`, and none of
+    /// them shows anything unusual. Doubt of any other kind is among the findings.
+    pub(super) fn is_complete_since(&self, first: u64) -> bool {
+        let clean = self.unusual.map_or(0, |frame| frame.saturating_add(1));
+        let next = self.frame.saturating_add(1);
+        next.saturating_sub(first.max(clean)) >= COMPLETE_FRAMES
+    }
+
+    /// What decides an event of these sources whose frames begin with `first`. What is missing
+    /// before `resumed` is no doubt.
+    pub(super) fn since(&self, first: u64, resumed: u64, raised_by: RaisedBy) -> Option<Finding> {
         let is_usual = raised_by.inside_cells() < INSIDE_CELLS && self.any_usual >= Some(first);
         // The usual motion comes after everything else that can be found.
-        let found = self.findings.since(first, raised_by.is_ours());
+        let found = self.findings.since(first, resumed, raised_by.is_ours());
         found.or_else(|| is_usual.then_some(Finding::UsualMotion))
     }
 
@@ -187,7 +211,9 @@ impl Evidence {
     pub(super) fn observe(&mut self, report: &Report<'_>, mask: &MotionMask) {
         self.frame = self.frame.saturating_add(1);
         let expected = self.last_report.and_then(|last| last.checked_add(1));
-        if expected != Some(report.frame) {
+        let is_next = expected == Some(report.frame);
+        self.is_only_warming_up = is_next && matches!(report.activity, Activity::WarmingUp);
+        if !is_next {
             // A report was left out, or the ids belong to a new analyser.
             self.tracks.clear();
             self.found(Finding::MissingFrames);
@@ -195,6 +221,16 @@ impl Evidence {
         self.last_report = Some(report.frame);
         if MaskUse::of(mask, report.mode) == MaskUse::TooLarge {
             self.found(Finding::MaskTooLarge);
+        }
+
+        let sees_from = if self.is_blind {
+            CLEAR_SPREAD
+        } else {
+            BLIND_SPREAD
+        };
+        self.is_blind = report.spread < sees_from;
+        if self.is_blind {
+            self.unusual = Some(self.frame);
         }
 
         if is_further_step(report) {
@@ -231,6 +267,9 @@ impl Evidence {
         for blob in frame.blobs() {
             let is_larger = is_much_larger(blob.cells(), mask, mode);
             let number = self.frame;
+            if is_larger {
+                self.unusual = Some(number);
+            }
             if let Some(track) = self.track(blob.track()) {
                 track.add_blob(number, blob.cells(), &area, is_larger);
             }
@@ -260,6 +299,7 @@ impl Evidence {
 
     /// The current frame has a cell outside the mask.
     fn see_outside(&mut self) {
+        self.unusual = Some(self.frame);
         self.outside.add(self.frame);
         self.outside_of_event.add(self.frame);
         let first = self.outside.oldest();

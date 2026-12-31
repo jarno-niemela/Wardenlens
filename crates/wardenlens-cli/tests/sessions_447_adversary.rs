@@ -445,7 +445,7 @@ fn hostile_login_requests_never_set_a_cookie_and_never_take_the_service_down() {
         br#"{"username":"alice","password":"x","password":"synthetic horse battery"}"#.to_vec(),
         br#"{"username":"alice","password":"synthetic horse battery","extra":1}"#.to_vec(),
         br#"{"username":"ALICE\u0000","password":"synthetic horse battery"}"#.to_vec(),
-        br#"{"username":"alice ","password":"synthetic horse battery"}"#.to_vec(),
+        br#"{"username":"al ice","password":"synthetic horse battery"}"#.to_vec(),
         format!(
             r#"{{"username":"al{}ce","password":"synthetic horse battery"}}"#,
             char::from_u32(0x131).unwrap()

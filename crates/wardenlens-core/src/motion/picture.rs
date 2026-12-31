@@ -19,12 +19,7 @@ pub enum Mode {
 impl Mode {
     /// The mode the colours of `frame` prove, or `None` between the two limits.
     pub(super) fn of(frame: Frame<'_>) -> Option<Self> {
-        let samples = u32::try_from(frame.chroma().len()).unwrap_or(u32::MAX);
-        let distance: u32 = frame
-            .chroma()
-            .iter()
-            .map(|&value| u32::from(value.abs_diff(128)))
-            .sum();
+        let (distance, samples) = distance_from_grey(frame);
         // Compared as sums, so that the limits are exact.
         if distance <= samples.saturating_mul(INFRARED_CHROMA) {
             Some(Self::Infrared)
@@ -33,6 +28,28 @@ impl Mode {
         } else {
             None
         }
+    }
+}
+
+/// The sum of the distances of all colour samples from grey, and their number.
+fn distance_from_grey(frame: Frame<'_>) -> (u32, u32) {
+    let samples = u32::try_from(frame.chroma().len()).unwrap_or(u32::MAX);
+    let distances = frame.chroma().iter();
+    let distances = distances.map(|&value| u32::from(value.abs_diff(128)));
+    (distances.sum(), samples)
+}
+
+impl Frame<'_> {
+    /// How far the colours are from grey on average, in hundredths of a level and rounded down. [`Mode`]
+    /// decides with the exact value: up to 100 is infrared, and from 200 on is day.
+    ///
+    /// Only to look at, so that these limits can be checked on real pictures.
+    #[must_use]
+    pub fn colour(self) -> u32 {
+        let (distance, samples) = distance_from_grey(self);
+        // At most 128 * 38,400 * 100.
+        let hundredths = distance.saturating_mul(100);
+        hundredths.checked_div(samples).unwrap_or(0)
     }
 }
 
@@ -95,6 +112,24 @@ mod tests {
             let picture = Picture::flat(100).with_chroma_distance(sum);
             assert_eq!(Mode::of(picture.frame()), expected, "{sum}");
         }
+    }
+
+    #[test]
+    fn the_colour_is_told_in_hundredths() {
+        for (sum, expected) in [
+            (0, 0),
+            (383, 0),
+            (384, 1),
+            (38_400, 100),
+            (76_799, 199),
+            (76_800, 200),
+            (38_400 * 127, 12_700),
+        ] {
+            let picture = Picture::flat(100).with_chroma_distance(sum);
+            assert_eq!(picture.frame().colour(), expected, "{sum}");
+        }
+        let green = Picture::flat(100).with_chroma(0);
+        assert_eq!(green.frame().colour(), 12_800);
     }
 
     #[test]

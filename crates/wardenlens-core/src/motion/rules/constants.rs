@@ -15,9 +15,9 @@ pub(super) const SILENCE_MS: u64 = 2_000;
 
 /// A picture is blind below this spread, in hundredths of a grey level. "Blind
 /// picture".
-pub(super) const BLIND_SPREAD: u16 = 500;
+pub(in crate::motion) const BLIND_SPREAD: u16 = 500;
 /// From this spread on a blind camera sees again. "Blind picture".
-pub(super) const CLEAR_SPREAD: u16 = 600;
+pub(in crate::motion) const CLEAR_SPREAD: u16 = 600;
 /// Blind frames after which the camera counts as blind (5 s). "Blind picture".
 pub(super) const BLIND_FRAMES: u32 = 25;
 /// Equal pictures in a row that are a stuck stream (60 s). "Frozen picture".

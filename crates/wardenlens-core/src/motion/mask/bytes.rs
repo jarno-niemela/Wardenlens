@@ -17,6 +17,7 @@
 
 use thiserror::Error;
 
+use super::super::check_sum::check_sum;
 use super::super::grid::{Cell, CellSet};
 use super::constants::{
     BLOCK_HOURS, FORGET_BLOCKS, HOUR_SLOTS, KEPT_BLOCKS, LARGEST_USUAL_BLOB, MOTION_SLOTS,
@@ -51,14 +52,6 @@ pub enum MaskBytesError {
     /// The check sum matches, but no mask can have these values.
     #[error("stored motion mask has impossible values")]
     ImpossibleValue,
-}
-
-/// Damage is found with this; it is no protection against forged bytes, whose
-/// values are therefore checked too.
-fn check_sum(before: &[u8], after: &[u8]) -> u32 {
-    before.iter().chain(after).fold(0x811c_9dc5, |sum, &byte| {
-        (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    })
 }
 
 pub(super) fn to_bytes(history: &History) -> Vec<u8> {
