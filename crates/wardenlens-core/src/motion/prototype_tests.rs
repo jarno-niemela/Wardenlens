@@ -1,5 +1,6 @@
-//! The same results as the prototype behind the numbers of ADR 0017
-//! (`spikes/video-analysis/grid.rs`), on generated scenes.
+//! The same results as the prototypes behind the numbers of ADR 0017
+//! (`spikes/video-analysis/grid.rs`) and, for the methods that came later, of
+//! ADR 0019 (`spikes/software-motion/motion.rs`), on generated scenes.
 //!
 //! The expected values were made by writing the frames of each scene to a file
 //! and running the prototype on it, with all active cells in its output.
@@ -50,9 +51,14 @@ fn digest(values: impl Iterator<Item = u32>) -> u32 {
     })
 }
 
-fn check(paint: fn(usize, &mut Picture), steps: &[u64], most: u32, expected: u32) {
+fn check<M: Method + Default>(
+    paint: fn(usize, &mut Picture),
+    steps: &[u64],
+    most: u32,
+    expected: u32,
+) {
     let (wall, mut dice) = (Picture::wall(), Dice::new(9));
-    let mut analyser = MotionAnalyser::new();
+    let mut analyser = Detector::<M>::new();
     let mut active = Vec::new();
     let (mut seen_steps, mut seen_most) = (Vec::new(), 0);
     for frame in 0..FRAMES {
@@ -92,15 +98,22 @@ fn check(paint: fn(usize, &mut Picture), steps: &[u64], most: u32, expected: u32
 
 #[test]
 fn a_walker_is_seen_as_by_the_prototype() {
-    check(walker, &[], 26, 0x148b_c699);
+    check::<Average>(walker, &[], 26, 0x148b_c699);
 }
 
 #[test]
 fn a_lamp_and_a_walker_are_seen_as_by_the_prototype() {
-    check(lamp, &[30], 157, 0x432f_3f7f);
+    check::<Average>(lamp, &[30], 157, 0x432f_3f7f);
 }
 
 #[test]
 fn a_cloth_under_a_cloud_is_seen_as_by_the_prototype() {
-    check(cloth, &[], 26, 0x133b_d2e2);
+    check::<Average>(cloth, &[], 26, 0x133b_d2e2);
+}
+
+#[test]
+fn the_difference_sees_the_scenes_as_its_prototype() {
+    check::<Difference>(walker, &[], 24, 0xf71f_4bad);
+    check::<Difference>(lamp, &[30], 40, 0x35da_6a6d);
+    check::<Difference>(cloth, &[], 17, 0x916b_6241);
 }

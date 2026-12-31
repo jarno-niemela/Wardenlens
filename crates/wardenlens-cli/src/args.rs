@@ -109,6 +109,24 @@ pub(crate) enum AnalysisCommand {
     /// `taskset -c 2 wardenlens analysis measure --files camera-1.list --json > camera-1.json`
     #[command(verbatim_doc_comment)]
     Measure(MeasureArgs),
+    /// Judge labelled events in recorded files with the learned mask and the judge of the service, and count what would be hidden.
+    /// Recordings are only read, and nothing is written but the file of `--save-masks`.
+    ///
+    /// **No event is judged with a mask that saw it.** All files of a camera are played once and teach a mask for each half
+    /// of its events, which does not see that half. Then each event is played again from 30 s before it and judged by the mask of its half. A mask
+    /// needs motion in 6 different hours over at least 17, so give it days of video. With `--masks` the events are judged by masks that an earlier
+    /// run has saved, if they saw nothing within 5 minutes of the event.
+    ///
+    /// The report has, per camera and in total, the events by label: `filtered` (by reason), `shown` (by what the judge found) and
+    /// `unjudged`, with the cause: no verdict, never counted as filtered. An event needs video from 10 s before it until 5.4 s after its end.
+    ///
+    /// Progress and warnings go to stderr. Ctrl-C ends the run, prints the report so far and saves what was learned until then. Exits 0
+    /// when it came to the end, 1 when it was stopped or could not run, 2 for wrong arguments.
+    ///
+    /// `wardenlens analysis replay --files week.list --save-masks week.masks`
+    /// `wardenlens analysis replay --files evening.list --masks week.masks --labels evening.json`
+    #[command(verbatim_doc_comment)]
+    Replay(ReplayArgs),
 }
 
 /// Arguments of `analysis measure`.
@@ -129,6 +147,30 @@ pub(crate) struct MeasureArgs {
     /// Print the report as JSON.
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+/// Arguments of `analysis replay`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("purpose").args(["labels", "save_masks"]).required(true).multiple(true))]
+pub(crate) struct ReplayArgs {
+    #[command(flatten)]
+    pub(crate) play: MeasureArgs,
+    /// The labelled events: a JSON array of `{"cam", "event", "start_ms", "end_ms", "label"}`. `cam` is a CAMERA of the list, `event` a
+    /// number or a name, `end_ms` when the motion stopped; an event without it is not judged. The label is `real`, `wind`, `streak`, `cloth+streak`, `nothing` or `light`.
+    #[arg(long, value_name = "JSON")]
+    pub(crate) labels: Option<PathBuf>,
+    /// Judge with the masks in this file, and learn nothing.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "labels",
+        conflicts_with = "save_masks"
+    )]
+    pub(crate) masks: Option<PathBuf>,
+    /// Write what was learned to this new file: a mask that saw everything, and with `--labels` those of the two halves. Each is stored
+    /// with the time it saw. Not among the recordings.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) save_masks: Option<PathBuf>,
 }
 
 /// `wardenlens token ...`
@@ -555,7 +597,7 @@ pub(crate) struct CameraMotionArgs {
     /// Detect motion in the video: `auto` does so if the camera sends no motion events itself.
     #[arg(long, value_name = "auto|on|off")]
     pub(crate) detect: Option<String>,
-    /// How movement is found. `average` is the default.
+    /// How movement is found. `average` is the default; `difference` can miss slow movement.
     #[arg(long, value_name = "difference|average|mixture|census|flow")]
     pub(crate) method: Option<String>,
     /// How large something must be to count: `high` finds the smallest. `medium` is the default.

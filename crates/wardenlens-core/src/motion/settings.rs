@@ -165,15 +165,16 @@ impl MotionSettings {
     /// What this build uses for these settings.
     #[must_use]
     pub const fn detector(self) -> DetectorChoice {
+        let (method, method_fallback) = match self.method {
+            MotionMethod::Difference => (BuiltMethod::Difference, None),
+            MotionMethod::Average => (BuiltMethod::Average, None),
+            MotionMethod::Mixture | MotionMethod::Census | MotionMethod::Flow => {
+                (BuiltMethod::Average, Some(Fallback::NotBuilt))
+            }
+        };
         DetectorChoice {
-            method: BuiltMethod::Average,
-            method_fallback: match self.method {
-                MotionMethod::Average => None,
-                MotionMethod::Difference
-                | MotionMethod::Mixture
-                | MotionMethod::Census
-                | MotionMethod::Flow => Some(Fallback::NotBuilt),
-            },
+            method,
+            method_fallback,
             device: BuiltDevice::Cpu,
             device_fallback: match self.device {
                 MotionDevice::Auto | MotionDevice::Cpu => None,
@@ -212,6 +213,8 @@ impl MotionSettingsEdit {
 /// A method that this build has. A new one does not compile until every user of the list builds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltMethod {
+    /// [`Difference`](super::Difference).
+    Difference,
     /// [`Average`](super::Average).
     Average,
 }
