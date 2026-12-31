@@ -148,6 +148,7 @@ async fn a_verdict_that_waited_too_long_is_refused() {
             camera: cam("cam-a"),
             id: EventId::new(1).unwrap(),
             verdict: filtered,
+            is_complete: false,
         };
         engine.send(message).await.unwrap();
         world.nothing(1).await;

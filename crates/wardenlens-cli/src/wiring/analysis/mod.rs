@@ -36,14 +36,14 @@ use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::connection::ConnectionState;
 use wardenlens_core::motion::{Activity, Frame, FrameTime, KeptReport, MotionAnalyser};
-use wardenlens_core::time::{DurationMs, MonotonicClock};
+use wardenlens_core::time::{DurationMs, MonoMs, MonotonicClock};
 use wardenlens_decode::{Decoder, DecoderCommand, DecoderEvent, supervise};
 use wardenlens_ingest::CancelToken;
 
 use self::feed::Feed;
 #[cfg(not(test))]
 use self::history::Writer;
-pub(crate) use self::history::{Arrived, Read, Reports};
+pub(crate) use self::history::{Arrived, PAUSE, Read, Reports, Silence};
 #[cfg(test)]
 pub(crate) use self::history::{Reader, Writer};
 pub(crate) use self::status::State;
@@ -115,20 +115,22 @@ where
         tracing::info!("the video analysis is off (analysis.enabled); all events are shown");
     }
     for Input { id, sub, main } in cameras {
-        let (writer, reports) = Writer::new();
         let (status, state) = Status::new(id.clone(), State::SourceDown);
-        service.views.push((id.clone(), View { state, reports }));
+        let view = |reports| service.views.push((id.clone(), View { state, reports }));
         let (sub, decoder) = match (enabled, sub, &tuning.decoder) {
             (false, ..) => {
+                view(Reports::none());
                 status.set_quietly(State::Disabled);
                 continue;
             }
             (_, None, _) => {
+                view(Reports::none());
                 let why = "no sub stream is registered";
                 status.set(State::NoSubStream, Reason::Text(why), why);
                 continue;
             }
             (_, _, None) => {
+                view(Reports::none());
                 let why = "its launcher is not known";
                 status.set(State::DecoderMissing, Reason::Text(why), why);
                 continue;
@@ -142,7 +144,12 @@ where
             (decoder.clone(), tuning.settled),
             status,
         );
-        let work = run(feed, decoder, clock.clone(), writer, cancel.clone());
+        let feed = Arc::new(feed);
+        let source = Arc::clone(&feed);
+        let decoder = supervise(decoder, clock.clone(), move || Arc::clone(&source).open());
+        let (writer, reports) = Writer::new_of(decoder.0.intake());
+        view(reports);
+        let work = run(feed, decoder, writer, cancel.clone());
         service.tasks.push((id, tokio::spawn(work)));
     }
     service
@@ -186,13 +193,12 @@ impl Service {
 }
 
 /// The analysis of one camera until `cancel`. When it returns, its child is dead and reaped.
-async fn run<C>(feed: Feed, decoder: DecoderCommand, clock: C, reports: Writer, cancel: CancelToken)
-where
-    C: MonotonicClock + Send + Sync,
-{
-    let feed = Arc::new(feed);
-    let source = Arc::clone(&feed);
-    let (mut frames, work) = supervise(decoder, clock, move || Arc::clone(&source).open());
+async fn run(
+    feed: Arc<Feed>,
+    (mut frames, work): (Decoder, impl Future<Output = ()>),
+    reports: Writer,
+    cancel: CancelToken,
+) {
     let mut work = pin!(work);
     let is_over = tokio::select! {
         biased;
@@ -225,20 +231,17 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
             _ => continue,
         };
         let (at, damaged) = (frame.arrival, frame.damaged);
-        // About 2 ms of work: not on a thread that serves connections.
-        let pushed = tokio::task::spawn_blocking(move || {
+        let work = move || {
             let report = push(&mut analyser, &frame)?;
             Some((analyser, report))
-        });
-        let Some((back, report)) = pushed.await.ok().flatten() else {
+        };
+        let Some((back, is_warm_up)) = report_on(at, work, reports).await else {
             // A bug, not something the camera can do. It is not tried again, so it cannot fill the log.
             let why = "the analysis of a frame failed; it is off until the next start";
             status.set(State::DecoderFailed, Reason::Text(why), why);
             return;
         };
         analyser = back;
-        let is_warm_up = matches!(report.report().activity, Activity::WarmingUp);
-        reports.push(Arrived { at, report });
         // The decoder still puts out what it held back when the lease was given up. The state is that of the give-up
         // then, for the whole rest. Nothing can come between this look and the change of the state: both run without
         // a wait, in the task that gives up too.
@@ -260,6 +263,21 @@ async fn analyse(frames: &mut Decoder, status: &Status, feed: &Feed, reports: &W
             status.set(State::WarmingUp, Reason::Text(why), why);
         }
     }
+}
+
+/// Does the `work` for the frame that arrived at `at`, and puts out its report; the second value says whether that is a
+/// warm-up. Until then, and for good if the work fails, every reader knows that a frame has no report.
+async fn report_on<A: Send + 'static>(
+    at: MonoMs,
+    work: impl FnOnce() -> Option<(A, KeptReport)> + Send + 'static,
+    reports: &Writer,
+) -> Option<(A, bool)> {
+    reports.expect();
+    // About 2 ms: not on a thread that serves connections.
+    let (analyser, report) = tokio::task::spawn_blocking(work).await.ok().flatten()?;
+    let is_warm_up = matches!(report.report().activity, Activity::WarmingUp);
+    reports.push(Arrived { at, report });
+    Some((analyser, is_warm_up))
 }
 
 /// `None` only for a picture of the wrong size, which the decoder never gives.

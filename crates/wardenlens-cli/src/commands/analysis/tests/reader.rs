@@ -685,7 +685,7 @@ fn a_read_only_directory_is_enough_and_stays_as_it_is() {
     assert_eq!(before, after);
 }
 
-/// Times that go back in one file are no second file, and no file is longer than 600 s, whatever its last GOP says.
+/// Small steps are part of a stretch. Times that go back in one file are no second file, and no file is longer than 600 s, whatever its last GOP says.
 #[test]
 fn the_stretches_of_a_file_are_in_order_and_apart() {
     let dir = tempfile::tempdir().unwrap();
@@ -697,15 +697,39 @@ fn the_stretches_of_a_file_are_in_order_and_apart() {
         gop(4000, 10),
         gop(2500, 1),
         gop(6000, 10),
+        gop(9000, 5),
+        gop(11_001, 5),
         gop(599_000, 10),
     ];
-    let stretches = |path: PathBuf| {
-        let found = stretches(&Segment { path, start: START }).into_iter();
+    let stretches = |path: PathBuf, next: Option<i64>| {
+        let next = next.map(|next| START + next);
+        let found = stretches(&Segment { path, start: START }, next).into_iter();
         let after = found.map(|(from, to)| (from - START, to - START));
         after.collect::<Vec<_>>()
     };
-    let expected = [(0, 2000), (2500, 2700), (4000, 8000), (599_000, 600_000)];
-    let file = write(dir.path(), "file", &recording(&gops));
-    assert_eq!(stretches(file), expected);
-    assert_eq!(stretches(dir.path().join("none")), []);
+    let expected = [
+        (0, 2700),
+        (4000, 10_000),
+        (11_001, 12_001),
+        (599_000, 600_000),
+    ];
+    let bytes = recording(&gops);
+    let file = write(dir.path(), "file", &bytes);
+    assert_eq!(stretches(file, Some(20_000)), expected);
+    // What a lost file had is not known, but it ended before the next one began.
+    let none = dir.path().join("none");
+    for (next, until) in [
+        (Some(20_000), 20_000),
+        (Some(700_000), 600_000),
+        (None, 600_000),
+    ] {
+        assert_eq!(stretches(none.clone(), next), [(0, until)]);
+    }
+    let cut = |count: usize| {
+        let bytes = recording(&gops[..count]);
+        write(dir.path(), "cut", &bytes[..bytes.len() - 10])
+    };
+    // After a second of calm the lost rest begins. It cannot end before it.
+    assert_eq!(stretches(cut(3), Some(20_000)), [(0, 20_000)]);
+    assert_eq!(stretches(cut(3), Some(1000)), [(0, 2000)]);
 }

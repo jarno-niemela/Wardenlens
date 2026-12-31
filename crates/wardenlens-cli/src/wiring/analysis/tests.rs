@@ -5,7 +5,10 @@
     reason = "tests: small bounded synthetic values"
 )]
 
+use std::future::{Future as _, poll_fn};
 use std::io;
+use std::pin::pin;
+use std::task::Poll;
 
 use wardenlens_core::live::{LiveEndReason, LiveError};
 use wardenlens_core::time::MonoMs;
@@ -114,6 +117,50 @@ async fn a_reader_waits_for_the_next_report_and_ends_after_the_last() {
     let (first, second) = waiting.await.unwrap();
     assert!(matches!(first, Some(Read::Report(_))), "{first:?}");
     assert_eq!(second, None);
+}
+
+/// Whoever has read every report knows whether the decoder has delivered a frame that has none: while it is analysed, and
+/// for good if that fails.
+#[tokio::test]
+async fn a_reader_is_at_the_end_only_when_every_delivered_frame_has_its_report() {
+    let (writer, reports) = Writer::new();
+    let (mut reader, behind) = (reports.reader(), reports.reader());
+    assert!(reader.is_at_end(), "nothing was delivered");
+    for fails in [false, true] {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let work = move || {
+            wait.recv().unwrap();
+            let report = arrived(&mut MotionAnalyser::new(), 0).report;
+            (!fails).then_some(((), report))
+        };
+        let mut done = pin!(report_on(MonoMs::from_millis(0), work, &writer));
+        let first = poll_fn(|cx| Poll::Ready(done.as_mut().poll(cx).is_pending()));
+        assert!(first.await, "it waits for the work");
+        assert!(!reader.is_at_end(), "it is analysed");
+        assert!(
+            tokio::time::timeout(Duration::ZERO, reader.next())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert_eq!(done.await, (!fails).then_some(((), true)));
+        assert!(!reader.is_at_end(), "not read, or never there");
+        if !fails {
+            assert_eq!(ready(&mut reader).await, [0]);
+            assert!(reader.is_at_end());
+        }
+    }
+    // The next one that is analysed makes up for it, but not for a reader that is behind.
+    writer.push(arrived(&mut MotionAnalyser::new(), 0));
+    assert!(!reader.is_at_end());
+    ready(&mut reader).await;
+    assert!(reader.is_at_end() && !behind.is_at_end());
+    // Also when the oldest reports are gone.
+    let mut analyser = MotionAnalyser::new();
+    (0..60).for_each(|n| writer.push(arrived(&mut analyser, n)));
+    assert!(!reader.is_at_end());
+    ready(&mut reader).await;
+    assert!(reader.is_at_end() && !behind.is_at_end());
 }
 
 // ---- the state and its log ----

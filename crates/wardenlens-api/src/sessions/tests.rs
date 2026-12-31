@@ -504,8 +504,10 @@ fn unsafe_headers(r: Req, l: &Login) -> Req {
 // ---- login ----------------------------------------------------------------------------------
 
 mod admission;
+mod adv_919_r1;
 mod adversary_446;
 mod capabilities_570;
+mod early_refusals_919;
 mod lasting_877;
 mod layer_293;
 mod layer_293_adv_r2;

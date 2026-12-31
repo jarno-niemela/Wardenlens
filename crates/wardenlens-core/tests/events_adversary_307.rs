@@ -299,7 +299,7 @@ fn every_kind_and_every_source_set_builds_or_refuses_by_the_one_predicate() {
     for k in EventKind::ALL {
         for bits in 0..=u8::MAX {
             let Some(sources) = EventSources::from_bits(bits) else {
-                assert!(bits == 0 || bits > 7, "{bits}");
+                assert!(bits == 0 || bits > 15, "{bits}");
                 continue;
             };
             let r = Event::new(EventParts {
@@ -401,7 +401,7 @@ fn source_bits_fit_the_adr_check_and_round_trip() {
                 let rebuilt = s.iter().fold(EventSources::EMPTY, EventSources::with);
                 assert_eq!(rebuilt, s);
             }
-            None => assert!(bits == 0 || bits & !7 != 0, "{bits}"),
+            None => assert!(bits == 0 || bits & !15 != 0, "{bits}"),
         }
     }
     assert_eq!(EventSources::EMPTY.iter().count(), 0);

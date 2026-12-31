@@ -11,7 +11,7 @@ use super::super::analyser::MotionAnalyser;
 use super::super::frame::FrameTime;
 use super::super::grid::CellSet;
 use super::super::mask::scenes::{QUIET, area, mask_of};
-use super::super::rules::{MotionRules, MotionSignal};
+use super::super::rules::{MotionRules, MotionSignal, Reports};
 use super::super::scene::{Dice, Picture, block, union};
 use super::Sensitivity::{High, Low, Medium};
 use super::stage::*;
@@ -56,7 +56,7 @@ fn the_sources_say_who_raised_an_event() {
         for sensitivity in [Low, Medium, High] {
             let raised_by = RaisedBy::of(sources, sensitivity);
             assert!(!raised_by.is_ours() && raised_by.inside_cells() == 2);
-            let raised_by = RaisedBy::of(sources.with_analysis(), sensitivity);
+            let raised_by = RaisedBy::of(sources.with(EventSource::Analysis), sensitivity);
             assert!(raised_by.is_ours() && raised_by.inside_cells() == 2);
         }
     }
@@ -194,7 +194,7 @@ fn a_join_leaves_what_holds_for_both() {
 
 // ------------------------------- doubt (a): only the raising method saw it
 
-fn report(number: u64, activity: Activity<'_>) -> Report<'_> {
+pub(super) fn report(number: u64, activity: Activity<'_>) -> Report<'_> {
     Report {
         frame: number,
         mode: Mode::Day,
@@ -207,7 +207,7 @@ fn report(number: u64, activity: Activity<'_>) -> Report<'_> {
     }
 }
 
-fn valid(cells: CellSet) -> Activity<'static> {
+pub(super) fn valid(cells: CellSet) -> Activity<'static> {
     Activity::Valid(ValidFrame::for_test(cells, false, &[], &[]))
 }
 
@@ -351,18 +351,18 @@ fn a_further_step_that_only_the_detector_sees_is_doubt() {
 // ------------------------------------------------- rules, engine and judge
 
 /// A camera without motion events of its own, wired as the service will do it.
-struct Chain {
-    rules: MotionRules,
-    judge: MotionJudge,
-    engine: Engine,
+pub(super) struct Chain {
+    pub(super) rules: MotionRules,
+    pub(super) judge: MotionJudge,
+    pub(super) engine: Engine,
     mask: MotionMask,
     sensitivity: Sensitivity,
-    log: Vec<Transition>,
+    pub(super) log: Vec<Transition>,
     findings: Vec<Finding>,
 }
 
 impl Chain {
-    fn new(mask: MotionMask, sensitivity: Sensitivity) -> Self {
+    pub(super) fn new(mask: MotionMask, sensitivity: Sensitivity) -> Self {
         let policy = EnginePolicy::default();
         Self {
             rules: MotionRules::new(policy.hold()),
@@ -375,18 +375,18 @@ impl Chain {
         }
     }
 
-    fn at(ms: u64) -> Arrival {
+    pub(super) fn at(ms: u64) -> Arrival {
         Arrival {
             wall: UnixMs::new(1_700_000_000_000 + i64::try_from(ms).unwrap()).unwrap(),
             mono: MonoMs::from_millis(ms),
         }
     }
 
-    fn camera() -> CameraId {
+    pub(super) fn camera() -> CameraId {
         CameraId::new("cam-a").unwrap()
     }
 
-    fn step(&mut self, ms: u64, input: EngineInput) {
+    pub(super) fn step(&mut self, ms: u64, input: EngineInput) {
         let mut found = vec![];
         let from = self.log.len();
         self.engine.step(input, &mut self.log);
@@ -394,10 +394,9 @@ impl Chain {
             let event = transition.event.id();
             assert_eq!(
                 transition.event.sources(),
-                EventSources::of(EventSource::Cgi)
+                EventSources::of(EventSource::Analysis)
             );
-            // Our source stands for the analysis.
-            let raised_by = analysis(self.sensitivity);
+            let raised_by = RaisedBy::of(transition.event.sources(), self.sensitivity);
             match transition.change {
                 Change::Opened => {
                     let times = self.engine.open_times(&Self::camera(), event).unwrap();
@@ -410,13 +409,14 @@ impl Chain {
         self.tell(ms, &found);
     }
 
-    fn tell(&mut self, ms: u64, found: &[Judgement]) {
+    pub(super) fn tell(&mut self, ms: u64, found: &[Judgement]) {
         for judgement in found {
             self.findings.push(judgement.finding);
             let input = EngineInput::Judged {
                 id: judgement.event,
                 camera: Self::camera(),
                 verdict: judgement.verdict(),
+                complete: judgement.is_complete,
                 at: Self::at(ms),
             };
             self.step(ms, input);
@@ -425,7 +425,7 @@ impl Chain {
 
     /// One frame: what the average says, and what the raising method says if it is
     /// another one.
-    fn see(&mut self, ms: u64, average: &Report<'_>, detector: Option<&Report<'_>>) {
+    pub(super) fn see(&mut self, ms: u64, average: &Report<'_>, detector: Option<&Report<'_>>) {
         self.step(ms, EngineInput::Tick(Self::at(ms)));
         if !matches!(average.activity, Activity::WarmingUp) {
             let (camera, at) = (Self::camera(), Self::at(ms));
@@ -442,8 +442,21 @@ impl Chain {
         let raising = detector.unwrap_or(average);
         self.rules
             .observe(raising, Self::at(ms), self.sensitivity, &mut signals);
+        self.send(ms, signals);
+    }
+
+    /// Time without a frame.
+    pub(super) fn wait(&mut self, ms: u64) {
+        self.step(ms, EngineInput::Tick(Self::at(ms)));
+        let mut signals = vec![];
+        self.rules
+            .tick(Self::at(ms), Reports::AllRead, &mut signals);
+        self.send(ms, signals);
+    }
+
+    fn send(&mut self, ms: u64, signals: Vec<MotionSignal>) {
         for signal in signals {
-            let (camera, source) = (Self::camera(), EventSource::Cgi);
+            let (camera, source) = (Self::camera(), EventSource::Analysis);
             let (state, at) = match signal {
                 MotionSignal::Active(at) => (SignalState::Active, at),
                 MotionSignal::Inactive(at) => (SignalState::Inactive, at),
@@ -459,7 +472,7 @@ impl Chain {
     }
 
     /// The verdicts at the end, by event.
-    fn verdicts(&self) -> Vec<Verdict> {
+    pub(super) fn verdicts(&self) -> Vec<Verdict> {
         let opened = self.log.iter().filter(|t| t.change == Change::Opened);
         let last = |id| {
             self.log

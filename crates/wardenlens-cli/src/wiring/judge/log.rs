@@ -28,11 +28,11 @@ impl Lines {
         (mask, analysis): (&str, &str),
     ) {
         let (event, verdict) = (judgement.event.get(), judgement.verdict().as_str());
-        let reason = judgement.finding.as_str();
+        let (reason, complete) = (judgement.finding.as_str(), judgement.is_complete);
         if let Some(held_back) = self.admit(Instant::now()) {
-            tracing::info!(camera = %camera, event, verdict, reason, mask, analysis, held_back, "motion event judged");
+            tracing::info!(camera = %camera, event, verdict, reason, complete, mask, analysis, held_back, "motion event judged");
         } else {
-            tracing::debug!(camera = %camera, event, verdict, reason, mask, analysis, "motion event judged");
+            tracing::debug!(camera = %camera, event, verdict, reason, complete, mask, analysis, "motion event judged");
         }
     }
 

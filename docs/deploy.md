@@ -373,6 +373,25 @@ allowed_origins = ["https://nvr.example"]
 
 (An origin without a port means the scheme's default port, 443 for `https`.)
 
+**Add an address for a phone.** The address the phone opens must be in the list, exactly as the browser's address bar shows it, without the
+path: a phone that opens `https://192.0.2.10:8080/live` needs `https://192.0.2.10:8080`, also when the host name is already in the list.
+
+1. Add the address to `allowed_origins`. It must be `https`.
+2. The certificate must name the same host name or address (see above), and the phone must accept the certificate.
+3. Restart the container (`docker compose restart wardenlens`): the list is read at start only.
+
+On an address that is not in the list the login page says "The server did not accept this address or this browser", and the service logs
+
+```text
+WARN ... login refused before the password check (sampled) peer=192.0.2.30 reason=Origin origin="https://192.0.2.10:8080"
+```
+
+`origin` is the address to add, if it is yours. `"null"` is no address and cannot be added: the browser hid the address (reload the page to get the
+current version, then try another browser). Without quotes it is a word: `absent`, `several` or `unreadable`. The other values of `reason` are
+`Transport` (plain HTTP from another host), `ContentType`, `Length`, `TooLarge`, `BodyTimeout`, `BodyBroken` and `BodyNotALogin`: something other
+than the address was wrong with the request. The first refused origin after a start is logged and then one in 64, so restart before
+you try again if the line is missing; the other reasons together have a count of their own. A wrong name or password is the line `login failed (sampled)`, with a count of its own.
+
 ### Upgrading a deployment from before ADR 0009
 
 A deployment whose `/etc/wardenlens/wardenlens.toml` was copied before ADR 0009 has no TLS keys and no origins, and the current image
@@ -434,7 +453,10 @@ Before, a login ended after 12 h without use and after 7 days at the latest.
 
 **The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings (schema version 9) and the one with the mark "must change the
 password" (schema version 10) do. An older version then stops with `index schema version 10 is newer than the supported 9` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
-copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is.
+copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is, with one exception.
+
+**Events of our own motion detection.** Once the index has an event that Wardenlens' own analysis raised (source `analysis`), a version from before that source cannot read it, although the
+schema version is the same. The copy of the state directory from before the update is then the way back too, as above.
 
 Without a copy, the index can be turned back one version at a time. `sqlite3 index.db 'PRAGMA user_version'` prints the version it has; use only the block for that version. Do it with the service
 stopped, as the owner of the file, and **with `-bail`**: without it `sqlite3` goes on after an error and can store the wrong version, and then no version opens the index.

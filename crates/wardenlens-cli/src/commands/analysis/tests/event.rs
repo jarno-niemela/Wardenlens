@@ -13,7 +13,7 @@ use wardenlens_core::motion::{
 use wardenlens_decode::DecoderCommand;
 
 use super::super::RunError;
-use super::super::event::{EventTime, Unjudged, Watch, around, judge};
+use super::super::event::{EventTime, Unjudged, Watch, around, judge, survey};
 use super::super::input::Segment;
 use super::super::player::{Player, Window};
 use super::super::reader::{Cause, Gop, Hole, Piece};
@@ -470,6 +470,71 @@ async fn what_two_files_show_is_not_judged() {
         let found = result(pictures(dir.path(), ""), &files, event).await;
         assert_eq!(found, expected, "{start} {close}");
     }
+}
+
+/// The second file is there, but its rest is lost, and the event can have been in that. And one that has small steps between its GOPs
+/// shows all of its time.
+#[tokio::test]
+async fn a_second_file_counts_with_all_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let calm = picture(&[]);
+    let first = film(dir.path(), "first", 0, 80, |_| &calm);
+    let gops = |count: u64, every: u64, step: u32, pictures: usize| {
+        let gops = (0..count).map(|n| (n * every, step, vec![calm.as_slice(); pictures]));
+        recording(&gops.collect::<Vec<_>>())
+    };
+    let mut cut = gops(5, 2000, 200, 10);
+    cut.truncate(cut.len() - 10);
+    let small = gops(60, 1000, 196, 5);
+    for (name, bytes) in [("cut", cut), ("small", small)] {
+        let second = Segment {
+            path: write(dir.path(), name, &bytes),
+            start: START + 40_000,
+        };
+        let files = [first.clone(), second];
+        let found = result(pictures(dir.path(), ""), &files, event(60, 62)).await;
+        assert_eq!(found, Err(Unjudged::Lost(Cause::Overlap)), "{name}");
+    }
+}
+
+/// The longest stretch counts, not the sum, and it goes on where a third file takes over.
+#[test]
+fn the_longest_stretch_that_two_files_show_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let calm = picture(&[]);
+    let film = |at: i64, seconds| {
+        film(dir.path(), &format!("{at} {seconds}"), at, seconds, |_| {
+            &calm
+        })
+    };
+    let survey = |files: &[Segment], is_stopped: bool| {
+        let window = Window {
+            from: START,
+            until: START + 100_000,
+        };
+        let needs = (window.from, window.until);
+        let (played, twice) = survey(files, window, needs, &AtomicBool::new(is_stopped));
+        (played.len(), twice)
+    };
+    let borders = [
+        film(0, 10),
+        film(9400, 10),
+        film(18_500, 10),
+        film(28_000, 10),
+    ];
+    assert_eq!(survey(&borders, false), (4, 900));
+    let third = [
+        film(0, 40),
+        film(10_000, 4),
+        film(14_000, 6),
+        film(30_000, 8),
+    ];
+    assert_eq!(survey(&third, false), (4, 10_000));
+    let three = [film(0, 40), film(10_000, 20), film(12_000, 4)];
+    assert_eq!(survey(&three, false), (3, 20_000));
+    assert_eq!(survey(&[film(0, 10), film(10_000, 10)], false), (2, 0));
+    // A stopped run opens no more files.
+    assert_eq!(survey(&three, true), (0, 0));
 }
 
 /// The same border from the other side: the last second of the first file is the first that the event needs.

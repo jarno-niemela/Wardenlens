@@ -86,6 +86,7 @@ fn input(op: Op, now: u64, opened: &[(EventId, CameraId)]) -> EngineInput {
                 id,
                 camera,
                 verdict,
+                complete: false,
                 at: at(now),
             }
         }
@@ -436,7 +437,7 @@ proptest! {
                 Op::Judge(back, verdict) => {
                     let hit = opened.iter().rev().nth(usize::from(back)).cloned();
                     let (id, camera) = hit.unwrap_or((EventId::new(77).unwrap(), cam(0)));
-                    EngineInput::Judged { id, camera, verdict, at: now }
+                    EngineInput::Judged { id, camera, verdict, complete: false, at: now }
                 }
                 Op::Frame(..) | Op::Shutdown => EngineInput::Tick(now),
             };
@@ -474,7 +475,8 @@ fn the_reference_runs_reach_the_late_and_the_closing_rules() {
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let mut n = [0; 3];
     let mut kept = 0;
-    for i in 0..60 {
+    // 60 were enough for the three sources of a camera; `analysis` thins them out.
+    for i in 0..200 {
         let (ops, end) = arb_ops(0).new_tree(&mut runner).unwrap().current();
         let w = dense(if i % 2 == 0 { 0 } else { 1_000 }, &ops, end).2;
         n[0] += w.late_changes;
@@ -562,6 +564,7 @@ fn nothing_takes_a_real_verdict_back() {
             id: EventId::new(1).unwrap(),
             camera: cam(0),
             verdict: Verdict::Filtered(FilterReason::Streak),
+            complete: false,
             at: at(t),
         },
         |t| EngineInput::Analysis {
@@ -582,6 +585,7 @@ fn nothing_takes_a_real_verdict_back() {
                     id: EventId::new(1).unwrap(),
                     camera: cam(0),
                     verdict: Verdict::Real,
+                    complete: false,
                     at: at(1),
                 },
                 &mut out,

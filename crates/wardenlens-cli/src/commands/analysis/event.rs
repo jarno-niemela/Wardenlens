@@ -5,6 +5,8 @@
 //! (#897). **A mask does not say what it learned from.** Whether it may judge the event is for the caller to know:
 //! `replay` asks [`Taught`](super::taught::Taught).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use wardenlens_core::events::{EventId, EventSource, EventSources, OpenTimes, Verdict};
 use wardenlens_core::motion::{
     ANALYSIS_DELAY_MS, Activity, Finding, Judgement, MotionJudge, MotionMask, RaisedBy, Report,
@@ -26,7 +28,7 @@ const LEAD_IN_MS: i64 = 30_000;
 const TAIL_MS: i64 = 2000;
 
 /// When an event was, in wall clock milliseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct EventTime {
     pub(crate) start: i64,
     /// When the engine closed it: its hold time after the last movement.
@@ -90,6 +92,10 @@ impl Unjudged {
 ///   has other noise.
 /// - Each frame is analysed on the task that calls this, so it needs a thread of its own, not one that serves requests.
 /// - The decoder runs at the priority of a live one. Work that can wait should have a lower one.
+///
+/// **What nobody can see here:** a clock that was set while a file was recorded. The time of a picture is the start of its file and what
+/// was recorded since, but the event has the time of the new clock. So up to the next file, the video of another moment is judged. If the
+/// clock went back, the next file often shows some of the same time, but not always that of the event.
 pub(crate) async fn judge(
     player: &mut Player,
     mask: &[u8],
@@ -103,11 +109,15 @@ pub(crate) async fn judge(
         until: event.needs().1.saturating_add(TAIL_MS),
     };
     let candidates = candidates(files, window).to_vec();
-    let look = move || survey(&candidates, window, event.needs());
+    let stop = player.stop();
+    let look = move || survey(&candidates, window, event.needs(), &stop);
     let (files, twice) = tokio::task::spawn_blocking(look)
         .await
         .map_err(RunError::Reader)?;
-    if twice > LONGEST_STEP_MS && !player.is_stopped() {
+    if player.is_stopped() {
+        return Ok(Err(Unjudged::Stopped));
+    }
+    if twice > LONGEST_STEP_MS {
         return Ok(Err(Unjudged::Lost(Cause::Overlap)));
     }
     let mut watch = Watch::new(event);
@@ -144,36 +154,49 @@ fn candidates(files: &[Segment], window: Window) -> &[Segment] {
         .unwrap_or_default()
 }
 
-/// The files to play for the window, and how much of `needs` more than one file shows, in milliseconds. A clock that went back makes
-/// such files, so one can begin long before the window and end in it, although another one began since.
-fn survey(files: &[Segment], window: Window, needs: (i64, i64)) -> (Vec<Segment>, i64) {
+/// The files to play for the window, and the longest stretch of `needs` that more than one file shows, in milliseconds. A clock that went
+/// back makes such files, so one can begin long before the window and end in it, although another one began since. It is no sum: at every
+/// border the next file can begin a little early. Once `stop` is set no more files are opened.
+pub(super) fn survey(
+    files: &[Segment],
+    window: Window,
+    needs: (i64, i64),
+    stop: &AtomicBool,
+) -> (Vec<Segment>, i64) {
     let near = around(files, window);
     let is_near = |file: &Segment| near.first().is_some_and(|first| file.start >= first.start);
     let (mut played, mut borders) = (Vec::new(), Vec::new());
-    for file in files {
-        let shown = reader::stretches(file);
+    let nexts = files.iter().skip(1).map(|next| Some(next.start));
+    for (file, next) in files.iter().zip(nexts.chain([None])) {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let shown = reader::stretches(file, next);
         if is_near(file) || shown.iter().any(|(_, to)| *to > window.from) {
             played.push(file.clone());
         }
         for (from, to) in shown {
             let (from, to) = (from.max(needs.0), to.min(needs.1));
             if from < to {
-                borders.extend([(from, true), (to, false)]);
+                borders.extend([(from, false), (to, true)]);
             }
         }
     }
+    // Where one file ends as another begins, the begin comes first, so that the stretch goes on.
     borders.sort_unstable();
     let (mut depth, mut since, mut twice) = (0_u32, 0, 0_i64);
-    for (at, begins) in borders {
-        if depth > 1 {
-            twice = twice.saturating_add(at.saturating_sub(since));
-        }
-        depth = if begins {
-            depth.saturating_add(1)
+    for (at, is_end) in borders {
+        if is_end {
+            if depth > 1 {
+                twice = twice.max(at.saturating_sub(since));
+            }
+            depth = depth.saturating_sub(1);
         } else {
-            depth.saturating_sub(1)
-        };
-        since = at;
+            depth = depth.saturating_add(1);
+            if depth == 2 {
+                since = at;
+            }
+        }
     }
     (played, twice)
 }

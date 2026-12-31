@@ -96,6 +96,7 @@ async fn the_log_of_a_restless_camera_is_bounded_and_loses_no_judgement() {
         let judgement = Judgement {
             event: EventId::new(n).unwrap(),
             finding: wardenlens_core::motion::Finding::UsualMotion,
+            is_complete: false,
         };
         lines.judged(&cam("cam-a"), judgement, ("active", "analysing"));
         tokio::time::sleep(Duration::from_secs(10)).await;

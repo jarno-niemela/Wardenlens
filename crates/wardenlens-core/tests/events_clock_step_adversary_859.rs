@@ -104,6 +104,7 @@ impl Case {
                         .unwrap_or(EventId::new(9999).unwrap()),
                     camera,
                     verdict,
+                    complete: false,
                     at,
                 },
             };

@@ -86,6 +86,9 @@ impl Verdict {
     ///
     /// One exception, which needs more than the two verdicts: the engine also refuses a late `Filtered`
     /// for a closed event unless the newest valid frame was at most 2 s old at the close.
+    ///
+    /// Whether a lost analysis changes the verdict is not decided here: complete evidence can keep a
+    /// `Filtered` (ADR 0019 section 4).
     #[must_use]
     pub const fn may_become(self, to: Self) -> bool {
         match (self, to) {
