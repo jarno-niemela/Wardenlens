@@ -16,7 +16,7 @@
 
 use wardenlens_core::events::{
     Event, EventCursor, EventFilter, EventId, EventLimit, EventListError, EventLister, EventPage,
-    EventStore, PrunePolicy, PruneReport, Transition,
+    EventStore, PrunePolicy, PruneReport, Transition, Verdict,
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_index::{EVENT_BATCH_ROWS, Index, IndexError};
@@ -74,6 +74,45 @@ fn list_error(e: &IndexError) -> EventListError {
     }
 }
 
+/// What "not a false alarm" did to a stored event, and the event after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MadeReal {
+    /// It is real now and was not before.
+    Changed(Event),
+    /// Nothing: it was real already, or it is of a kind that is never judged.
+    Unchanged(Event),
+    /// The commit failed, so this may be stored or not.
+    NotKnown(Event),
+}
+
+fn make_real(index: &mut Index, id: EventId) -> Result<Option<MadeReal>, IndexError> {
+    let Some(was) = index.get_event(id)? else {
+        return Ok(None);
+    };
+    if was.verdict() == Verdict::Real || !Verdict::applies_to(was.kind()) {
+        return Ok(Some(MadeReal::Unchanged(was)));
+    }
+    let result = index.make_event_real(id);
+    made(was, result)
+}
+
+/// What the result of the change means for the event that was not real before.
+pub(super) fn made(
+    was: Event,
+    result: Result<Option<Event>, IndexError>,
+) -> Result<Option<MadeReal>, IndexError> {
+    let error = match result {
+        Ok(event) => return Ok(event.map(MadeReal::Changed)),
+        Err(e @ IndexError::CommitFailed { .. }) => e,
+        Err(e) => return Err(e),
+    };
+    tracing::error!(event = was.id().get(), %error, "it is not known whether the verdict of a user is stored");
+    let mut parts = was.into_parts();
+    parts.verdict = Verdict::Real;
+    let event = Event::new(parts).map_err(|_| error)?;
+    Ok(Some(MadeReal::NotKnown(event)))
+}
+
 impl SharedIndex {
     async fn event_write<R, F>(&self, work: F) -> Result<R, EventStoreError>
     where
@@ -97,13 +136,12 @@ impl SharedIndex {
             .map_err(|e| store_fault(&e))
     }
 
-    /// Makes a `motion` event real, whatever its verdict was. The event as it is stored then; `None` for an unknown id.
+    /// Makes a `motion` event real, whatever its verdict was. `None` for an unknown id.
     pub(crate) async fn make_event_real(
         &self,
         id: EventId,
-    ) -> Result<Option<Event>, EventStoreError> {
-        self.event_write(move |index| index.make_event_real(id))
-            .await
+    ) -> Result<Option<MadeReal>, EventStoreError> {
+        self.event_write(move |index| make_real(index, id)).await
     }
 }
 

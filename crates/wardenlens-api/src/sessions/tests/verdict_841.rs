@@ -5,6 +5,7 @@ use crate::access::ROUTES;
 use crate::event_verdict::tests::{FakeReview, real_event};
 use crate::tests::events_fake::FakeEvents;
 use crate::{EventSettings, with_events};
+use wardenlens_core::user::PrincipalKey;
 
 const PATH: &str = "/api/v1/events/7/verdict";
 
@@ -78,4 +79,9 @@ async fn a_session_needs_the_role_the_origin_and_the_csrf_header() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(review.asked(), [7]);
+    let by = review.by();
+    assert!(
+        matches!(by.as_slice(), [PrincipalKey::User(id)] if id.get() == 2),
+        "{by:?}"
+    );
 }

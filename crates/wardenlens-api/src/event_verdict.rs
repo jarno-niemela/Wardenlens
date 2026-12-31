@@ -18,6 +18,8 @@ use axum::response::{IntoResponse as _, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use wardenlens_core::events::{Event, EventId, EventReview, ReviewError};
+use wardenlens_core::token_store::TokenId;
+use wardenlens_core::user::PrincipalKey;
 
 use crate::auth::{Caller, Principal};
 use crate::error::{ErrorBody, coded_response, error_response};
@@ -62,6 +64,7 @@ pub(crate) trait ReviewPort: Send + Sync {
     fn make_real(
         &self,
         id: EventId,
+        by: PrincipalKey,
     ) -> Pin<Box<dyn Future<Output = Result<Event, ReviewError>> + Send + '_>>;
 }
 
@@ -69,8 +72,9 @@ impl<R: EventReview + Send + Sync> ReviewPort for R {
     fn make_real(
         &self,
         id: EventId,
+        by: PrincipalKey,
     ) -> Pin<Box<dyn Future<Output = Result<Event, ReviewError>> + Send + '_>> {
-        Box::pin(EventReview::make_real(self, id))
+        Box::pin(EventReview::make_real(self, id, by))
     }
 }
 
@@ -138,13 +142,16 @@ pub(crate) async fn set_event_verdict(
     let Some(review) = settings.and_then(|Extension(s)| s.review) else {
         return unavailable();
     };
-    match review.make_real(id).await {
+    let by = match caller.principal() {
+        Principal::User(user) => PrincipalKey::User(user),
+        Principal::Token(token) => match TokenId::parse(&token) {
+            Ok(token) => PrincipalKey::Token(token),
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR),
+        },
+    };
+    // The port logs who said so: only it knows whether the event is stored when nobody waits for this answer any more.
+    match review.make_real(id, by).await {
         Ok(event) => {
-            let (kind, by) = match caller.principal() {
-                Principal::User(user) => ("user", user.get().to_string()),
-                Principal::Token(token) => ("token", token),
-            };
-            tracing::info!(event = id.get(), camera = %event.camera(), by = kind, id = by, "an admin said that an event is no false alarm");
             let event = EventDto::from_event(&event);
             Json(VerdictResponse { event }).into_response()
         }

@@ -187,9 +187,11 @@ async fn an_admin_keeps_an_event_with_the_keyboard() {
         eval(f, &format!("{}.querySelector('a.event-link').focus()", card(3))).await;
         key(f, "Tab", 9, None).await;
         wait(f, &format!("document.activeElement === {}", button(3))).await;
+        eval(f, "window.focusAsked = []; HTMLElement.prototype.focus = new Proxy(HTMLElement.prototype.focus, { apply(f, on, args) { window.focusAsked.push(args[0]?.preventScroll === true); return Reflect.apply(f, on, args); } }); true").await;
         key(f, "Enter", 13, Some("\r")).await;
         wait(f, &says(3, SAVED, false)).await;
         wait(f, &has_focus(3)).await;
+        assert_eq!(eval(f, "window.focusAsked.join()").await, "true", "the page does not jump");
         assert_eq!(eval(f, IDS).await, "5,4,3,2,1", "the card stays in its place");
         assert_eq!(eval(f, OFFERED).await, "4,2");
         assert_eq!(eval(f, &format!("{}.querySelector('.event-mark')", card(3))).await, Value::Null);
@@ -349,6 +351,60 @@ async fn the_answer_alone_changes_the_card() {
         eval(f, &format!("{}.click()", button(3))).await;
         wait(f, &says(3, SAVED, false)).await;
         assert_eq!(eval(f, OFFERED).await, "4,2");
+    })
+    .await;
+}
+
+/// The user has gone on after a failure; that somebody else corrects the event later does not take the focus to this card.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_focus_does_not_go_to_a_card_that_the_user_has_left() {
+    on_recent("admin-1", 360, async |f| {
+        f.world().answer_503_on("/api/v1/events/3/verdict");
+        eval(f, &format!("{}.focus()", button(3))).await;
+        key(f, "Enter", 13, Some("\r")).await;
+        wait(f, &says(3, FAILED, true)).await;
+        eval(f, "document.activeElement.blur()").await;
+        f.world().judge_event(3, Verdict::Real).unwrap();
+        wait(f, &says(3, SAVED, false)).await;
+        // The same for the next card, whose button has the focus: by then the page would have moved it for the first one too.
+        eval(
+            f,
+            &format!(
+                "window.first = document.activeElement === document.body; {}.focus()",
+                button(2)
+            ),
+        )
+        .await;
+        f.world().judge_event(2, Verdict::Real).unwrap();
+        wait(f, &has_focus(2)).await;
+        assert_eq!(
+            eval(f, "window.first").await,
+            true,
+            "the focus stayed on the page"
+        );
+    })
+    .await;
+}
+
+/// The card goes while its request runs: the answer finds no card, and the event comes back as an ordinary one.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_filtered_events_can_be_hidden_while_one_is_saved() {
+    on_recent("admin-1", 360, async |f| {
+        f.world().hold_corrections(true);
+        eval(f, &format!("{}.click()", button(3))).await;
+        wait(f, &says(3, "Saving\u{2026}", true)).await;
+        let switch = "document.getElementById('recent-show-filtered').click()";
+        eval(f, switch).await;
+        wait(f, &format!("{IDS} === '5,1'")).await;
+        f.world().hold_corrections(false);
+        wait(f, &format!("{IDS} === '5,3,1'")).await;
+        assert_eq!(eval(f, OFFERED).await, "");
+        eval(f, switch).await;
+        wait(f, &format!("{IDS} === '5,4,3,2,1'")).await;
+        assert_eq!(eval(f, OFFERED).await, "4,2");
+        assert_eq!(corrections(f, 3), 1);
     })
     .await;
 }

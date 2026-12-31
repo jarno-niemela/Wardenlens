@@ -100,6 +100,15 @@ fn map_write(op: &'static str) -> impl FnOnce(rusqlite::Error) -> IndexError {
     }
 }
 
+fn read_event(conn: &sql::Db, raw: i64) -> Result<Option<Event>, IndexError> {
+    let mut stmt = sql::prepare(conn, sql::GET_EVENT).map_err(IndexError::sqlite("get event"))?;
+    let mut rows = stmt.query([raw]).map_err(IndexError::sqlite("get event"))?;
+    rows.next()
+        .map_err(IndexError::sqlite("get event"))?
+        .map(decode_event)
+        .transpose()
+}
+
 fn nullable(
     row: &rusqlite::Row<'_>,
     idx: usize,
@@ -258,19 +267,30 @@ impl Index {
     /// A user says that event `id` is no false alarm: its verdict becomes `Real`, whatever it was, and
     /// nothing else changes. The event as it is stored now; `None` for an unknown id. An event of a kind
     /// that is never judged comes back as it was. The first call writes; one that changes nothing
-    /// writes nothing.
+    /// writes nothing. The row is read in the same transaction, so one that cannot be read is not changed.
     ///
     /// # Errors
-    /// [`IndexError::CorruptRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
+    /// [`IndexError::CommitFailed`]: whether it is stored is not known. After any other error nothing has
+    /// changed: [`IndexError::CorruptRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
     pub fn make_event_real(&mut self, id: EventId) -> Result<Option<Event>, IndexError> {
         let raw = raw_event_id(id)?;
-        sql::write_tx_opt(&mut self.conn, "make event real", |w| {
+        let op = "make event real";
+        let mut event = None;
+        sql::write_tx_told(&mut self.conn, op, |w| {
             let n = w
                 .write(sql::MAKE_EVENT_REAL, params![raw])
-                .map_err(map_write("make event real"))?;
+                .map_err(map_write(op))?;
+            event = read_event(w.read_conn(), raw)?;
             Ok((n > 0).then_some(()))
+        })
+        .map_err(|e| match e {
+            sql::TxError::Before(e) => e,
+            sql::TxError::Commit(IndexError::Sqlite { code, .. }) => {
+                IndexError::CommitFailed { op, code }
+            }
+            sql::TxError::Commit(_) => IndexError::CommitFailed { op, code: None },
         })?;
-        self.get_event(id)
+        Ok(event)
     }
 
     /// Heartbeat: raises `updated_at` of the open events in `ids` to `at`, never lowers it; closed
@@ -477,14 +497,7 @@ impl Index {
     /// [`IndexError::CorruptRow`] for a stored row that breaks an invariant, [`IndexError::Busy`],
     /// [`IndexError::Sqlite`].
     pub fn get_event(&self, id: EventId) -> Result<Option<Event>, IndexError> {
-        let raw = raw_event_id(id)?;
-        let mut stmt =
-            sql::prepare(&self.conn, sql::GET_EVENT).map_err(IndexError::sqlite("get event"))?;
-        let mut rows = stmt.query([raw]).map_err(IndexError::sqlite("get event"))?;
-        rows.next()
-            .map_err(IndexError::sqlite("get event"))?
-            .map(decode_event)
-            .transpose()
+        read_event(&self.conn, raw_event_id(id)?)
     }
 
     /// Lists the events `filter` selects, newest first (`started_at` descending, ties by id

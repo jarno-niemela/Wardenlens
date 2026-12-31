@@ -21,6 +21,7 @@ use wardenlens_core::events::{
     EventSubscribe, FeedError, ReviewError, Subscription, Transition, Verdict, parse_event_kind,
 };
 use wardenlens_core::time::UnixMs;
+use wardenlens_core::user::PrincipalKey;
 
 use crate::error::Error;
 use crate::recordings::percent_decode;
@@ -320,7 +321,7 @@ impl EventLister for FakeEvents {
 
 /// "Not a false alarm" (#841), as the service does it: stored, then told to every socket if that is a change.
 impl EventReview for FakeEvents {
-    async fn make_real(&self, id: EventId) -> Result<Event, ReviewError> {
+    async fn make_real(&self, id: EventId, _by: PrincipalKey) -> Result<Event, ReviewError> {
         let mut waits = self.0.corrections_wait.subscribe();
         waits
             .wait_for(|hold| !hold)

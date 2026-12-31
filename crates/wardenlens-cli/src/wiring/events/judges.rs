@@ -45,7 +45,11 @@ pub(crate) enum FromJudge {
         verdict: Verdict,
     },
     /// Not from a judge: a user said that this event is no false alarm, and this is how it is stored now.
-    MadeReal(Event),
+    MadeReal {
+        event: Event,
+        /// Whether that changed the store; if not, everybody has heard of it.
+        is_change: bool,
+    },
 }
 
 /// What the engine tells the judge of a camera about its `motion` events.

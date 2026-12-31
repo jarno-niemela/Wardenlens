@@ -278,6 +278,21 @@ pub fn focus_came_from_after(
         && !grid.contains(Some(&from))
 }
 
+/// Whether `element` has the focus.
+pub fn has_focus(element: &web_sys::Element) -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .is_some_and(|a| a.is_same_node(Some(element)))
+}
+
+/// Focuses `element` where it is: the page does not scroll to it.
+pub fn focus_in_place(element: &web_sys::HtmlElement) {
+    let options = web_sys::FocusOptions::new();
+    options.set_prevent_scroll(true);
+    let _ = element.focus_with_options(&options);
+}
+
 /// Whether focus is on the page itself (no element holds it): the document's body, or nothing.
 pub fn focus_on_page() -> bool {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {

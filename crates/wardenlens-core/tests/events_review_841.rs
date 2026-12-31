@@ -323,3 +323,24 @@ fn an_event_that_is_open_only_in_the_store_is_not_told() {
         .made_real(stored("a", 77, true), at(1), &mut out);
     assert_eq!((told, out), (None, vec![]));
 }
+
+/// A second click on an event that the store has as real already: nothing to tell, unless the engine has another verdict.
+#[test]
+fn a_repeat_is_told_only_if_the_engine_holds_another_verdict() {
+    let mut r = Run::filtered(false);
+    let mut out = Vec::new();
+    let repeat = stored("a", 1, false);
+    assert!(r.0.real_if_held(&repeat, at(2_000), &mut out));
+    assert_eq!(got(&out), [REAL_1]);
+    let seq = out[0].seq;
+    out.clear();
+    assert!(r.0.real_if_held(&repeat, at(2_000), &mut out));
+    assert!(
+        !r.0.real_if_held(&repeat, at(31_000), &mut out),
+        "forgotten"
+    );
+    assert_eq!(got(&out), []);
+    // No number is used up for nothing: a subscriber would take that for a lost message.
+    let next = r.0.made_real(repeat, at(31_000), &mut out).unwrap();
+    assert_eq!(next.seq, seq + 1);
+}

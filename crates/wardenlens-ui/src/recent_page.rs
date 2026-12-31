@@ -55,7 +55,10 @@ use crate::session::{
 };
 use crate::tiles::Load;
 use crate::verdict::{Verdict, mark_text};
-use crate::web::{ViewObserver, after_frames, focus_on_page, near_viewport, now_ms, sleep_ms};
+use crate::web::{
+    ViewObserver, after_frames, focus_in_place, focus_on_page, has_focus, near_viewport, now_ms,
+    sleep_ms,
+};
 
 /// The Recent page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its first
 /// data load has rendered (the first page answered, the camera list answered).
@@ -905,19 +908,18 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
             _ => false,
         })
     });
-    // The button goes when the event is no false alarm any more, maybe before the answer: the socket can be faster. The keyboard
-    // goes on from the card then, not from the top of the page.
-    Effect::new(move |was: Option<bool>| {
-        let is = offered.get();
-        if was == Some(true)
-            && !is
-            && correction.get_untracked() != Correction::Idle
+    let button_ref = NodeRef::<leptos::html::Button>::new();
+    let had_focus = StoredValue::new(false);
+    // The button goes when the event is no false alarm any more, maybe before the answer: the socket can be faster. If it had the
+    // focus, the keyboard goes on from the card then, not from the top of the page.
+    Effect::new(move |_| {
+        if !offered.get()
+            && had_focus.get_value()
             && focus_on_page()
             && let Some(link) = link.get_untracked()
         {
-            let _ = link.focus();
+            focus_in_place(&link);
         }
-        is
     });
     let on_click = move |_| {
         if correction.get_untracked() != Correction::Saving {
@@ -926,11 +928,16 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
         }
     };
     let button = move || {
-        offered.get().then(|| {
+        let is_offered = offered.get();
+        // The last moment before the button goes.
+        let has = !is_offered && button_ref.get_untracked().is_some_and(|b| has_focus(&b));
+        had_focus.set_value(has);
+        is_offered.then(|| {
             let (id, camera) = now.with_untracked(|e| (e.id, e.camera.clone()));
             view! {
                 <button
                     type="button"
+                    node_ref=button_ref
                     data-hook="event-real"
                     // The button of which card: a screen reader reads the text of the card with it.
                     aria-describedby=text_id(id)

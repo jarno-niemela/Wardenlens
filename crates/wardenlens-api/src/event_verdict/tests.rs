@@ -9,7 +9,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use wardenlens_core::events::{Event, EventId, EventKind, EventReview, ReviewError, Verdict};
-use wardenlens_core::user::Role;
+use wardenlens_core::user::{PrincipalKey, Role};
 
 use super::MAX_BODY;
 use crate::tests::events_fake::{FakeEvents, event, judged};
@@ -25,7 +25,7 @@ const OK_BODY: &str = r#"{"verdict":"real"}"#;
 #[derive(Clone)]
 pub(crate) struct FakeReview {
     answer: Result<Event, ReviewError>,
-    asked: Arc<Mutex<Vec<u64>>>,
+    asked: Arc<Mutex<Vec<(u64, PrincipalKey)>>>,
 }
 
 impl FakeReview {
@@ -35,13 +35,22 @@ impl FakeReview {
     }
 
     pub(crate) fn asked(&self) -> Vec<u64> {
-        self.asked.lock().unwrap().clone()
+        self.asked.lock().unwrap().iter().map(|a| a.0).collect()
+    }
+
+    /// Who asked, in order.
+    pub(crate) fn by(&self) -> Vec<PrincipalKey> {
+        self.asked.lock().unwrap().iter().map(|a| a.1).collect()
     }
 }
 
 impl EventReview for FakeReview {
-    fn make_real(&self, id: EventId) -> impl Future<Output = Result<Event, ReviewError>> + Send {
-        self.asked.lock().unwrap().push(id.get());
+    fn make_real(
+        &self,
+        id: EventId,
+        by: PrincipalKey,
+    ) -> impl Future<Output = Result<Event, ReviewError>> + Send {
+        self.asked.lock().unwrap().push((id.get(), by));
         std::future::ready(self.answer.clone())
     }
 }
@@ -105,6 +114,10 @@ async fn an_admin_gets_the_event_as_it_is_stored() {
     });
     assert_eq!(body, json!({ "event": event }));
     assert_eq!(review.asked(), [7]);
+    // The port is told the public id of the token, which it logs.
+    let secret = admin.strip_prefix("Bearer ").unwrap();
+    let token = Token::parse(secret).unwrap();
+    assert_eq!(review.by(), [PrincipalKey::Token(*token.id())]);
 }
 
 #[tokio::test]

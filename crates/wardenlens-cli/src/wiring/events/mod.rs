@@ -77,6 +77,7 @@ pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};
 pub(crate) use self::judges::{FromJudge, NOTICE_CAPACITY, Notice};
 pub(crate) use self::maintenance::Cadence;
+use self::review::Review;
 pub(crate) use self::vendor::{
     BaichuanEvents, BlockingLookup, DahuaEvents, FingerprintKey, FingerprintKeyUnavailable, Hosts,
     OneAtATime, Parts as VendorParts,
@@ -198,16 +199,16 @@ impl Default for Tuning {
 pub(crate) struct Ports {
     lister: SharedIndex,
     hub: Arc<Hub>,
-    /// Where a user's word on an event goes first ([`review`]).
-    engine: mpsc::Sender<FromJudge>,
+    review: Review,
 }
 
 impl Ports {
     pub(crate) fn new(lister: SharedIndex, hub: Arc<Hub>, engine: mpsc::Sender<FromJudge>) -> Self {
+        let review = Review::new(Arc::clone(&hub), engine);
         Self {
             lister,
             hub,
-            engine,
+            review,
         }
     }
 }

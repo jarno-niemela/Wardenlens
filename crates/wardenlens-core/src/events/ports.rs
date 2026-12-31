@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::time::UnixMs;
+use crate::user::PrincipalKey;
 
 use super::filter::{EventCursor, EventFilter, EventLimit, EventPage};
 use super::model::{Event, EventId, Transition};
@@ -257,11 +258,16 @@ pub trait EventReview {
     /// The event is no false alarm: [`Verdict::Real`](super::Verdict::Real), for good. When this returns
     /// `Ok`, this is stored: no later verdict, late write, retention rule for false alarms or restart hides
     /// the event again, and every subscriber has been told or will be. The event as it is stored now.
-    /// Saying it twice is no error.
+    /// Saying it twice is no error. `by` says so: whoever changes the store logs it with the event, also
+    /// when this future is dropped or has returned [`ReviewError::NotKnownYet`].
     ///
     /// # Errors
     /// [`ReviewError`]. After [`ReviewError::NotKnownYet`] the event may have been changed all the same.
-    fn make_real(&self, id: EventId) -> impl Future<Output = Result<Event, ReviewError>> + Send;
+    fn make_real(
+        &self,
+        id: EventId,
+        by: PrincipalKey,
+    ) -> impl Future<Output = Result<Event, ReviewError>> + Send;
 }
 
 /// Why a feed ended or skipped (ADR 0007 section 2).

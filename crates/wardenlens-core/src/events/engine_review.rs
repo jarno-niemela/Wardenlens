@@ -22,11 +22,26 @@ impl Engine {
         at: Arrival,
         out: &mut Vec<Transition>,
     ) -> Option<Transition> {
+        if self.real_if_held(&stored, at, out) || stored.is_open() {
+            return None;
+        }
+        self.shared.seq = self.shared.seq.saturating_add(1);
+        Some(Transition {
+            seq: self.shared.seq,
+            change: Change::Updated,
+            event: stored,
+        })
+    }
+
+    /// As [`Engine::made_real`], for an event that the store had as real before: only the engine's own event
+    /// can still differ, so there is nothing to tell of one that it does not hold. Whether it holds it.
+    pub fn real_if_held(&mut self, stored: &Event, at: Arrival, out: &mut Vec<Transition>) -> bool {
         self.step(EngineInput::Tick(at), out);
         let now = self.advance(at);
         let (id, camera) = (stored.id(), stored.camera());
         let key = self.keys.get(camera).and_then(|k| k.get(&stored.kind()));
-        if key.is_some_and(|k| k.holds(id, now)) {
+        let is_held = key.is_some_and(|k| k.holds(id, now));
+        if is_held {
             let (camera, verdict) = (camera.clone(), Verdict::Real);
             self.step(
                 EngineInput::Judged {
@@ -37,16 +52,7 @@ impl Engine {
                 },
                 out,
             );
-            return None;
         }
-        if stored.is_open() {
-            return None;
-        }
-        self.shared.seq = self.shared.seq.saturating_add(1);
-        Some(Transition {
-            seq: self.shared.seq,
-            change: Change::Updated,
-            event: stored,
-        })
+        is_held
     }
 }

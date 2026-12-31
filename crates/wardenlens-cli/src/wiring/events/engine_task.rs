@@ -94,8 +94,8 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
                 FromJudge::Judged { camera, id, verdict } => {
                     Some(EngineInput::Judged { id, camera, verdict, at: now() })
                 }
-                FromJudge::MadeReal(event) => {
-                    steps.made_real(event, now());
+                FromJudge::MadeReal { event, is_change } => {
+                    steps.made_real(event, is_change, now());
                     None
                 }
             },
@@ -143,10 +143,15 @@ impl Steps {
         report(self.engine.counters(), &mut self.seen);
     }
 
-    /// A user has made `event` real, in the store.
-    fn made_real(&mut self, event: Event, at: Arrival) {
+    /// A user has said that `event` is real, and the store has it so; `is_change` if it had not before.
+    fn made_real(&mut self, event: Event, is_change: bool, at: Arrival) {
         let mut out = Vec::new();
-        let only_stored = self.engine.made_real(event, at, &mut out);
+        let only_stored = if is_change {
+            self.engine.made_real(event, at, &mut out)
+        } else {
+            self.engine.real_if_held(&event, at, &mut out);
+            None
+        };
         self.after(out, at.mono);
         if let Some(t) = only_stored {
             self.hub.announce(t);
