@@ -100,8 +100,10 @@ impl UserStore for NoUsers {
     }
     async fn set_preferences(
         &self,
+        _: &SessionDigest,
         _: UserId,
         _: &UiPreferences,
+        _: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         Ok(ChangeOutcome::NotFound)
     }
@@ -112,16 +114,32 @@ impl UserStore for NoUsers {
     reason = "an in-memory stub of an async port"
 )]
 impl UserAdmin for NoUsers {
-    async fn add(&self, _: &NewUser) -> Result<UserId, AddUserError> {
+    async fn add(
+        &self,
+        _: &wardenlens_core::user_change::Actor,
+        _: &NewUser,
+    ) -> Result<UserId, AddUserError> {
         Err(AddUserError::Full)
     }
-    async fn set_password(
+    async fn change(
         &self,
-        _: &Username,
-        _: &PasswordHash,
+        _: &wardenlens_core::user_change::Actor,
+        _: &wardenlens_core::user_change::UserRef,
+        _: &wardenlens_core::user_change::UserChange,
         _: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
+    ) -> Result<
+        wardenlens_core::user_change::UserChangeOutcome,
+        wardenlens_core::user_change::UserChangeError,
+    > {
+        Ok(wardenlens_core::user_change::UserChangeOutcome::NotFound)
+    }
+    async fn change_own_password(
+        &self,
+        _: &SessionDigest,
+        _: &wardenlens_core::user_change::OwnPassword,
+        _: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        Ok(InsertOutcome::UserChanged)
     }
     async fn rehash_password(
         &self,
@@ -129,15 +147,6 @@ impl UserAdmin for NoUsers {
         _: &PasswordHash,
         _: &PasswordHash,
     ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn set_role(&self, _: &Username, _: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn disable(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn delete(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
         Ok(ChangeOutcome::NotFound)
     }
 }

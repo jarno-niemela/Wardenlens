@@ -28,7 +28,13 @@ use wardenlens_core::session::{
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, UserId, Username};
+use wardenlens_core::user_change::{
+    Actor, LastAdmin, PasswordOrigin, UserChange, UserChangeError, UserChangeOutcome, UserRef,
+};
 use wardenlens_index::{Index, IndexError, TokenIndex};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 const T0: i64 = 1_700_000_000_000;
 const HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g";
@@ -72,6 +78,7 @@ fn new_user(name: &str, now: i64) -> NewUser {
         role: Role::Viewer,
         password_hash: PasswordHash::new(HASH).unwrap(),
         now: at(now),
+        password_origin: PasswordOrigin::Chosen,
     }
 }
 
@@ -121,8 +128,8 @@ fn idle_ms() -> i64 {
 fn a_passwd_on_another_handle_makes_the_stale_login_insert_and_change_nothing() {
     let f = fixture();
     let mut server = Index::open(&f.path).unwrap();
-    let alice = server.add_user(&new_user("alice", T0)).unwrap();
-    let bob = server.add_user(&new_user("bob", T0)).unwrap();
+    let alice = server.add_user(&HOST, &new_user("alice", T0)).unwrap();
+    let bob = server.add_user(&HOST, &new_user("bob", T0)).unwrap();
     // An expired session of bob's (would be pruned by an applied login) and a live one of bob's
     // that the login presents (would be revoked by an applied login).
     // Session 1 goes in raw after 2, since 2's own login would prune it.
@@ -176,13 +183,20 @@ fn a_passwd_on_another_handle_makes_the_stale_login_insert_and_change_nothing() 
 fn a_deleted_and_recreated_name_does_not_accept_a_login_for_the_old_id() {
     let f = fixture();
     let mut server = Index::open(&f.path).unwrap();
-    let old = server.add_user(&new_user("carol", T0)).unwrap();
+    let old = server.add_user(&HOST, &new_user("carol", T0)).unwrap();
     sign_in(&mut server, old, 1, T0, T0);
     assert_eq!(
-        server.delete_user(&uname("carol")).unwrap(),
-        ChangeOutcome::Changed
+        server
+            .change_user(
+                &HOST,
+                &UserRef::Name(uname("carol")),
+                &UserChange::Delete,
+                at(T0)
+            )
+            .unwrap(),
+        UserChangeOutcome::Changed
     );
-    let new = server.add_user(&new_user("carol", T0)).unwrap();
+    let new = server.add_user(&HOST, &new_user("carol", T0)).unwrap();
     assert_ne!(old, new, "id reused");
     assert!(!has(&server, 1));
     let r = server
@@ -198,7 +212,7 @@ fn a_deleted_and_recreated_name_does_not_accept_a_login_for_the_old_id() {
 fn a_disable_on_another_handle_blocks_a_login_with_a_current_password_time() {
     let f = fixture();
     let mut server = Index::open(&f.path).unwrap();
-    let u = server.add_user(&new_user("dave", T0)).unwrap();
+    let u = server.add_user(&HOST, &new_user("dave", T0)).unwrap();
     // A second process's `user disable` (raw: a second `Index` in this process is refused).
     raw(&f.path)
         .execute("UPDATE users SET disabled = 1 WHERE name = 'dave'", [])
@@ -218,7 +232,7 @@ fn a_disable_on_another_handle_blocks_a_login_with_a_current_password_time() {
 fn set_password_one_below_max_lands_on_max_and_the_next_is_refused_without_side_effects() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("erin", T0)).unwrap();
+    let u = idx.add_user(&HOST, &new_user("erin", T0)).unwrap();
     let max = UnixMs::MAX.as_i64();
     raw(&f.path)
         .execute(
@@ -227,18 +241,30 @@ fn set_password_one_below_max_lands_on_max_and_the_next_is_refused_without_side_
         )
         .unwrap();
     assert_eq!(
-        idx.set_user_password(&uname("erin"), &PasswordHash::new(HASH).unwrap(), at(T0))
-            .unwrap(),
-        ChangeOutcome::Changed
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("erin")),
+            &UserChange::Password {
+                hash: PasswordHash::new(HASH).unwrap(),
+                origin: PasswordOrigin::Chosen
+            },
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Changed
     );
     let rec = idx.find_user(u).unwrap().unwrap();
     assert_eq!(rec.password_changed_at, UnixMs::MAX);
     sign_in(&mut idx, u, 1, T0, max);
     let g = auth_gen(&f.path);
     let err = idx
-        .set_user_password(
-            &uname("erin"),
-            &PasswordHash::new(HASH2).unwrap(),
+        .change_user(
+            &HOST,
+            &UserRef::Name(uname("erin")),
+            &UserChange::Password {
+                hash: PasswordHash::new(HASH2).unwrap(),
+                origin: PasswordOrigin::Chosen,
+            },
             UnixMs::MAX,
         )
         .unwrap_err();
@@ -263,7 +289,7 @@ fn set_password_one_below_max_lands_on_max_and_the_next_is_refused_without_side_
 fn the_port_reports_an_exhausted_password_time_as_a_store_error() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    idx.add_user(&new_user("fred", T0)).unwrap();
+    idx.add_user(&HOST, &new_user("fred", T0)).unwrap();
     raw(&f.path)
         .execute(
             "UPDATE users SET password_changed_at_ms = ?1 WHERE name = 'fred'",
@@ -271,21 +297,29 @@ fn the_port_reports_an_exhausted_password_time_as_a_store_error() {
         )
         .unwrap();
     let store = TokenIndex::new(idx);
-    let r = ready(UserAdmin::set_password(
+    let r = ready(UserAdmin::change(
         &store,
-        &uname("fred"),
-        &PasswordHash::new(HASH2).unwrap(),
+        &HOST,
+        &UserRef::Name(uname("fred")),
+        &UserChange::Password {
+            hash: PasswordHash::new(HASH2).unwrap(),
+            origin: PasswordOrigin::Chosen,
+        },
         at(T0),
     ));
-    assert_eq!(r, Err(AuthStoreError::Unavailable));
+    assert_eq!(r, Err(UserChangeError::Store(AuthStoreError::Unavailable)));
     // Unknown names stay NotFound, not the exhausted error.
-    let r = ready(UserAdmin::set_password(
+    let r = ready(UserAdmin::change(
         &store,
-        &uname("nobody"),
-        &PasswordHash::new(HASH2).unwrap(),
+        &HOST,
+        &UserRef::Name(uname("nobody")),
+        &UserChange::Password {
+            hash: PasswordHash::new(HASH2).unwrap(),
+            origin: PasswordOrigin::Chosen,
+        },
         at(T0),
     ));
-    assert_eq!(r, Ok(ChangeOutcome::NotFound));
+    assert_eq!(r, Ok(UserChangeOutcome::NotFound));
 }
 
 /// A clock that went backwards: `now` far before the stored value still moves the time
@@ -294,10 +328,14 @@ fn the_port_reports_an_exhausted_password_time_as_a_store_error() {
 fn a_password_change_with_a_clock_behind_still_invalidates_the_verified_time() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("gina", T0)).unwrap();
-    idx.set_user_password(
-        &uname("gina"),
-        &PasswordHash::new(HASH2).unwrap(),
+    let u = idx.add_user(&HOST, &new_user("gina", T0)).unwrap();
+    idx.change_user(
+        &HOST,
+        &UserRef::Name(uname("gina")),
+        &UserChange::Password {
+            hash: PasswordHash::new(HASH2).unwrap(),
+            origin: PasswordOrigin::Chosen,
+        },
         at(T0 - 1_000_000),
     )
     .unwrap();
@@ -334,7 +372,7 @@ fn prune_keeps_exactly_the_sessions_core_calls_active() {
             for via_login in [false, true] {
                 let f = fixture();
                 let mut idx = Index::open(&f.path).unwrap();
-                let u = idx.add_user(&new_user("hal", T0)).unwrap();
+                let u = idx.add_user(&HOST, &new_user("hal", T0)).unwrap();
                 assert_eq!(u.get(), 1);
                 raw(&f.path)
                     .execute(
@@ -400,7 +438,8 @@ fn an_empty_flush_returns_while_another_connection_holds_the_write_lock() {
 fn preferences_at_the_range_edges_round_trip_through_the_ports() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("ivy", T0)).unwrap();
+    let u = idx.add_user(&HOST, &new_user("ivy", T0)).unwrap();
+    sign_in(&mut idx, u, 1, T0, T0);
     let store = TokenIndex::new(idx);
     let mut cases = Vec::new();
     for g in [0u8, 1, 2, 8, 16, 32, 64, 255] {
@@ -417,7 +456,7 @@ fn preferences_at_the_range_edges_round_trip_through_the_ports() {
     assert!(cases.len() > 4, "too few valid preference cases");
     for p in cases {
         assert_eq!(
-            ready(store.set_preferences(u, &p)),
+            ready(store.set_preferences(&dg(1), u, &p, at(T0))),
             Ok(ChangeOutcome::Changed)
         );
         let back = ready(UserStore::find(&store, u)).unwrap().unwrap();
@@ -425,7 +464,7 @@ fn preferences_at_the_range_edges_round_trip_through_the_ports() {
     }
     let missing = UserId::new(999).unwrap();
     assert_eq!(
-        ready(store.set_preferences(missing, &UiPreferences::default())),
+        ready(store.set_preferences(&dg(1), missing, &UiPreferences::default(), at(T0))),
         Ok(ChangeOutcome::NotFound)
     );
     assert_eq!(count(&f.path, "SELECT count(*) FROM users"), 1);

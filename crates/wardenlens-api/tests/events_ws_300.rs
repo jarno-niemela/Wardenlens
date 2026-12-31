@@ -124,6 +124,7 @@ impl Fake {
                 disabled,
                 created_at: UnixMs::new(T0).unwrap(),
                 password_changed_at: UnixMs::new(T0).unwrap(),
+                must_change_password: false,
                 preferences: UiPreferences::default(),
             });
         });
@@ -146,8 +147,10 @@ impl UserStore for Fake {
     }
     async fn set_preferences(
         &self,
+        _: &SessionDigest,
         id: UserId,
         p: &UiPreferences,
+        _: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         Ok(
             self.with(|d| match d.users.iter_mut().find(|u| u.id == id) {
@@ -166,16 +169,32 @@ impl UserStore for Fake {
     reason = "an in-memory fake of an async port"
 )]
 impl UserAdmin for Fake {
-    async fn add(&self, _: &NewUser) -> Result<UserId, AddUserError> {
+    async fn add(
+        &self,
+        _: &wardenlens_core::user_change::Actor,
+        _: &NewUser,
+    ) -> Result<UserId, AddUserError> {
         Err(AddUserError::Full)
     }
-    async fn set_password(
+    async fn change(
         &self,
-        _: &Username,
-        _: &PasswordHash,
+        _: &wardenlens_core::user_change::Actor,
+        _: &wardenlens_core::user_change::UserRef,
+        _: &wardenlens_core::user_change::UserChange,
         _: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
+    ) -> Result<
+        wardenlens_core::user_change::UserChangeOutcome,
+        wardenlens_core::user_change::UserChangeError,
+    > {
+        Ok(wardenlens_core::user_change::UserChangeOutcome::NotFound)
+    }
+    async fn change_own_password(
+        &self,
+        _: &SessionDigest,
+        _: &wardenlens_core::user_change::OwnPassword,
+        _: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        Ok(InsertOutcome::UserChanged)
     }
     async fn rehash_password(
         &self,
@@ -194,15 +213,6 @@ impl UserAdmin for Fake {
                 None => ChangeOutcome::NotFound,
             }
         }))
-    }
-    async fn set_role(&self, _: &Username, _: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn disable(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn delete(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
     }
 }
 

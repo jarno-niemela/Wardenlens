@@ -19,6 +19,12 @@ use wardenlens_index::{BUSY_TIMEOUT, WriteLockHolder};
 
 use super::*;
 use crate::wiring::SystemClock;
+use wardenlens_core::user_change::{
+    Actor, LastAdmin, OwnPassword, PasswordOrigin, UserChange, UserChangeError, UserRef,
+};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 const HALF_SECOND: Duration = Duration::from_millis(500);
 /// The one real-time upper bound of these tests: a step that meets a held writer ends after the
@@ -77,12 +83,16 @@ impl Fixture {
     fn add_user(&self, user: &str, stored: &str) -> UserId {
         self.background
             .lock_background()
-            .add_user(&NewUser {
-                name: name(user),
-                role: Role::Viewer,
-                password_hash: hash(stored),
-                now: at(T0),
-            })
+            .add_user(
+                &HOST,
+                &NewUser {
+                    name: name(user),
+                    role: Role::Viewer,
+                    password_hash: hash(stored),
+                    now: at(T0),
+                    password_origin: PasswordOrigin::Chosen,
+                },
+            )
             .unwrap()
     }
 
@@ -123,6 +133,16 @@ fn a_lock_that_ran_out_is_busy_and_a_failed_closure_is_unavailable() {
     );
 }
 
+/// A change of alice by the command line, with the store error alone.
+async fn change(ix: &SharedIndex, change: &UserChange) -> Result<(), AuthStoreError> {
+    let alice = UserRef::Name(name("alice"));
+    match UserAdmin::change(ix, &HOST, &alice, change, at(T0)).await {
+        Ok(_) => Ok(()),
+        Err(UserChangeError::Store(e)) => Err(e),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
 // ---- every port method goes through the timed lock ---------------------------------------------
 
 /// With the index lock wedged, **every** method of the three ports gives up at 2 s of fake lock
@@ -142,23 +162,36 @@ async fn every_auth_port_method_gives_up_on_a_held_lock_at_two_seconds_with_busy
     let d = digest(1);
     let login = login_insert(uid, 1);
     let prefs = UiPreferences::default();
+    let password = UserChange::Password {
+        hash: h.clone(),
+        origin: PasswordOrigin::Chosen,
+    };
+    let own = OwnPassword {
+        hash: h.clone(),
+        expected_password_changed_at: at(T0),
+        session: login.session.clone(),
+    };
     let busy = Err::<(), _>(AuthStoreError::Busy);
     let rows: Vec<(&str, Result<(), AuthStoreError>)> = vec![
         ("users list", UserStore::list(ix).await.map(drop)),
         ("users find", UserStore::find(ix, uid).await.map(drop)),
         (
             "set_preferences",
-            UserStore::set_preferences(ix, uid, &prefs).await.map(drop),
+            UserStore::set_preferences(ix, &d, uid, &prefs, at(T0))
+                .await
+                .map(drop),
         ),
         (
             "add",
             UserAdmin::add(
                 ix,
+                &HOST,
                 &NewUser {
                     name: name("bob"),
                     role: Role::Viewer,
                     password_hash: h.clone(),
                     now: at(T0),
+                    password_origin: PasswordOrigin::Chosen,
                 },
             )
             .await
@@ -168,20 +201,21 @@ async fn every_auth_port_method_gives_up_on_a_held_lock_at_two_seconds_with_busy
                 other => panic!("{other:?}"),
             }),
         ),
+        ("set_password", change(ix, &password).await),
+        ("set_role", change(ix, &UserChange::Role(Role::Admin)).await),
+        ("enable", change(ix, &UserChange::Enable).await),
+        ("disable", change(ix, &UserChange::Disable).await),
+        ("delete user", change(ix, &UserChange::Delete).await),
         (
-            "set_password",
-            UserAdmin::set_password(ix, &n, &h, at(T0)).await.map(drop),
+            "change_own_password",
+            UserAdmin::change_own_password(ix, &d, &own, at(T0))
+                .await
+                .map(drop),
         ),
         (
             "rehash_password",
             UserAdmin::rehash_password(ix, &n, &h, &h).await.map(drop),
         ),
-        (
-            "set_role",
-            UserAdmin::set_role(ix, &n, Role::Admin).await.map(drop),
-        ),
-        ("disable", UserAdmin::disable(ix, &n).await.map(drop)),
-        ("delete user", UserAdmin::delete(ix, &n).await.map(drop)),
         ("sessions find", SessionStore::find(ix, &d).await.map(drop)),
         (
             "insert_for_login",
@@ -206,14 +240,14 @@ async fn every_auth_port_method_gives_up_on_a_held_lock_at_two_seconds_with_busy
     ];
     assert_eq!(
         rows.len(),
-        14,
+        16,
         "every method of UserStore, UserAdmin and SessionStore"
     );
     for (label, got) in rows {
         assert_eq!(got, busy, "{label}");
     }
-    // Each gave up after exactly 2 s of lock wait: 14 x 2 s on the fake clock.
-    assert_eq!(total(&sleeper.steps()), 14 * Duration::from_secs(2));
+    // Each gave up after exactly 2 s of lock wait: 16 x 2 s on the fake clock.
+    assert_eq!(total(&sleeper.steps()), 16 * Duration::from_secs(2));
     drop(held);
     assert_eq!(fx.outstanding(), 0);
     assert_eq!(fx.free_permits(), ADR_PERMITS);
@@ -239,9 +273,11 @@ async fn a_write_step_meeting_a_held_writer_is_busy_after_half_a_second_not_five
             "rehash" => UserAdmin::rehash_password(&ix, &n, &old, &new)
                 .await
                 .map(drop),
-            "preferences" => UserStore::set_preferences(&ix, uid, &UiPreferences::default())
-                .await
-                .map(drop),
+            "preferences" => {
+                UserStore::set_preferences(&ix, &d, uid, &UiPreferences::default(), at(T0 + 10))
+                    .await
+                    .map(drop)
+            }
             "insert" => SessionStore::insert_for_login(&ix, &login, at(T0 + 10))
                 .await
                 .map(drop),

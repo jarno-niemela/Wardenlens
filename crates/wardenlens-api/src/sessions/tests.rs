@@ -97,6 +97,7 @@ impl Fake {
                 disabled: false,
                 created_at: UnixMs::new(T0).unwrap(),
                 password_changed_at: UnixMs::new(T0).unwrap(),
+                must_change_password: false,
                 preferences: UiPreferences::default(),
             });
         });
@@ -139,9 +140,18 @@ impl UserStore for Fake {
     }
     async fn set_preferences(
         &self,
+        by: &SessionDigest,
         id: UserId,
         p: &UiPreferences,
+        now: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
+        // The store's own rule: the live session of this user.
+        let is_own = |s: &SessionRecord| {
+            s.digest.ct_eq(by) && s.user_id == id && !s.has_ended(now) && s.created_at <= now
+        };
+        if !self.with(|d| d.sessions.iter().any(is_own)) {
+            return Ok(ChangeOutcome::NotFound);
+        }
         Ok(
             self.with(|d| match d.users.iter_mut().find(|u| u.id == id) {
                 Some(u) => {
@@ -159,16 +169,32 @@ impl UserStore for Fake {
     reason = "an in-memory fake of an async port"
 )]
 impl UserAdmin for Fake {
-    async fn add(&self, _: &NewUser) -> Result<wardenlens_core::user::UserId, AddUserError> {
+    async fn add(
+        &self,
+        _: &wardenlens_core::user_change::Actor,
+        _: &NewUser,
+    ) -> Result<wardenlens_core::user::UserId, AddUserError> {
         Err(AddUserError::Full)
     }
-    async fn set_password(
+    async fn change(
         &self,
-        _: &Username,
-        _: &PasswordHash,
+        _: &wardenlens_core::user_change::Actor,
+        _: &wardenlens_core::user_change::UserRef,
+        _: &wardenlens_core::user_change::UserChange,
         _: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
+    ) -> Result<
+        wardenlens_core::user_change::UserChangeOutcome,
+        wardenlens_core::user_change::UserChangeError,
+    > {
+        Ok(wardenlens_core::user_change::UserChangeOutcome::NotFound)
+    }
+    async fn change_own_password(
+        &self,
+        _: &SessionDigest,
+        _: &wardenlens_core::user_change::OwnPassword,
+        _: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        Ok(InsertOutcome::UserChanged)
     }
     /// Like the index: only while the stored hash is `old`; the timestamp and sessions are kept.
     async fn rehash_password(
@@ -197,15 +223,6 @@ impl UserAdmin for Fake {
                 None => ChangeOutcome::NotFound,
             }
         }))
-    }
-    async fn set_role(&self, _: &Username, _: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn disable(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn delete(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
     }
 }
 
@@ -619,6 +636,7 @@ async fn every_login_failure_cause_runs_exactly_one_verification() {
             disabled: false,
             created_at: UnixMs::new(T0).unwrap(),
             password_changed_at: UnixMs::new(T0).unwrap(),
+            must_change_password: false,
             preferences: UiPreferences::default(),
         });
     });

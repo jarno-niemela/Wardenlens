@@ -326,6 +326,17 @@ pub enum IndexError {
         /// The limit.
         max: usize,
     },
+    /// The actor may not change users: the session is over, its user is disabled or no admin any
+    /// more, or the actor is a token. Nothing was written.
+    #[error("the caller may not change users (any more)")]
+    ActorRefused,
+    /// A session tried to change its own user in a way that is for other users only. Nothing was
+    /// written.
+    #[error("an admin cannot change their own account this way")]
+    OwnAccount,
+    /// The change would leave no active admin, although there is one. Nothing was written.
+    #[error("no active admin would be left")]
+    LastAdmin,
     /// The operating system's random source failed, so the per-install `auth_keys` key could not
     /// be made. Nothing was written; the start-up refuses rather than run with a weak key.
     #[error("the operating system's random source is unavailable; no key was created")]

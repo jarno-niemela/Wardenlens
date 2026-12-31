@@ -219,7 +219,10 @@ fn trace_logging_prints_no_password_and_no_hash() {
             (vec!["user", "passwd", "ghost"], format!("{PW}\n")),
             (vec!["user", "passwd", "alice"], "\u{0}\u{0}\n".to_owned()),
             (vec!["user", "list"], String::new()),
-            (vec!["user", "role", "alice", "viewer"], String::new()),
+            (
+                vec!["user", "role", "alice", "viewer", "--force"],
+                String::new(),
+            ),
             (vec!["user", "disable", "alice"], String::new()),
             (vec!["user", "delete", "alice"], String::new()),
         ];
@@ -281,7 +284,10 @@ fn passwd_and_role_do_not_reenable_and_delete_then_add_is_a_new_user() {
     assert_eq!(code(&site.add("bob", "viewer", PW)), 0);
     let first = site.user("alice").unwrap();
     let b = sign_in(&site, "bob", 9);
-    assert_eq!(code(&site.run_with(&["user", "disable", "alice"], b"")), 0);
+    assert_eq!(
+        code(&site.run_with(&["user", "disable", "alice", "--force"], b"")),
+        0
+    );
     let out = site.run_with(&["user", "passwd", "alice"], format!("{PW2}\n").as_bytes());
     assert_eq!(code(&out), 0, "{}", text(&out.stderr));
     assert_eq!(

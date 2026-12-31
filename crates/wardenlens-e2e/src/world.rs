@@ -191,6 +191,7 @@ impl World {
                 disabled: false,
                 created_at: now,
                 password_changed_at: now,
+                must_change_password: false,
                 preferences: UiPreferences::default(),
             });
         }
@@ -733,8 +734,10 @@ impl UserStore for World {
 
     async fn set_preferences(
         &self,
+        _: &SessionDigest,
         id: UserId,
         preferences: &UiPreferences,
+        _: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         let mut db = lock(&self.db);
         Ok(match db.users.iter_mut().find(|u| u.id == id) {
@@ -753,19 +756,34 @@ impl UserStore for World {
 )]
 impl UserAdmin for World {
     /// Users are seeded through [`World::with_user`]; the routes never add one.
-    async fn add(&self, _user: &NewUser) -> Result<UserId, AddUserError> {
+    async fn add(
+        &self,
+        _: &wardenlens_core::user_change::Actor,
+        _user: &NewUser,
+    ) -> Result<UserId, AddUserError> {
         Err(AddUserError::Full)
     }
 
-    async fn set_password(
+    async fn change(
         &self,
-        _name: &Username,
-        _hash: &PasswordHash,
-        _now: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
+        _: &wardenlens_core::user_change::Actor,
+        _: &wardenlens_core::user_change::UserRef,
+        _: &wardenlens_core::user_change::UserChange,
+        _: UnixMs,
+    ) -> Result<
+        wardenlens_core::user_change::UserChangeOutcome,
+        wardenlens_core::user_change::UserChangeError,
+    > {
+        Ok(wardenlens_core::user_change::UserChangeOutcome::NotFound)
     }
-
+    async fn change_own_password(
+        &self,
+        _: &SessionDigest,
+        _: &wardenlens_core::user_change::OwnPassword,
+        _: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        Ok(InsertOutcome::UserChanged)
+    }
     /// The only write the session routes make: replace the hash while it is still `old`.
     async fn rehash_password(
         &self,
@@ -785,22 +803,6 @@ impl UserAdmin for World {
                 None => ChangeOutcome::NotFound,
             },
         )
-    }
-
-    async fn set_role(
-        &self,
-        _name: &Username,
-        _role: Role,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-
-    async fn disable(&self, _name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-
-    async fn delete(&self, _name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
     }
 }
 

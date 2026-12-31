@@ -12,6 +12,7 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
 use wardenlens_core::preferences::{PREFERENCES_MAX_BYTES, UiPreferences};
+use wardenlens_core::time::UnixMs;
 
 use super::{SessionService, is_json, no_store, read_failure, unauthorized, unavailable};
 use crate::auth::session_of;
@@ -127,7 +128,13 @@ where
     let Some(prefs) = wire.validate() else {
         return coded_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_preferences");
     };
-    match svc.users.set_preferences(a.user.id, &prefs).await {
+    let Ok(now) = UnixMs::new(svc.now().as_unix_millis()) else {
+        return unavailable();
+    };
+    let saved = svc
+        .users
+        .set_preferences(&a.session.digest, a.user.id, &prefs, now);
+    match saved.await {
         Ok(ChangeOutcome::Changed) => json_prefs(prefs),
         Ok(ChangeOutcome::NotFound) => unauthorized(Some(svc.clearing())),
         Err(e) => {

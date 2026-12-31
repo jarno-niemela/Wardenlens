@@ -176,12 +176,13 @@ async fn preferences_and_rehash_write_to_the_one_user_and_a_stale_old_hash_chang
     let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
     let id = UserId::new(1).unwrap();
     let prefs = UiPreferences::default();
+    let (by, now) = (digest(1), UnixMs::new(START_UNIX_MS).unwrap());
     assert_eq!(
-        w.set_preferences(id, &prefs).await.unwrap(),
+        w.set_preferences(&by, id, &prefs, now).await.unwrap(),
         ChangeOutcome::Changed
     );
     assert_eq!(
-        w.set_preferences(UserId::new(9).unwrap(), &prefs)
+        w.set_preferences(&by, UserId::new(9).unwrap(), &prefs, now)
             .await
             .unwrap(),
         ChangeOutcome::NotFound

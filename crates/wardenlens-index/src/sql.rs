@@ -251,30 +251,55 @@ pub(crate) const USER_NAME_EXISTS: ReadSql = ReadSql("SELECT count(*) FROM users
 /// ?1 the row count to fetch.
 pub(crate) const LIST_USERS: ReadSql = ReadSql(
     "SELECT id, name, role, password_hash, disabled, created_at_ms, password_changed_at_ms, \
-    preferences FROM users ORDER BY id LIMIT ?1",
+    preferences, must_change_password FROM users ORDER BY id LIMIT ?1",
 );
 
 /// ?1 id.
 pub(crate) const FIND_USER: ReadSql = ReadSql(
     "SELECT id, name, role, password_hash, disabled, created_at_ms, password_changed_at_ms, \
-    preferences FROM users WHERE id = ?1",
+    preferences, must_change_password FROM users WHERE id = ?1",
 );
 
-/// ?1 name, ?2 role code, ?3 hash, ?4 now (creation and first password change). The
-/// preferences take the column default.
+/// ?1 id. Whether the user exists: no other column is read, so that a row with an odd value can still
+/// be changed.
+pub(crate) const USER_BY_ID: ReadSql = ReadSql("SELECT id FROM users WHERE id = ?1");
+
+/// ?1 name.
+pub(crate) const USER_BY_NAME: ReadSql = ReadSql("SELECT id FROM users WHERE name = ?1");
+
+/// The users who can manage the others (2 is core's `Role::Admin`).
+pub(crate) const ACTIVE_ADMINS: ReadSql =
+    ReadSql("SELECT count(*) FROM users WHERE role = 2 AND disabled = 0");
+
+/// ?1 digest, ?2 now. The user of a session that is alive, if active and an admin.
+pub(crate) const ADMIN_OF_SESSION: ReadSql = ReadSql(
+    "SELECT u.id FROM sessions s JOIN users u ON u.id = s.user_id \
+    WHERE s.digest = ?1 AND s.expires_at_ms > ?2 AND u.disabled = 0 AND u.role = 2",
+);
+
+/// ?1 digest, ?2 now, ?3 user id, ?4 the `password_changed_at` that is expected, or NULL for any.
+/// 1 when the session is alive and belongs to this user, who is active.
+pub(crate) const OWN_SESSION: ReadSql = ReadSql(
+    "SELECT count(*) FROM sessions s JOIN users u ON u.id = s.user_id \
+    WHERE s.digest = ?1 AND s.expires_at_ms > ?2 AND u.id = ?3 AND u.disabled = 0 \
+    AND (?4 IS NULL OR u.password_changed_at_ms = ?4)",
+);
+
+/// ?1 name, ?2 role code, ?3 hash, ?4 now (creation and first password change), ?5 whether the
+/// password must be changed. The preferences take the column default.
 pub(crate) const INSERT_USER: &str = "INSERT INTO users \
-    (name, role, password_hash, created_at_ms, password_changed_at_ms) \
-    VALUES (?1, ?2, ?3, ?4, ?4)";
+    (name, role, password_hash, created_at_ms, password_changed_at_ms, must_change_password) \
+    VALUES (?1, ?2, ?3, ?4, ?4, ?5)";
 
 /// ?1 id, ?2 the preferences document.
 pub(crate) const SET_PREFERENCES: &str = "UPDATE users SET preferences = ?2 WHERE id = ?1";
 
-/// ?1 name, ?2 hash, ?3 now, ?4 the latest instant a reader accepts. `MAX(?3, old + 1)`:
+/// ?1 id, ?2 hash, ?3 now, ?4 the latest instant a reader accepts, ?5 must change. `MAX(?3, old + 1)`:
 /// strictly greater, so a change in the same millisecond is still seen. A row already at ?4
 /// matches nothing, so the stored value never passes what `UnixMs` (and the reader) accepts.
 pub(crate) const SET_PASSWORD: &str = "UPDATE users SET password_hash = ?2, \
-    password_changed_at_ms = MAX(?3, password_changed_at_ms + 1) \
-    WHERE name = ?1 AND password_changed_at_ms < ?4";
+    password_changed_at_ms = MAX(?3, password_changed_at_ms + 1), must_change_password = ?5 \
+    WHERE id = ?1 AND password_changed_at_ms < ?4";
 
 /// ?1 name, ?2 new hash, ?3 the hash that was verified. A rehash (ADR 0009 section 5.2): it leaves
 /// `password_changed_at_ms` alone and a stale ?3 matches nothing, so a concurrent `passwd` is never
@@ -282,22 +307,21 @@ pub(crate) const SET_PASSWORD: &str = "UPDATE users SET password_hash = ?2, \
 pub(crate) const REHASH_PASSWORD: &str =
     "UPDATE users SET password_hash = ?2 WHERE name = ?1 AND password_hash = ?3";
 
-/// ?1 name, ?2 role code. The same role again changes no row.
-pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1 AND role <> ?2";
+/// ?1 id, ?2 role code. The same role again changes no row.
+pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE id = ?1 AND role <> ?2";
 
-/// ?1 name.
-pub(crate) const DISABLE_USER: &str = "UPDATE users SET disabled = 1 WHERE name = ?1";
+/// ?1 id. A user who is disabled already is matched too.
+pub(crate) const DISABLE_USER: &str = "UPDATE users SET disabled = 1 WHERE id = ?1";
 
-/// ?1 name.
-pub(crate) const DELETE_USER: &str = "DELETE FROM users WHERE name = ?1";
+/// ?1 id. An active user changes no row.
+pub(crate) const ENABLE_USER: &str =
+    "UPDATE users SET disabled = 0 WHERE id = ?1 AND disabled <> 0";
 
-/// ?1 name, ?2 the new role code. Run before [`SET_ROLE`]: the same role again ends nothing.
-pub(crate) const DELETE_SESSIONS_FOR_NEW_ROLE: &str = "DELETE FROM sessions \
-    WHERE user_id IN (SELECT id FROM users WHERE name = ?1 AND role <> ?2)";
+/// ?1 id.
+pub(crate) const DELETE_USER: &str = "DELETE FROM users WHERE id = ?1";
 
-/// ?1 name. Explicit, so it does not depend on `foreign_keys` (ADR 0009 section 2.6).
-pub(crate) const DELETE_SESSIONS_OF_USER: &str =
-    "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE name = ?1)";
+/// ?1 user id. Explicit, so it does not depend on `foreign_keys` (ADR 0009 section 2.6).
+pub(crate) const DELETE_SESSIONS_OF_USER: &str = "DELETE FROM sessions WHERE user_id = ?1";
 
 /// ?1 digest.
 pub(crate) const FIND_SESSION: ReadSql = ReadSql(
@@ -305,11 +329,13 @@ pub(crate) const FIND_SESSION: ReadSql = ReadSql(
 );
 
 /// ?1 digest, ?2 user id, ?3 created, ?4 last seen, ?5 expires, ?6 the `password_changed_at` the
-/// login verified. Zero rows when the user changed or is gone.
+/// login verified, or NULL when the caller checked the user in the same transaction. Zero rows when
+/// the user changed or is gone.
 pub(crate) const INSERT_SESSION_FOR_LOGIN: &str = "INSERT INTO sessions \
     (digest, user_id, created_at_ms, last_seen_ms, expires_at_ms) \
     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS \
-    (SELECT 1 FROM users WHERE id = ?2 AND password_changed_at_ms = ?6 AND disabled = 0)";
+    (SELECT 1 FROM users WHERE id = ?2 AND (?6 IS NULL OR password_changed_at_ms = ?6) \
+    AND disabled = 0)";
 
 /// ?1 digest.
 pub(crate) const DELETE_SESSION: &str = "DELETE FROM sessions WHERE digest = ?1";

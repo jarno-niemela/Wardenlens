@@ -13,6 +13,12 @@ use wardenlens_core::user::{PasswordHash, Role, UserId, Username};
 use wardenlens_index::BUSY_TIMEOUT;
 
 use super::*;
+use wardenlens_core::user_change::{
+    Actor, LastAdmin, PasswordOrigin, UserChange, UserChangeOutcome, UserRef,
+};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 const OLD: &str =
     "$argon2id$v=19$m=8,t=1,p=1$BwcHBwcHBwcHBwcHBwcHBw$mj6aTXLJahH7iamslHMWIfh0NB+PxdSSxwJYCl2mROQ";
@@ -36,12 +42,16 @@ fn hash(s: &str) -> PasswordHash {
 fn add(fx: &Fixture, user: &str) -> UserId {
     fx.background
         .lock_background()
-        .add_user(&NewUser {
-            name: name(user),
-            role: Role::Viewer,
-            password_hash: hash(OLD),
-            now: at(T0),
-        })
+        .add_user(
+            &HOST,
+            &NewUser {
+                name: name(user),
+                role: Role::Viewer,
+                password_hash: hash(OLD),
+                now: at(T0),
+                password_origin: PasswordOrigin::Chosen,
+            },
+        )
         .unwrap()
 }
 
@@ -78,8 +88,18 @@ async fn adv446_a_password_change_between_verify_and_rehash_wins() {
     let ix = fx.index.clone();
     // The CLI's `user passwd` (another caller of the index) commits first.
     assert_eq!(
-        UserAdmin::set_password(&ix, &name("alice"), &hash(CHANGED), at(T0 + 5)).await,
-        Ok(ChangeOutcome::Changed)
+        UserAdmin::change(
+            &ix,
+            &HOST,
+            &UserRef::Name(name("alice")),
+            &UserChange::Password {
+                hash: hash(CHANGED),
+                origin: PasswordOrigin::Chosen,
+            },
+            at(T0 + 5)
+        )
+        .await,
+        Ok(UserChangeOutcome::Changed)
     );
     // The login's rehash, computed from the hash it verified.
     assert_eq!(
@@ -122,11 +142,13 @@ async fn adv446_a_step_ending_in_an_error_restores_the_busy_timeout() {
     restored(&fx, "duplicate digest");
     let taken = UserAdmin::add(
         &ix,
+        &HOST,
         &NewUser {
             name: name("alice"),
             role: Role::Viewer,
             password_hash: hash(OLD),
             now: at(T0),
+            password_origin: PasswordOrigin::Chosen,
         },
     )
     .await;

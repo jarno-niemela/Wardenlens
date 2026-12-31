@@ -13,6 +13,7 @@ use argon2::password_hash::{
     PasswordHash as Phc, PasswordHasher as _, PasswordVerifier as _, SaltString,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
+use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretString};
 use wardenlens_core::user::PasswordHash;
 
@@ -416,6 +417,43 @@ fn hash_with(cost: Cost, password: &SecretString) -> Result<PasswordHash, Passwo
 /// [`PasswordError`] when the random source or hashing fails.
 pub fn hash_new_password(password: &SecretString) -> Result<PasswordHash, PasswordError> {
     hash_with(Cost::CURRENT, password)
+}
+
+/// The characters of a generated password: 32, so a random byte gives one without bias, and none
+/// that is easily taken for another (`i`, `l`, `o` and `u` are missing).
+const GENERATED_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+/// Random characters of a generated password, 5 bits each.
+const GENERATED_CHARS: usize = 20;
+/// Characters between two hyphens.
+const GENERATED_GROUP: usize = 5;
+
+/// A password for somebody else, from the operating system's random source: 100 random bits as
+/// four groups of five characters. The hyphens belong to it (ADR 0020 section 4). It is shown once
+/// and stored only as its hash, with [`PasswordOrigin::Generated`].
+///
+/// [`PasswordOrigin::Generated`]: wardenlens_core::user_change::PasswordOrigin::Generated
+///
+/// # Errors
+/// [`PasswordError::Random`] when the random source fails.
+pub fn generate_password() -> Result<SecretString, PasswordError> {
+    generate_from(|bytes| getrandom::fill(bytes).map_err(|_| PasswordError::Random))
+}
+
+fn generate_from(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), PasswordError>,
+) -> Result<SecretString, PasswordError> {
+    let mut random = Zeroizing::new([0u8; GENERATED_CHARS]);
+    fill(&mut *random)?;
+    // Room for the hyphens too, so that no copy is left behind by growing.
+    let mut text = String::with_capacity(GENERATED_CHARS.saturating_mul(2));
+    for (i, byte) in random.iter().enumerate() {
+        if i > 0 && i.is_multiple_of(GENERATED_GROUP) {
+            text.push('-');
+        }
+        let at = usize::from(byte % 32);
+        text.extend(GENERATED_ALPHABET.get(at).copied().map(char::from));
+    }
+    Ok(SecretString::from(text))
 }
 
 /// True if `password` is the password `stored` was made from, decided by the production codec

@@ -118,7 +118,7 @@ fn a_build_of_an_older_version_refuses_a_version_9_index_and_leaves_it_alone() {
     for older in [7, 8] {
         let err = Index::open_with(&f.path, &MIGRATIONS[..older], || {}).unwrap_err();
         assert!(
-            matches!(err, IndexError::SchemaTooNew { found: 9, supported }
+            matches!(err, IndexError::SchemaTooNew { found: 10, supported }
                 if usize::try_from(supported) == Ok(older)),
             "{err:?}"
         );
@@ -126,21 +126,23 @@ fn a_build_of_an_older_version_refuses_a_version_9_index_and_leaves_it_alone() {
     }
 }
 
-/// Going back without a snapshot, to a build of version 8, 7 or 6 (for a system that got several in one
-/// update): the motion settings, before 8 also the masks, and before 7 also the verdicts are lost, and
+/// Going back without a snapshot, to a build of version 9, 8, 7 or 6 (for a system that got several in one
+/// update): the mark "must change the password", before 9 also the motion settings, before 8 also the masks, and before 7 also the verdicts are lost, and
 /// the rest stays.
 /// These are the statements of the pull request.
 #[test]
 fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
+    let to_9 = "ALTER TABLE users DROP COLUMN must_change_password;";
     let to_8 = "ALTER TABLE cameras DROP COLUMN motion_detect; ALTER TABLE cameras DROP COLUMN motion_method; \
                 ALTER TABLE cameras DROP COLUMN motion_sensitivity; ALTER TABLE cameras DROP COLUMN motion_device;";
     let to_7 = "DROP TABLE motion_masks; ALTER TABLE cameras DROP COLUMN registration;";
     let to_6 = "DROP TABLE event_recovery; DROP INDEX events_filtered; DROP INDEX events_pending; \
                 ALTER TABLE events DROP COLUMN filter_reason; ALTER TABLE events DROP COLUMN verdict;";
     for (version, statements) in [
-        (8, to_8.to_owned()),
-        (7, format!("{to_8} {to_7}")),
-        (6, format!("{to_8} {to_7} {to_6}")),
+        (9, to_9.to_owned()),
+        (8, format!("{to_9} {to_8}")),
+        (7, format!("{to_9} {to_8} {to_7}")),
+        (6, format!("{to_9} {to_8} {to_7} {to_6}")),
     ] {
         let (f, mut idx, of) = with_camera();
         idx.save_learned_mask(&of, b"x").unwrap();
@@ -168,7 +170,7 @@ fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
             assert_eq!(n, 1, "{table} at {version}");
         }
         // And forward again.
-        let mask = (version == 8).then(|| b"x".to_vec());
+        let mask = (version >= 8).then(|| b"x".to_vec());
         assert_eq!(learned(&Index::open(&f.path).unwrap(), "cam1"), mask);
     }
 }

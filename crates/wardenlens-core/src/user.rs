@@ -120,6 +120,18 @@ impl fmt::Display for UnknownRole {
 
 impl std::error::Error for UnknownRole {}
 
+/// The text is not the name of a role. It does not carry the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidRole;
+
+impl fmt::Display for InvalidRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("role must be viewer or admin")
+    }
+}
+
+impl std::error::Error for InvalidRole {}
+
 /// What a user or a token may do. `Admin` can do everything `Viewer` can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
@@ -137,6 +149,20 @@ impl Role {
             Self::Viewer => 1,
             Self::Admin => 2,
         }
+    }
+
+    /// Every role, the one with the fewest rights first.
+    pub const ALL: [Self; 2] = [Self::Viewer, Self::Admin];
+
+    /// The role of a name ([`Self::as_str`]), as the command line and a request body give it.
+    ///
+    /// # Errors
+    /// [`InvalidRole`] for any other text, also one that differs only in case.
+    pub fn parse(s: &str) -> Result<Self, InvalidRole> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.as_str() == s)
+            .ok_or(InvalidRole)
     }
 
     /// The role of a stored code.
@@ -338,6 +364,9 @@ pub struct UserRecord {
     pub created_at: UnixMs,
     /// When the password last changed. A rehash does not change it (ADR 0009 section 5.2).
     pub password_changed_at: UnixMs,
+    /// Whether the user must choose another password at the next login: the present one was
+    /// generated for them (ADR 0020 section 4).
+    pub must_change_password: bool,
     /// The user's UI preferences.
     pub preferences: UiPreferences,
 }

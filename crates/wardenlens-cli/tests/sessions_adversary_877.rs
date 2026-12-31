@@ -40,7 +40,14 @@ use wardenlens_core::storage::{
 use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 use wardenlens_core::token_store::{NewToken, TokenAdmin, TokenName};
 use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
+use wardenlens_core::user_change::{
+    Actor, LastAdmin, OwnPassword, PasswordOrigin, UserChange, UserChangeError, UserChangeOutcome,
+    UserRef,
+};
 use wardenlens_index::{Index, TokenIndex};
+
+/// The command line with `--force`: these tests are not about the last admin.
+const HOST: Actor = Actor::CommandLine(LastAdmin::MayGo);
 
 const T0: i64 = 1_700_000_000_000;
 const MIN: i64 = 60_000;
@@ -141,16 +148,48 @@ impl Store {
             End::Logout => assert!(SessionStore::delete(ix, &digest(1)).await.unwrap()),
             End::Password => {
                 let hash = PasswordHash::new(HASH).unwrap();
-                ix.set_password(&name, &hash, at(T0)).await.unwrap();
+                ix.change(
+                    &HOST,
+                    &UserRef::Name(name.clone()),
+                    &UserChange::Password {
+                        hash: hash.clone(),
+                        origin: PasswordOrigin::Chosen,
+                    },
+                    at(T0),
+                )
+                .await
+                .unwrap();
             }
             End::Role => {
-                ix.set_role(&name, Role::Admin).await.unwrap();
+                ix.change(
+                    &HOST,
+                    &UserRef::Name(name.clone()),
+                    &UserChange::Role(Role::Admin),
+                    at(T0),
+                )
+                .await
+                .unwrap();
             }
             End::Disable => {
-                ix.disable(&name).await.unwrap();
+                ix.change(
+                    &HOST,
+                    &UserRef::Name(name.clone()),
+                    &UserChange::Disable,
+                    at(T0),
+                )
+                .await
+                .unwrap();
             }
             End::Delete => {
-                UserAdmin::delete(ix, &name).await.unwrap();
+                UserAdmin::change(
+                    ix,
+                    &HOST,
+                    &UserRef::Name(name.clone()),
+                    &UserChange::Delete,
+                    at(T0),
+                )
+                .await
+                .unwrap();
             }
             End::EightLogins => {
                 for n in 2..=9 {
@@ -170,24 +209,35 @@ impl UserStore for Store {
     }
     async fn set_preferences(
         &self,
+        session: &SessionDigest,
         id: UserId,
         p: &UiPreferences,
+        now: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
-        self.index.set_preferences(id, p).await
+        self.index.set_preferences(session, id, p, now).await
     }
 }
 
 impl UserAdmin for Store {
-    async fn add(&self, user: &NewUser) -> Result<UserId, AddUserError> {
-        self.index.add(user).await
+    async fn add(&self, actor: &Actor, user: &NewUser) -> Result<UserId, AddUserError> {
+        self.index.add(actor, user).await
     }
-    async fn set_password(
+    async fn change(
         &self,
-        name: &Username,
-        hash: &PasswordHash,
+        actor: &Actor,
+        user: &UserRef,
+        change: &UserChange,
         now: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        self.index.set_password(name, hash, now).await
+    ) -> Result<UserChangeOutcome, UserChangeError> {
+        self.index.change(actor, user, change, now).await
+    }
+    async fn change_own_password(
+        &self,
+        session: &SessionDigest,
+        new: &OwnPassword,
+        now: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        self.index.change_own_password(session, new, now).await
     }
     async fn rehash_password(
         &self,
@@ -196,15 +246,6 @@ impl UserAdmin for Store {
         new: &PasswordHash,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         self.index.rehash_password(name, old, new).await
-    }
-    async fn set_role(&self, name: &Username, role: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        self.index.set_role(name, role).await
-    }
-    async fn disable(&self, name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        self.index.disable(name).await
-    }
-    async fn delete(&self, name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        UserAdmin::delete(&*self.index, name).await
     }
 }
 
@@ -278,12 +319,16 @@ async fn app(limits: SessionLimits) -> App {
         Index::open(&dir.path().join("index.db")).unwrap(),
     ));
     let user = index
-        .add(&NewUser {
-            name: alice(),
-            role: Role::Viewer,
-            password_hash: PasswordHash::new(HASH).unwrap(),
-            now: at(T0 - DAY),
-        })
+        .add(
+            &HOST,
+            &NewUser {
+                name: alice(),
+                role: Role::Viewer,
+                password_hash: PasswordHash::new(HASH).unwrap(),
+                now: at(T0 - DAY),
+                password_origin: PasswordOrigin::Chosen,
+            },
+        )
         .await
         .unwrap();
     log_in(&index, user, 1, T0, &limits).await;

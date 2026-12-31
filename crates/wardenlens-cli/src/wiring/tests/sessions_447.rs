@@ -7,6 +7,10 @@ use super::*;
 use std::fmt::Write as _;
 use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::user::{PasswordHash, Role, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 /// Serialises the tests that read the log (see `ui_289::LOGS`).
 static LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -19,12 +23,16 @@ const PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$BwcHBwcHBwcHBwcHBwcHBw$C8a9U7d
 fn add_alice(site: &Site) {
     let mut index = Index::open(site.config.database_path()).unwrap();
     index
-        .add_user(&NewUser {
-            name: Username::parse("alice").unwrap(),
-            role: Role::Admin,
-            password_hash: PasswordHash::new(PHC).unwrap(),
-            now: UnixMs::new(1_700_000_000_000).unwrap(),
-        })
+        .add_user(
+            &HOST,
+            &NewUser {
+                name: Username::parse("alice").unwrap(),
+                role: Role::Admin,
+                password_hash: PasswordHash::new(PHC).unwrap(),
+                now: UnixMs::new(1_700_000_000_000).unwrap(),
+                password_origin: PasswordOrigin::Chosen,
+            },
+        )
         .unwrap();
 }
 
@@ -756,7 +764,12 @@ async fn a_restart_applies_the_limits_and_a_role_change_ends_the_session() {
 
     Index::open(site.config.database_path())
         .unwrap()
-        .set_user_role(&Username::parse("alice").unwrap(), Role::Viewer)
+        .change_user(
+            &HOST,
+            &UserRef::Name(Username::parse("alice").unwrap()),
+            &UserChange::Role(Role::Viewer),
+            UnixMs::new(1_700_000_000_000).unwrap(),
+        )
         .unwrap();
     let svc = site.start::<Fake>(Vec::new(), quick()).await;
     assert_eq!(get(svc.addr).await.status, 401);
