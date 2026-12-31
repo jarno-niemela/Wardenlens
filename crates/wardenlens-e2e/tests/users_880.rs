@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use common::{press, press_enter};
 use hooked::{
-    add_rule, assert_layout, eval, fill, kept, location, log_in_apart, log_in_at, ready, rule,
-    sent, start, tap, text, with,
+    LIST_AGAIN, add_rule, assert_layout, eval, expire, fill, give_up_held, kept, location,
+    log_in_apart, log_in_at, ready, rule, sent, start, stop_clock, tap, text, with,
 };
 use serde_json::{Value, json};
 use wardenlens_core::user::Role;
@@ -501,6 +501,113 @@ async fn a_lost_answer_is_said_and_the_list_is_read_again() {
         })
         .await;
     }
+}
+
+/// The server was slow, and does it after the page has said that nobody knows: the list is read once more meanwhile.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn what_is_done_late_is_in_the_list_while_the_dialog_is_open() {
+    with(world(), async |f| {
+        open_page(f).await;
+        stop_clock(f).await;
+        let lists = sent(f, "GET", USERS).await.len();
+        let busy = json!({ "error": "unavailable" });
+        add_rule(f, &rule("answer", "PATCH", BEN, 503, &busy)).await;
+        tap(f, &button("ben", "Disable")).await;
+        step(f, "asking").await;
+        tap(f, "#users-confirm").await;
+        step(f, "unknown").await;
+        f.world().wait_for_path_requests(USERS, lists + 1).await;
+        assert!(f.world().set_disabled("ben", true));
+        expire(f, LIST_AGAIN).await;
+        f.wait_for("document.querySelector(\"[data-user='ben']\").dataset.disabled === 'true'")
+            .await
+            .unwrap();
+        step(f, "unknown").await;
+        assert_eq!(sent(f, "GET", USERS).await.len(), lists + 2);
+        assert_eq!(sent(f, "PATCH", BEN).await.len(), 1);
+    })
+    .await;
+}
+
+/// A server that never answers: each request is given up and the dialog can be closed. The action goes out once.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn no_request_of_the_page_waits_for_ever() {
+    with(world(), async |f| {
+        open_without_check(f).await;
+        tap(f, "nav a[href='/settings']").await;
+        stop_clock(f).await;
+        let hold = |method, path| rule("hold", method, path, 0, &Value::Null);
+        add_rule(f, &hold("GET", USERS)).await;
+        tap(f, "#settings-manage-users").await;
+        give_up_held(f).await;
+        tap(f, "#users-retry").await;
+        add_rule(f, &hold("GET", "/api/v1/users/2/access")).await;
+        tap(f, &button("ben", "New password")).await;
+        step(f, "asking").await;
+        give_up_held(f).await;
+        f.wait_for("!!document.querySelector('[data-hook=\"access-failed\"]')")
+            .await
+            .unwrap();
+        add_rule(f, &hold("POST", VERIFY)).await;
+        tap(f, "#users-confirm").await;
+        confirm_with(f, password()).await;
+        step(f, "checking").await;
+        give_up_held(f).await;
+        step(f, "confirming").await;
+        let said = text(f, "#users-password-error").await;
+        assert_eq!(
+            said,
+            "The server did not answer in time. Try again in a moment."
+        );
+        add_rule(f, &hold("POST", BEN_PASSWORD)).await;
+        confirm_with(f, password()).await;
+        step(f, "working").await;
+        give_up_held(f).await;
+        step(f, "unknown").await;
+        assert_eq!(sent(f, "POST", BEN_PASSWORD).await.len(), 1);
+        press(&f.page(), "Escape", 27, false).await;
+        step(f, "idle").await;
+    })
+    .await;
+}
+
+/// The text for a disabled user, what Delete leaves, and a form that a browser never puts into an address.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_dialogs_say_what_a_disabled_user_needs_and_what_delete_leaves() {
+    let world = world();
+    assert!(world.set_disabled("ben", true));
+    with(world, async |f| {
+        open_without_check(f).await;
+        tap(f, &button("ben", "Delete")).await;
+        step(f, "asking").await;
+        let said = text(f, "#users-dialog").await;
+        assert!(said.contains("Recordings stay."), "{said}");
+        tap(f, "#users-cancel").await;
+        step(f, "idle").await;
+        tap(f, &button("ben", "New password")).await;
+        f.wait_for(
+            "document.getElementById('users-confirm')?.getAttribute('aria-disabled') === 'false'",
+        )
+        .await
+        .unwrap();
+        tap(f, "#users-confirm").await;
+        step(f, "confirming").await;
+        assert_eq!(
+            eval(f, "document.querySelector('#users-dialog form').method").await,
+            "post"
+        );
+        confirm_with(f, password()).await;
+        step(f, "password").await;
+        let said = text(f, "#users-dialog").await;
+        assert!(
+            said.contains("sign in only once you enable them again"),
+            "{said}"
+        );
+    })
+    .await;
 }
 
 /// A new password: the lists of what else lets the user in, the default to keep it, and the password itself.

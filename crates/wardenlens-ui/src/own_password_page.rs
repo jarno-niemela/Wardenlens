@@ -14,9 +14,11 @@ use leptos_router::components::A;
 use crate::access_view::{Removal, Whose, access_choice};
 use crate::api::ops::{CHANGE_OWN_PASSWORD, GET_MY_KEYS, GET_MY_PASSKEYS, GET_SESSION};
 use crate::api::types::{Bootstrap, KeyList, OwnPasswordRequest, PasskeyList, Secret};
-use crate::app::{SignOut, reveal_password};
-use crate::own_password::{Access, Field, Refusal, check, hooks};
-use crate::session::{SessionState, authed_client, hooks as session_hooks, session_token};
+use crate::app::{PasswordDoubt, SignOut, reveal_password};
+use crate::own_password::{Access, Field, MAYBE_CHANGED, Refusal, check, hooks, is_proof};
+use crate::session::{
+    SessionState, answer_limit, authed_client_abortable, hooks as session_hooks, session_token,
+};
 use crate::settings_page::SettingsReady;
 use crate::tiles::{Load, flag};
 
@@ -25,7 +27,7 @@ use crate::tiles::{Load, flag};
 fn read_access(session: RwSignal<SessionState>, load: RwSignal<Load>, access: RwSignal<Access>) {
     load.set(Load::Loading);
     spawn_local(async move {
-        let client = authed_client(session);
+        let client = authed_client_abortable(session, answer_limit());
         let passkeys = client.get::<PasskeyList>(&GET_MY_PASSKEYS, &[], &[]).await;
         let keys = client.get::<KeyList>(&GET_MY_KEYS, &[], &[]).await;
         let next = match (passkeys, keys) {
@@ -39,28 +41,31 @@ fn read_access(session: RwSignal<SessionState>, load: RwSignal<Load>, access: Rw
     });
 }
 
-/// Sends the change. After an answer that does not say whether it was made, the session is asked for: a new one means that it
-/// was.
-async fn change(
-    session: RwSignal<SessionState>,
-    body: OwnPasswordRequest,
-) -> Result<Bootstrap, Refusal> {
-    let before = session_token(session);
-    let client = authed_client(session);
-    let answer = client
+/// How a change ended.
+enum Outcome {
+    /// The server says that it was made.
+    Changed(Bootstrap),
+    /// It was not made.
+    Refused(Refusal),
+    /// Nobody knows. With the session that the server gives now, if it gives one.
+    NotKnown(Option<Bootstrap>),
+}
+
+/// Sends the change, once. After an answer that does not say whether it was made, the session is asked for: the change ends
+/// all sessions, so the page may need a new one, or the login (a `401` leads there).
+async fn change(session: RwSignal<SessionState>, body: OwnPasswordRequest) -> Outcome {
+    let answer = authed_client_abortable(session, answer_limit())
         .change::<Bootstrap, _>(&CHANGE_OWN_PASSWORD, &[], Some(&body), None)
         .await;
-    let refusal = match answer {
-        Ok(boot) => return Ok(boot),
-        Err(failure) => Refusal::of(&failure),
-    };
-    if refusal != Refusal::Unsure {
-        return Err(refusal);
-    }
-    match client.get::<Bootstrap>(&GET_SESSION, &[], &[]).await {
-        Ok(boot) if before.as_deref() != Some(boot.csrf_token.expose()) => Ok(boot),
-        Ok(_) => Err(Refusal::Unsure),
-        Err(error) => Err(Refusal::of_error(error)),
+    match answer.map_err(|failure| Refusal::of(&failure)) {
+        Ok(boot) => Outcome::Changed(boot),
+        Err(Refusal::Unsure) => {
+            let found = authed_client_abortable(session, answer_limit())
+                .get::<Bootstrap>(&GET_SESSION, &[], &[])
+                .await;
+            Outcome::NotKnown(found.ok())
+        }
+        Err(refusal) => Outcome::Refused(refusal),
     }
 }
 
@@ -199,6 +204,7 @@ fn Form(
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let removal = Removal::none();
+    let doubt = use_context::<PasswordDoubt>().map_or_else(|| RwSignal::new(false), |d| d.0);
     let name = user.clone();
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -227,15 +233,35 @@ fn Form(
             remove_passkeys: removal.passkeys.get_untracked(),
             revoke_keys: removal.keys.get_untracked(),
         };
+        // From now on until the server says how it ended: another request may lead to the login first.
+        let in_doubt = doubt.get_untracked();
+        doubt.set(true);
+        let name = name.clone();
         spawn_local(async move {
+            let before = session_token(session);
             match change(session, body).await {
-                Ok(boot) => {
+                Outcome::Changed(boot) => {
                     // The fields of the form go with it. The answer is the session of this browser now, whatever the page
                     // held meanwhile, as after a login.
+                    let _ = doubt.try_set(false);
                     let _ = done.try_set(true);
                     let _ = session.try_set(SessionState::from_bootstrap(Ok(boot)));
                 }
-                Err(refusal) => {
+                Outcome::NotKnown(found) => {
+                    let _ = busy.try_set(false);
+                    let _ = error.try_set(Some(MAYBE_CHANGED.to_owned()));
+                    if let Some(boot) = found {
+                        if is_proof(first, &name, &boot) {
+                            let _ = doubt.try_set(false);
+                        }
+                        let _ = session.try_update(|s| {
+                            *s = s.after_refresh_from(before.as_deref(), Some(&boot));
+                        });
+                    }
+                }
+                Outcome::Refused(refusal) => {
+                    // An earlier change may still be in doubt.
+                    let _ = doubt.try_set(in_doubt);
                     let _ = busy.try_set(false);
                     let _ = error.try_set(refusal.message());
                     match refusal {
@@ -286,7 +312,7 @@ fn Form(
     };
     view! {
         // The page checks the fields itself, so that the browser's own bubble does not hide the message.
-        <form class="password-form" id=hooks::FORM novalidate on:submit=on_submit>
+        <form class="password-form" id=hooks::FORM method="post" novalidate on:submit=on_submit>
             <label for=hooks::USERNAME>"Username"</label>
             // For password managers, which else save the new password without a name.
             <input

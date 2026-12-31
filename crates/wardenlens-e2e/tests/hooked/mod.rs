@@ -17,10 +17,14 @@ pub(crate) const READY: &str = "document.documentElement.getAttribute('data-wl-r
 /// Runs in every new document, before the page. `wl.sent` is every request; `wl.rules` are looked at in order for the method
 /// and the path. A rule has a `mode`: `answer` (the server never sees it), `after` (the server does it, and the page gets
 /// the rule's answer), `lost` (the server does it, and the page gets a network failure) or `hold` (sent when
-/// `wl.release()` is called; with a status, the page gets the rule's answer then and the server never sees it). `times` says how often it counts. Copies are recorded in `wl.copied`.
+/// `wl.release()` is called; with a status, the page gets the rule's answer then and the server never sees it; a request that the page gives up is not held any more). `times` says how often it counts. Copies are recorded in `wl.copied`.
+/// `wl.stopped` are lengths of timers, in milliseconds, that do not run by themselves: `wl.expire(ms)` ends those of one length.
 const HOOK: &str = r"(() => {
     const real = window.fetch.bind(window);
-    const wl = window.wl = { sent: [], rules: [], held: [], copied: [] };
+    const wl = window.wl = { sent: [], rules: [], held: [], copied: [], stopped: [], timers: [] };
+    const timer = window.setTimeout.bind(window);
+    window.setTimeout = (go, ms, ...rest) => wl.stopped.includes(ms) ? wl.timers.push({ go, ms }) : timer(go, ms, ...rest);
+    wl.expire = (ms) => { const due = wl.timers.filter((t) => t.ms === ms); wl.timers = wl.timers.filter((t) => t.ms !== ms); due.forEach((t) => t.go()); return due.length; };
     wl.release = () => wl.held.splice(0).forEach((go) => go());
     window.fetch = async (url, init) => {
         const asked = new Request(url, init);
@@ -31,7 +35,10 @@ const HOOK: &str = r"(() => {
         if (!rule) return real(url, init);
         rule.times -= 1;
         if (rule.mode === 'hold') {
-            await new Promise((go) => wl.held.push(go));
+            await new Promise((go, fail) => {
+                wl.held.push(go);
+                asked.signal.addEventListener('abort', () => { wl.held = wl.held.filter((h) => h !== go); fail(asked.signal.reason); });
+            });
             if (!rule.status) return real(url, init);
         } else if (rule.mode !== 'answer') await (await real(url, init)).text();
         if (rule.mode === 'lost') throw new TypeError('Failed to fetch');
@@ -119,6 +126,29 @@ pub(crate) fn rule(mode: &str, method: &str, path: &str, status: u16, body: &Val
 
 pub(crate) async fn add_rule(f: &Fixture, rule: &Value) {
     eval(f, &format!("wl.rules.push({rule})")).await;
+}
+
+/// The time limit of a request of the pages, and the wait before the list is read once more, in milliseconds.
+pub(crate) const LIMIT: i32 = 35_000;
+pub(crate) const LIST_AGAIN: i32 = 6_000;
+
+/// From now on the two times above pass only when the test says so.
+pub(crate) async fn stop_clock(f: &Fixture) {
+    eval(f, &format!("wl.stopped.push({LIMIT}, {LIST_AGAIN})")).await;
+}
+
+/// The time `ms` is over for everything that waits for it; there has to be something.
+pub(crate) async fn expire(f: &Fixture, ms: i32) {
+    f.wait_for(&format!("wl.timers.some((t) => t.ms === {ms})"))
+        .await
+        .unwrap();
+    eval(f, &format!("wl.expire({ms})")).await;
+}
+
+/// A request is held, and its time limit passes.
+pub(crate) async fn give_up_held(f: &Fixture) {
+    f.wait_for("wl.held.length === 1").await.unwrap();
+    expire(f, LIMIT).await;
 }
 
 /// The requests of `method` to `path` so far: the body and whether the token of a check was sent.

@@ -27,6 +27,8 @@ pub mod hooks {
     pub const LOGIN_SUBMIT: &str = "login-submit";
     /// The error paragraph of the login form (`role="alert"`), present only while there is an error.
     pub const LOGIN_ERROR: &str = "login-error";
+    /// Says at the login that an own password change may have been made (#881), present only then.
+    pub const LOGIN_NOTICE: &str = "login-notice";
     /// The "sign-in unavailable" notice (the permanent 503 stand-in of ADR 0009 #447).
     pub const SIGNIN_UNAVAILABLE: &str = "signin-unavailable";
     /// The notice shown when the session could not be read for another reason, with a manual retry button.
@@ -52,6 +54,7 @@ pub mod hooks {
         LOGIN_REVEAL,
         LOGIN_SUBMIT,
         LOGIN_ERROR,
+        LOGIN_NOTICE,
         SIGNIN_UNAVAILABLE,
         SESSION_FAILED,
         SESSION_RETRY,
@@ -520,6 +523,25 @@ pub(crate) fn authed_client_abortable(
         crate::web::AbortableFetchTransport::new(signal),
         session,
     )
+}
+
+/// How long a page waits for an answer, milliseconds (#880, #881). Longer than the server works on a request (30 s), so that
+/// its own answer comes first when there is one.
+#[cfg(target_arch = "wasm32")]
+const ANSWER_LIMIT_MS: i32 = 35_000;
+
+/// For [`authed_client_abortable`]: ends its calls [`ANSWER_LIMIT_MS`] from now at the latest, as requests that did not
+/// complete. Make a new one for each call.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn answer_limit() -> Option<web_sys::AbortSignal> {
+    let controller = web_sys::AbortController::new().ok()?;
+    let signal = controller.signal();
+    leptos::task::spawn_local(async move {
+        crate::web::sleep_ms(ANSWER_LIMIT_MS).await;
+        // Nothing happens to a call that has its answer.
+        controller.abort();
+    });
+    Some(signal)
 }
 
 /// The CSRF token of the session as it is now (`None`: not signed in, or the signal's owner is gone): the identity a

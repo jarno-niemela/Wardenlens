@@ -16,6 +16,7 @@ fn who(name: &str) -> Who {
 fn new_password(remove_passkeys: bool, revoke_keys: bool) -> Action {
     Action::NewPassword {
         who: who("ann"),
+        disabled: false,
         remove_passkeys,
         revoke_keys,
     }
@@ -336,6 +337,7 @@ fn a_check_that_became_too_old_is_asked_for_again_and_forgotten() {
     let after = flow.finished(job.ticket, Err(Failure::CheckTooOld));
     let want = After {
         reload: false,
+        reload_later: false,
         forget_check: true,
     };
     assert_eq!(after, want);
@@ -352,6 +354,7 @@ fn a_check_that_became_too_old_is_asked_for_again_and_forgotten() {
 fn what_was_done_is_said_and_the_list_is_read_again() {
     let reload = After {
         reload: true,
+        reload_later: false,
         forget_check: false,
     };
     let mut flow = Flow::default();
@@ -375,6 +378,7 @@ fn a_refused_action_shows_why_and_only_a_stale_list_is_read_again() {
         let after = flow.finished(job.ticket, Err(Failure::Refused { text, stale }));
         let want = After {
             reload: stale,
+            reload_later: false,
             forget_check: false,
         };
         assert_eq!(after, want);
@@ -390,7 +394,7 @@ fn a_refused_action_shows_why_and_only_a_stale_list_is_read_again() {
     let mut flow = Flow::default();
     let job = flow.begin(enable(), true).unwrap();
     let after = flow.finished(job.ticket, Err(Failure::Unknown("late".to_owned())));
-    assert!(after.reload && !after.forget_check);
+    assert!(after.reload && after.reload_later && !after.forget_check);
     assert_eq!(flow.step, Step::Unknown("late".to_owned()));
     assert_eq!(flow.done, None);
     let mut flow = Flow::default();
@@ -417,6 +421,7 @@ fn a_generated_password_is_shown_until_it_is_closed_and_then_gone() {
     assert!(flow.finished(job.ticket, answer).reload);
     let shown = Step::Password {
         name: "ann".to_owned(),
+        disabled: false,
         password: Secret::new(secret.to_owned()),
     };
     assert_eq!(flow.step, shown);
@@ -435,6 +440,7 @@ fn a_generated_password_is_shown_until_it_is_closed_and_then_gone() {
 fn every_step_has_its_attribute_and_says_whether_escape_closes_it() {
     let password = Step::Password {
         name: "ann".to_owned(),
+        disabled: false,
         password: Secret::new("x".to_owned()),
     };
     for (step, attribute, dismissed) in [
@@ -558,4 +564,37 @@ fn a_row_shows_what_there_is_and_no_empty_lines() {
         signed_in.active_logins = n;
         assert_eq!(rows(vec![signed_in], "ann")[0].facts[1].1, want);
     }
+}
+
+#[test]
+fn a_disabled_user_has_to_be_enabled_before_the_password_is_of_use() {
+    let action = Action::NewPassword {
+        who: who("ann"),
+        disabled: true,
+        remove_passkeys: false,
+        revoke_keys: false,
+    };
+    let mut flow = Flow::default();
+    assert_eq!(flow.begin(action, true), None);
+    let job = flow.confirm(true, |_| ()).unwrap();
+    let _ = flow.finished(job.ticket, Ok(Some(Secret::new("x".to_owned()))));
+    assert!(matches!(flow.step, Step::Password { disabled: true, .. }));
+    let text = password_text("ann", true);
+    assert!(text.contains("can sign in only once you enable them again"));
+    let text = password_text("ann", false);
+    assert!(text.ends_with("ann chooses another one at the next sign-in."));
+}
+
+#[test]
+fn delete_says_that_recordings_stay() {
+    let text = delete().question().unwrap().text;
+    assert!(text.contains("Recordings stay."), "{text}");
+}
+
+#[test]
+fn only_the_newest_read_of_the_list_counts() {
+    let mut reads = Reads::default();
+    let (first, second) = (reads.begin(), reads.begin());
+    assert!(!reads.is_newest(first));
+    assert!(reads.is_newest(second));
 }

@@ -82,6 +82,8 @@ pub enum Action {
     NewPassword {
         /// The user.
         who: Who,
+        /// The user is disabled, so the password alone does not let them in.
+        disabled: bool,
         /// Their passkeys go too.
         remove_passkeys: bool,
         /// Their API keys go too.
@@ -153,7 +155,7 @@ impl Action {
             Self::Delete(_) => (
                 format!("Delete {name}?"),
                 format!(
-                    "{name} is signed out everywhere and removed with their settings. This cannot be undone."
+                    "{name} is signed out everywhere and removed with their settings. Recordings stay. This cannot be undone."
                 ),
                 "Delete",
             ),
@@ -211,6 +213,7 @@ impl Action {
                 who,
                 remove_passkeys,
                 revoke_keys,
+                ..
             } => Call::Reset(
                 who.id,
                 ResetRequest {
@@ -329,6 +332,8 @@ pub enum Step {
     Password {
         /// Whose it is.
         name: String,
+        /// The user is disabled.
+        disabled: bool,
         /// The password.
         password: Secret,
     },
@@ -371,11 +376,34 @@ pub struct Job {
     pub action: Action,
 }
 
+/// How long after an unknown end the list is read once more, milliseconds.
+pub const LIST_AGAIN_MS: i32 = 6_000;
+
+/// Numbers the reads of the list. The answers may come in another order than the requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reads(u64);
+
+impl Reads {
+    /// The number of a read that begins now.
+    pub fn begin(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+
+    /// Whether no later read began than `number`. An older answer is dropped.
+    #[must_use]
+    pub const fn is_newest(self, number: u64) -> bool {
+        self.0 == number
+    }
+}
+
 /// What a finished action asks of the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct After {
     /// Read the list again.
     pub reload: bool,
+    /// And once more after [`LIST_AGAIN_MS`]: what was asked for may be done late.
+    pub reload_later: bool,
     /// The token of the last check is of no use any more.
     pub forget_check: bool,
 }
@@ -496,8 +524,12 @@ impl Flow {
             Ok(password) => {
                 self.done = Some(action.done());
                 let name = action.name().to_owned();
-                let step =
-                    password.map_or(Step::Idle, |password| Step::Password { name, password });
+                let disabled = matches!(action, Action::NewPassword { disabled: true, .. });
+                let step = password.map_or(Step::Idle, |password| Step::Password {
+                    name,
+                    disabled,
+                    password,
+                });
                 (step, (true, false))
             }
             Err(Failure::CheckTooOld) => (Step::Confirming(action, None), (false, true)),
@@ -505,12 +537,29 @@ impl Flow {
             Err(Failure::Refused { text, stale }) => (Step::Failed(text), (stale, false)),
             Err(Failure::Unknown(text)) => (Step::Unknown(text), (true, false)),
         };
+        let reload_later = matches!(step, Step::Unknown(_));
         self.step = step;
         After {
             reload: after.0,
+            reload_later,
             forget_check: after.1,
         }
     }
+}
+
+/// What the dialog of the generated password of `name` says.
+#[must_use]
+pub fn password_text(name: &str, disabled: bool) -> String {
+    let next = if disabled {
+        format!(
+            "{name} is disabled: they can sign in only once you enable them again, and then choose another one."
+        )
+    } else {
+        format!("{name} chooses another one at the next sign-in.")
+    };
+    format!(
+        "Copy it now or write it down, and give it to {name}. It is shown only this once. {next}"
+    )
 }
 
 /// What is wrong with the name of a new user.

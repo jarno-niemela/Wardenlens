@@ -2505,7 +2505,7 @@ fn read_all_files() -> Vec<(String, String)> {
 #[test]
 fn every_page_call_goes_through_authed_client() {
     // The scan must see the calls it guards, or it guards nothing: each page that reads the API builds its client
-    // with `authed_client`.
+    // with `authed_client`, or with `authed_client_abortable`, the same entry with a time limit.
     let files = page_sources();
     for (file, minimum) in [
         ("app.rs", 1),
@@ -2516,6 +2516,8 @@ fn every_page_call_goes_through_authed_client() {
         ("cameras_page.rs", 1),
         ("preferences_owner.rs", 1),
         ("settings_page.rs", 1),
+        ("own_password_page.rs", 4),
+        ("users_page.rs", 4),
     ] {
         let source = &files
             .iter()
@@ -2525,7 +2527,7 @@ fn every_page_call_goes_through_authed_client() {
         let code = drop_test_items(&blank_non_code(source));
         let n = words(&code)
             .iter()
-            .filter(|w| **w == "authed_client")
+            .filter(|w| matches!(**w, "authed_client" | "authed_client_abortable"))
             .count();
         assert!(n >= minimum, "{file}: only {n} `authed_client` uses");
     }

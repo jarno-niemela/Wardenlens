@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use common::{press, press_enter};
 use hooked::{
-    add_rule, assert_layout, eval, fill, kept, location, log_in_apart, log_in_at, ready, rule,
-    sent, start, tap, text, with,
+    add_rule, assert_layout, eval, fill, give_up_held, kept, location, log_in_apart, log_in_at,
+    ready, rule, sent, start, stop_clock, tap, text, with,
 };
 use serde_json::{Value, json};
 use wardenlens_core::user::Role;
@@ -229,32 +229,191 @@ async fn every_refusal_says_what_to_do_and_the_next_try_works() {
     .await;
 }
 
-/// The change was made, and the answer says `503` or is lost: the page asks for the session and finds the new one.
+const MAYBE: &str = "The server did not answer in time. Your password may already be changed. If you have to sign in again, or the old password is refused, try the new one first.";
+const NOTICE: &str = "Your password may have been changed. Try the new one first.";
+
+async fn unavailable(f: &Fixture, mode: &str) {
+    let busy = json!({ "error": "unavailable" });
+    add_rule(f, &rule(mode, "POST", CHANGE, 503, &busy)).await;
+}
+
+/// The change was made, and the answer says `503` or is lost: the page says what may be, goes on with the new session, and
+/// the next login says it too, until somebody has logged in.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
-async fn a_change_whose_answer_is_lost_is_found_by_asking_for_the_session() {
+async fn a_change_whose_answer_is_lost_may_have_been_made_and_the_page_goes_on() {
     for mode in ["after", "lost"] {
         with(world(), async |f| {
             open_page(f).await;
-            add_rule(
-                f,
-                &rule(
-                    mode,
-                    "POST",
-                    CHANGE,
-                    503,
-                    &json!({ "error": "unavailable" }),
-                ),
-            )
-            .await;
+            unavailable(f, mode).await;
             fill_in(f, password(), NEW, NEW).await;
-            tap(f, "#own-password-submit").await;
-            wait_done(f).await;
+            assert_eq!(refused(f).await, MAYBE);
             assert_eq!(sent(f, "POST", CHANGE).await.len(), 1, "{mode}");
-            assert_eq!(log_in_apart(f, "viewer-1", NEW).await, 200);
+            // The new session is the one of the page.
+            tap(f, "nav a[href='/cameras']").await;
+            ready(f, "cameras").await;
+            tap(f, "#logout-button").await;
+            ready(f, "login").await;
+            assert_eq!(f.world().session_count(), 0);
+            assert_eq!(text(f, "#login-notice").await, NOTICE);
+            hooked::log_in(f, "viewer-1", password()).await;
+            f.wait_for("!!document.getElementById('login-error')")
+                .await
+                .unwrap();
+            assert_eq!(text(f, "#login-notice").await, NOTICE, "still true");
+            hooked::log_in(f, "viewer-1", NEW).await;
+            ready(f, "cameras").await;
+            tap(f, "#logout-button").await;
+            ready(f, "login").await;
+            assert_eq!(text(f, "#login-notice").await, "", "said once");
         })
         .await;
     }
+}
+
+/// The change was made and the browser never got the new cookie: the login shows and says which password to try.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_change_whose_cookie_is_lost_too_leads_to_a_login_that_says_so() {
+    with(world(), async |f| {
+        open_page(f).await;
+        let page = f.page();
+        let mut old = page.send("Network.getCookies", json!({})).await.unwrap();
+        unavailable(f, "lost").await;
+        add_rule(f, &rule("hold", "GET", SESSION, 0, &Value::Null)).await;
+        fill_in(f, password(), NEW, NEW).await;
+        tap(f, "#own-password-submit").await;
+        f.wait_for("wl.held.length === 1").await.unwrap();
+        // The cookie of before, as if the answer had not come.
+        page.send("Network.clearBrowserCookies", json!({}))
+            .await
+            .unwrap();
+        for cookie in old["cookies"].as_array_mut().unwrap() {
+            let cookie = json!({ "name": cookie["name"], "value": cookie["value"], "domain": cookie["domain"], "path": cookie["path"], "httpOnly": cookie["httpOnly"], "secure": cookie["secure"] });
+            page.send("Network.setCookie", cookie).await.unwrap();
+        }
+        eval(f, "wl.release()").await;
+        ready(f, "login").await;
+        assert_eq!(text(f, "#login-notice").await, NOTICE);
+        assert_eq!(sent(f, "POST", CHANGE).await.len(), 1);
+        hooked::log_in(f, "viewer-1", NEW).await;
+        ready(f, "settings").await;
+        assert_eq!(location(f).await, PAGE);
+    })
+    .await;
+}
+
+/// The old session still works after an answer that says nothing: the change may come late, so that is no "not changed". A
+/// later clear answer ends the doubt.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn an_old_session_that_still_works_is_no_proof_either() {
+    with(world(), async |f| {
+        open_page(f).await;
+        unavailable(f, "answer").await;
+        fill_in(f, password(), NEW, NEW).await;
+        assert_eq!(refused(f).await, MAYBE);
+        assert_eq!(log_in_apart(f, "viewer-1", password()).await, 200);
+        // A refusal says nothing about the change before it.
+        fill_in(f, "not my password", NEW, NEW).await;
+        refused(f).await;
+        tap(f, "#logout-button").await;
+        ready(f, "login").await;
+        assert_eq!(text(f, "#login-notice").await, NOTICE);
+        hooked::log_in(f, "viewer-1", password()).await;
+        ready(f, "settings").await;
+        unavailable(f, "answer").await;
+        fill_in(f, password(), NEW, NEW).await;
+        refused(f).await;
+        fill_in(f, password(), NEW, NEW).await;
+        tap(f, "#own-password-submit").await;
+        wait_done(f).await;
+        tap(f, "#logout-button").await;
+        ready(f, "login").await;
+        assert_eq!(text(f, "#login-notice").await, "");
+    })
+    .await;
+}
+
+/// Who has to choose a password first keeps the form while the server asks for it, and goes on when it does not any more.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_form_that_comes_first_stays_until_the_server_has_the_change() {
+    with(generated(), async |f| {
+        log_in_at(f, "/cameras", "viewer-1", "own-password").await;
+        unavailable(f, "answer").await;
+        fill_in(f, password(), NEW, NEW).await;
+        assert_eq!(refused(f).await, MAYBE);
+        ready(f, "own-password").await;
+        unavailable(f, "after").await;
+        fill_in(f, password(), NEW, NEW).await;
+        tap(f, "#own-password-submit").await;
+        ready(f, "cameras").await;
+        assert_eq!(sent(f, "POST", CHANGE).await.len(), 2);
+        // The server does not ask for it any more, so it was made: no doubt is left.
+        tap(f, "#logout-button").await;
+        ready(f, "login").await;
+        assert_eq!(text(f, "#login-notice").await, "");
+    })
+    .await;
+}
+
+/// A server that never answers: each request is given up, the form can be used again, and nothing is sent twice.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn no_request_of_the_page_waits_for_ever() {
+    with(generated(), async |f| {
+        log_in_at(f, "/cameras", "viewer-1", "own-password").await;
+        stop_clock(f).await;
+        add_rule(f, &rule("hold", "DELETE", SESSION, 0, &Value::Null)).await;
+        tap(f, "#logout-button").await;
+        give_up_held(f).await;
+        f.wait_for("!!document.getElementById('logout-error')")
+            .await
+            .unwrap();
+        add_rule(f, &rule("hold", "POST", CHANGE, 0, &Value::Null)).await;
+        add_rule(f, &rule("hold", "GET", SESSION, 0, &Value::Null)).await;
+        fill_in(f, password(), NEW, NEW).await;
+        tap(f, "#own-password-submit").await;
+        give_up_held(f).await;
+        f.wait_for("wl.sent.at(-1).path === '/api/v1/session' && wl.sent.at(-1).method === 'GET'")
+            .await
+            .unwrap();
+        give_up_held(f).await;
+        f.wait_for("!!document.getElementById('own-password-error')")
+            .await
+            .unwrap();
+        assert_eq!(text(f, "#own-password-error").await, MAYBE);
+        assert_eq!(sent(f, "POST", CHANGE).await.len(), 1);
+        tap(f, "#own-password-submit").await;
+        ready(f, "cameras").await;
+        // The lists of the page in the application.
+        for path in [PASSKEYS, KEYS] {
+            tap(f, "nav a[href='/settings']").await;
+            add_rule(f, &rule("hold", "GET", path, 0, &Value::Null)).await;
+            tap(f, "#settings-own-password").await;
+            give_up_held(f).await;
+            f.wait_for("!!document.querySelector('[data-hook=\"access-failed\"]')")
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+}
+
+/// Without the page's own handler a browser would put the fields of a form into the address, if it were not for `post`.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_forms_with_a_password_never_go_into_an_address() {
+    with(world(), async |f| {
+        f.open("/login").await.unwrap();
+        ready(f, "login").await;
+        let method = "document.querySelector('form').method";
+        assert_eq!(eval(f, method).await, "post");
+        open_page(f).await;
+        assert_eq!(eval(f, method).await, "post");
+    })
+    .await;
 }
 
 /// The login ended meanwhile (an admin made a new password): the login shows, and the way back is kept.

@@ -23,13 +23,14 @@ use crate::api::types::{
 use crate::app::reveal_password;
 use crate::own_password::{Access, Refusal};
 use crate::routes::SettingsView;
-use crate::session::{SessionState, authed_client, session_token};
+use crate::session::{SessionState, answer_limit, authed_client_abortable, session_token};
 use crate::settings_page::SettingsReady;
 use crate::tiles::{Load, flag};
 use crate::users::{
-    Action, Call, Failure, Flow, Job, Question, Row, Step, hooks, new_name, role_text, rows,
+    Action, Call, Failure, Flow, Job, LIST_AGAIN_MS, Question, Reads, Row, Step, hooks, new_name,
+    password_text, role_text, rows,
 };
-use crate::web::{after_frames, copy_text};
+use crate::web::{after_frames, copy_text, sleep_ms};
 
 /// What the page holds. All signals, so the struct is `Copy`.
 #[derive(Clone, Copy)]
@@ -38,6 +39,7 @@ struct Page {
     rows: RwSignal<Vec<Row>>,
     load: RwSignal<Load>,
     flow: RwSignal<Flow>,
+    reads: RwSignal<Reads>,
     /// The name of a new user.
     new_name: NodeRef<html::Input>,
 }
@@ -64,18 +66,24 @@ impl Page {
     }
 }
 
-/// Reads the list. While it is read again the old one stays. The page may be gone when it answers, so every access after an
-/// `.await` is a `try_*` form (`tests/source_scan.rs`).
+/// Reads the list. While it is read again the old one stays, and only the newest read counts. The page may be gone when it
+/// answers, or before a late read begins, so every access is a `try_*` form (`tests/source_scan.rs`).
 fn read_users(page: Page) {
-    if page.load.get_untracked() == Load::Failed {
-        page.load.set(Load::Loading);
+    let Some(number) = page.reads.try_update(Reads::begin) else {
+        return;
+    };
+    if page.load.try_get_untracked() == Some(Load::Failed) {
+        let _ = page.load.try_set(Load::Loading);
     }
     let (me, _) = page.me();
     spawn_local(async move {
-        let result = authed_client(page.session)
+        let result = authed_client_abortable(page.session, answer_limit())
             .get::<UserList>(&LIST_USERS, &[], &[])
             .await;
-        // A `401` already ended the session (`authed_client`).
+        if page.reads.try_with_untracked(|r| r.is_newest(number)) != Some(true) {
+            return;
+        }
+        // A `401` already ended the session (`authed_client_abortable`).
         let load = match result {
             Ok(list) => {
                 let _ = page.rows.try_set(rows(list.users, &me));
@@ -113,6 +121,10 @@ fn run(page: Page, job: Job) {
         if after.reload {
             read_users(page);
         }
+        if after.reload_later {
+            sleep_ms(LIST_AGAIN_MS).await;
+            read_users(page);
+        }
     });
 }
 
@@ -122,7 +134,7 @@ async fn send(
     action: &Action,
     fresh: Option<Secret>,
 ) -> Result<Option<Secret>, CallFailure> {
-    let client = authed_client(page.session);
+    let client = authed_client_abortable(page.session, answer_limit());
     match action.request() {
         Call::Add(body) => client
             .change::<AddedUser, _>(&ADD_USER, &[], Some(&body), fresh)
@@ -158,7 +170,7 @@ fn verify(page: Page, password: String) {
     };
     spawn_local(async move {
         let before = session_token(page.session);
-        let answer = authed_client(page.session)
+        let answer = authed_client_abortable(page.session, answer_limit())
             .change::<FreshCheck, _>(&VERIFY_SESSION, &[], Some(&body), None)
             .await;
         let answer = match answer {
@@ -201,6 +213,7 @@ fn Users(session: RwSignal<SessionState>) -> impl IntoView {
         rows: RwSignal::new(Vec::new()),
         load: RwSignal::new(Load::Loading),
         flow: RwSignal::new(Flow::default()),
+        reads: RwSignal::new(Reads::default()),
         new_name: NodeRef::new(),
     };
     let (_, admin) = page.me();
@@ -297,6 +310,7 @@ fn card(page: Page, row: Row) -> impl IntoView {
         };
         let new_password = Action::NewPassword {
             who: who.clone(),
+            disabled: row.disabled,
             remove_passkeys: false,
             revoke_keys: false,
         };
@@ -492,8 +506,8 @@ fn Dialog(page: Page) -> impl IntoView {
                 }
                 Step::Checking(_) => waiting(page, "Checking your password\u{2026}", true).into_any(),
                 Step::Working(_) => waiting(page, "One moment\u{2026}", false).into_any(),
-                Step::Password { name, password } => {
-                    view! { <Generated page name password /> }.into_any()
+                Step::Password { name, disabled, password } => {
+                    view! { <Generated page name disabled password /> }.into_any()
                 }
                 Step::Failed(text) => failed(page, "Not done", text).into_any(),
                 Step::Unknown(text) => failed(page, "No answer from the server", text).into_any(),
@@ -564,7 +578,7 @@ fn Asking(page: Page, action: Action) -> impl IntoView {
         load.set(Load::Loading);
         let id = who.id.to_string();
         spawn_local(async move {
-            let answer = authed_client(page.session)
+            let answer = authed_client_abortable(page.session, answer_limit())
                 .get::<UserAccess>(&GET_USER_ACCESS, &[("id", &id)], &[])
                 .await;
             let next = match answer {
@@ -648,6 +662,8 @@ fn Confirming(page: Page, purpose: String, error: Option<String>) -> impl IntoVi
             let _ = input.focus();
             return;
         }
+        // A browser may keep what a text field held.
+        reveal_password(&input, shown, false);
         verify(page, password);
     };
     let on_reveal = move |_| {
@@ -665,7 +681,7 @@ fn Confirming(page: Page, purpose: String, error: Option<String>) -> impl IntoVi
     view! {
         <h2 id=hooks::TITLE>"Enter your password"</h2>
         <p>{format!("Wardenlens asks for your own password again {purpose}.")}</p>
-        <form class="password-form" novalidate on:submit=on_submit>
+        <form class="password-form" method="post" novalidate on:submit=on_submit>
             <label for="users-me">"Username"</label>
             // For password managers.
             <input id="users-me" name="username" type="text" autocomplete="username" readonly value=me />
@@ -721,7 +737,7 @@ fn Confirming(page: Page, purpose: String, error: Option<String>) -> impl IntoVi
 
 /// The generated password, once.
 #[component]
-fn Generated(page: Page, name: String, password: Secret) -> impl IntoView {
+fn Generated(page: Page, name: String, disabled: bool, password: Secret) -> impl IntoView {
     let field = NodeRef::<html::Input>::new();
     let copied = RwSignal::new(None::<bool>);
     let shown = password.expose().to_owned();
@@ -739,9 +755,7 @@ fn Generated(page: Page, name: String, password: Secret) -> impl IntoView {
     view! {
         <h2 id=hooks::TITLE>{format!("The password of {name}")}</h2>
         <p>
-            {format!(
-                "Copy it now or write it down, and give it to {name}. It is shown only this once. {name} chooses another one at the next sign-in.",
-            )}
+            {password_text(&name, disabled)}
         </p>
         <label for=hooks::GENERATED>"Password"</label>
         <input

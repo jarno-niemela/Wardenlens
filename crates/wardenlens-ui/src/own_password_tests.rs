@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::api::client::TransportError;
+use crate::api::types::{BootstrapUser, Secret};
 
 const CURRENT: &str = "synthetic-old-pass";
 const NEW: &str = "synthetic-new-pass";
@@ -97,7 +98,9 @@ fn every_answer_has_its_meaning() {
         (Status(403), Some("forbidden"), Refusal::Other),
         (Status(403), None, Refusal::Other),
         (Status(400), Some("verification_failed"), Refusal::Other),
-        (Status(408), Some("request_timeout"), Refusal::Other),
+        (Status(407), None, Refusal::Other),
+        (Status(408), Some("request_timeout"), Refusal::Unsure),
+        (Status(409), None, Refusal::Other),
         (Status(413), None, Refusal::NewRefused),
         (Status(422), Some("invalid_password"), Refusal::NewRefused),
         (
@@ -139,6 +142,42 @@ fn every_refusal_but_an_ended_session_says_something_of_its_own() {
     texts.dedup();
     assert_eq!(texts.len(), all.len());
     assert_eq!(Refusal::SessionEnded.message(), None);
+}
+
+/// Only a user who had to choose a password, and does not have to any more, has it for certain.
+#[test]
+fn only_an_end_of_the_order_to_choose_proves_a_change() {
+    for (first, user, must, want) in [
+        (true, "ann", Some(false), true),
+        (true, "ann", None, true),
+        (true, "ann", Some(true), false),
+        (true, "ben", Some(false), false),
+        (false, "ann", Some(false), false),
+        (false, "ann", Some(true), false),
+    ] {
+        let found = Bootstrap {
+            user: BootstrapUser {
+                name: user.to_owned(),
+                role: "viewer".to_owned(),
+            },
+            csrf_token: Secret::new("synthetic-token".to_owned()),
+            environment: "production".to_owned(),
+            idle_expires_at_ms: 1,
+            absolute_expires_at_ms: 2,
+            ui_bundle: None,
+            must_change_password: must,
+            fresh: None,
+        };
+        assert_eq!(
+            is_proof(first, "ann", &found),
+            want,
+            "{first} {user} {must:?}"
+        );
+    }
+    assert!(
+        MAYBE_CHANGED.contains("may already be changed")
+            && MAYBE_CHANGED.contains("try the new one first")
+    );
 }
 
 #[test]

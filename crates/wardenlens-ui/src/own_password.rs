@@ -6,7 +6,7 @@
 //! and answer with a [`Problem`].
 
 use crate::api::client::{ApiError, CallFailure};
-use crate::api::types::AccessItem;
+use crate::api::types::{AccessItem, Bootstrap};
 use crate::recent::start_text;
 
 /// Element ids and `data-` hooks that the browser tests drive.
@@ -170,8 +170,9 @@ impl Refusal {
             (ApiError::Status(413 | 422), _) => Self::NewRefused,
             (ApiError::Status(429), _) => Self::Throttled(failure.retry_after),
             // A success whose body did not arrive or could not be read is a change that was made.
+            // So is one that the server gave up waiting for (`408`): its task goes on.
             (
-                ApiError::Status(500..=599)
+                ApiError::Status(408 | 500..=599)
                 | ApiError::Transport(_)
                 | ApiError::TooLarge
                 | ApiError::Decode,
@@ -208,6 +209,22 @@ impl Refusal {
         };
         Some(text.to_owned())
     }
+}
+
+/// What the form says after a change without an answer. Another session, or the old one, proves nothing: the change may come
+/// late, and a login in another tab makes a new session too.
+pub const MAYBE_CHANGED: &str = "The server did not answer in time. Your password may already be changed. \
+     If you have to sign in again, or the old password is refused, try the new one first.";
+
+/// What the login says then.
+pub const MAYBE_CHANGED_AT_LOGIN: &str =
+    "Your password may have been changed. Try the new one first.";
+
+/// Whether the session that the server gives after a change without an answer proves that it was made: only for `user`, who
+/// had to change a generated password (`first`), and does not have to any more.
+#[must_use]
+pub fn is_proof(first: bool, user: &str, found: &Bootstrap) -> bool {
+    first && found.user.name == user && found.must_change_password != Some(true)
 }
 
 /// What to say after too many wrong passwords. `secs` is rounded up to minutes, so nobody comes back too early.

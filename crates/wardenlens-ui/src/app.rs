@@ -21,14 +21,15 @@ use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::cameras_page::{CamerasReady, cameras_page};
 use crate::live::{LiveReady, live_page};
+use crate::own_password::MAYBE_CHANGED_AT_LOGIN;
 use crate::own_password_page::{first_password, own_password_page};
 use crate::preferences_owner::PreferencesOwner;
 use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
 use crate::routes::{Route, Section, SettingsView, resolve};
 use crate::session::{
-    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, after_question,
-    ask_before_login, authed_client, guard, has_edge_space, hooks,
+    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, after_question, answer_limit,
+    ask_before_login, authed_client_abortable, guard, has_edge_space, hooks,
 };
 use crate::settings_page::{SettingsReady, settings_page};
 use crate::theme::Theme;
@@ -93,6 +94,11 @@ fn fetch_session(state: RwSignal<SessionState>, question: Option<Question>) {
 /// Set when the server has confirmed a logout: the login then shows without a question.
 #[derive(Clone, Copy)]
 struct SignedOut(RwSignal<bool>);
+
+/// Set while an own password change may have been made without the page knowing (#881): the login then says so. It lives as
+/// long as the page, in memory only, and a login ends it.
+#[derive(Clone, Copy)]
+pub(crate) struct PasswordDoubt(pub(crate) RwSignal<bool>);
 
 /// The router's full path (pathname, search, hash) as `Url::to_full_path` builds it; `None` once disposed.
 fn router_full_path(location: &Location) -> Option<String> {
@@ -166,6 +172,8 @@ fn Root() -> impl IntoView {
     let asking = RwSignal::new(false);
     let signed_out = RwSignal::new(false);
     provide_context(SignedOut(signed_out));
+    let doubt = RwSignal::new(false);
+    provide_context(PasswordDoubt(doubt));
     // The value is the token of the session the page is signed in with.
     Effect::new(move |last: Option<Option<String>>| {
         let current = state.get();
@@ -246,7 +254,7 @@ fn Root() -> impl IntoView {
                 }
                 ViewKey::Anonymous => {
                     if on_login.get() {
-                        view! { <LoginPage state /> }.into_any()
+                        view! { <LoginPage state doubt /> }.into_any()
                     } else {
                         ().into_any()
                     }
@@ -345,7 +353,7 @@ pub(crate) fn reveal_password(
 /// The login form. The fields are read when the form is sent, never on `input`: a password manager can fill them in
 /// without that event (#919). The password field is cleared whatever the outcome; nothing is written to browser storage.
 #[component]
-fn LoginPage(state: RwSignal<SessionState>) -> impl IntoView {
+fn LoginPage(state: RwSignal<SessionState>, doubt: RwSignal<bool>) -> impl IntoView {
     let username = NodeRef::<leptos::html::Input>::new();
     let password = NodeRef::<leptos::html::Input>::new();
     let shown = RwSignal::new(false);
@@ -376,7 +384,10 @@ fn LoginPage(state: RwSignal<SessionState>) -> impl IntoView {
             field.set_value("");
             busy.set(false);
             match result {
-                Ok(boot) => state.set(SessionState::from_bootstrap(Ok(boot))),
+                Ok(boot) => {
+                    doubt.set(false);
+                    state.set(SessionState::from_bootstrap(Ok(boot)));
+                }
                 Err(error) => {
                     let why = LoginFailure::from_address_code(&error)
                         .unwrap_or_else(|| LoginFailure::from_error(&error.error));
@@ -397,7 +408,19 @@ fn LoginPage(state: RwSignal<SessionState>) -> impl IntoView {
     view! {
         <main class="login">
             <h1>"Sign in to Wardenlens"</h1>
-            <form id=hooks::LOGIN_FORM on:submit=on_submit>
+            {move || {
+                doubt
+                    .get()
+                    .then(|| {
+                        view! {
+                            <p id=hooks::LOGIN_NOTICE role="status">
+                                {MAYBE_CHANGED_AT_LOGIN}
+                            </p>
+                        }
+                    })
+            }}
+            // Without the page's own handler a form is sent as an address, passwords and all; `post` keeps them out of it.
+            <form id=hooks::LOGIN_FORM method="post" on:submit=on_submit>
                 <label for=hooks::LOGIN_USERNAME>"Username"</label>
                 <input
                     id=hooks::LOGIN_USERNAME
@@ -574,7 +597,7 @@ impl SignOut {
             // The one API entry reads the CSRF token now. On 403 csrf_failed it fetches the bootstrap once and hands it to
             // the session; the logout is not replayed (ADR 0009 section 3.2), so the failure is shown and the next click
             // uses the new token. A 401 ends the session as for any call: the page asks for a newer one before the login.
-            let result = authed_client(state)
+            let result = authed_client_abortable(state, answer_limit())
                 .call::<(), ()>(&LOGOUT, &[], &[], None)
                 .await;
             match LogoutOutcome::from_result(&result) {
