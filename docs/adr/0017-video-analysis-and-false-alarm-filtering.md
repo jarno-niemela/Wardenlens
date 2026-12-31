@@ -560,11 +560,16 @@ What is learned from continuous video, and what keeps places from being learned,
 - An event is played from 30 s before it, and judged by the judge of the service with the learned value as the index stores it. That function knows no labels: whoever calls it without `replay`
   must know himself what the mask saw.
 - **Unjudged** with the cause, and never filtered: a wrong entry (it keeps its label, so a real event stays in the sums), one without an end (`no_end`: what comes late in an event can
-  be what makes it real), entries that disagree about one event (`contradiction`), more than 1 s of the needed video that two files show (`overlap`: the clock went back, and nobody knows
+  be what makes it real), entries that disagree about one event (`contradiction`), a stretch of more than 1 s of the needed video that two files show (`overlap`: the clock went back, and nobody knows
   which file the event was in), a camera without files or mask, video that is missing or cannot be decoded between 10 s before the start and the last look (0.4 s
   after the close), a judge that missed frames in between and had found nothing real before (`missing_frames`), and a run that was stopped.
 - Each event is told with the number of cells of the mask that judged it, and events judged with an empty mask are counted apart: that such a mask filtered no real event proves nothing.
   A mask of a stopped run is marked in the file and in the report.
+- For `overlap` the longest single stretch counts, not the sum over a long event: at every border the next file can begin a little early. A file that cannot be read, or the lost rest of
+  one that is cut off, counts as showing all the time up to the start of the next file, at most 600 s.
+- **Not seen:** a clock that was set while a file was recorded. The time of a picture is the start of its file and what was recorded since, but the event has the time of the new clock. So
+  until the next file begins, the video of another moment is judged, unless two files happen to show the time of the event.
+- An event of more than 1 h, the longest of the service, has a wrong time (`bad_time`).
 - The label file gives when the motion stopped; the close is taken to come 5 s later (the usual `hold`), and the open at the start.
 
 **Result of the prototype.** 63 events of one evening: 3 real, 60 not real. The 60 are 52 wind or streak (among them 1 with nothing visible and 2 without usable frames) and 8

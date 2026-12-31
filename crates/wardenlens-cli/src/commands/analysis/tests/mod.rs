@@ -6,6 +6,7 @@
 
 mod account;
 mod adversary_825;
+mod adversary_825_r2;
 mod adversary_866;
 mod adversary_866_r2;
 mod event;
