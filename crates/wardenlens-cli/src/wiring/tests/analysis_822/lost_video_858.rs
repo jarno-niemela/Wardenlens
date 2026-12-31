@@ -64,6 +64,8 @@ async fn a_loss_is_complete_again_after_a_decoder_that_gave_too_much() {
 
 /// The plant moves for 14 s in front of a camera, and then the connection breaks. The analysis alone reports it. Returns
 /// the verdict from before that and from 7 s after it, when the lease has run out.
+///
+/// On paused time, which stands still while the decoder works: how fast the host is says nothing about the video (#908).
 async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
     let (decoder, program) = real_decoder()?;
     let (camera, frames) = mpsc::unbounded_channel();
@@ -82,29 +84,55 @@ async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
     };
     let (clock, tuning) = (InstantClock::new(), decoder.tuning(&program));
     let service = analysis::start([input], true, &tuning, &clock, &bench.cancel);
-    let mut world = World::watching(service.views[0].1.clone(), clock).await;
-    let begin = Instant::now();
+    let mut view = service.views[0].1.clone();
+    let mut video = view.reports.video();
+    let mut world = World::watching(view.clone(), clock).await;
     for n in 0..140 {
-        tokio::time::sleep_until(begin + ms(100) * n).await;
         let mut frame = picture_of(PLANT, n);
         // The hub keeps the last picture, so this is the last one that the decoder gets.
         if is_damaged && n == 138 {
             frame = damaged(frame);
         }
+        let still = StandStill::new();
         camera.send(frame).unwrap();
         if n == 90 {
             world.moves(&[EventSource::Analysis]);
         }
+        // ffmpeg gives its first frames for picture 22, and from then on one for every second picture. It holds back 6 to
+        // 8 pictures; 2 more are allowed here.
+        let due = if n < 24 { 0 } else { (n - 10) / 2 };
+        let came = video.wait_for(|v| v.frames >= u64::from(due)).await;
+        assert!(came.is_ok(), "the decoder has ended");
+        drop(came);
+        drop(still);
+        tokio::time::sleep(ms(100)).await;
     }
     let before = world.verdict(1).await;
     drop(camera);
-    world.nothing(7_000).await;
+    let lost = Instant::now();
+    // The analysis gives the lease up after two connections that failed. The decoder then puts out what it held back.
+    let given_up = view.state.wait_for(|s| *s == State::SourceDown).await;
+    assert!(given_up.is_ok(), "the analysis has ended");
+    drop(given_up);
+    ended(&decoder.starts()[0]).await;
+    tokio::time::sleep_until(lost + secs(7)).await;
     let after = world.stored_verdict(1).await;
     bench.cancel.cancel();
     assert!(service.stop(Instant::now() + secs(10)).await);
     world.stop().await;
     decoder.assert_reaped();
     Some((before, after))
+}
+
+/// Waits for the end of the child `pid`, while the time stands still.
+async fn ended(pid: &str) {
+    let child = Path::new("/proc").join(pid);
+    let waits = move || {
+        while child.exists() {
+            std::thread::sleep(ms(5));
+        }
+    };
+    tokio::task::spawn_blocking(waits).await.unwrap();
 }
 
 /// The same picture without its content: every byte after the head of the NAL unit is zero.
@@ -114,13 +142,19 @@ fn damaged(mut frame: Frame) -> Frame {
 }
 
 /// A real decoder, the analysis, the judge and the engine in one piece.
-#[tokio::test]
-async fn the_last_picture_before_a_loss_decides_whether_the_event_stays_filtered() {
-    let (sound, corrupt) = tokio::join!(verdicts_of(false), verdicts_of(true));
-    let (Some(sound), Some(corrupt)) = (sound, corrupt) else {
-        return;
-    };
-    let words = |before: &str, after: &str| (before.to_owned(), after.to_owned());
-    assert_eq!(sound, words("filtered usual_motion", "filtered"));
-    assert_eq!(corrupt, words("filtered usual_motion", "none"));
+#[test]
+fn the_last_picture_before_a_loss_decides_whether_the_event_stays_filtered() {
+    guarded(true, || async {
+        let words = |before: &str, after: &str| (before.to_owned(), after.to_owned());
+        for (is_damaged, after) in [(false, "filtered"), (true, "none")] {
+            let Some(verdicts) = verdicts_of(is_damaged).await else {
+                return;
+            };
+            assert_eq!(
+                verdicts,
+                words("filtered usual_motion", after),
+                "{is_damaged}"
+            );
+        }
+    });
 }
