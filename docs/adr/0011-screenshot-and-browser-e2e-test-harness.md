@@ -5,7 +5,7 @@
 - Ticket: #277 (epic #17)
 - Amends: ADR 0004 section 8 (crate map: one dev-only leaf crate, `e2e`; the back-reference is in ADR 0004). ADR 0002 is not
   amended: it records camera protocols and says nothing about test harnesses.
-- Revised after review rounds 1 to 3 (security, reviewer, adversary): see "Review history" at the end.
+- Revised after review rounds 1 to 5 (security, reviewer, adversary): see "Review history" at the end.
 
 Cameras are referred to by inventory id only; this ADR needs none. Hosts in examples are loopback (`127.0.0.1`,
 `127.0.0.2`) or `foreign.test`, and every page, font and video in "Measurements" is synthetic (ARCH-7). Facts about
@@ -179,7 +179,9 @@ real binary (`/opt/google/chrome/chrome` on this host) to skip the wrapper.** M1
 2. `<chrome> --version` with a **60 s** wall-clock hang guard (*amended by #898*, was 5 s) prints a product name followed by `<major>.<minor>.<build>.<patch>`:
    `Google Chrome 158.0.8127.36` was measured (35 ms, M5); `Chromium` and `Google Chrome for Testing` are accepted by taking
    the first dotted four-number group after any product text (the Chrome-for-Testing form is **not** verified here, it is not
-   installed). **The `--version` run uses an allow-list environment of its own: `PATH` (copied), `HOME` and `TMPDIR` both set to one temporary
+   installed). **The run carries the three safety switches of "Launch and the safety rule" before `--version`** (#469; unit test
+   `version_run_carries_the_three_safety_switches_then_version`), and **uses an
+   allow-list environment of its own: `PATH` (copied), `HOME` and `TMPDIR` both set to one temporary
    directory `<base>/wl-e2e-ver-<pid>-<random>` (created like `<dir>`, see "Profile and temp path", and removed afterwards) and `TZ=UTC`; no
    `FONTCONFIG_FILE`**, so it neither reads nor writes the developer's real home or temp directory. **The full version string is the one
    thing compared with the sidecar of each baseline (section 6); the same rule is used in both places.**
@@ -196,7 +198,7 @@ and relies on the harness message (section 9). (ADR 0008 section 11's browser sc
 then `chromium` in `PATH` and skips when none is found; this harness has the stricter fixed list above and never skips. The two are
 not unified here; follow-up F1.)
 
-**Launch and the safety rule.** **Every Chrome the harness starts carries, without exception, the catch-all resolver rule, the proxy
+**Launch and the safety rule.** **Every Chrome the harness starts, the `--version` run included, carries the catch-all resolver rule, the proxy
 off switch, the component-update off switch and a cleared environment.** The sandbox is always on: **never `--no-sandbox`**; if
 Chrome cannot start with it (a root container without user namespaces) the failure is reported with Chrome's own stderr and the test
 fails; there is no option to turn it off. The process tree measured in M1 has no `--no-sandbox` and every renderer and the sandboxed
@@ -317,9 +319,9 @@ about:blank
   for the longest `<pid>` and the 22-byte prefix and asserts 107 or less. (The round 1 failure, `Socket path too long`, M1, was a base of
   about 100 bytes; M30 shows bases of 34, 35 and 38 starting with the 18-byte prefix.) With the pipe the only sockets are those Chrome
   makes for itself, so this is the one path constraint.
-- **Teardown is an explicit `async fn`, never `Drop`.** Every test ends with `browser.teardown().await` (a test-scoped guard whose `Drop`
-  only logs that teardown was not called). **`Drop` does best-effort work and nothing else**: it calls `Child::kill` (non-blocking), never
-  waits, never calls `blocking_recv` or any other blocking call from a runtime thread, and **never panics** (ERR-1; a panic in `Drop`
+- **Teardown is an explicit `async fn`, never `Drop`.** Every test ends with `browser.teardown().await`, called by `Fixture::run`, also after
+  a panic of the test body (section 4), or by `Fixture::finish`. **`Drop` does best-effort work and nothing else**: it calls `Child::kill`
+  (non-blocking), logs that teardown was not called, never waits, never calls `blocking_recv` or any other blocking call from a runtime thread, and **never panics** (ERR-1; a panic in `Drop`
   during unwinding aborts); whatever it could not do is left to the next run's start-up cleanup. **The teardown order (changed in #470 round 5):** (1) **kill Chrome at
   once**, SIGKILL of its process group (Chrome is spawned with `process_group(0)`; there is **no `Browser.close`**, which runs unload handlers and detaches sessions,
   M36 and M40); (2) wait for the child, up to 30 s (#898); (3) close the harness's pipe ends,
@@ -342,7 +344,8 @@ about:blank
   it considers only entries of `<base>` whose names start with `wl-e2e-`, that are **directories** (an `lstat`, never following a
   symlink, so a symlink named `wl-e2e-x` is skipped untouched) and that are **owned by the current uid**; an entry that cannot be read
   or removed (another user's, permission denied) is skipped, **never fatal**. **`harness.pid` holds the harness pid and its start time**
-  (`starttime`, field 22 of `/proc/<pid>/stat`): an entry is **live** only if that process exists **and** has the same start time, so a
+  (`starttime`, field 22 of `/proc/<pid>/stat`, counted after the **last** `)`: a command name may hold spaces and
+  parentheses, #469): an entry is **live** only if that process exists **and** has the same start time, so a
   pid that the kernel has since reused for an unrelated process does not keep a dead harness's directory forever (and a reused pid never
   makes a live directory look dead). A live entry is left alone; a dead one is removed; **an entry with no `harness.pid` or an unreadable
   one is removed only if its modification time is older than 1 hour**. **Why a concurrent harness's directory is not deleted:** the
@@ -417,7 +420,8 @@ Every test runs with **all** of the following; there is no way to turn a layer o
      (`chrome://omnibox-popup.top-chrome/`) already present; a harness that also called `Target.createTarget` got a **second** page
      and attached it twice (M28, `277r4adv/autoattach_initial.py`: three attached targets before the harness's own page). **The harness
      never calls `Target.createTarget` and never `Target.attachToTarget`**: before auto-attach it lists `Target.getTargets`, requires
-     **exactly one `page` target** (else the launch fails, naming the list) and remembers its `targetId`; auto-attach then attaches it
+     **exactly one `page` target** and remembers its `targetId` (under load the page can appear late, so none yet is polled for up to the
+     60 s launch guard; two or more fail at once; either failure names the list, #469); auto-attach then attaches it
      (already running, so not paused), the harness enables the layers on its session and **only then navigates it** to the test URL, so
      the init scripts apply to that navigation. Exactly **one session per target**;
    - (b) enables **browser-level auto-attach**, `Target.setAutoAttach { autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
@@ -465,8 +469,11 @@ Every test runs with **all** of the following; there is no way to turn a layer o
    harness log stayed empty (resolver rule, interception, `webSocketCreated` and the CSP `connect-src` do not see ICE). M27
    (`277r4adv/iframe_escape.py`, modes `ctor` and `remote`) shows the first wrapper design was **not enough**: obtaining the original
    constructor through `RTCPeerConnection.prototype.constructor` created a connection and sent 3 datagrams to `127.0.0.2`; a **remote
-   candidate** at `127.0.0.2` given to `setRemoteDescription` made Chrome send **10 datagrams** there, with every harness log empty. The
-   wrapper therefore does all of the following, in **one init script registered separately from the clock and the reporter**:
+   candidate** at `127.0.0.2` given to `addIceCandidate` made Chrome send **10 datagrams** there, with every harness log empty. The
+   wrapper therefore does all of the following, in **one init script registered separately from the clock and the reporter**. It is a
+   plain function, not `class extends` (whose prototype chain hands out the original), and it **reads each value of an argument once,
+   checks that copy and passes only the copy to Chrome** (#469: a getter that changed its answer on the second read sent 5 and 66
+   datagrams past a wrapper that read twice; planted tests (g) and (h) and `each_argument_property_is_read_exactly_once`):
    - wraps `RTCPeerConnection` and `webkitRTCPeerConnection` and **also sets `RTCPeerConnection.prototype.constructor` (and the
      `webkit` one) to the wrapper**, so the original function cannot be reached through an instance or the prototype;
    - checks the **configuration** in the constructor and in `setConfiguration`: every `iceServers[].urls` entry (a string or an array;
@@ -480,7 +487,9 @@ Every test runs with **all** of the following; there is no way to turn a layer o
      `candidate.address` when given): the address must be exactly `127.0.0.1` or `::1` and the port a registered one; otherwise a violation
      and the promise is rejected with a `TypeError`. **It fails closed on anything it cannot parse**: an `a=candidate` or `c=` line that
      does not match the grammar, a host that is a name (including an mDNS `.local` name), an unterminated field, an SDP that is not a string,
-     and `null`/`undefined` where a description is required are all violations, never skipped;
+     and `null`/`undefined` where a description is required are all violations, never skipped. **The `c=IN IP4 0.0.0.0` that Chrome
+     writes in its own SDP is refused too** (#469): no page uses WebRTC yet, so refusing costs nothing; #341 allows exactly that
+     address, with a test, when a page has to pass on an SDP that Chrome made;
    - is **present in every realm that runs page script**: the init script is registered with `Page.addScriptToEvaluateOnNewDocument`,
      which runs in **every frame**, and M27 (mode `iframe`) shows it reached a same-origin `about:blank` iframe that the page script
      created (the clock freeze held there and the constructor threw `TypeError: wl: ice stun:127.0.0.2:<port>`, binding report sent, 0
@@ -488,11 +497,13 @@ Every test runs with **all** of the following; there is no way to turn a layer o
      measured**) and any frame created in a way the script mechanism does not cover (**not measured**); such a target is an unexpected
      target (item 7) and fails the test.
    The wrapper is **specified, M27 measured the escapes it closes, and planted tests (g) and (h) measure the wrapper itself**.
-   **Remaining limits, handed to #341:** (1) with **no `iceServers`** Chrome still gathers **host candidates**, and with mDNS
-   obfuscation it **multicasts** mDNS queries and announcements from the browser process: unmeasured and not covered; (2) **TURN over
+   **Remaining limits, handed to #341:** (1) with **no `iceServers`** Chrome still gathers **host candidates**. It does not
+   multicast mDNS for them, because `WebRtcHideLocalIpsWithMdns` is disabled in the argument list (M35, measured with a candidate pool;
+   pinned by a unit test of the list). That was chosen over a wrapper that rejects `setLocalDescription` (#469), and planted tests (g)
+   and (h) do not call that method; (2) **TURN over
    TCP** to a registered port is allowed and not probed (the review's probe saw no TCP connection to its `127.0.0.2` TURN listener, but
    did not establish that none could occur); (3) whether **`--force-webrtc-ip-handling-policy`** (for example `disable_non_proxied_udp`)
-   or `WebRtcHideLocalIpsWithMdns` would close (1) is **unmeasured** and is not in the argument list; (4) the wrapper is defence for
+   would stop the gathering of (1) is **unmeasured** and it is not in the argument list; (4) the wrapper is defence for
    tests, not a security boundary (a page can still reach other APIs); it must be redesigned with the transport. **#341 must revisit
    this item** when WebRTC is designed.
 
@@ -528,8 +539,8 @@ which must also fail closed.
 **Not measured, stated as such: Chrome's browser-process traffic.** M9 shows that a Chrome with **no** catch-all rule and a proxy
 reaches Google endpoints (accounts, update, gstatic, clients2); no packet capture was ever taken of a Chrome **with** the rule, the
 switches and the cleared environment, so "the resolver rule stops it" is an expectation, not a measurement, and the end-of-test
-assertions above cannot see it; multicast from the browser process (mDNS for `MediaRouter` or WebRTC host candidates) is equally
-unmeasured. **The measurement that was planned does not work on this host:** a network namespace that holds only the loopback interface
+assertions above cannot see it; multicast from the browser process is equally
+unmeasured, except mDNS for WebRTC candidates (M35). **The measurement that was planned does not work on this host:** a network namespace that holds only the loopback interface
 is not available to an unprivileged user here (`unshare -rn true` fails with `write failed /proc/self/uid_map: Operation not permitted`;
 `/proc/sys/kernel/apparmor_restrict_unprivileged_userns` is `1`; `ip netns list` shows nothing usable), while `strace` is installed. A
 `strace -f` of a Chrome on this host would let any attempt reach the network, which the standing constraints forbid. **So the browser-
@@ -1061,7 +1072,8 @@ All data is synthetic. **What touched the network, stated plainly.**
 The round 1 scratch project lived under the session scratchpad (`.../scratchpad/277-spike`) with **its own `CARGO_HOME` and
 `CARGO_TARGET_DIR`** and was **not** added to the workspace `Cargo.toml` or `Cargo.lock`; its target directory (830 MB) and cargo home were
 **deleted** afterwards. One exception: Chrome needs a short profile path (M1), so profiles lived in a short directory under `/tmp` and
-were deleted. The spike's source (about 330 lines of Rust, four small HTML pages, a font config) was **not committed**; #285 builds the
+were deleted, but the `com.google.Chrome.*` directories that Chrome made beside them were not (a review counted 55; the harness keeps
+them in `<dir>/tmp`, which the teardown removes). The spike's source (about 330 lines of Rust, four small HTML pages, a font config) was **not committed**; #285 builds the
 permanent version, and the descriptions below are the recipe. Host: Linux 7.0.0-44, 4 cores, 23 GiB of RAM, Google Chrome 158.0.8127.36,
 cargo 1.100.0, ffmpeg 8.0.1-3ubuntu2.
 
@@ -1314,7 +1326,8 @@ a foreign STUN server; the production CSP, the catch-all rule, interception, the
 **0** datagrams. Mode `iframe` (a same-origin `about:blank` iframe created by page script): the init script **was present** in the iframe
 (`initInIframe: true`, the frozen `Date.now()` equal in iframe and top), its constructor threw, the report was sent, **0** datagrams. Mode
 `ctor` (the original constructor reached through the prototype's `constructor`): **`created`, no report, 3 datagrams** to `127.0.0.2`. Mode
-`remote` (a remote candidate at `127.0.0.2` given to `setRemoteDescription`): no exception, no report, **10 datagrams** to `127.0.0.2`.
+`remote` (a remote candidate at `127.0.0.2`): no exception, no report, **10 datagrams** to `127.0.0.2`, sent because of `addIceCandidate`
+(corrected by #469; first written as `setRemoteDescription`).
 
 **M28. The initial tab and the browser UI target** (adversary `277r4adv/autoattach_initial.py`, the committed list launched exactly, the
 real binary; reviewer `rv277r4/popup_rv.py` shows the same lists). Before `Target.setAutoAttach`: `[('browser_ui',
@@ -1486,8 +1499,8 @@ make the frame stable, was removed. The `live-full-*` baselines did not change (
 - Must now be done: the tasks of "Downstream tasks"; the UI stylesheet needs the reduced-motion rule, and the shell must set and re-set
   `<html data-wl-ready>` after every resize and colour-scheme change (section 5). **UI rules this ADR adds, binding on #283 onwards**
   (section 5 item 4 and section 4): no SMIL; no animation-frame-driven canvas; **no animated raster images (GIF, APNG, animated WebP) and no
-  animated SVG resources** (spinners are CSS animations on DOM elements only); **no closed shadow roots**; no `document.lastModified` or
-  other un-frozen time source; live tiles are fixed-size containers marked `data-wl-live`; and the harness rules that constrain a page's
+  animated SVG resources** (spinners are CSS animations on DOM elements only); **no closed shadow roots**; no
+  un-frozen time source; live tiles are fixed-size containers marked `data-wl-live`; and the harness rules that constrain a page's
   behaviour: **no popups or `target=_blank` to another origin, and no WebRTC ICE server other than loopback in e2e pages** (the wrapper
   throws). #286 (human, after #285) gives CI the Chrome, wasm and e2e
   steps (section 9: CI does not run the gate today, so there is no ordering problem).
@@ -1496,7 +1509,7 @@ make the frame stable, was removed. The `live-full-*` baselines did not change (
 
 | task | takes |
 |---|---|
-| #285 e2e harness (blocked by #283, which is merged) | everything above: the crate (section 1, `#[ignore]` browser tests, nothing depends on it), Chrome discovery and validation with the named-variable message (section 2, M5), Chrome started by the harness over the pipe with a cleared environment (`{PATH, HOME, TMPDIR, FONTCONFIG_FILE, TZ}`) and no `--no-sandbox`; **every switch written `--key[=value]`, the committed `chrome-args.txt` and its exact-equality unit test (and the same exact comparison against `/proc/<pid>/cmdline` at run time)**; the short-base layout and its socket-length test; the teardown order with the `/proc` scan; the start-up cleanup; auto-attach with the layers on every target, the popup and WebRTC rules and planted tests (f) and (g); the clock self-test; the combined re-wait with `K = 3`; the resolver rule, interception, `no-proxy-server`, `disable-component-update`, the environment allow-list, `webSocketCreated` logging and the end-of-test assertions, with the planted tests **(a) to (h)** of section 3, the router-over-fakes backend (one router, listener, `World` and clock per test, at most `E2E_BROWSERS = 2` Chromes, the committed PHC constant with its two `wardenlens-api` tests, `Date` following `world.advance`, UTC and `en-US` overrides, binding-based CSP reporting) (section 4), the bundled fontconfig and fonts, the three animation layers and the harness test for paused animations and no SMIL, `wait_for` with the animation-frame re-check, the Rust-side in-flight count and `data-wl-ready`, paused-and-seeked video (section 5), baselines, tolerance table test, diff images and `WARDENLENS_BLESS=1` (section 6), the ten-shot matrix for the shell (section 7), the video files, script and SHA pin (section 8), the `gate-ui` step, the libtest summary guard and `expected-tests.txt` (section 9), the **permanent CSP probe of ADR 0010 M1 and zero `securitypolicyviolation` events**, the deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` and the CSS-only styling rule of ADR 0010's #285 row, keyboard navigation through the accessibility tree, the in-crate pipe client (section 2) and its tests, the committed argument list and the exact-equality and environment tests, the runtime `/proc` check, teardown order, the stability check, the in-flight set and exclusions, the matrix re-wait, per-baseline sidecars, `expected-tests.txt`, the **browser-traffic measurement by a method that works on a host which allows it** (section 3: not possible on this host), the MSE measurement for video (section 5 item 7), the dependency list of section 10 and `cargo deny` output, and the owner approval of the PNG decoder choice (if a crate) and the fonts **before the first commit that adds them** |
+| #285 e2e harness (blocked by #283, which is merged) | everything above: the crate (section 1, `#[ignore]` browser tests, nothing depends on it), Chrome discovery and validation with the named-variable message (section 2, M5), Chrome started by the harness over the pipe with a cleared environment (`{PATH, HOME, TMPDIR, FONTCONFIG_FILE, TZ}`) and no `--no-sandbox`; **every switch written `--key[=value]`, the committed `chrome-args.txt` and its exact-equality unit test (and the same exact comparison against `/proc/<pid>/cmdline` at run time)**; the short-base layout and its socket-length test; the teardown order with the `/proc` scan; the start-up cleanup; auto-attach with the layers on every target, the popup and WebRTC rules and planted tests (f) to (h); the clock self-test; the combined re-wait with `K = 3`; the resolver rule, interception, `no-proxy-server`, `disable-component-update`, the environment allow-list, `webSocketCreated` logging and the end-of-test assertions, with the planted tests **(a) to (h)** of section 3, the router-over-fakes backend (one router, listener, `World` and clock per test, at most `E2E_BROWSERS = 2` Chromes, the committed PHC constant with its two `wardenlens-api` tests, `Date` following `world.advance`, UTC and `en-US` overrides, binding-based CSP reporting) (section 4), the bundled fontconfig and fonts, the three animation layers and the harness test for paused animations and no SMIL, `wait_for` with the animation-frame re-check, the Rust-side in-flight count and `data-wl-ready`, paused-and-seeked video (section 5), baselines, tolerance table test, diff images and `WARDENLENS_BLESS=1` (section 6), the ten-shot matrix for the shell (section 7), the video files, script and SHA pin (section 8), the `gate-ui` step, the libtest summary guard and `expected-tests.txt` (section 9), the **permanent CSP probe of ADR 0010 M1 and zero `securitypolicyviolation` events**, the deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` and the CSS-only styling rule of ADR 0010's #285 row, keyboard navigation through the accessibility tree, the in-crate pipe client (section 2) and its tests, the committed argument list and the exact-equality and environment tests, the runtime `/proc` check, teardown order, the stability check, the in-flight set and exclusions, the matrix re-wait, per-baseline sidecars, `expected-tests.txt`, the **browser-traffic measurement by a method that works on a host which allows it** (section 3: not possible on this host), the MSE measurement for video (section 5 item 7), the dependency list of section 10 and `cargo deny` output, and the owner approval of the PNG decoder choice (if a crate) and the fonts **before the first commit that adds them** |
 | #297 login | e2e through the #285 harness against the fake API: wrong password shows the error, correct lands on Live, logout returns to login (the real login route and verify against the committed PHC constant, section 4; no SMIL and no animation-frame canvas on the login page, section 5; any page video is paused and seeked); a `401` from any API call returns to login and keeps the requested route (the fake `SessionStore` revokes the session mid-test); `autocomplete=current-password`; after login `localStorage` and `sessionStorage` are empty (`Runtime.evaluate` on `localStorage.length` and `sessionStorage.length`); the login page in the ten-shot matrix with committed baselines; the test password is a synthetic documented constant |
 | #283 UI shell (merged) | amended in practice by #285: the reduced-motion rule and `data-wl-ready` are added to the shell by #285 (a small UI change in the same PR) |
 | #286 CI (human; blocked by #285, so it comes after) | adds the steps CI lacks today (section 9): wasm32 target, `wasm-bindgen-cli`, UI build, a Chrome that starts with the sandbox, whose version the baselines' sidecars accept or the owner accepts, `WARDENLENS_CHROME` if it is not at a default path, and the e2e run; **#285 does not wait for it** |
@@ -1548,9 +1561,9 @@ make the frame stable, was removed. The `live-full-*` baselines did not change (
 13. **The leftover profile directory** after a SIGKILL of the harness (section 2) is removed by the next run's prefix-matched cleanup, not
     by the killed run.
 14. **Workers and service workers** are attached and fail the test, but interception inside them is unmeasured (section 3 item 7).
-15. **WebRTC**: host-candidate and mDNS gathering and TURN over TCP are unmeasured; the constructor wrapper is specified, not measured, and
+15. **WebRTC**: host-candidate gathering without a candidate pool and TURN over TCP are unmeasured; the wrapper is measured by planted tests (g) and (h), and
     ADR 0010's planned WebRTC transport (#341) must revisit it (section 3 item 8).
-16. **Un-frozen time sources**: `document.lastModified` and any source not listed in section 4 (the self-test covers the listed ones).
+16. **Un-frozen time sources**: those that section 4 states and any source it does not list (the self-test covers the listed ones).
 17. **`reqwest` and the rest of the chromiumoxide tree** are not in the plan any more; if a later ticket adds `chromiumoxide` for another
     reason it must re-read section 2 first.
 
@@ -1627,7 +1640,7 @@ make the frame stable, was removed. The `live-full-*` baselines did not change (
 
 | finding (source) | where it changed |
 |---|---|
-| The harness's own `createTarget` page is attached twice and `browser_ui` is attached (reviewer major, adversary) | section 3 item 7 (a), (b): the command-line page is adopted, exactly one session per target, a `filter` of five types; section 2 client bullet; M28 |
+| The harness's own `createTarget` page is attached twice and `browser_ui` is attached (reviewer major, adversary) | section 3 item 7 (a), (b): the command-line page is adopted, exactly one session per target, a `filter` of five types (exclude-style since #470); section 2 client bullet; M28 |
 | Target rule is a deny-list (security minor) | section 3 item 7 (d): an allow-list (the adopted page and its iframes) |
 | `Page.windowOpen`, popup tests, the M21 misreading (reviewer) | section 3 item 7 (c), (e); planted (f1) to (f3); M21 corrected |
 | The re-wait removes the attribute after the Emulation call and can wipe the UI's signal (adversary major) | section 5 item 6: removal first, wait for the reply, then Emulation; "iterations"; K is a margin; M26 |
