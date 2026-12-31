@@ -1,6 +1,7 @@
 //! The switch `filter` of a camera (ADR 0017 sections 8 and 12): off means that nothing is
 //! filtered, and that this is the last doubt that is looked for.
 
+use super::super::areas::AreasEdit;
 use super::super::grid::CellSet;
 use super::super::mask::scenes::{QUIET, area};
 use super::stage::*;
@@ -9,7 +10,7 @@ use super::*;
 /// An event with the usual motion, `frames` frames after its open.
 fn running(filter: FilterSwitch, frames: usize) -> Stage {
     let mut stage = Stage::ready(plant_mask());
-    stage.judge.set_filter(filter);
+    stage.set_filter(filter);
     stage.open(1);
     stage.play(&plant(frames));
     stage
@@ -38,7 +39,7 @@ fn an_event_that_is_hidden_is_shown_with_the_next_frame_however_old_it_is() {
     for frames in [10, 49, 50, 51, 300] {
         let mut stage = running(FilterSwitch::On, frames);
         assert_eq!(stage.verdict(1), USUAL);
-        stage.judge.set_filter(FilterSwitch::Off);
+        stage.set_filter(FilterSwitch::Off);
         assert_eq!(stage.verdict(1), USUAL, "not before a frame");
         stage.play(&[QUIET]);
         assert_eq!(stage.last(1), Some(Finding::FilterOff), "{frames}");
@@ -50,7 +51,7 @@ fn an_event_that_is_hidden_is_shown_with_the_next_frame_however_old_it_is() {
 fn an_event_that_opens_right_after_the_switch_is_not_filtered() {
     let mut stage = Stage::ready(plant_mask());
     stage.play(&plant(10));
-    stage.judge.set_filter(FilterSwitch::Off);
+    stage.set_filter(FilterSwitch::Off);
     stage.open_at(1, stage.now - 800);
     assert_eq!(findings(&stage), [Finding::FilterOff]);
 }
@@ -58,7 +59,7 @@ fn an_event_that_opens_right_after_the_switch_is_not_filtered() {
 #[test]
 fn on_again_filters_only_what_has_not_seen_it_off() {
     let mut stage = running(FilterSwitch::Off, 10);
-    stage.judge.set_filter(FilterSwitch::On);
+    stage.set_filter(FilterSwitch::On);
     stage.play(&plant(20));
     stage.close(1);
     stage.play(&plant(3));
@@ -66,9 +67,9 @@ fn on_again_filters_only_what_has_not_seen_it_off() {
     // The look-back of 15 frames belongs to an event.
     for (pause, expected) in [(14, Finding::FilterOff), (15, Finding::UsualMotion)] {
         let mut stage = Stage::new(plant_mask());
-        stage.judge.set_filter(FilterSwitch::Off);
+        stage.set_filter(FilterSwitch::Off);
         stage.play(&[QUIET; 40]);
-        stage.judge.set_filter(FilterSwitch::On);
+        stage.set_filter(FilterSwitch::On);
         stage.play(&vec![QUIET; pause]);
         stage.open(1);
         stage.play(&plant(10));
@@ -137,4 +138,95 @@ fn another_doubt_or_a_reason_takes_the_word_back() {
 #[test]
 fn the_name_for_the_log() {
     assert_eq!(Finding::FilterOff.as_str(), "filter_off");
+}
+
+/// Adversary, #831. With the filter on the event is `none` for want of evidence as soon as the camera
+/// joins (`a_camera_that_joins_brings_the_two_cells_back`), and silences its sources at `max_open`. So
+/// the switch is not the only doubt any more, and the engine has to hear of it.
+#[test]
+fn a_camera_that_joins_takes_the_word_back_as_it_takes_the_filtering_back() {
+    let leaf = super::super::scene::block(6, 11, 1, 1);
+    let [on, off] = [FilterSwitch::On, FilterSwitch::Off].map(|filter| {
+        let mut stage = Stage::ready(plant_mask());
+        stage.set_filter(filter);
+        let times = at_once(MonoMs::from_millis(stage.now));
+        let raised_by = analysis(Sensitivity::High);
+        stage.judge.open(id(1), times, raised_by, &mut stage.out);
+        stage.play(&[leaf; 5]);
+        stage.judge.join(id(1), BOTH, &mut stage.out);
+        stage.play(&[leaf; 60]);
+        findings(&stage)
+    });
+    assert_eq!(on, [Finding::UsualMotion, Finding::NoEvidence]);
+    assert_eq!(off, [Finding::FilterOff, Finding::NoEvidence]);
+}
+
+/// Nobody has to tell the judge of the switch: it is part of the areas of the mask that comes with each frame.
+#[test]
+fn the_switch_of_the_mask_counts_from_the_next_frame_on() {
+    let mut stage = running(FilterSwitch::On, 10);
+    let edit = |filter| AreasEdit::new([], filter).unwrap();
+    stage.mask.edit_areas(&edit(FilterSwitch::Off));
+    stage.play(&plant(1));
+    stage.mask.edit_areas(&edit(FilterSwitch::On));
+    stage.play(&plant(10));
+    assert_eq!(findings(&stage), [Finding::UsualMotion, Finding::FilterOff]);
+}
+
+/// The camera joins, and nothing else speaks against filtering: the switch is still the only doubt.
+#[test]
+fn a_camera_that_joins_leaves_the_word_when_there_is_enough_evidence() {
+    let mut stage = Stage::ready(plant_mask());
+    stage.set_filter(FilterSwitch::Off);
+    let (times, raised_by) = (
+        at_once(MonoMs::from_millis(stage.now)),
+        analysis(Sensitivity::High),
+    );
+    stage.judge.open(id(1), times, raised_by, &mut stage.out);
+    stage.play(&plant(10));
+    stage.judge.join(id(1), BOTH, &mut stage.out);
+    assert_eq!(findings(&stage), [Finding::FilterOff], "said once");
+    // It was filtered before the switch, and no frame has come since.
+    let mut stage = running(FilterSwitch::On, 10);
+    stage.set_filter(FilterSwitch::Off);
+    stage.judge.join(id(1), BOTH, &mut stage.out);
+    assert_eq!(findings(&stage), [Finding::UsualMotion, Finding::FilterOff]);
+}
+
+/// What the engine hears of each finding: one place decides it.
+#[test]
+fn a_judgement_becomes_the_input_of_the_engine() {
+    let camera = crate::camera::CameraId::new("cam-a").unwrap();
+    let at = crate::events::Arrival {
+        wall: crate::time::UnixMs::new(1_700_000_000_000).unwrap(),
+        mono: MonoMs::from_millis(7),
+    };
+    let input = |finding, is_complete| {
+        let judgement = Judgement {
+            event: id(3),
+            finding,
+            is_complete,
+        };
+        format!("{:?}", judgement.input(camera.clone(), at))
+    };
+    let judged = |verdict, complete| {
+        let judged = EngineInput::Judged {
+            id: id(3),
+            camera: camera.clone(),
+            verdict,
+            complete,
+            at,
+        };
+        format!("{judged:?}")
+    };
+    assert_eq!(input(Finding::UsualMotion, false), judged(USUAL, false));
+    assert_eq!(input(Finding::UsualMotion, true), judged(USUAL, true));
+    assert_eq!(input(Finding::MovedOutside, false), judged(REAL, false));
+    assert_eq!(input(Finding::SeenOutside, false), judged(NONE, false));
+    let off = EngineInput::FilterOff {
+        id: id(3),
+        camera: camera.clone(),
+        at,
+    };
+    assert_eq!(input(Finding::FilterOff, false), format!("{off:?}"));
 }

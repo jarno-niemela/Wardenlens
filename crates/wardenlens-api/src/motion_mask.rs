@@ -21,7 +21,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::VerdictCounts;
 use wardenlens_core::motion::{
     AreaMark, AreasEdit, Cell, CellSet, FilterSwitch, LearnedArea, LearningProgress, MaskEdit,
-    MaskError, MaskState, MaskView, Mode, ModeProgress, MotionMasks, NotAnalysed,
+    MaskEffect, MaskError, MaskState, MaskView, Mode, ModeProgress, MotionMasks, NotAnalysed,
 };
 
 use crate::auth::{Caller, Principal};
@@ -31,7 +31,9 @@ use crate::sessions::{is_json, read_failure, unavailable};
 /// The longest body that is read, in bytes. All 768 cells need less than half of it.
 const MAX_BODY: usize = 16 * 1024;
 
-/// What the mask does with the events of the camera now. Only `active` filters usual motion.
+/// What the mask does with the events of the camera now. Only `active` filters usual motion. Where several hold, the first in this
+/// order is told: `loading`, `areas_unreadable`, `not_analysed`, `off`, `too_large`, `learning`, `active`. `filter` is told
+/// beside it, so a filter that is off is known while nothing is analysed too.
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum MaskStateDto {
@@ -43,12 +45,12 @@ enum MaskStateDto {
     NotAnalysed,
     /// `filter` is off.
     Off,
-    /// Nothing is learned or added yet.
+    /// The mask covers over a quarter of the picture.
+    TooLarge,
+    /// The mask is empty: nothing is learned or added, or all of it is removed or locked.
     Learning,
     /// Usual motion inside the mask is filtered.
     Active,
-    /// The mask covers over a quarter of the picture.
-    TooLarge,
 }
 
 /// Why the video of the camera is not analysed.
@@ -75,6 +77,7 @@ enum ModeDto {
 
 /// Two numbers: the column (0 to 31) and the row (0 to 23) of a cell.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[schema(value_type = Vec<u32>, min_items = 2, max_items = 2)]
 struct CellDto([u32; 2]);
 
 /// Connected learned cells.
@@ -138,23 +141,32 @@ struct MotionMaskDto {
     rows: u8,
     state: MaskStateDto,
     /// Only with the state `not_analysed`.
+    #[schema(required = true)]
     cause: Option<NotAnalysedDto>,
     /// The mode in use; null before the first frame.
+    #[schema(required = true)]
     mode: Option<ModeDto>,
     learned: LearnedDto,
     /// What the next `PUT` must send. Only a `PUT` changes it, or another view of the camera.
+    #[schema(required = true)]
     revision: Option<String>,
     /// To be sent back by a `PUT`, so that a page that was left open does not begin a removal anew that has ended.
+    #[schema(required = true)]
     read_in_block: Option<u32>,
     /// Whether events may be filtered at all.
+    #[schema(required = true)]
     filter: Option<bool>,
+    #[schema(required = true)]
     added: Option<Vec<CellDto>>,
     /// Forgotten, and not learned for 14 days of video.
+    #[schema(required = true)]
     removed: Option<Vec<CellDto>>,
     /// Never ignored.
+    #[schema(required = true)]
     locked: Option<Vec<CellDto>>,
     counts: CountsDto,
     /// Null if it is not known.
+    #[schema(required = true)]
     progress: Option<ProgressDto>,
 }
 
@@ -240,16 +252,20 @@ impl From<LearningProgress> for ProgressDto {
 
 impl From<MaskView> for MotionMaskDto {
     fn from(view: MaskView) -> Self {
-        let (state, cause) = match view.state {
-            MaskState::Loading => (MaskStateDto::Loading, None),
-            MaskState::AreasUnreadable => (MaskStateDto::AreasUnreadable, None),
-            MaskState::NotAnalysed(cause) => (MaskStateDto::NotAnalysed, Some(cause.into())),
-            MaskState::Off => (MaskStateDto::Off, None),
-            MaskState::Learning => (MaskStateDto::Learning, None),
-            MaskState::Active => (MaskStateDto::Active, None),
-            MaskState::TooLarge => (MaskStateDto::TooLarge, None),
+        let (state, cause, user) = match &view.state {
+            MaskState::Loading => (MaskStateDto::Loading, None, None),
+            MaskState::AreasUnreadable => (MaskStateDto::AreasUnreadable, None, None),
+            MaskState::Known(effect, user) => {
+                let (state, cause) = match *effect {
+                    MaskEffect::NotAnalysed(cause) => (MaskStateDto::NotAnalysed, Some(cause)),
+                    MaskEffect::Off => (MaskStateDto::Off, None),
+                    MaskEffect::TooLarge => (MaskStateDto::TooLarge, None),
+                    MaskEffect::Learning => (MaskStateDto::Learning, None),
+                    MaskEffect::Active => (MaskStateDto::Active, None),
+                };
+                (state, cause.map(Into::into), Some(user))
+            }
         };
-        let user = view.user.as_ref();
         let marked = |mark| user.map(|user| cells(user.areas.cells(mark)));
         Self {
             columns: 32,
@@ -320,10 +336,11 @@ fn answer(result: Result<MaskView, MaskError>) -> Response {
         Err(MaskError::AreasUnreadable) => conflict("areas_unreadable"),
         Err(MaskError::OtherView) => conflict("other_view"),
         Err(MaskError::Outdated) => conflict("outdated"),
-        Err(MaskError::NotKnownYet) => {
+        Err(MaskError::Unavailable) => unavailable(),
+        // An error that is not known here may have come after the change.
+        Err(MaskError::NotKnownYet | _) => {
             coded_response(StatusCode::SERVICE_UNAVAILABLE, "not_known_yet")
         }
-        Err(_) => unavailable(),
     }
 }
 

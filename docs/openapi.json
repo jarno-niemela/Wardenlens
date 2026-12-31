@@ -170,6 +170,8 @@
           "minimum": 0,
           "type": "integer"
         },
+        "maxItems": 2,
+        "minItems": 2,
         "type": "array"
       },
       "ConnectionDto": {
@@ -696,15 +698,15 @@
         "type": "object"
       },
       "MaskStateDto": {
-        "description": "What the mask does with the events of the camera now. Only `active` filters usual motion.",
+        "description": "What the mask does with the events of the camera now. Only `active` filters usual motion. Where several hold, the first in this\norder is told: `loading`, `areas_unreadable`, `not_analysed`, `off`, `too_large`, `learning`, `active`. `filter` is told\nbeside it, so a filter that is off is known while nothing is analysed too.",
         "enum": [
           "loading",
           "areas_unreadable",
           "not_analysed",
           "off",
+          "too_large",
           "learning",
-          "active",
-          "too_large"
+          "active"
         ],
         "type": "string"
       },
@@ -874,8 +876,17 @@
           "columns",
           "rows",
           "state",
+          "cause",
+          "mode",
           "learned",
-          "counts"
+          "revision",
+          "read_in_block",
+          "filter",
+          "added",
+          "removed",
+          "locked",
+          "counts",
+          "progress"
         ],
         "type": "object"
       },

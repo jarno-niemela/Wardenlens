@@ -53,8 +53,8 @@ pub enum FilterSwitch {
 /// nobody ever changed anything.
 ///
 /// The [`filter`](Self::filter) switch is only kept here: **the mask does not look at it**,
-/// so whoever feeds the judge gives it to
-/// [`MotionJudge::set_filter`](super::MotionJudge::set_filter).
+/// the judge
+/// does ([`MotionJudge::observe`](super::MotionJudge::observe)).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UserAreas {
     filter: FilterSwitch,
@@ -133,8 +133,13 @@ impl UserAreas {
         let is_over = |date: u32| block.saturating_sub(date) >= REMOVED_BLOCKS;
         let (over, removed): (Vec<_>, Vec<_>) = removed.partition(|(_, date)| is_over(*date));
         self.set_removed(removed.into_iter());
+        // The areas are stored before the learned value, so after a crash in between it is the block
+        // before the end again. Any earlier one means that the blocks began anew.
+        let is_kept = |date: u32| {
+            is_over(date) || block.saturating_add(1) == date.saturating_add(REMOVED_BLOCKS)
+        };
         let ended = ended.iter().map(|cell| (cell, at(&dates, cell)));
-        self.set_ended(ended.filter(|(_, date)| is_over(*date)).chain(over));
+        self.set_ended(ended.filter(|(_, date)| is_kept(*date)).chain(over));
     }
 
     /// Notes cells that were just learned.

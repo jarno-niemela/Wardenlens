@@ -20,6 +20,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Change, Engine, EventId, EventSources, OpenTimes, Transition, Verdict,
 };
+use wardenlens_core::motion::Judgement;
 use wardenlens_core::time::MonoMs;
 
 /// The openings and closings that wait for one judge.
@@ -40,12 +41,10 @@ pub(crate) enum FromJudge {
     /// Video of `camera` arrives again after a silence. This does not come from the judge, which may be the one that
     /// hangs.
     VideoArrives { camera: CameraId },
-    /// A verdict on an event of `camera`. `is_complete`: its video is lost, and the evidence up to there is complete.
+    /// What the judge says of an event of `camera`.
     Judged {
         camera: CameraId,
-        id: EventId,
-        verdict: Verdict,
-        is_complete: bool,
+        judgement: Judgement,
     },
 }
 

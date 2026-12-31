@@ -111,11 +111,12 @@ impl OpenEv {
         self.verdict.filter_reason().is_some() || self.only_filter_off
     }
 
-    /// Notes what else the judge said with a verdict, after asking for that made `turn` of it.
-    fn heed(&mut self, word: Word, turn: Turn) {
+    /// Notes what else the judge said with a verdict, after asking for that made `turn` of it. `was`: only the switch
+    /// showed the event before.
+    fn heed(&mut self, word: Word, turn: Turn, was: bool) {
         self.complete =
             matches!(word, Word::Judged { complete: true, .. }) && turn != Turn::Refused;
-        self.only_filter_off = word == Word::FilterOff && turn == Turn::Changed;
+        self.only_filter_off = word == Word::FilterOff && (turn == Turn::Changed || was);
     }
 
     /// When a pending verdict runs out; `None` for any other verdict.
@@ -301,8 +302,9 @@ impl Shared {
         k.forget_kept(now);
         let to = word.verdict();
         let turn = if let Some(e) = k.ev.as_mut().filter(|e| e.id == id) {
+            let was = e.only_filter_off;
             let turn = self.change_verdict(out, who, e, None, to, wall);
-            e.heed(word, turn);
+            e.heed(word, turn, was);
             Some(turn)
         } else if let Some(kept) = k.kept.iter_mut().find(|kept| kept.ev.id == id) {
             let hide = to.filter_reason().is_some();
@@ -310,8 +312,9 @@ impl Shared {
                 kept.ev.complete = false;
                 Some(Turn::Refused)
             } else {
+                let was = kept.ev.only_filter_off;
                 let turn = self.change_verdict(out, who, &mut kept.ev, Some(kept.end), to, wall);
-                kept.ev.heed(word, turn);
+                kept.ev.heed(word, turn, was);
                 let only_switch_shows = word == Word::FilterOff && kept.fresh;
                 if (hide || only_switch_shows) && turn == Turn::Changed {
                     let (latched, end) = (kept.latched, kept.end.0);

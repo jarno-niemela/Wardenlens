@@ -66,6 +66,8 @@ mod frame;
 mod grid;
 mod mask;
 mod masks;
+#[cfg(test)]
+mod masks_tests;
 mod median;
 mod method;
 mod picture;
@@ -109,7 +111,7 @@ pub use mask::{
     Passing, SlotEnd, Untrained,
 };
 pub use masks::{
-    EditableAreas, MaskEdit, MaskError, MaskState, MaskView, MotionMasks, NotAnalysed,
+    EditableAreas, MaskEdit, MaskEffect, MaskError, MaskState, MaskView, MotionMasks, NotAnalysed,
 };
 pub use method::{Method, Order};
 pub use picture::Mode;

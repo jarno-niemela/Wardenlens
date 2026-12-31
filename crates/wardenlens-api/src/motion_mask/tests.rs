@@ -12,8 +12,8 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::VerdictCounts;
 use wardenlens_core::motion::{
     AreaMark, AreasEdit, Cell, CellSet, EditableAreas, FilterSwitch, LearnedArea, LearningProgress,
-    MaskEdit, MaskError, MaskState, MaskView, Mode, ModeProgress, MotionMask, MotionMasks,
-    NotAnalysed,
+    MaskEdit, MaskEffect, MaskError, MaskState, MaskView, Mode, ModeProgress, MotionMask,
+    MotionMasks, NotAnalysed,
 };
 use wardenlens_core::user::Role;
 
@@ -95,16 +95,16 @@ pub(crate) fn view() -> MaskView {
         moved_cells,
         most_hours,
     };
+    let user = Box::new(EditableAreas {
+        revision: "4-8".to_owned(),
+        read_in_block: 91,
+        areas: mask.areas().clone(),
+    });
     MaskView {
-        state: MaskState::Off,
+        state: MaskState::Known(MaskEffect::Off, user),
         mode: Some(Mode::Infrared),
         learned_by_day: vec![area(&[(1, 2), (2, 2)], true), area(&[(9, 9)], false)],
         learned_in_infrared: vec![area(&[(3, 4)], false)],
-        user: Some(EditableAreas {
-            revision: "4-8".to_owned(),
-            read_in_block: 91,
-            areas: mask.areas().clone(),
-        }),
         counts: VerdictCounts {
             real: 1,
             none: 2,
@@ -208,13 +208,17 @@ async fn a_viewer_reads_the_whole_mask() {
 #[tokio::test]
 async fn every_state_and_every_cause_has_its_name() {
     use NotAnalysed as N;
+    let MaskState::Known(_, user) = view().state else {
+        panic!("the areas are known");
+    };
+    let known = |effect| MaskState::Known(effect, user.clone());
     let mut states = vec![
         (MaskState::Loading, "loading", None),
         (MaskState::AreasUnreadable, "areas_unreadable", None),
-        (MaskState::Off, "off", None),
-        (MaskState::Learning, "learning", None),
-        (MaskState::Active, "active", None),
-        (MaskState::TooLarge, "too_large", None),
+        (known(MaskEffect::Off), "off", None),
+        (known(MaskEffect::Learning), "learning", None),
+        (known(MaskEffect::Active), "active", None),
+        (known(MaskEffect::TooLarge), "too_large", None),
     ];
     for (cause, name) in [
         (N::Disabled, "disabled"),
@@ -226,7 +230,8 @@ async fn every_state_and_every_cause_has_its_name() {
         (N::DecoderFailed, "decoder_failed"),
         (N::WarmingUp, "warming_up"),
     ] {
-        states.push((MaskState::NotAnalysed(cause), "not_analysed", Some(name)));
+        let state = known(MaskEffect::NotAnalysed(cause));
+        states.push((state, "not_analysed", Some(name)));
     }
     for (state, name, cause) in states {
         let masks = FakeMasks::new(Ok(MaskView { state, ..view() }));
@@ -244,7 +249,6 @@ async fn without_known_areas_there_is_nothing_to_send_back() {
     let unknown = MaskView {
         state: MaskState::AreasUnreadable,
         mode: Some(Mode::Day),
-        user: None,
         progress: None,
         ..view()
     };
@@ -438,4 +442,66 @@ async fn without_the_port_both_say_unavailable() {
     );
     assert_eq!(get(&app, &admin).await, expected);
     assert_eq!(put(&app, &admin, OK_BODY).await, expected);
+}
+
+/// Adversary, #831: spellings that a lenient reader takes for something else.
+#[tokio::test]
+async fn hostile_spellings_of_a_body_change_nothing() {
+    let masks = FakeMasks::new(Ok(view()));
+    let (app, admin, _) = app(Some(&masks));
+    let deep = |open: &str, close: &str| {
+        let value = format!("{}{}", open.repeat(2000), close.repeat(2000));
+        OK_BODY.replace("[[5,6]]", &value)
+    };
+    let bodies: Vec<Vec<u8>> = vec![
+        format!("\u{feff}{OK_BODY}").into(),
+        format!("\u{a0}{OK_BODY}").into(),
+        format!("\u{c}{OK_BODY}").into(),
+        format!("{OK_BODY}{OK_BODY}").into(),
+        format!("{OK_BODY}\0").into(),
+        OK_BODY.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        OK_BODY.replace("4-7", "\u{1}").into(),
+        [&b"{\"revision\":\""[..], &[0xff], &OK_BODY.as_bytes()[16..]].concat(),
+        deep("[", "]").into(),
+        deep("{\"a\":", "}").into(),
+        OK_BODY.replace("90", "90.0").into(),
+        OK_BODY.replace("90", "9e1").into(),
+        OK_BODY.replace("90", "1e999").into(),
+        OK_BODY.replace("90", "\"90\"").into(),
+        OK_BODY.replace("false", "0").into(),
+        OK_BODY.replace("[7,8]", "[7,8],").into(),
+        OK_BODY.replace("[7,8]", "\"\\u0007\\b\"").into(),
+        OK_BODY.replace("\"locked\"", "\"Locked\"").into(),
+        OK_BODY.replace("\"locked\"", "\"added\"").into(),
+        OK_BODY
+            .replace("\"filter\"", "\"f\\u0069lter\":true,\"filter\"")
+            .into(),
+        OK_BODY.replace('}', ",\"rules\":{}}").into(),
+    ];
+    for body in bodies {
+        let shown = String::from_utf8_lossy(&body[..body.len().min(60)]).into_owned();
+        let got = put(&app, &admin, body).await;
+        assert_eq!(got.0, StatusCode::BAD_REQUEST, "{shown}");
+        assert_eq!(got.2, error("bad_request"), "{shown}");
+    }
+    assert_eq!(masks.edits(), []);
+}
+
+/// Adversary, #831.
+#[tokio::test]
+async fn other_methods_and_paths_change_nothing() {
+    let masks = FakeMasks::new(Ok(view()));
+    let (app, admin, _) = app(Some(&masks));
+    for method in [Method::POST, Method::PATCH, Method::DELETE] {
+        let got = send(&app, request(method, PATH, &admin.expose(), OK_BODY)).await;
+        assert!(got.0.is_client_error(), "{}", got.0);
+    }
+    for path in [
+        "/api/v1/cameras/cam-a/motion-mask/",
+        "/api/v1/cameras//motion-mask",
+    ] {
+        let got = send(&app, request(Method::PUT, path, &admin.expose(), OK_BODY)).await;
+        assert!(got.0.is_client_error(), "{path}: {}", got.0);
+    }
+    assert_eq!((masks.edits().len(), masks.views().len()), (0, 0));
 }

@@ -384,9 +384,7 @@ impl Judge {
                 .judged(&self.camera, *judgement, (self.mask_use(), analysis));
             out.push(FromJudge::Judged {
                 camera: self.camera.clone(),
-                id: judgement.event,
-                verdict: judgement.verdict(),
-                is_complete: judgement.is_complete,
+                judgement: *judgement,
             });
         }
     }

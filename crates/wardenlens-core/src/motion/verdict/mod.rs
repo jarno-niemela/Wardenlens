@@ -35,10 +35,10 @@
 //!    the start. Call [`join`](MotionJudge::join) when another source comes to it,
 //!    and [`close`](MotionJudge::close) when it closes, with the time of the step.
 //!    One step can open and close.
-//! 3. Send each judgement to the engine as `EngineInput::Judged`, and one with
-//!    [`Finding::FilterOff`] as `EngineInput::FilterOff`. Log its [`Finding`].
-//! 4. Call [`set_filter`](MotionJudge::set_filter) when the user switches the filtering
-//!    of the camera.
+//! 3. Send each judgement to the engine as [`Judgement::input`], and log its
+//!    [`Finding`].
+//! 4. When the user has changed the areas or the switch, or they were just read, call
+//!    [`heed_areas`](MotionJudge::heed_areas).
 //! 5. When video is lost, call [`pass_time`](MotionJudge::pass_time) and
 //!    [`lose_video`](MotionJudge::lose_video), but only if no video has arrived that was
 //!    not observed. What it gives has to reach the engine before the loss itself does.
@@ -94,12 +94,14 @@ pub use finding::Finding;
 use std::collections::VecDeque;
 
 use super::activity::Report;
-use super::areas::FilterSwitch;
+use super::areas::{FilterSwitch, UserAreas};
 use super::mask::MotionMask;
 use super::picture::Mode;
 use super::rules::Sensitivity;
+use crate::camera::CameraId;
 use crate::events::{
-    EventId, EventSource, EventSources, FRESH_MS, KEEP_MS, OpenTimes, PENDING_MS, Verdict,
+    Arrival, EngineInput, EventId, EventSource, EventSources, FRESH_MS, KEEP_MS, OpenTimes,
+    PENDING_MS, Verdict,
 };
 use crate::time::{DurationMs, MonoMs};
 use constants::{
@@ -205,6 +207,23 @@ impl Judgement {
     pub const fn verdict(self) -> Verdict {
         self.finding.verdict()
     }
+
+    /// What the engine has to hear of it at `at`, for an event of `camera`. The only place
+    /// that decides it.
+    #[must_use]
+    pub fn input(self, camera: CameraId, at: Arrival) -> EngineInput {
+        let id = self.event;
+        if self.finding == Finding::FilterOff {
+            return EngineInput::FilterOff { id, camera, at };
+        }
+        EngineInput::Judged {
+            id,
+            camera,
+            verdict: self.verdict(),
+            complete: self.is_complete,
+            at,
+        }
+    }
 }
 
 /// An event that is being judged.
@@ -239,7 +258,6 @@ pub struct MotionJudge {
     /// closed, oldest first. While the engine keeps them it would show them when video is
     /// lost, unless it is told.
     settled: VecDeque<(EventId, MonoMs)>,
-    filter: FilterSwitch,
 }
 
 impl Default for MotionJudge {
@@ -257,26 +275,25 @@ impl MotionJudge {
             arrivals: VecDeque::with_capacity(KEPT_ARRIVALS),
             events: Vec::with_capacity(MOST_EVENTS),
             settled: VecDeque::with_capacity(MOST_SETTLED),
-            filter: FilterSwitch::On,
         }
     }
 
-    /// Whether the user wants filtering, from now on. While it is off no judgement is
-    /// `Filtered`, and an event that was is shown with the next frame. An event that has
-    /// seen it off stays shown when it is on again.
-    pub fn set_filter(&mut self, filter: FilterSwitch) {
-        self.filter = filter;
-        self.heed_filter();
-    }
-
-    fn heed_filter(&mut self) {
-        if self.filter == FilterSwitch::Off {
+    /// The user has changed these areas, which [`observe`](Self::observe) gets with the
+    /// next frame. If the filter is off, that holds from now on also for an event that
+    /// opens before that frame.
+    ///
+    /// While it is off no judgement is `Filtered`, and an event that was is shown with the
+    /// next frame. An event that has seen it off stays shown when it is on again.
+    pub fn heed_areas(&mut self, areas: &UserAreas) {
+        if areas.filter() == FilterSwitch::Off {
             self.evidence.see_filter_off();
         }
     }
 
     /// Takes the next report, of a frame that arrived at `at`, and appends what
     /// changed to `out`: at most one judgement per event.
+    ///
+    /// `mask` has the areas of the user, and in them whether anything may be filtered at all.
     ///
     /// `report` is always that of the running average, which the mask learns from. If
     /// another method raises the events, `detector` is its report of the same frame,
@@ -291,7 +308,7 @@ impl MotionJudge {
         out: &mut Vec<Judgement>,
     ) {
         self.evidence.observe(report, mask);
-        self.heed_filter();
+        self.heed_areas(mask.areas());
         if let Some((report, sensitivity)) = detector {
             self.evidence.observe_detector(report, sensitivity, mask);
         }
@@ -417,8 +434,8 @@ impl MotionJudge {
         self.events.push(event);
     }
 
-    /// The sources of event `id` have changed. If it is filtered, it is looked at again
-    /// with all it showed so far.
+    /// The sources of event `id` have changed. If it is filtered, or only the switch shows it,
+    /// it is looked at again with all it showed so far.
     pub fn join(&mut self, id: EventId, raised_by: RaisedBy, out: &mut Vec<Judgement>) {
         for event in self.events.iter_mut().filter(|event| event.id == id) {
             event.raised_by = raised_by;
@@ -526,10 +543,8 @@ impl JudgedEvent {
         let is_last = self.is_over(newest);
         // What comes too late for an event that still waits is no evidence, wanted or not.
         let is_off = self.is_filter_off(evidence) && !(is_late && self.verdict == Verdict::Pending);
-        let finding = match evidence.since(first, self.resumed, self.raised_by) {
-            Some(finding) if is_off && finding.verdict().filter_reason().is_some() => {
-                Finding::FilterOff
-            }
+        let found = evidence.since(first, self.resumed, self.raised_by);
+        let finding = match found.map(|finding| finding.heeding(is_off)) {
             None | Some(Finding::UsualMotion) if is_late => Finding::NoEvidence,
             None if is_last => Finding::NoEvidence,
             finding => finding?,
@@ -538,20 +553,26 @@ impl JudgedEvent {
         let is_change = if finding == Finding::NoEvidence {
             self.verdict == Verdict::Pending
         } else {
-            // Another doubt takes back that the switch is the only one.
-            let is_other = self.is_only_filter_off && finding != Finding::FilterOff;
-            self.verdict.may_become(finding.verdict()) || is_other
+            self.may_become(finding)
         };
         is_change.then(|| self.found(finding))
     }
 
-    /// Whether it is still filtered now that its sources have changed.
+    /// Whether `finding` is news. Another doubt takes back that the switch is the only one.
+    fn may_become(&self, finding: Finding) -> bool {
+        let is_other = self.is_only_filter_off && finding != Finding::FilterOff;
+        self.verdict.may_become(finding.verdict()) || is_other
+    }
+
+    /// Whether it is still filtered, or would be, now that its sources have changed.
     fn recheck(&mut self, evidence: &Evidence) -> Option<Judgement> {
-        self.verdict.filter_reason()?;
+        if self.verdict.filter_reason().is_none() && !self.is_only_filter_off {
+            return None;
+        }
         let found = evidence.since(self.first?, self.resumed, self.raised_by);
         let finding = found.unwrap_or(Finding::NoEvidence);
-        let is_change = self.verdict.may_become(finding.verdict());
-        is_change.then(|| self.found(finding))
+        let finding = finding.heeding(self.is_filter_off(evidence));
+        self.may_become(finding).then(|| self.found(finding))
     }
 }
 

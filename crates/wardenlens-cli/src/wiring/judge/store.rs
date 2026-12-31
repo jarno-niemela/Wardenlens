@@ -57,7 +57,7 @@ impl From<RequestError> for StoreError {
     }
 }
 
-/// The areas that a user drew, as far as they are understood: not at all before #831.
+/// The areas that a user drew, as far as they are understood: not at all before #920.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Areas {
     None,

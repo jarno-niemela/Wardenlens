@@ -3,30 +3,53 @@
 
 use thiserror::Error;
 
-use super::areas::{AreasEdit, UserAreas};
-use super::mask::{LearnedArea, LearningProgress};
+use super::areas::{AreasEdit, FilterSwitch, UserAreas};
+use super::mask::{LearnedArea, LearningProgress, MotionMask};
 use super::picture::Mode;
+use super::verdict::MaskUse;
 use crate::camera::CameraId;
 use crate::events::VerdictCounts;
 
-/// What the mask does with the events of the camera now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What is known of the areas of the user, and what the mask then does with the events of the camera.
+#[derive(Debug, Clone, PartialEq)]
 pub enum MaskState {
     /// What is stored is not known yet, so nothing is filtered.
     Loading,
     /// The areas of the user are stored and cannot be read. One may be locked, so nothing is
     /// filtered.
     AreasUnreadable,
-    /// The video is not analysed, so nothing is judged.
+    /// They are known.
+    Known(MaskEffect, Box<EditableAreas>),
+}
+
+/// What the mask does with the events of the camera now. Several of these can hold at a time; **the
+/// first in this order is told**, so [`Active`](Self::Active) means that nothing else holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskEffect {
+    /// The video is not analysed, so nothing is judged, whatever the switch and the mask are.
     NotAnalysed(NotAnalysed),
-    /// The user does not want filtering for this camera.
+    /// The user does not want filtering for this camera, however large the mask is.
     Off,
-    /// Nothing is learned or added yet.
+    /// The mask covers over a quarter of the picture, so it filters nothing.
+    TooLarge,
+    /// The mask is empty: nothing is learned or added, or all of it is removed or locked.
     Learning,
     /// Usual motion inside the mask is filtered.
     Active,
-    /// The mask covers over a quarter of the picture, so it filters nothing.
-    TooLarge,
+}
+
+impl MaskEffect {
+    /// What `mask` does in this mode. `not_analysed` says why the video is not analysed, if it is not.
+    #[must_use]
+    pub fn of(not_analysed: Option<NotAnalysed>, mask: &MotionMask, mode: Mode) -> Self {
+        match (not_analysed, mask.areas().filter(), MaskUse::of(mask, mode)) {
+            (Some(cause), ..) => Self::NotAnalysed(cause),
+            (None, FilterSwitch::Off, _) => Self::Off,
+            (None, FilterSwitch::On, MaskUse::TooLarge) => Self::TooLarge,
+            (None, FilterSwitch::On, MaskUse::Learning) => Self::Learning,
+            (None, FilterSwitch::On, MaskUse::Active) => Self::Active,
+        }
+    }
 }
 
 /// Why the video of a camera is not analysed (ADR 0017 section 9).
@@ -58,20 +81,48 @@ pub struct EditableAreas {
 /// The mask of a camera at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaskView {
-    /// What the mask does.
+    /// The areas of the user and what the mask does.
     pub state: MaskState,
     /// The mode of the camera at its latest frame.
     pub mode: Option<Mode>,
-    /// What is learned by day.
+    /// What is learned by day. Empty while it is not known.
     pub learned_by_day: Vec<LearnedArea>,
-    /// What is learned in infrared.
+    /// What is learned in infrared. Empty while it is not known.
     pub learned_in_infrared: Vec<LearnedArea>,
-    /// `None` with [`MaskState::Loading`] and [`MaskState::AreasUnreadable`].
-    pub user: Option<EditableAreas>,
     /// The closed motion events since the service started.
     pub counts: VerdictCounts,
     /// `None` if it is not known.
     pub progress: Option<LearningProgress>,
+}
+
+impl MaskView {
+    /// What `mask` has learned, beside `state`. Learned areas are new only if the areas of the user are
+    /// known and the filter is on: nothing is announced while it does nothing (ADR 0017 section 12).
+    /// Counts and progress are still to be filled in.
+    #[must_use]
+    pub fn new(state: MaskState, mode: Option<Mode>, mask: &MotionMask) -> Self {
+        let (is_known, tells_new) = match &state {
+            MaskState::Loading => (false, false),
+            MaskState::AreasUnreadable => (true, false),
+            MaskState::Known(_, user) => (true, user.areas.filter() == FilterSwitch::On),
+        };
+        let learned = |mode| {
+            let mut areas = mask.learned_areas(mode);
+            areas.retain(|_| is_known);
+            for area in &mut areas {
+                area.is_new &= tells_new;
+            }
+            areas
+        };
+        Self {
+            learned_by_day: learned(Mode::Day),
+            learned_in_infrared: learned(Mode::Infrared),
+            state,
+            mode,
+            counts: VerdictCounts::default(),
+            progress: None,
+        }
+    }
 }
 
 /// What a user wants.
@@ -125,6 +176,10 @@ pub trait MotionMasks {
 
     /// Replaces the areas and the switch of the user. After `Ok` they are stored and hold from the
     /// next frame on. The mask as it is then.
+    ///
+    /// **An edit that has begun goes on when the caller leaves** (the future is dropped), as it does after
+    /// [`MaskError::NotKnownYet`]: it is stored, used and logged as if somebody still waited. One that has
+    /// not begun by then is dropped, and nothing changes.
     ///
     /// # Errors
     /// [`MaskError`]. Nothing has changed, except perhaps after [`MaskError::NotKnownYet`]; so what the

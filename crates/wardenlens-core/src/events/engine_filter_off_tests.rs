@@ -96,6 +96,28 @@ fn it_is_shown_at_once_and_followed_by_a_new_event_at_its_maximum() {
     assert_eq!(run.tick(60_000), [CLOSED, NEXT]);
 }
 
+/// The same word again changes nothing, neither while the event is open nor after its close.
+#[test]
+fn said_again_it_still_silences_nobody() {
+    let mut run = Run::endless(None, 59_000);
+    assert_eq!(run.says(1, None, 59_000), []);
+    assert_eq!(run.says(1, None, 59_100), []);
+    assert_eq!(run.tick(60_000), [CLOSED, NEXT]);
+    assert_eq!(run.latched(), 0);
+    // After a doubt it is too late for it.
+    let mut run = Run::endless(None, 59_000);
+    run.says(1, Some(NONE), 59_000);
+    run.says(1, None, 59_100);
+    assert_eq!(run.tick(60_000), [CLOSED]);
+    assert_eq!(run.latched(), 1);
+    // So it is after a lost lease.
+    let mut run = Run::endless(None, 20_000);
+    run.tick(25_000);
+    run.frames(26_000, 59_000);
+    assert_eq!(run.says(1, None, 59_000), []);
+    assert_eq!(run.tick(60_000), [CLOSED]);
+}
+
 /// Each other word that follows: the event silences its source as before.
 #[test]
 fn a_later_word_takes_it_back() {

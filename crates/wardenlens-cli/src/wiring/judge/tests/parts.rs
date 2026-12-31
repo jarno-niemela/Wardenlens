@@ -164,8 +164,8 @@ async fn a_judge_waits_for_a_full_queue_and_drops_nothing() {
     push(&plant_and_person(10));
     let mut verdicts = Vec::new();
     while let Ok(Some(message)) = tokio::time::timeout(FRAME, inbox.recv()).await {
-        if let FromJudge::Judged { id, verdict, .. } = message {
-            verdicts.push((id.get(), verdict.as_str()));
+        if let FromJudge::Judged { judgement, .. } = message {
+            verdicts.push((judgement.event.get(), judgement.verdict().as_str()));
         }
     }
     assert_eq!(verdicts.last(), Some(&(7, "real")), "{verdicts:?}");

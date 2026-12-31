@@ -34,7 +34,7 @@ pub enum Finding {
     /// ([`MaskUse::TooLarge`](super::MaskUse::TooLarge)).
     MaskTooLarge,
     /// The only doubt: something would filter the event, but the user does not want that
-    /// for this camera ([`MotionJudge::set_filter`](super::MotionJudge::set_filter)). It
+    /// for this camera ([`UserAreas::filter`](super::super::UserAreas::filter)). It
     /// goes to the engine as `EngineInput::FilterOff`.
     FilterOff,
     /// R4: something moved inside the mask as it usually does, and there was no
@@ -66,6 +66,15 @@ impl Finding {
             | Self::MaskTooLarge
             | Self::FilterOff
             | Self::NoEvidence => Verdict::None,
+        }
+    }
+
+    /// What is left of it if the user did not want filtering (`is_off`): nothing filters then.
+    pub(super) const fn heeding(self, is_off: bool) -> Self {
+        if is_off && matches!(self.verdict(), Verdict::Filtered(_)) {
+            Self::FilterOff
+        } else {
+            self
         }
     }
 
