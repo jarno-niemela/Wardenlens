@@ -94,6 +94,7 @@ fn what_is_not_built_falls_back_and_says_so() {
             let (built, method_fallback) = match method {
                 MotionMethod::Difference => (BuiltMethod::Difference, None),
                 MotionMethod::Average => (BuiltMethod::Average, None),
+                MotionMethod::Census => (BuiltMethod::Census, None),
                 _ => (BuiltMethod::Average, not_built),
             };
             let want = DetectorChoice {

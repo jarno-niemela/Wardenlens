@@ -114,6 +114,7 @@ mod cameras;
 mod clips;
 mod connection;
 mod error;
+mod event_verdict;
 mod events;
 mod events_ws;
 mod headers;
@@ -220,7 +221,7 @@ impl Modify for SecurityAddon {
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "Wardenlens API", description = "Read-only API of the Wardenlens NVR."),
+    info(title = "Wardenlens API", description = "API of the Wardenlens NVR."),
     modifiers(&SecurityAddon),
     security(("bearer" = []))
 )]
@@ -433,6 +434,7 @@ where
         .merge(storage)
         .merge(events)
         .routes(routes!(events::list_events))
+        .routes(routes!(event_verdict::set_event_verdict))
         .routes(routes!(live::capabilities::live_capabilities))
         .merge(recordings)
         .merge(clips)

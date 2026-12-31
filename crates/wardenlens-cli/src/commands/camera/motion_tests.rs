@@ -175,12 +175,12 @@ fn without_a_usable_vault_the_password_is_said_to_be_unchecked() {
 fn options_change_what_they_name_and_every_change_is_logged_once() {
     let site = site();
     let log = ThreadLog::start();
-    let (out, _) = run(&site, &["yard", "--method", "census", "--device", "gpu"]).unwrap();
-    assert!(out.contains("method       census (not in this version yet: average is used"));
+    let (out, _) = run(&site, &["yard", "--method", "mixture", "--device", "gpu"]).unwrap();
+    assert!(out.contains("method       mixture (not in this version yet: average is used"));
     assert!(out.contains("device       gpu (not in this version yet: cpu is used"));
     assert!(!out.contains("nothing to change"), "{out}");
     let want = MotionSettings {
-        method: MotionMethod::Census,
+        method: MotionMethod::Mixture,
         device: MotionDevice::Gpu,
         ..MotionSettings::default()
     };
@@ -192,7 +192,7 @@ fn options_change_what_they_name_and_every_change_is_logged_once() {
         [
             "setting=\"motion_method\" ",
             "old=\"average\" ",
-            "new=\"census\" ",
+            "new=\"mixture\" ",
         ],
         [
             "setting=\"motion_device\" ",
@@ -205,7 +205,7 @@ fn options_change_what_they_name_and_every_change_is_logged_once() {
     }
 
     // The same again changes nothing, so nothing is logged.
-    let (out, _) = run(&site, &["yard", "--method", "census"]).unwrap();
+    let (out, _) = run(&site, &["yard", "--method", "mixture"]).unwrap();
     assert!(out.starts_with("yard: nothing to change\nyard\n"), "{out}");
     assert_eq!(log.matching(&[CHANGED]).len(), 2);
 
@@ -245,7 +245,7 @@ fn a_remark_names_what_is_used_instead_of_what_is_not_built() {
     for method in values::<MotionMethod>() {
         let (out, _) = run(&site, &["yard", "--method", method]).unwrap();
         let remark = match method {
-            "difference" | "average" => "",
+            "difference" | "average" | "census" => "",
             _ => " (not in this version yet: average is used until an update brings it)",
         };
         let line = format!("  method       {method}{remark}");
@@ -253,33 +253,30 @@ fn a_remark_names_what_is_used_instead_of_what_is_not_built() {
     }
 }
 
-/// Shown with every choice that ends in the difference, whether it is made or only looked at.
+/// Shown with every choice that ends in such a method, whether it is made or only looked at.
 #[test]
-fn the_weakness_of_the_difference_is_told_whenever_it_is_in_use() {
+fn the_weakness_of_a_method_is_told_whenever_it_is_in_use() {
     let site = site();
     let told = |args: &[&str]| {
         let (out, err) = run(&site, args).unwrap();
         assert!(!out.contains("can miss"), "{out}");
-        let lines: Vec<String> = err.lines().map(str::to_owned).collect();
-        lines
-            .into_iter()
-            .filter(|l| l.contains("can miss"))
-            .collect::<Vec<_>>()
+        let lines = err.lines().filter(|l| l.contains("can miss"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
     };
     for method in values::<MotionMethod>() {
+        let parts: &[&str] = match method {
+            "difference" => &["slow movement", "towards or away from the camera"],
+            "census" => &["noise at night", "hardly stands out"],
+            _ => &[],
+        };
         for args in [&["yard", "--method", method][..], &["yard"]] {
             let lines = told(args);
-            if method != "difference" {
-                assert_eq!(lines, [""; 0], "{args:?}");
-                continue;
-            }
-            assert_eq!(lines.len(), 1, "{args:?}");
-            for part in [
-                "slow movement",
-                "towards or away from the camera",
-                "average",
-            ] {
-                assert!(lines[0].contains(part), "{part}: {lines:?}");
+            assert_eq!(lines.len(), usize::from(!parts.is_empty()), "{args:?}");
+            for line in lines {
+                assert!(line.starts_with(&format!("note: the method {method} ")));
+                for part in parts.iter().chain(&["average"]) {
+                    assert!(line.contains(part), "{part}: {line}");
+                }
             }
         }
     }
@@ -287,10 +284,13 @@ fn the_weakness_of_the_difference_is_told_whenever_it_is_in_use() {
     let motion = cli.find_subcommand_mut("camera").unwrap();
     let motion = motion.find_subcommand_mut("motion").unwrap();
     let help = motion.render_long_help().to_string();
-    assert!(
-        help.contains("`difference` can miss slow movement"),
-        "{help}"
-    );
+    for part in [
+        "`difference` can miss slow movement",
+        "noise at night",
+        "hardly stands out",
+    ] {
+        assert!(help.contains(part), "{part}: {help}");
+    }
 }
 
 #[test]

@@ -624,7 +624,10 @@ fn layer_routes(
     (hubs, live_limits): (live::Hubs, Option<wardenlens_core::live::LiveLimits>),
 ) -> axum::Router {
     let router = with_event_socket(router, event_socket_settings(config, stop_http));
-    let router = with_events(router, EventSettings::new(event_ports.clone()));
+    let router = with_events(
+        router,
+        EventSettings::new(event_ports.clone()).with_review(event_ports.clone()),
+    );
     let router = with_clips(router, clip_settings(config, event_ports));
     // The `remote` field of the health body: no remote-access config exists yet (#380), so it is
     // always `not_configured`.

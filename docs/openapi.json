@@ -917,6 +917,39 @@
           "other"
         ],
         "type": "string"
+      },
+      "UserVerdictDto": {
+        "description": "The verdicts that a user can give.",
+        "enum": [
+          "real"
+        ],
+        "type": "string"
+      },
+      "VerdictRequest": {
+        "additionalProperties": false,
+        "description": "What a user says about an event.",
+        "properties": {
+          "verdict": {
+            "$ref": "#/components/schemas/UserVerdictDto"
+          }
+        },
+        "required": [
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "VerdictResponse": {
+        "description": "The event after a user's verdict. Later versions may add fields.",
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/EventDto",
+            "description": "The event as it is stored now."
+          }
+        },
+        "required": [
+          "event"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -932,7 +965,7 @@
     }
   },
   "info": {
-    "description": "Read-only API of the Wardenlens NVR.",
+    "description": "API of the Wardenlens NVR.",
     "license": {
       "name": ""
     },
@@ -1794,6 +1827,128 @@
           }
         },
         "summary": "The upgrade of the event socket."
+      }
+    },
+    "/api/v1/events/{id}/verdict": {
+      "post": {
+        "description": "It is shown from then on, whatever the video analysis says later. The same again changes nothing.",
+        "operationId": "set_event_verdict",
+        "parameters": [
+          {
+            "description": "Event id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerdictRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerdictResponse"
+                }
+              }
+            },
+            "description": "Stored; the event as it is now"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Any other body, one over 1 KiB, or a malformed id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden` (not an admin), `csrf_failed` or `origin_not_allowed`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such event"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_motion`: only `motion` events are judged"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The event could not be changed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unavailable`: nothing has changed, try again later (`Retry-After: 5`); `not_known_yet`: no result after 5 s, the event may still be changed"
+          }
+        },
+        "summary": "Says that an event is no false alarm."
       }
     },
     "/api/v1/health": {

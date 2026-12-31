@@ -30,6 +30,7 @@ mod judges;
 mod maintenance;
 mod pump;
 mod queue;
+mod review;
 mod service;
 mod startup;
 mod writer;

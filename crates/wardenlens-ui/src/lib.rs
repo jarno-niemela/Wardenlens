@@ -15,6 +15,7 @@ pub mod motion;
 pub mod preferences;
 pub mod ready;
 pub mod recent;
+pub mod review;
 pub mod routes;
 pub mod selection;
 pub mod session;

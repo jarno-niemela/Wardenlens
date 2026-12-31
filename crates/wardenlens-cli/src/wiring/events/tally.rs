@@ -72,6 +72,15 @@ impl Tally {
         }
     }
 
+    /// As [`Tally::count`], for an event of any age: one that is not remembered was counted long ago, and its verdict of
+    /// then is not known, so it stays where it is.
+    pub(super) fn correct(&mut self, event: &Event) {
+        let is_known = |of: &OfCamera| of.latest.iter().any(|(id, _)| *id == event.id());
+        if self.0.get(event.camera()).is_some_and(is_known) {
+            self.count(event);
+        }
+    }
+
     pub(super) fn counts(&self) -> Vec<(CameraId, VerdictCounts)> {
         let of = |(camera, of): (&CameraId, &OfCamera)| (camera.clone(), of.counts);
         self.0.iter().map(of).collect()
