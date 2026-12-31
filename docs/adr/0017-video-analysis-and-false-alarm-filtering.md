@@ -569,6 +569,7 @@ What is learned from continuous video, and what keeps places from being learned,
   one that is cut off, counts as showing all the time up to the start of the next file, at most 600 s.
 - **Not seen:** a clock that was set while a file was recorded. The time of a picture is the start of its file and what was recorded since, but the event has the time of the new clock. So
   until the next file begins, the video of another moment is judged, unless two files happen to show the time of the event.
+  Nor is it seen when a lost file ran past the start of the next one in the list, because the clock went back while or before it was recorded: only its time up to that start counts.
 - An event of more than 1 h, the longest of the service, has a wrong time (`bad_time`).
 - The label file gives when the motion stopped; the close is taken to come 5 s later (the usual `hold`), and the open at the start.
 
