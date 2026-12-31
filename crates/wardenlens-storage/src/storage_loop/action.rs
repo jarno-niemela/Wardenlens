@@ -101,6 +101,11 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             Kind::Move { given_up } => {
                 let outcome = self.execute(step.id, true, available);
                 self.account(outcome, report);
+                if matches!(outcome, Outcome::Moved | Outcome::MovedHotLeft) {
+                    // Whether the main disk let the file go.
+                    let gone = outcome == Outcome::Moved;
+                    self.stuck.hot.record(&step.id, gone);
+                }
                 match outcome {
                     Outcome::Moved | Outcome::MovedHotLeft => Effect::MovedIn,
                     Outcome::Unreadable if given_up => {

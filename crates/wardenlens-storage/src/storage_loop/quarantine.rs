@@ -4,6 +4,7 @@ use wardenlens_core::storage::{SegmentIndex, Tier};
 
 use super::StorageLoop;
 use super::report::TickReport;
+use super::share::HotVideo;
 use crate::evict::{self, Candidate, Goal, Goals, HotEviction, SizedQuarantine};
 use crate::fs::Fs;
 use crate::probe::{ProbeResult, VolumeUsage};
@@ -26,7 +27,13 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         tries: Tries,
         report: &mut TickReport,
     ) -> SizedQuarantine {
-        let sized = evict::scan_sized(&self.fs, tier);
+        let sized = match self.hot_quarantine.as_ref() {
+            Some(listed) if tier == Tier::Hot => listed.clone(),
+            _ => evict::scan_sized(&self.fs, tier),
+        };
+        if tier == Tier::Hot && self.hot_quarantine.is_none() {
+            self.hot_quarantine = Some(sized.clone());
+        }
         report.quarantine_incomplete |= sized.incomplete;
         let stuck = match tier {
             Tier::Hot => &mut self.stuck.hot_quarantine,
@@ -41,7 +48,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
 
     /// A tick begins: share out its actions, and delete quarantined files of the hot volume when it
     /// is below its floor (section 6 eviction order; the plan may then need to move or delete less
-    /// video, or none). Once given up they wait for the plan, unless no video is left that can go.
+    /// video, or none). Once given up they wait for the plan, unless no video goes.
     pub(super) fn begin_actions(
         &mut self,
         current: &mut ProbeResult,
@@ -52,15 +59,19 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         let Ok(totals) = self.index.totals() else {
             // Without the true totals the reachability cannot be judged: skip, and count the
             // index error.
-            self.share.begin(actions, true);
+            self.share.begin(actions, HotVideo::Goes);
             report.index_errors = report.index_errors.saturating_add(1);
             return;
         };
-        // Video that refuses to be deleted does not free the disk by a move either.
-        let refusing = u64::try_from(self.stuck.hot.len()).unwrap_or(u64::MAX);
-        let video = refusing < totals.hot.segments;
+        let video = if totals.hot.segments == 0 {
+            HotVideo::None
+        } else if self.stuck.hot.refusing() {
+            HotVideo::Refuses
+        } else {
+            HotVideo::Goes
+        };
         self.share.begin(actions, video);
-        if !video || !self.stuck.hot_quarantine.frozen() {
+        if video != HotVideo::Goes || !self.stuck.hot_quarantine.frozen() {
             let need = HotNeed::Floor(totals.hot.bytes);
             self.evict_hot(&need, current, executed, report);
         }
@@ -98,7 +109,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 }
             }
         };
-        let tries = self.share.hot_quarantine(space.free_bytes < reserve);
+        let tries = self.share.hot_quarantine();
         let sized = self.quarantine(Tier::Hot, tries, report);
         let refused = |c: &Candidate| self.stuck.hot_quarantine.tries(c) > 0;
         let mut eviction = HotEviction::new(sized, refused, goal);
@@ -130,6 +141,9 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             let _ = self.fs.sync_dir(tier, &dir);
             report.quarantine_evicted = report.quarantine_evicted.saturating_add(1);
             self.evicted.count(tier);
+            if let Some(listed) = self.hot_quarantine.as_mut().filter(|_| tier == Tier::Hot) {
+                listed.files.retain(|(file, _)| file != c);
+            }
         }
         let stuck = match tier {
             Tier::Hot => &mut self.stuck.hot_quarantine,

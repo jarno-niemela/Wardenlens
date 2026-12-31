@@ -3,29 +3,50 @@
 
 use crate::stuck::Tries;
 
-/// Files that may refuse and every deletion that did refuse share one half of a tick's actions,
-/// rounded up. The other half is for the moves and deletions of video that nothing speaks against.
-/// Once the share is spent, nothing that may refuse is tried: quarantined files, files that refused
-/// before, and the video of an archive that was given up.
+/// What is known of the video of the main disk when a tick begins.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HotVideo {
+    /// There is none.
+    #[default]
+    None,
+    /// In the last tick that tried to delete or move any, nothing left the disk.
+    Refuses,
+    /// Nothing speaks against it.
+    Goes,
+}
+
+/// Files that may refuse and every deletion that did refuse share a part of a tick's actions. The
+/// rest is for the moves and deletions of video that nothing speaks against. Once the share is
+/// spent, nothing that may refuse is tried: quarantined files, files that refused before, and the
+/// video of an archive that was given up.
+///
+/// The share is half of the actions, rounded up. While the video of the main disk refuses it is all
+/// but one, which finds out whether the video goes again. Without video it is everything.
 #[derive(Debug, Default)]
 pub(super) struct Share {
-    actions: usize,
+    size: usize,
     /// Actions that went to a deletion that refused.
     spent: usize,
-    /// One action has no half: the tick after such a deletion is for the others.
+    /// One action cannot be shared: the tick after such a deletion is for the video.
     rests: bool,
-    /// The main disk has video that did not refuse. Without it nothing needs the other half.
-    video: bool,
+    video: HotVideo,
 }
 
 impl Share {
     /// A tick of `actions` begins.
-    pub(super) const fn begin(&mut self, actions: usize, video: bool) {
+    pub(super) const fn begin(&mut self, actions: usize, video: HotVideo) {
         *self = Self {
-            actions,
+            size: match video {
+                HotVideo::None => actions,
+                HotVideo::Refuses if actions > 1 => actions.saturating_sub(1),
+                HotVideo::Refuses | HotVideo::Goes => actions.div_ceil(2),
+            },
             spent: 0,
             // What refuses in a tick of rest was not known to: it does not make the next one rest.
-            rests: actions == 1 && self.spent > 0 && !self.rests,
+            rests: actions == 1
+                && !matches!(video, HotVideo::None)
+                && self.spent > 0
+                && !self.rests,
             video,
         };
     }
@@ -36,11 +57,11 @@ impl Share {
 
     /// Whether a file that may refuse can be tried now.
     pub(super) const fn open(&self) -> bool {
-        !self.video || (!self.rests && self.spent < self.actions.div_ceil(2))
+        !self.rests && self.spent < self.size
     }
 
-    /// Which files of a kind can be tried now.
-    pub(super) const fn tries(&self) -> Tries {
+    /// Which files of the archive can be tried now.
+    pub(super) const fn archive(&self) -> Tries {
         if self.open() {
             Tries::Retry
         } else {
@@ -48,13 +69,23 @@ impl Share {
         }
     }
 
-    /// As [`tries`](Self::tries), for the quarantine of the main disk, which is `low` below its
-    /// emergency reserve: when no video can free it, only these files can.
-    pub(super) const fn hot_quarantine(&self, low: bool) -> Tries {
-        if low && !self.video {
-            Tries::LastResort
+    /// Which video of the main disk can be tried now. What refused is only kept back for the sake of
+    /// video that goes.
+    pub(super) const fn hot_video(&self) -> Tries {
+        if matches!(self.video, HotVideo::Goes) {
+            self.archive()
         } else {
-            self.tries()
+            Tries::Retry
+        }
+    }
+
+    /// Which quarantined files of the main disk can be tried now. When no video goes, only they can
+    /// free the disk.
+    pub(super) const fn hot_quarantine(&self) -> Tries {
+        if matches!(self.video, HotVideo::Goes) {
+            self.archive()
+        } else {
+            Tries::LastResort
         }
     }
 }
@@ -64,47 +95,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn half_of_the_actions_rounded_up_can_be_lost_while_there_is_video() {
-        for (actions, half) in [(1, 1), (2, 1), (3, 2), (8, 4), (64, 32)] {
+    fn the_share_is_half_or_all_but_one_or_everything() {
+        for (actions, [goes, refuses]) in [
+            (1, [1, 1]),
+            (2, [1, 1]),
+            (3, [2, 2]),
+            (8, [4, 7]),
+            (64, [32, 63]),
+        ] {
             let mut s = Share::default();
-            for video in [true, false] {
+            for (video, size) in [
+                (HotVideo::Goes, goes),
+                (HotVideo::None, actions),
+                (HotVideo::None, actions),
+                (HotVideo::Refuses, refuses),
+            ] {
+                s.begin(actions, HotVideo::None);
                 s.begin(actions, video);
-                for _ in 0..half {
-                    assert_eq!((s.open(), s.tries()), (true, Tries::Retry), "{actions}");
+                for _ in 0..size {
+                    assert_eq!((s.open(), s.archive()), (true, Tries::Retry), "{actions}");
                     s.spend();
                 }
-                let after = if video { Tries::Sure } else { Tries::Retry };
-                assert_eq!((s.open(), s.tries()), (!video, after), "{actions}");
+                assert_eq!((s.open(), s.archive()), (false, Tries::Sure), "{actions}");
             }
         }
     }
 
     #[test]
     fn with_one_action_every_second_tick_is_open_whatever_refuses_between() {
-        for (actions, open) in [(1, [true, false, true, false]), (2, [true; 4])] {
+        let every_second = [true, false, true, false];
+        for (actions, video, open) in [
+            (1, HotVideo::Goes, every_second),
+            (1, HotVideo::Refuses, every_second),
+            (1, HotVideo::None, [true; 4]),
+            (2, HotVideo::Goes, [true; 4]),
+        ] {
             let mut s = Share::default();
             for open in open {
-                s.begin(actions, true);
-                assert_eq!(s.open(), open, "{actions}");
+                s.begin(actions, video);
+                assert_eq!(s.open(), open, "{actions} {video:?}");
                 // In the tick of rest this is video that nothing spoke against.
                 s.spend();
             }
-            s.begin(actions, true);
-            s.begin(actions, true);
+            s.begin(actions, video);
+            s.begin(actions, video);
             assert!(s.open(), "nothing refused in the tick before");
         }
     }
 
     #[test]
-    fn only_a_low_disk_without_video_needs_its_quarantine_at_once() {
+    fn what_waits_for_the_video_does_so_only_when_that_goes() {
         let mut s = Share::default();
-        for (video, low, tries) in [
-            (false, true, Tries::LastResort),
-            (false, false, Tries::Retry),
-            (true, true, Tries::Retry),
+        for (video, spent, tries) in [
+            (HotVideo::Goes, false, [Tries::Retry, Tries::Retry]),
+            (HotVideo::Goes, true, [Tries::Sure, Tries::Sure]),
+            (HotVideo::Refuses, true, [Tries::Retry, Tries::LastResort]),
+            (HotVideo::None, true, [Tries::Retry, Tries::LastResort]),
         ] {
             s.begin(8, video);
-            assert_eq!(s.hot_quarantine(low), tries);
+            (0..8).filter(|_| spent).for_each(|_| s.spend());
+            assert_eq!([s.hot_video(), s.hot_quarantine()], tries, "{video:?}");
         }
     }
 }

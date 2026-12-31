@@ -14,6 +14,7 @@ use super::run::{ArchiveQuarantine, Ended, MAX_FREE_TRIES, PlanMode, Run, TickSt
 use super::{StorageLoop, Writes};
 use crate::candidates::Candidates;
 use crate::error::TickError;
+use crate::evict;
 use crate::fs::Fs;
 use crate::probe::{ArchiveProbe, ProbeResult, VolumeUsage};
 use crate::steps::{Kind, Limits, Place, Subjects, delete_before_moves, given_up_bytes, steps};
@@ -49,6 +50,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             }
         }
         self.stuck.end_tick();
+        self.hot_quarantine = None;
         planned?;
         if !report.hot_probe_failed {
             self.enforce_row_cap(current, report);
@@ -99,7 +101,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             } else {
                 (segments, None, false)
             };
-            let mut carried = self.carried(&loaded, truncated, standin);
+            let low = current.hot.is_ok_and(|space| {
+                evict::below_floor(Tier::Hot, &space, &self.cfg.policy, hot_total)
+            });
+            let mut carried = self.carried(&loaded, truncated, standin, low);
             carried.unmovable.extend(&tick.unmovable);
             // The loaded rows and the quarantined files: every executed id must be one of them (the
             // `with_unseen_archive` stand-in, or any unloaded id, is never executed).
@@ -173,11 +178,11 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 let done = std::mem::replace(&mut tick.hot_quarantine_done, true);
                 (!done).then_some(HotNeed::GivenUp(given_up))
             } else {
-                // A retry of one that was given up waited for this plan. It goes on waiting while a
-                // rolling buffer has nothing to give up: the files go in place of video.
+                // A retry of one that was given up waited for this plan. It goes on waiting for a time
+                // while a rolling buffer has nothing to give up: the files go in place of video.
                 let quarantine = &self.stuck.hot_quarantine;
                 let rolls = needs_hot_alert(planned.hot, planned.archive, false);
-                let due = quarantine.retrying() && !rolls;
+                let due = quarantine.retrying() && (!rolls || quarantine.overdue());
                 due.then(|| HotNeed::Floor(self.hot_video_bytes()))
             };
             if need.is_some_and(|need| self.evict_hot(&need, current, executed, report)) {
@@ -326,18 +331,27 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
     }
 
     /// What earlier ticks left for the next plan of the loaded rows. While the archive is frozen
-    /// all its video counts as undeletable, except while files that may refuse can be tried. So does
+    /// all its video counts as undeletable, except while files that may refuse can be tried. When the
+    /// main disk is `low` and its own video is to be tried again, that goes first. So does
     /// `standin` (the rows not loaded) when none of the loaded ones can go.
     fn carried(
         &mut self,
         rows: &[StoredSegment],
         truncated: Truncated,
         standin: Option<SegmentId>,
+        low: bool,
     ) -> Carried {
-        let tries = self.share.tries();
+        let tries = if low && self.stuck.hot.has_retry() {
+            Tries::Sure
+        } else {
+            self.share.archive()
+        };
         let of = |tier| rows.iter().filter(move |s| s.tier == tier).map(|s| &s.id);
         let hot_complete = !truncated.hot;
-        let mut undeletable = self.stuck.hot.held_back(of(Tier::Hot), hot_complete, tries);
+        let mut undeletable =
+            self.stuck
+                .hot
+                .held_back(of(Tier::Hot), hot_complete, self.share.hot_video());
         let archive = of(Tier::Archive);
         let complete = !truncated.archive;
         undeletable.extend(self.stuck.archive.held_back(archive, complete, tries));

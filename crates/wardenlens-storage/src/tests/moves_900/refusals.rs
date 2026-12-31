@@ -299,8 +299,7 @@ fn rows_beyond_the_loaded_ones_are_no_space_while_the_archive_deletes_nothing() 
 
 #[test]
 fn a_long_run_of_undeletable_files_on_the_main_disk_is_passed_without_a_pause() {
-    // No archive. 100 files refuse, 4 a tick are tried: 25 ticks. A retry between takes
-    // half of a tick at most, and the last tick tries the last of them and a good one.
+    // No archive. 100 files refuse, 4 a tick are tried: 25 ticks, and one of retries between.
     let env = Env::new();
     for n in 0..100 {
         env.add("cam-9", n, SEG, Tier::Hot);
@@ -324,7 +323,7 @@ fn a_long_run_of_undeletable_files_on_the_main_disk_is_passed_without_a_pause() 
             first.get_or_insert(t);
         }
     }
-    assert_eq!((w.lost, first), (0, Some(25)));
+    assert_eq!((w.lost, first), (0, Some(26)));
 }
 
 #[test]

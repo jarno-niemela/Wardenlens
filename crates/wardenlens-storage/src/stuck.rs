@@ -32,7 +32,7 @@ pub(crate) enum Tries {
 /// The files of one kind that refused. A file that is gone leaves with the next complete listing,
 /// so this is bounded by the rows, or by the quarantine listing.
 ///
-/// `failing_ticks` only decides whether all of the kind is held back (frozen). The wait of `retry`
+/// `failing_ticks` only decides whether all of the kind is held back (frozen). `waited`
 /// runs while anything is held back, and a retry that is due lets in everything, frozen or not, so
 /// nothing is held back for ever. In a retry the files go in the order of their last try, the
 /// longest ago first ([`last_try`](Self::last_try)): each of them has its turn, also while others
@@ -50,7 +50,10 @@ pub(crate) struct Stuck<K> {
     forgiven: u32,
     /// Ticks with failures only, since a deletion last worked.
     failing_ticks: u32,
-    retry: Retry,
+    /// Ticks since the last retry in which anything was held back. A retry is due from
+    /// [`RETRY_TICKS`] on, until a tick in which something refuses (a move: fails, whatever the
+    /// cause). One that only deletes may not have come to the files that refused before.
+    waited: u32,
     /// What this tick saw.
     failed: bool,
     deleted: bool,
@@ -65,16 +68,6 @@ struct Failure {
     last: u32,
 }
 
-/// When the files that are held back are tried again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Retry {
-    /// Ticks since the last retry in which anything was held back.
-    Waited(u32),
-    /// Until a tick in which something refuses (a move: fails, whatever the cause). One that only
-    /// deletes may not have come to the files that refused before.
-    Due,
-}
-
 impl<K> Default for Stuck<K> {
     fn default() -> Self {
         Self {
@@ -82,7 +75,7 @@ impl<K> Default for Stuck<K> {
             tick: 1,
             forgiven: 0,
             failing_ticks: 0,
-            retry: Retry::Waited(0),
+            waited: 0,
             failed: false,
             deleted: false,
         }
@@ -101,13 +94,18 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
     }
 
     /// The next deletions are a retry.
-    pub(crate) fn retrying(&self) -> bool {
-        self.retry == Retry::Due
+    pub(crate) const fn retrying(&self) -> bool {
+        self.waited >= RETRY_TICKS
     }
 
-    /// How many files failed.
-    pub(crate) fn len(&self) -> usize {
-        self.failures.len()
+    /// A retry has been due for as long as the wait for it, and nothing refused in it.
+    pub(crate) const fn overdue(&self) -> bool {
+        self.waited >= 2 * RETRY_TICKS
+    }
+
+    /// Files that failed are to be tried again.
+    pub(crate) fn has_retry(&self) -> bool {
+        self.retrying() && !self.failures.is_empty()
     }
 
     /// How often `key` failed.
@@ -201,9 +199,10 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
     /// archive does not take every action.
     fn forget(&mut self) {
         self.failures.clear();
-        self.retry = match self.retry {
-            Retry::Waited(1..) | Retry::Due if self.frozen() => Retry::Due,
-            _ => Retry::Waited(0),
+        self.waited = if self.frozen() && self.waited > 0 {
+            RETRY_TICKS
+        } else {
+            0
         };
     }
 
@@ -230,12 +229,11 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
             self.failing_ticks = self.failing_ticks.saturating_add(1);
         }
         let holds = self.frozen() || !self.failures.is_empty();
-        self.retry = match self.retry {
-            Retry::Due if self.failed => Retry::Waited(0),
-            Retry::Waited(n) if holds && n.saturating_add(1) >= RETRY_TICKS => Retry::Due,
-            Retry::Waited(n) if holds => Retry::Waited(n.saturating_add(1)),
-            unchanged => unchanged,
-        };
+        if self.retrying() && self.failed {
+            self.waited = 0;
+        } else if self.retrying() || holds {
+            self.waited = self.waited.saturating_add(1);
+        }
         self.failed = false;
         self.deleted = false;
     }

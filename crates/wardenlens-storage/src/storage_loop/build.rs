@@ -151,6 +151,7 @@ impl Storage {
             unreadable_deleted: None,
             evicted: super::Evictions::default(),
             share: Share::default(),
+            hot_quarantine: None,
             observer: Box::new(NoObserver),
             snapshot: StorageSnapshot::initial(),
             quarantine_count,

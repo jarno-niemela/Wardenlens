@@ -26,6 +26,7 @@ use self::row_cap::CapCursors;
 use self::share::Share;
 use crate::config::StorageConfig;
 use crate::error::TickError;
+use crate::evict::SizedQuarantine;
 use crate::fs::Fs;
 use crate::index::SharedIndex;
 use crate::probe::{ArchiveProbe, Probe, ProbeResult, UnavailableCause, VolumeUsage};
@@ -108,6 +109,8 @@ pub struct StorageLoop<I, F, U> {
     evicted: Evictions,
     /// Who may use the actions of this tick.
     share: Share,
+    /// The quarantine of the main disk, listed once a tick, without what was deleted since.
+    hot_quarantine: Option<SizedQuarantine>,
     observer: Box<dyn Observer>,
     /// What the API reads (ticket #63): rebuilt after every tick.
     snapshot: StorageSnapshot,

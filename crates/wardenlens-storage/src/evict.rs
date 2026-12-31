@@ -59,7 +59,7 @@ impl Candidate {
 }
 
 /// Every quarantined file of a tier with its length, oldest first.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct SizedQuarantine {
     pub(crate) files: Vec<(Candidate, u64)>,
     /// Bytes of the files that were left out: they cannot be deleted now.

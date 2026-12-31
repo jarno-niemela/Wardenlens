@@ -260,7 +260,7 @@ fn the_deletion_before_a_try_to_move_is_not_held_up_by_a_retry() {
 }
 
 /// The space of deleted files comes back late, so that every new plan needs as much as the first.
-/// The quarantine is listed before the plan and once for it, and only as much goes.
+/// The quarantine is listed once, and only as much goes.
 #[test]
 fn a_plan_that_goes_on_giving_up_video_takes_the_quarantine_once_a_tick() {
     let env = Env::new();
@@ -287,8 +287,8 @@ fn a_plan_that_goes_on_giving_up_video_takes_the_quarantine_once_a_tick() {
     }));
     let lists = count(&w.state, Op::List(Tier::Hot));
     let r = w.tick();
-    // Two walks of three folders.
-    assert_eq!(count(&w.state, Op::List(Tier::Hot)) - lists, 6, "{r:?}");
+    // One walk of three folders.
+    assert_eq!(count(&w.state, Op::List(Tier::Hot)) - lists, 3, "{r:?}");
     assert!((2..10).contains(&r.quarantine_evicted), "{r:?}");
     assert!(r.deleted > 0, "{r:?}");
 }

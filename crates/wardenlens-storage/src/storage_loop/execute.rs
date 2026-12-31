@@ -9,6 +9,7 @@ use crate::fs::Fs;
 use crate::mover::Mover;
 use crate::probe::VolumeUsage;
 use crate::steps::{Kind, Reason, Step};
+use crate::stuck::Tries;
 
 impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
     /// Carry out `todo`, probing again after every action. The account of `run` is stepped with what
@@ -100,7 +101,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
 
     /// Whether the video `id` of the main disk refused before and is not to be tried now.
     fn waits(&self, id: SegmentId) -> bool {
-        self.stuck.hot.tries(&id) > 0 && !self.share.open()
+        self.stuck.hot.tries(&id) > 0 && self.share.hot_video() == Tries::Sure
     }
 
     /// Delete the oldest files of the archive while `reason` holds. One that refuses is passed over.
@@ -111,8 +112,10 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
         {
             if may_refuse && !self.share.open() {
                 // What is left of the actions is for a plan that expects nothing from such files.
-                run.tick.refusal_replans = run.tick.refusal_replans.saturating_add(1);
-                return Err(Ended::Replan);
+                if run.may_replan() {
+                    return Err(Ended::Replan);
+                }
+                break;
             }
             let effect = self.take_step(&Step { reason, ..next }, run)?;
             if effect == Effect::Done && reason == Reason::WaitingMoves {
