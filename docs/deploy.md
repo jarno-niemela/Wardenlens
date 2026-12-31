@@ -69,10 +69,11 @@ The value `mask` in these lines says how what was learned is used:
 
 | `mask` | meaning |
 |---|---|
-| `learning` | nothing is learned yet, so nothing is hidden. That takes days of running analysis; a restart or an update does not start it again |
+| `off` | a user has switched the filter of this camera off, so nothing is hidden. The learning goes on |
+| `learning` | nothing is learned yet, or all of it was removed or locked by a user, so nothing is hidden. That takes days of running analysis; a restart or an update does not start it again |
 | `active` | usual motion in the learned places is hidden |
 | `too_large` | the learned places cover more than a quarter of the picture, so nothing is hidden |
-| `loading` | what was learned before the start is not read yet, so nothing is hidden |
+| `loading` | what is stored is not read yet, or has to be read again, so nothing is hidden |
 | `not_used` | nothing is hidden for this camera until the next start; an earlier warning names the reason |
 
 A line `a place with usual motion was learned` comes when a place is added; its `mask` says whether motion there is hidden from now on. The warning `the judge of
@@ -100,7 +101,13 @@ the learning since the last save**: up to 5 minutes of something new, and up to 
 | `what is learned was not saved` | look for a full disk or another program that uses the index. It is tried every 5 minutes, and the line comes at most once an hour |
 | `what is learned of this camera is no longer saved`, `the camera was removed or shows another view` | an import, `camera learn-again` or `camera remove` changed the camera while the service ran: restart the service |
 | `reading what is known of this camera has failed` | a bug in the service, please report it. Nothing is filtered or saved for the camera until the next start: restart the service |
-| `what was learned since the last save is lost` | nothing; the stop had no time left for it. The learning goes on from the last save |
+| `the areas drawn by hand cannot be read` | they are damaged or of a later version. Some may be locked, so nothing is hidden for the camera. Use the version that wrote them, or `camera learn-again` (below) |
+| `no answer of the store says that a change of the motion mask is stored` | the line names who wanted it, what the areas and the `filter` would be after it (as below), and why it failed. If the reason leaves it open, the areas are read again at once, and `the motion mask was changed` follows if the change is stored. If the service stops before that, this line is the only one; after the start `GET /api/v1/cameras/{id}/motion-mask` shows what is stored |
+| `the store has not answered a change of the motion mask for 5 s` | look for a full or very slow disk. Nothing is hidden for the camera until there is an answer. Then `the motion mask was changed` follows, or the warning above; the warning also if the service stops before there is one |
+| `what was learned since the last save is lost` | nothing; `reason` says why: the stop had no time left for it, or it was not known which areas are stored. The learning goes on from the last save |
+
+**Who changed the mask** is in the log: one line `the motion mask was changed` for each change that is stored, with the camera, `by` (the user or the API key), the
+number of cells that are `added`, `removed` and `locked` after it, and whether the `filter` is on. A large added area can hide much, so look here if a camera shows too little.
 
 **After a camera was turned** or moved to another place, what it learned belongs to the old view and could hide events in the new one for up to 30 days
 of analysed video. A restart does not clear it. Delete it, then restart the service, because the running one filters with it until then:
@@ -110,7 +117,7 @@ docker compose exec wardenlens wardenlens camera learn-again <camera id>
 docker compose restart wardenlens
 ```
 
-Areas drawn by hand are deleted with it. The camera, its login, its recordings and its events stay, and it learns its usual motion again. The other
+Areas drawn by hand are deleted with it, and its filter is on again if it was off. The camera, its login, its recordings and its events stay, and it learns its usual motion again. The other
 cameras keep theirs.
 
 ### Motion detection per camera
@@ -449,10 +456,19 @@ Before, a login ended after 12 h without use and after 7 days at the latest.
 
 **The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings does (schema version 9). An older version then stops with
 `index schema version 9 is newer than the supported 8` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
-copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is, with one exception.
+copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is, with three exceptions.
 
 **Events of our own motion detection.** Once the index has an event that Wardenlens' own analysis raised (source `analysis`), a version from before that source cannot read it, although the
 schema version is the same. The copy of the state directory from before the update is then the way back too, as above.
+
+**What the cameras have learned.** Since the change of #917 the places with usual motion are stored in a new form. A version from before it starts and records as usual, but cannot read them. It logs
+`the stored motion mask cannot be used; the camera learns again` for each camera and overwrites them at its next save, after 5 minutes to an hour of video. Until it has learned again, often for one to four days,
+**more events are shown**; no real event is hidden by this. The areas that you drew, the recordings and the events stay. To keep what was learned, put back the copy of the state directory from before the update,
+as above; what the index got since then is lost with that. Updating again later needs no step: the new version reads the old form.
+
+**The areas of the motion mask.** Since the change of #920 the service stores the areas of a camera also when it has learned a new place, not only when somebody draws one. A version from before it cannot read
+them. It logs `the areas drawn by hand cannot be read` and hides **nothing** for such a camera, even if nobody drew any, until you update again. If you want to stay on the old version, use
+`camera learn-again` and restart the service: this deletes the areas and what was learned. No real event is hidden by this.
 
 Without a copy, version 9 can be turned back into version 8; only the motion settings are lost. **Only on version 9** (`sqlite3 index.db 'PRAGMA user_version'` prints 9), with the service
 stopped, as the owner of the file, and **with `-bail`**: without it `sqlite3` goes on after an error and can store the wrong version, and then no version opens the index.

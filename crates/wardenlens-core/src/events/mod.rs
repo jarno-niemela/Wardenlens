@@ -81,4 +81,4 @@ pub use ports::{
 };
 pub use retention::backstop_cuts;
 pub use signal::{Arrival, RawSignal, SignalSource, SignalState, SourceError, SourceItem};
-pub use verdict::{FilterReason, Verdict};
+pub use verdict::{FilterReason, Verdict, VerdictCounts};

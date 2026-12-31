@@ -37,6 +37,9 @@ pub(super) struct OpenEv {
     pub(super) second_look: bool,
     /// The last word of the judge was that the evidence is complete, and no lease came after it.
     pub(super) complete: bool,
+    /// The verdict is `None` only because the user does not want filtering. For the latch, and only
+    /// there, the event counts as filtered (ADR 0017 section 12).
+    pub(super) only_filter_off: bool,
 }
 
 /// How a pending open's activity ended before it could open (TYPE-1: a stop and a loss are one enum).

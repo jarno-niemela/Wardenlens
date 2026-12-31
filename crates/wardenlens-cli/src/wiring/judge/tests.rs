@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use wardenlens_core::camera::StreamSet;
 use wardenlens_core::events::{
     Arrival, EnginePolicy, Event, EventId, EventKind, EventLister, EventSource, RawSignal,
@@ -33,6 +33,9 @@ use crate::test_support::ThreadLog;
 
 mod adversary_824;
 mod adversary_858;
+mod adversary_920;
+mod adversary_920_r2;
+mod areas_920;
 mod faults;
 pub(in crate::wiring) mod kept;
 mod lost_video;
@@ -291,6 +294,7 @@ pub(in crate::wiring) struct World {
     ports: Ports,
     service: events::Service,
     judges: Service,
+    masks: MaskPort,
     mono: InstantClock,
     /// Added to the wall clock.
     step: Arc<std::sync::atomic::AtomicI64>,
@@ -388,7 +392,8 @@ impl World {
                 home: of.map(|of| (masks.clone(), of)),
             });
         }
-        let judges = start(inputs, service.judges(), &ending);
+        let mut judges = start(inputs, service.judges(), &ending);
+        let port = judges.port(masks, service.verdict_counts());
         let server = rig_of_events(ports.clone());
         let mut client = Client::open(&server, &server.bearers[0]).await;
         while client.message().await["type"] != "snapshot" {}
@@ -407,6 +412,7 @@ impl World {
             ports,
             service,
             judges,
+            masks: port,
             mono,
             step,
             server,

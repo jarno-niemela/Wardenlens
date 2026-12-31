@@ -23,13 +23,17 @@ pub(crate) enum Wake {
     Stop,
 }
 
-/// Logs quarantine evictions: the files are evidence of a corruption and an operator should hear
-/// about it first. Also what was deleted because it cannot be read. Counts and the tier only.
+/// Logs quarantine evictions: the files were evidence of a corruption and an operator should hear
+/// about it. Also what was deleted because it cannot be read. Counts and the tier only.
 struct LogObserver;
 
 impl Observer for LogObserver {
     fn quarantine_eviction(&self, tier: Tier, files: usize) {
-        tracing::warn!(?tier, files, "quarantined files are about to be evicted");
+        tracing::warn!(
+            ?tier,
+            files,
+            "quarantined files were deleted: the disk needed the space"
+        );
     }
 
     fn unreadable_deleted(&self, files: usize) {

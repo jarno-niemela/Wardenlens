@@ -22,7 +22,7 @@ use super::*;
 
 const MODES: [Mode; 2] = [Mode::Day, Mode::Infrared];
 
-fn hit(cells: &CellSet, size: u8) -> Hits {
+pub(super) fn hit(cells: &CellSet, size: u8) -> Hits {
     let mut hits = all_hit(0);
     for (cell, peak) in Cell::all().zip(hits.as_flattened_mut()) {
         *peak = if cells.contains(cell) { size } else { 0 };
@@ -30,7 +30,7 @@ fn hit(cells: &CellSet, size: u8) -> Hits {
     hits
 }
 
-fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
+pub(super) fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
     let all = marks.iter().flat_map(|(mark, cells)| {
         let places: Vec<_> = cells.iter().collect();
         places
@@ -41,7 +41,7 @@ fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
 }
 
 /// One slot in which these cells were hit.
-fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
+pub(super) fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
     let finished = Finished {
         hits: hit(cells, 9),
         is_crowded: false,
@@ -51,14 +51,14 @@ fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
 }
 
 /// Goes to the last slot of the block and ends it.
-fn end_block(mask: &mut MotionMask) -> SlotEnd {
+pub(super) fn end_block(mask: &mut MotionMask) -> SlotEnd {
     (mask.history.hour, mask.history.slot) = (7, 11);
     slot(mask, Mode::Day, &QUIET)
 }
 
 /// What a place needs to be learned: 2 hours in each of 4 blocks. Returns the ends of
 /// the slots with hits.
-fn teach(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> Vec<SlotEnd> {
+pub(super) fn teach(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> Vec<SlotEnd> {
     let mut ends = Vec::new();
     for _ in 0..4 {
         for _ in 0..2 {
@@ -401,15 +401,44 @@ fn edited_areas_are_those_of_the_mask_after_the_edit() {
     assert_eq!(mask.areas().revision(), stored.revision());
 }
 
-fn restarted(mask: &MotionMask) -> MotionMask {
+/// The write of the new cells is lost, or another one with other marks is stored instead.
+#[test]
+fn cells_that_became_new_are_still_new_when_the_areas_are_read_again() {
+    let (left, right) = (block(5, 5, 2, 2), block(20, 5, 2, 2));
+    for mode in MODES {
+        let mut mask = MotionMask::new();
+        let old = mask.areas().clone();
+        let _ = teach(&mut mask, mode, &union(&[left, right]));
+        let now = mask.areas().clone();
+        assert!(!mask.reread_areas(now.clone()), "nothing to store");
+        assert_eq!(*mask.areas(), now);
+
+        let mut same = mask.clone();
+        assert!(same.reread_areas(old.clone()), "they have to be stored");
+        assert_eq!(same.new_cells(mode), union(&[left, right]));
+
+        let removed = {
+            let mut other = MotionMask::new();
+            other.edit_areas(&edit(&[(Removed, left)]));
+            other.areas().clone()
+        };
+        assert!(mask.reread_areas(removed));
+        assert_eq!(mask.new_cells(mode), right, "only what is still learned");
+        assert_eq!(*mask.learned(mode), right);
+        assert_eq!(mask.areas().revision(), 1);
+    }
+}
+
+pub(super) fn restarted(mask: &MotionMask) -> MotionMask {
     let mut back = MotionMask::from_bytes(&mask.to_bytes()).unwrap();
     let areas = UserAreas::from_bytes(&mask.areas().to_bytes()).unwrap();
     assert!(!back.restore_areas(areas), "nothing changed");
     back
 }
 
+/// It is less than the default of 10, so it also stays after 90 blocks without a hit.
 #[test]
-fn a_measured_size_in_an_added_area_stays_until_the_area_is_removed() {
+fn a_measured_size_below_the_default_stays_until_the_area_is_removed() {
     let place = block(5, 10, 5, 4);
     let cell = Cell::new(6, 11).unwrap();
     let size = |mask: &MotionMask| MODES.map(|mode| mask.usual_size(mode, cell));
@@ -507,10 +536,13 @@ fn cells_that_are_not_added_age_as_before() {
             expected.hours.rotate_right(1);
             (expected.hours[0], expected.slots) = (0, 0);
             expected.idle += 1;
+            expected.since_hit = 91.min(expected.since_hit + 1);
+            let (since_hit, smaller) = (expected.since_hit, expected.smaller);
             if expected.idle > 90 {
                 expected = CellHistory::EMPTY;
                 if added.contains(cell) {
-                    expected.size = was.size;
+                    (expected.size, expected.since_hit) = (was.size, since_hit);
+                    expected.smaller = smaller;
                     kept += u32::from(was.size > 0);
                 } else {
                     cleared += u32::from(was.size > 0);

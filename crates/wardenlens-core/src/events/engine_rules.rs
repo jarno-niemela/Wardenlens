@@ -125,6 +125,7 @@ impl Shared {
             verdict: k.opening_verdict(now),
             second_look: false,
             complete: false,
+            only_filter_off: false,
         };
         self.emit(out, who, &e, Change::Opened, None, p.started);
         k.ev = Some(e);
@@ -182,7 +183,7 @@ impl Shared {
                     .unwrap_or(0)
                     .saturating_add(i64::try_from(self.max_open_ms()).unwrap_or(i64::MAX));
                 self.close(out, who, k, end, EndReason::MaxDuration, d);
-                // A filtered event does not silence its sources (ADR 0017 section 6).
+                // An event that is filtered, or would be, does not silence its sources (ADR 0017 section 6).
                 self.latched_by_last(out, who, k, newly, (wall, d));
                 self.counters.latches_set = self
                     .counters

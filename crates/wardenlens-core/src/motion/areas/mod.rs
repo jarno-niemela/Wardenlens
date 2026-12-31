@@ -28,7 +28,7 @@ mod edit_tests;
 
 pub use bytes::{AREAS_BYTES, AreasBytesError};
 pub use edit::{AreaMark, AreasEdit, AreasEditError};
-pub(super) use sizes::AddedSizes;
+pub(super) use sizes::{AddedSizes, Measured};
 
 use super::constants::{COLUMNS, ROWS};
 use super::grid::{Cell, CellSet, PerCell};
@@ -52,8 +52,9 @@ pub enum FilterSwitch {
 /// The areas of one camera, and what belongs to them. The default is a camera for which
 /// nobody ever changed anything.
 ///
-/// The [`filter`](Self::filter) switch is only kept here: **the mask and the judge do not
-/// look at it**, so whoever feeds the judge has to obey it.
+/// The [`filter`](Self::filter) switch is only kept here: **the mask does not look at it**,
+/// the judge
+/// does ([`MotionJudge::observe`](super::MotionJudge::observe)).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UserAreas {
     filter: FilterSwitch,
@@ -62,8 +63,11 @@ pub struct UserAreas {
     added: CellSet,
     locked: CellSet,
     removed: CellSet,
-    /// The block in which a cell was removed; 0 for one that is not.
+    /// The block in which a cell was removed; 0 for one that never was.
     removed_in: Box<PerCell<u32>>,
+    /// The removals whose time ended since the last edit, with their blocks in
+    /// `removed_in`. A page can still show them as removed.
+    ended: CellSet,
     /// The learned cells no admin has seen yet.
     new_by_day: CellSet,
     new_in_infrared: CellSet,
@@ -100,10 +104,16 @@ impl UserAreas {
     }
 
     /// Replaces all marks and the switch in block `block`. A cell that stays removed
-    /// keeps its date, or each edit elsewhere would prolong it.
+    /// keeps its date, or each edit elsewhere would prolong it. For the same reason a
+    /// removal that has ended while the page of the user was open does not begin again.
     pub(super) fn edit(&mut self, edit: &AreasEdit, block: u32) {
-        let (before, dates) = (self.removed, self.removed_in.clone());
-        self.set_removed(edit.removed.iter().map(|cell| {
+        let (before, ended, dates) = (self.removed, self.ended, self.removed_in.clone());
+        let is_left_over = |cell: &Cell| {
+            let end = at(&dates, *cell).saturating_add(REMOVED_BLOCKS);
+            ended.contains(*cell) && edit.read_in.is_some_and(|read| read < end)
+        };
+        let removed = edit.removed.iter().filter(|cell| !is_left_over(cell));
+        self.set_removed(removed.map(|cell| {
             let date = before.contains(cell).then(|| at(&dates, cell));
             (cell, date.unwrap_or(block))
         }));
@@ -117,15 +127,30 @@ impl UserAreas {
     /// from before the learned mask was lost and its blocks began anew. It counts as
     /// `block`, or the mark would stay for as long as the old mask had lived.
     pub(super) fn pass_to(&mut self, block: u32) {
-        let (before, dates) = (self.removed, self.removed_in.clone());
+        let (before, ended, dates) = (self.removed, self.ended, self.removed_in.clone());
         let removed = before.iter();
         let removed = removed.map(|cell| (cell, at(&dates, cell).min(block)));
-        self.set_removed(removed.filter(|(_, date)| block.saturating_sub(*date) < REMOVED_BLOCKS));
+        let is_over = |date: u32| block.saturating_sub(date) >= REMOVED_BLOCKS;
+        let (over, removed): (Vec<_>, Vec<_>) = removed.partition(|(_, date)| is_over(*date));
+        self.set_removed(removed.into_iter());
+        // The areas are stored before the learned value, so after a crash in between it is the block
+        // before the end again. Any earlier one means that the blocks began anew.
+        let is_kept = |date: u32| {
+            is_over(date) || block.saturating_add(1) == date.saturating_add(REMOVED_BLOCKS)
+        };
+        let ended = ended.iter().map(|cell| (cell, at(&dates, cell)));
+        self.set_ended(ended.filter(|(_, date)| is_kept(*date)).chain(over));
     }
 
     /// Notes cells that were just learned.
     pub(super) fn add_new(&mut self, mode: Mode, cells: &CellSet) {
         self.new_mut(mode).add(cells);
+    }
+
+    /// Takes over the new cells of `before`.
+    pub(super) fn keep_new_of(&mut self, before: &Self) {
+        self.new_by_day.add(&before.new_by_day);
+        self.new_in_infrared.add(&before.new_in_infrared);
     }
 
     /// Forgets those new cells that are not learned any more.
@@ -159,10 +184,18 @@ impl UserAreas {
     }
 
     fn set_removed(&mut self, dated: impl Iterator<Item = (Cell, u32)>) {
-        self.removed = CellSet::EMPTY;
+        (self.removed, self.ended) = (CellSet::EMPTY, CellSet::EMPTY);
         *self.removed_in = [[0; COLUMNS]; ROWS];
         for (cell, block) in dated {
             self.removed.add(&CellSet::from_iter([cell]));
+            put(&mut self.removed_in, cell, block);
+        }
+    }
+
+    /// Call it after [`set_removed`](Self::set_removed), which forgets them.
+    fn set_ended(&mut self, dated: impl Iterator<Item = (Cell, u32)>) {
+        for (cell, block) in dated {
+            self.ended.add(&CellSet::from_iter([cell]));
             put(&mut self.removed_in, cell, block);
         }
     }

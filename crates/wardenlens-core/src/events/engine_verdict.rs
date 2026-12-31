@@ -42,6 +42,24 @@ pub(super) struct Kept {
     latched: u8,
 }
 
+/// What the judge says of an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Word {
+    /// `complete`: the judge has seen all there is.
+    Judged { verdict: Verdict, complete: bool },
+    /// It is shown only because the user does not want filtering, so its evidence is never complete.
+    FilterOff,
+}
+
+impl Word {
+    const fn verdict(self) -> Verdict {
+        match self {
+            Self::Judged { verdict, .. } => verdict,
+            Self::FilterOff => Verdict::None,
+        }
+    }
+}
+
 impl Kept {
     /// Whether the event is still kept at `now`. A pending one stays until its own deadline, which is
     /// never later, has made it `None`.
@@ -61,6 +79,7 @@ enum Turn {
 impl OpenEv {
     /// Asks for verdict `to`. The only place that changes the verdict of an event after its open.
     fn turn(&mut self, to: Verdict) -> Turn {
+        self.only_filter_off = false;
         if self.verdict == to {
             // `Pending` again is how the judge says that a second look is running; for any other
             // verdict, which never becomes `Pending` again, the mark means nothing.
@@ -74,9 +93,10 @@ impl OpenEv {
         }
     }
 
-    /// True while a lost analysis would change the verdict.
+    /// True while a lost analysis would change the verdict, or what follows at `max_open`.
     fn needs_analysis(&self) -> bool {
-        self.verdict.may_become(Verdict::None) && !self.stays_filtered()
+        let is_lost = self.verdict.may_become(Verdict::None) && !self.stays_filtered();
+        is_lost || self.only_filter_off
     }
 
     /// Another source has joined, so complete evidence keeps nothing any more. If the lease is over, the
@@ -92,6 +112,19 @@ impl OpenEv {
     /// there is complete. A source that joins later ends this.
     fn stays_filtered(&self) -> bool {
         self.complete && self.seen.is_only_analysis() && self.verdict.filter_reason().is_some()
+    }
+
+    /// Whether the event must not silence its sources: it is hidden, or only the user's switch shows it.
+    fn silences_nobody(&self) -> bool {
+        self.verdict.filter_reason().is_some() || self.only_filter_off
+    }
+
+    /// Notes what else the judge said with a verdict, after asking for that made `turn` of it. `was`: only the switch
+    /// showed the event before.
+    fn heed(&mut self, word: Word, turn: Turn, was: bool) {
+        self.complete =
+            matches!(word, Word::Judged { complete: true, .. }) && turn != Turn::Refused;
+        self.only_filter_off = word == Word::FilterOff && (turn == Turn::Changed || was);
     }
 
     /// When a pending verdict runs out; `None` for any other verdict.
@@ -191,6 +224,7 @@ impl KeyState {
         if !self.stands_at_close(e, now) {
             e.turn(Verdict::None);
         }
+        e.only_filter_off &= self.is_fresh(now);
     }
 }
 
@@ -267,21 +301,22 @@ impl Shared {
         self.settle_without_lease(out, who, k, now);
     }
 
-    /// Applies a verdict for event `id` of the key, open or kept, that arrived at `now`. `complete`:
-    /// the judge has seen all there is.
+    /// Applies what the judge said of event `id` of the key, open or kept, that arrived at `now`.
     pub(super) fn judge(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
         id: EventId,
-        (to, complete): (Verdict, bool),
+        word: Word,
         (wall, now): (UnixMs, u64),
     ) {
         k.forget_kept(now);
+        let to = word.verdict();
         let turn = if let Some(e) = k.ev.as_mut().filter(|e| e.id == id) {
+            let was = e.only_filter_off;
             let turn = self.change_verdict(out, who, e, None, to, wall);
-            e.complete = complete && turn != Turn::Refused;
+            e.heed(word, turn, was);
             Some(turn)
         } else if let Some(kept) = k.kept.iter_mut().find(|kept| kept.ev.id == id) {
             let hide = to.filter_reason().is_some();
@@ -289,9 +324,11 @@ impl Shared {
                 kept.ev.complete = false;
                 Some(Turn::Refused)
             } else {
+                let was = kept.ev.only_filter_off;
                 let turn = self.change_verdict(out, who, &mut kept.ev, Some(kept.end), to, wall);
-                kept.ev.complete = complete && turn != Turn::Refused;
-                if hide && turn == Turn::Changed {
+                kept.ev.heed(word, turn, was);
+                let only_switch_shows = word == Word::FilterOff && kept.fresh;
+                if (hide || only_switch_shows) && turn == Turn::Changed {
                     let (latched, end) = (kept.latched, kept.end.0);
                     self.unlatch(out, who, k, latched, wall.max(end), now);
                 }
@@ -309,8 +346,8 @@ impl Shared {
         }
     }
 
-    /// The event that closed last, at instant `d`, latched `sources`. If it is filtered they are
-    /// released at once; otherwise a late `filtered` within its 30 s releases them.
+    /// The event that closed last, at instant `d`, latched `sources`. If it is filtered, or would be, they
+    /// are released at once; otherwise a late `filtered` within its 30 s releases them.
     ///
     /// `wall` is `d` on the clock of the input that fired the close, not the stored end, which is
     /// counted from the old start: a step of the wall clock would never heal in endless motion. It is
@@ -327,7 +364,7 @@ impl Shared {
         let Some(kept) = k.kept.back_mut() else {
             return; // not a judged kind
         };
-        if kept.ev.verdict.filter_reason().is_some() {
+        if kept.ev.silences_nobody() {
             // It was judged after its open, so `d` is after the open too.
             let start = wall.unwrap_or(kept.end.0);
             self.unlatch(out, who, k, sources, start, d);
@@ -336,7 +373,7 @@ impl Shared {
         }
     }
 
-    /// The event that latched `latched` is hidden now, and a hidden event must not silence a source:
+    /// The event that latched `latched` is hidden now, or would be, and so must not silence a source:
     /// those still latched count as active again from `now`.
     fn unlatch(
         &mut self,
@@ -484,12 +521,12 @@ impl Engine {
         }
     }
 
-    /// `EngineInput::Judged`.
+    /// `EngineInput::Judged` and `EngineInput::FilterOff`.
     pub(super) fn judged(
         &mut self,
         id: EventId,
         camera: &CameraId,
-        verdict: (Verdict, bool),
+        word: Word,
         at: Arrival,
         out: &mut Vec<Transition>,
     ) {
@@ -510,7 +547,7 @@ impl Engine {
                 camera,
                 kind: JUDGED_KIND,
             };
-            self.shared.judge(out, who, k, id, verdict, (at.wall, m));
+            self.shared.judge(out, who, k, id, word, (at.wall, m));
             sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
         } else {
             c.verdicts_unknown_event = c.verdicts_unknown_event.saturating_add(1);

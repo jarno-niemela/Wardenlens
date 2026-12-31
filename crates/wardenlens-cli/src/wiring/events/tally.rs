@@ -3,33 +3,21 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::events::{Event, EventId, FilterReason, Verdict};
+use wardenlens_core::events::{Event, EventId, FilterReason, Verdict, VerdictCounts};
 
 /// Closed events per camera that a late verdict can still move from one count to another. The engine keeps
 /// at most 14 for one.
 const MOVABLE: usize = 16;
 
-/// The closed `motion` events of one camera, by their verdict now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct VerdictCounts {
-    pub(crate) real: u64,
-    /// Shown without a judgement: no analysis, no evidence in time, or doubt.
-    pub(crate) none: u64,
-    /// By [`FilterReason`], in the order of [`FilterReason::ALL`].
-    pub(crate) filtered: [u64; FilterReason::ALL.len()],
-}
-
-impl VerdictCounts {
-    /// `None` for `Pending`, which is no result.
-    fn of(&mut self, verdict: Verdict) -> Option<&mut u64> {
-        match verdict {
-            Verdict::Pending => None,
-            Verdict::Real => Some(&mut self.real),
-            Verdict::None => Some(&mut self.none),
-            Verdict::Filtered(reason) => {
-                let place = FilterReason::ALL.iter().position(|r| *r == reason)?;
-                self.filtered.get_mut(place)
-            }
+/// The count of a verdict; `None` for `Pending`, which is no result.
+fn count_of(counts: &mut VerdictCounts, verdict: Verdict) -> Option<&mut u64> {
+    match verdict {
+        Verdict::Pending => None,
+        Verdict::Real => Some(&mut counts.real),
+        Verdict::None => Some(&mut counts.none),
+        Verdict::Filtered(reason) => {
+            let place = FilterReason::ALL.iter().position(|r| *r == reason)?;
+            counts.filtered.get_mut(place)
         }
     }
 }
@@ -58,7 +46,7 @@ impl Tally {
             return;
         };
         if let Some((_, counted)) = latest.iter_mut().find(|(known, _)| *known == id) {
-            if let Some(count) = counts.of(std::mem::replace(counted, now)) {
+            if let Some(count) = count_of(counts, std::mem::replace(counted, now)) {
                 *count = count.saturating_sub(1);
             }
         } else {
@@ -67,7 +55,7 @@ impl Tally {
             }
             latest.push_back((id, now));
         }
-        if let Some(count) = counts.of(now) {
+        if let Some(count) = count_of(counts, now) {
             *count = count.saturating_add(1);
         }
     }

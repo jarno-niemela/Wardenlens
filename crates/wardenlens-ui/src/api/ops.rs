@@ -143,6 +143,29 @@ pub const GET_CAMERA: Op = Op {
     response: Some("CameraDto"),
 };
 
+/// `GET /api/v1/cameras/{id}/motion-mask`: what the false-alarm filter of a camera does and has learned (#912).
+pub const GET_MOTION_MASK: Op = Op {
+    id: "get_motion_mask",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/cameras/{id}/motion-mask"),
+    path_params: &["id"],
+    query: &[],
+    request: None,
+    response: Some("MotionMaskDto"),
+};
+
+/// `PUT /api/v1/cameras/{id}/motion-mask`: replaces the areas and the switch of the filter, for an admin. It answers once
+/// they are stored.
+pub const PUT_MOTION_MASK: Op = Op {
+    id: "put_motion_mask",
+    kind: OpKind::Http(Method::Put),
+    path: OpPath::new("/api/v1/cameras/{id}/motion-mask"),
+    path_params: &["id"],
+    query: &[],
+    request: Some("MotionMaskRequest"),
+    response: Some("MotionMaskDto"),
+};
+
 /// `GET /api/v1/recordings`.
 pub const LIST_RECORDINGS: Op = Op {
     id: "list_recordings",
@@ -435,6 +458,8 @@ pub const OPS: &[Op] = &[
     HEALTH,
     LIST_CAMERAS,
     GET_CAMERA,
+    GET_MOTION_MASK,
+    PUT_MOTION_MASK,
     LIST_RECORDINGS,
     GET_SESSION,
     LOGIN,

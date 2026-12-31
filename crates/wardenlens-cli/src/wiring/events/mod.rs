@@ -67,7 +67,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::SignalSource;
 use wardenlens_core::events::{
     Engine, EngineCounters, EnginePolicy, EventCursor, EventFilter, EventLimit, EventListError,
-    EventLister, EventPage, EventSource, EventStore, EventSubscribe, Subscription,
+    EventLister, EventPage, EventSource, EventStore, EventSubscribe, Subscription, VerdictCounts,
 };
 use wardenlens_core::storage::StorageSnapshot;
 use wardenlens_core::time::{Clock, UnixMs};
@@ -322,6 +322,20 @@ impl Service {
     pub(crate) fn has_unwritten(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let hub = Arc::clone(&self.hub);
         move || !hub.queue_idle()
+    }
+
+    /// Tells how the `motion` events of a camera ended since the start.
+    pub(crate) fn verdict_counts(
+        &self,
+    ) -> impl Fn(&CameraId) -> VerdictCounts + Send + Sync + 'static {
+        let hub = Arc::clone(&self.hub);
+        move |camera| {
+            let counts = hub
+                .verdict_counts()
+                .into_iter()
+                .find(|(of, _)| of == camera);
+            counts.map_or_default(|(_, counts)| counts)
+        }
     }
 
     /// Where the judges of the cameras send. The engine reads it once the start-up recovery is done.

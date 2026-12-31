@@ -79,10 +79,10 @@ fn a_failure_says_what_can_be_done_and_success_says_so() {
     );
 }
 
-/// Until #912 there is no page that shows the mask of a camera.
 #[test]
-fn there_is_no_link_to_a_page_that_does_not_exist() {
-    assert_eq!(mask_link("cam-1"), None);
+fn the_link_goes_to_the_filter_page_of_the_camera_of_the_event() {
+    assert_eq!(mask_link("cam-1").as_deref(), Some("/cameras/cam-1/filter"));
+    assert_eq!(mask_link("../cam-1"), None, "never a link to elsewhere");
 }
 
 /// The socket can tell that it was stored after the request had failed, and before.

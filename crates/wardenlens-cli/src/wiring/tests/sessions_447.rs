@@ -11,25 +11,30 @@ use wardenlens_core::user::{PasswordHash, Role, Username};
 /// Serialises the tests that read the log (see `ui_289::LOGS`).
 static LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const PASSWORD: &str = "synthetic-pass-12";
+pub(super) const PASSWORD: &str = "synthetic-pass-12";
 /// The Argon2id hash of [`PASSWORD`] at the current cost (m=64 MiB, t=3, p=1), salt of seven bytes.
 const PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$BwcHBwcHBwcHBwcHBwcHBw$C8a9U7dUMjWJSgCT2jkM0bCjecMhqTa0YLU4Spo/eWI";
 
 /// Adds the synthetic user `alice` to the site's index (the service is not running).
 fn add_alice(site: &Site) {
+    add_user(site, "alice", Role::Admin);
+}
+
+/// Adds a user with [`PASSWORD`].
+pub(super) fn add_user(site: &Site, name: &str, role: Role) {
     let mut index = Index::open(site.config.database_path()).unwrap();
     index
         .add_user(&NewUser {
-            name: Username::parse("alice").unwrap(),
-            role: Role::Admin,
+            name: Username::parse(name).unwrap(),
+            role,
             password_hash: PasswordHash::new(PHC).unwrap(),
             now: UnixMs::new(1_700_000_000_000).unwrap(),
         })
         .unwrap();
 }
 
-struct Reply {
-    status: u16,
+pub(super) struct Reply {
+    pub(super) status: u16,
     head: String,
     body: String,
 }
@@ -45,13 +50,13 @@ impl Reply {
             .collect()
     }
 
-    fn json(&self) -> serde_json::Value {
+    pub(super) fn json(&self) -> serde_json::Value {
         serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null)
     }
 }
 
 /// One request on its own connection; `headers` are written as given.
-async fn request(
+pub(super) async fn request(
     addr: SocketAddr,
     method: &str,
     path: &str,
@@ -97,7 +102,7 @@ async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
 }
 
-async fn login(addr: SocketAddr, user: &str, password: &str) -> Reply {
+pub(super) async fn login(addr: SocketAddr, user: &str, password: &str) -> Reply {
     let origin = format!("http://{addr}");
     let body = serde_json::json!({"username": user, "password": password}).to_string();
     request(
@@ -111,7 +116,7 @@ async fn login(addr: SocketAddr, user: &str, password: &str) -> Reply {
 }
 
 /// The `name=value` pair of the cookie a reply sets.
-fn cookie_pair(r: &Reply) -> String {
+pub(super) fn cookie_pair(r: &Reply) -> String {
     let set = r.headers("set-cookie");
     assert_eq!(set.len(), 1, "{:?}", r.head);
     set[0].split(';').next().unwrap().to_owned()

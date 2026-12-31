@@ -513,8 +513,8 @@ async fn a_failing_sub_session_never_affects_the_main_stream() {
 }
 
 /// `tuning` with a stop that has 8 s, a time that a busy host can meet, and in which nothing but the stop ends a viewer or his
-/// wait: HTTP waits 30 s for open requests (5 s in the product) and a viewer as long for the first picture (8 s). A sub session
-/// stays 30 s without a viewer.
+/// wait: HTTP waits 30 s for open requests (5 s in the product) and a viewer 25 s for the first picture (8 s): the API cuts the 30 s
+/// asked for here to its request timeout less 5 s. A sub session stays 30 s without a viewer.
 pub(super) fn only_the_stop_ends_a_viewer(tuning: &mut Tuning) {
     tuning.shutdown_deadline = Duration::from_secs(8);
     tuning.http.grace = Duration::from_secs(30);

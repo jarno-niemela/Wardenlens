@@ -168,6 +168,19 @@ pub(crate) const ROUTES: &[Row] = &[
     ),
     // Live video (ADR 0008 section 4) and the clip and recap routes (section 10): media `GET`s
     // whose `HEAD` is refused.
+    // The motion mask (ADR 0017 section 8): any user sees it, an admin changes it.
+    row(
+        Method::GET,
+        "/api/v1/cameras/{id}/motion-mask",
+        Access::Viewer,
+        Csrf::Never,
+    ),
+    row(
+        Method::PUT,
+        "/api/v1/cameras/{id}/motion-mask",
+        Access::Admin,
+        Csrf::Always,
+    ),
     stream_row("/api/v1/cameras/{id}/live"),
     ws_stream_row("/api/v1/cameras/{id}/live/ws"),
     stream_row("/api/v1/cameras/{id}/clip"),

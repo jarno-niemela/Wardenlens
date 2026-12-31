@@ -14,7 +14,7 @@ use super::super::scene::{Dice, union};
 use super::super::track::Tracker;
 use super::super::{Activity, Report, ValidFrame};
 use super::MotionMask;
-use super::constants::{HOUR_SLOTS, SLOT_FRAMES};
+use super::constants::{BLOCK_HOURS, HOUR_SLOTS, SLOT_FRAMES};
 use super::history::History;
 use super::slot::{Finished, Hits, Slot};
 
@@ -123,13 +123,26 @@ pub(in crate::motion) fn mask_from(slots: &[Hits], hours: &[u32], per_hour: u8) 
 
 /// Slots by day with these hits, for a mask that already has areas. 96 are a block.
 pub(in crate::motion) fn live(mask: &mut MotionMask, slots: &[Hits]) {
+    live_in(mask, Mode::Day, slots);
+}
+
+/// The same in one of the modes.
+pub(in crate::motion) fn live_in(mask: &mut MotionMask, mode: Mode, slots: &[Hits]) {
     for hits in slots {
         let finished = Finished {
             hits: *hits,
             is_crowded: false,
             blocked: None,
         };
-        let _ = mask.learn(Mode::Day, &finished, false);
+        let _ = mask.learn(mode, &finished, false);
+    }
+}
+
+/// Ends this many blocks, the running one first. Nothing moves in them.
+pub(in crate::motion) fn pass_blocks(mask: &mut MotionMask, blocks: u32) {
+    for _ in 0..blocks {
+        (mask.history.hour, mask.history.slot) = (BLOCK_HOURS - 1, HOUR_SLOTS - 1);
+        live(mask, &[all_hit(0)]);
     }
 }
 

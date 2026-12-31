@@ -5,6 +5,7 @@
 )]
 
 use super::super::activity::{Activity, LightStep, Report, StepCause, ValidFrame};
+use super::super::areas::{AreasEdit, FilterSwitch};
 use super::super::grid::CellSet;
 use super::super::mask::MotionMask;
 use super::super::mask::scenes::{Clip, QUIET, area, cloth, mask_of};
@@ -89,6 +90,13 @@ impl Stage {
         let mut stage = Self::new(mask);
         stage.play(&[QUIET; 40]);
         stage
+    }
+
+    /// The user turns the filter on or off, and has no areas.
+    pub(super) fn set_filter(&mut self, filter: FilterSwitch) {
+        let edit = AreasEdit::new([], filter).unwrap();
+        self.mask.edit_areas(&edit);
+        self.judge.heed_areas(self.mask.areas());
     }
 
     /// The camera gets a new analyser, which counts frames and tracks from 0.

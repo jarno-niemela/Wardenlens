@@ -6,6 +6,14 @@
 //! also carries the session, because a request id is only unique within what one target reports, and a target
 //! that detaches takes its requests with it (a request of a closed popup would otherwise stay for ever).
 //!
+//! **A document that is replaced takes its requests with it too.** Chrome does not say how a request ended that was still
+//! open when its document went away: neither `loadingFinished` nor `loadingFailed` comes, although the server has answered
+//! (#908). So [`InFlight::navigated`] drops them when the next document is there.
+//!
+//! **The load of a page that another one overtook goes then too** (#931): the request for a document that was already shown,
+//! or that was sent before the request for the one that is shown now. It does not go as soon as the later request is sent:
+//! a download, a 204 or an abort shows nothing, and the older page goes on loading.
+//!
 //! **Long-lived requests are excluded**, because they never finish: by URL **path** (the query is ignored) and by
 //! resource type. [`EXCLUDED_PATHS`] and [`EXCLUDED_TYPES`] are the one list; a new streaming route adds itself
 //! to it in the same change (M18: an `EventSource` and a streaming `fetch` both stayed in the set for ever).
@@ -96,14 +104,28 @@ pub(crate) const MAX_OPEN: usize = 10_000;
 /// The most entries a failure message lists.
 pub(crate) const LISTED: usize = 20;
 
+/// A request that has not ended.
+#[derive(Debug, Default)]
+struct Open {
+    /// Cut and escaped for a failure message.
+    url: String,
+    frame: String,
+    /// The document that sent it. The request for a document itself has the id of its own loader here.
+    loader: String,
+    /// Its place among all requests; a redirect keeps it.
+    order: u64,
+    /// The request for a document that its frame has shown.
+    is_shown: bool,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Sessions that went past [`MAX_OPEN`], with how many requests were not tracked. **Sticky**: an end of a
     /// request that is not in the set says nothing about one that was never put in it, so the entry stays (and
     /// the set stays non-empty) until the session detaches.
     overflow: BTreeMap<String, u64>,
-    /// `(session, requestId)` to the URL, cut and escaped for a failure message.
-    open: BTreeMap<(String, String), String>,
+    /// By `(session, requestId)`.
+    open: BTreeMap<(String, String), Open>,
     /// How many ids were ever inserted (a repeat of a redirect counts once).
     inserted: u64,
 }
@@ -127,14 +149,48 @@ impl InFlight {
         if is_excluded(url, kind) {
             s.open.remove(&key);
         } else if let Some(known) = s.open.get_mut(&key) {
-            *known = peer_text(url);
+            known.url = peer_text(url);
         } else if s.open.len() >= MAX_OPEN {
             let n = s.overflow.entry(session.to_owned()).or_insert(0);
             *n = n.saturating_add(1);
         } else {
-            s.open.insert(key, peer_text(url));
             s.inserted = s.inserted.saturating_add(1);
+            let request = Open {
+                url: peer_text(url),
+                order: s.inserted,
+                ..Open::default()
+            };
+            s.open.insert(key, request);
         }
+    }
+
+    /// Notes the frame and the document (`loaderId`) that sent an open request.
+    pub(crate) fn sent_by(&self, session: &str, id: &str, frame: &str, loader: &str) {
+        let key = (session.to_owned(), id.to_owned());
+        if let Some(request) = self.lock().open.get_mut(&key) {
+            frame.clone_into(&mut request.frame);
+            loader.clone_into(&mut request.loader);
+        }
+    }
+
+    /// `Page.frameNavigated`: `frame` shows the document `loader` now, and what the one before it had open is over. With the
+    /// top frame every frame inside it went away. A request for a document that `frame` is to show later stays: one that
+    /// was not shown yet and was sent after the request for `loader`, when that one is still known.
+    pub(crate) fn navigated(&self, session: &str, frame: &str, loader: &str, is_top: bool) {
+        let mut s = self.lock();
+        let shown = s.open.get_mut(&(session.to_owned(), loader.to_owned()));
+        let shown_order = shown.map_or(0, |request| {
+            request.is_shown = true;
+            request.order
+        });
+        s.open.retain(|(owner, id), request| {
+            let is_inside = owner == session && (is_top || request.frame == frame);
+            let is_next = request.frame == frame
+                && request.loader == *id
+                && !request.is_shown
+                && request.order > shown_order;
+            !is_inside || request.loader == loader || is_next
+        });
     }
 
     /// `Network.loadingFinished` and `Network.loadingFailed`. Never touches the overflow.
@@ -161,7 +217,12 @@ impl InFlight {
     /// [`MAX_OPEN`]. Empty when nothing is in flight.
     pub(crate) fn summary(&self) -> Vec<String> {
         let s = self.lock();
-        let mut out: Vec<String> = s.open.values().take(LISTED).cloned().collect();
+        let mut out: Vec<String> = s
+            .open
+            .values()
+            .take(LISTED)
+            .map(|r| r.url.clone())
+            .collect();
         if s.open.len() > LISTED {
             out.push(format!("and {} more", s.open.len().saturating_sub(LISTED)));
         }
@@ -176,7 +237,7 @@ impl InFlight {
 
     /// The URLs still in flight, for the failure message of a wait.
     pub(crate) fn listed(&self) -> Vec<String> {
-        self.lock().open.values().cloned().collect()
+        self.lock().open.values().map(|r| r.url.clone()).collect()
     }
 
     /// How many requests were ever counted (a diagnostic: it shows that the events arrive).

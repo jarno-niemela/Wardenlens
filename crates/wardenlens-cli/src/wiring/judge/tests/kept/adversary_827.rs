@@ -53,6 +53,23 @@ impl MaskStore for OnDisk {
             Ok(())
         })
     }
+
+    fn save_areas(
+        &self,
+        _of: &Registration,
+        expected: AreasRevision,
+        _areas: Vec<u8>,
+    ) -> Answer<AreasRevision> {
+        Box::pin(async move { Ok(AreasRevision::new(expected.get() + 1)) })
+    }
+
+    fn is_registered(&self, _of: &Registration) -> Answer<bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn has_camera(&self, _id: &CameraId) -> Answer<bool> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 async fn desk_on(drive: &OnDisk) -> Desk {

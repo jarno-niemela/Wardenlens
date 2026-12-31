@@ -68,6 +68,8 @@ pub(crate) struct State {
     pub(crate) pinned: Vec<(Tier, &'static str)>,
     /// Single files (by name) that cannot be unlinked.
     pub(crate) pinned_files: HashSet<(Tier, String)>,
+    /// How often one of these refused.
+    pub(crate) refused: usize,
     /// Below these top directories every call fails with `EACCES`: what a folder with another
     /// owner does. The root itself still works.
     pub(crate) locked: Vec<(Tier, &'static str)>,
@@ -215,11 +217,12 @@ impl Fs for FaultFs {
         self.check(Op::Unlink(tier))?;
         self.enter(tier, dir)?;
         let pinned = {
-            let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            s.pinned
-                .iter()
-                .any(|(t, top)| *t == tier && dir.first() == Some(top))
-                || s.pinned_files.contains(&(tier, name.to_owned()))
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut dirs = s.pinned.iter();
+            let pinned = dirs.any(|(t, top)| *t == tier && dir.first() == Some(top))
+                || s.pinned_files.contains(&(tier, name.to_owned()));
+            s.refused += usize::from(pinned);
+            pinned
         };
         if pinned {
             return Err(FsError::Io {

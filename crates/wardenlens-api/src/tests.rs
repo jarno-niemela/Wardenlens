@@ -314,6 +314,7 @@ async fn openapi_lists_every_route_and_declares_bearer_scheme() {
             "/api/v1/cameras/{id}/clip",
             "/api/v1/cameras/{id}/live",
             "/api/v1/cameras/{id}/live/ws",
+            "/api/v1/cameras/{id}/motion-mask",
             "/api/v1/cameras/{id}/recap",
             "/api/v1/events",
             "/api/v1/events/ws",

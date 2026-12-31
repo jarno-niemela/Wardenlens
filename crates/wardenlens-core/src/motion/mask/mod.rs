@@ -15,6 +15,8 @@
 //!
 //! * **Rules (section 5):** [`MotionMask::area`] and
 //!   [`MotionMask::usual_size`].
+//! * **The page of the camera (section 8):** [`MotionMask::learned_areas`] and
+//!   [`MotionMask::progress`].
 //! * **Storage:** [`MotionMask::to_bytes`], [`MotionMask::from_bytes`], and
 //!   [`SlotEnd::should_save`], which says when.
 //! * **User areas ([`UserAreas`]):** they are part of the mask, but stored apart from
@@ -27,11 +29,20 @@ mod bytes;
 mod cause;
 mod constants;
 mod history;
+mod progress;
 mod slot;
 mod way;
 
 #[cfg(test)]
+mod added_age_tests;
+#[cfg(test)]
+mod adversary_830_r2_tests;
+#[cfg(test)]
 mod adversary_830_tests;
+#[cfg(test)]
+mod adversary_917_r2_tests;
+#[cfg(test)]
+mod adversary_917_tests;
 #[cfg(test)]
 mod adversary_tests;
 #[cfg(test)]
@@ -47,6 +58,8 @@ mod people_tests;
 #[cfg(test)]
 mod plant_tests;
 #[cfg(test)]
+mod progress_tests;
+#[cfg(test)]
 pub(super) mod scenes;
 #[cfg(test)]
 mod slit_tests;
@@ -59,9 +72,10 @@ mod way_tests;
 
 pub use bytes::{MASK_BYTES, MaskBytesError};
 pub use cause::{Blocked, Passing, Untrained};
+pub use progress::{LearnedArea, LearningProgress, ModeProgress};
 
 use super::activity::{Activity, Report};
-use super::areas::{AddedSizes, AreaMark, AreasEdit, UserAreas};
+use super::areas::{AddedSizes, AreaMark, AreasEdit, Measured, UserAreas};
 use super::grid::{Cell, CellSet};
 use super::picture::Mode;
 pub(super) use constants::{CENTRE_PARTS, PASSING_WAY};
@@ -282,14 +296,25 @@ impl MotionMask {
     }
 
     /// Takes the areas as they were stored, before the first report: the measured sizes of
-    /// added cells are forgotten at the end of a block in which they are not added. Give them to a mask that was just read, or to
-    /// a new one if there was none. Returns whether they are worth storing again: they
-    /// are when they had been stored with another mask than this one.
+    /// added cells are forgotten at the end of a block in which they are not added. Give
+    /// them to a mask that was just read, or to a new one if there was none. Returns whether
+    /// they are worth storing again: they are when they had been stored with another mask
+    /// than this one.
     #[must_use = "they may have to be stored"]
     pub fn restore_areas(&mut self, areas: UserAreas) -> bool {
         let stored = areas.clone();
         self.areas = areas;
         self.settle_areas();
+        self.areas != stored
+    }
+
+    /// The same for a mask that goes on, when it was not known any more what is stored: a cell
+    /// that has become new since the last time is still new.
+    #[must_use = "they may have to be stored"]
+    pub fn reread_areas(&mut self, mut areas: UserAreas) -> bool {
+        let stored = areas.clone();
+        areas.keep_new_of(&self.areas);
+        let _ = self.restore_areas(areas);
         self.areas != stored
     }
 
@@ -302,9 +327,9 @@ impl MotionMask {
         }
         let (added, history) = (self.areas.cells(AreaMark::Added), &self.history);
         self.added_by_day
-            .update(added, |cell| history.day.size(cell));
+            .update(added, |cell| history.day.measured(cell));
         self.added_in_infrared
-            .update(added, |cell| history.infrared.size(cell));
+            .update(added, |cell| history.infrared.measured(cell));
     }
 
     /// The learned cells of this mode that no admin has seen yet, without those around
@@ -339,13 +364,18 @@ impl MotionMask {
     /// `None` for a cell that is neither learned nor added, and for a locked one. In an
     /// added cell in which nothing moved yet it is half of the connected added area, at
     /// least 3, and no more than the largest size measured in that area, if there is one.
+    /// What was measured there counts for 90 whole blocks after the last hit of at least half
+    /// that size; from then on it can only lower the size the cell would have without it.
     pub fn usual_size(&self, mode: Mode, cell: Cell) -> Option<f32> {
         if self.areas.cells(AreaMark::Locked).contains(cell) {
             return None; // else it would excuse somebody large beside it
         }
         let history = self.history.mode(mode);
         if history.learned.contains(cell) {
-            return Some(history.size(cell));
+            return match history.measured(cell) {
+                Measured::Never => None,
+                Measured::Lately(size) | Measured::LongAgo(size) => Some(size),
+            };
         }
         match mode {
             Mode::Day => self.added_by_day.of(cell),

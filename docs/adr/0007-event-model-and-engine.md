@@ -2,7 +2,7 @@
 
 - Status: proposed
 - Date: 2026-11-29
-- Ticket: #273 (epic #17); amended by #390 (see "Review history", Amendment #390)
+- Ticket: #273 (epic #17); amended by #390 and #408 (see "Review history")
 - Amended by ADR 0017 (#813): sections 1, 4, 5, 8, 9 and 12 (a `motion` event carries a verdict; new engine inputs, columns, retention rule, socket and list fields; ADR 0017 sections 6 to 8).
 - Amended by ADR 0020 (#876): section 9 (all API keys of one user are one principal; a change of a credential wakes the re-validation, about 2 s; events are filtered by the cameras of a key).
 - Amended by ADR 0019 (#845): sections 1, 2 and 3 (source `analysis`, code 8; its `Lost` can wait up to 120 s while the hourly limit is used up; its signals carry the wall time of the frame; ADR 0019 section 3).
@@ -212,7 +212,7 @@ pub trait EventStore {            // writes; implemented in wardenlens-cli over 
     fn prune(&self, policy: &PrunePolicy, now: UnixMs) -> impl Future<Output = Result<PruneReport, Self::Error>> + Send;
 }
 pub trait EventLister {           // reads; implemented in wardenlens-cli over the synchronous index, consumed by api
-    fn list(&self, f: &EventFilter, limit: usize, cursor: Option<&EventCursor>)
+    fn list(&self, f: &EventFilter, limit: EventLimit, cursor: Option<&EventCursor>)   // EventLimit: 1 to 1,000, checked when built, never clamped
         -> impl Future<Output = Result<EventPage, EventListError>> + Send;
     fn get(&self, id: EventId) -> impl Future<Output = Result<Option<Event>, EventListError>> + Send;
 }
@@ -795,8 +795,12 @@ rows). A pinned-clip feature will add a `pinned` column in a later migration and
 **List query** (`EventLister::list`, for `GET /api/v1/events`): keyset order `started_at_ms DESC, id DESC`. An event can
 start before `from` and still overlap, but never by more than its maximum duration, so the query adds the lower bound
 `started_at_ms >= from - 3,600,000` and the plan stays `SEARCH events USING INDEX events_camera_start (camera_id=? AND
-started_at_ms>? AND started_at_ms<?)` instead of scanning the camera's history. The cursor is opaque, at most 256 bytes and
-bound to the filter that issued it (as ADR 0005's segment cursor is bound to a camera); a malformed or foreign cursor is a
+started_at_ms>? AND started_at_ms<?)` instead of scanning the camera's history. The range is half-open but **the end of an
+event is inclusive**: a row is selected when `started_at < to` and `ended_at >= from` (an open event: `started_at < to`). So
+**`from == to` is accepted**, and `[t, t)` selects the events that span the instant, `started_at < t <= ended_at`; one that starts
+at `t` is not selected, one that ends at `t` is (amendment #408; test
+`from_equal_to_selects_events_spanning_the_instant_but_not_one_starting_at_it` in `wardenlens-core`). The cursor is opaque, at
+most 256 bytes and bound to the filter that issued it (as ADR 0005's segment cursor is bound to a camera); a malformed or foreign cursor is a
 client error, not a 500.
 
 ### 9. The event WebSocket
@@ -875,14 +879,31 @@ is used:
     not the thread.** So **one semaphore of 16 "lookup permits" covers every form-A credential lookup on the request path** (the
     REST routes, this socket's upgrade and, by reference, the ADR 0008 video socket's and clip/download authentication; a "lookup
     permit" is not a "connection permit", the 256-permit accept-loop semaphore of section 9 "Plumbing"): a request takes a lookup
-    permit with **`acquire` inside the same 2 s deadline** (`timeout(2 s, acquire_owned())`) **before** it starts the blocking
-    call. A healthy lookup that merely waits behind a normal lock hold (9 to 126 ms, M5) therefore **waits and succeeds**; **it is
+    permit with `acquire_owned()` **before** it starts the blocking call, and **one absolute deadline covers both waits**
+    (amendment #408): `deadline = start + 2 s`, read once before the permit wait, then `timeout_at(deadline, async { acquire the
+    permit; await the blocking lookup })`. Two timeouts of 2 s would let a request whose permit comes at 1.9 s answer at 3.9 s.
+    The test, on a paused clock: a permit at 1.9 s and a lookup that never returns give the `503` at 2.0 s. (Today
+    `IndexCell::run` in `wardenlens-cli` uses the one deadline for the permit and for the index lock, but awaits the closure
+    without a timer: a statement that already holds the lock can answer later, by the 0.5 s busy timeout of ADR 0009 amendment
+    #420, or by as long as the disk hangs, up to the 30 s request timeout. And **a session cookie makes two reads**, the session and
+    then its user (`authenticate_cookie` in `wardenlens-api`), each with its own 2 s: two waits of 1.9 s answer at 3.8 s.) **The one deadline
+    covers both reads:** the second gets what the first left. Test, on a paused clock: a first read of 1.9 s and a second that never returns
+    give the `503` at 2.0 s.
+    A healthy lookup that merely waits behind a normal lock hold (9 to 126 ms, M5) therefore **waits and succeeds**; **it is
     not refused** (an earlier round used `try_acquire` and a `503` at once, which would have refused healthy traffic). The request
     answers `503` with `Retry-After: 5` **only when the 2 s deadline passes** without a permit or an answer.
     **The permit is moved into the blocking closure and released inside it**, when the lookup actually returns, and never when
     the awaiting future times out or is dropped (otherwise a stall leaks one thread per attempt without bound), so the permits
     bound the blocking threads at 16 whatever the deadline does. This also bounds the REST lookups, which would otherwise stay
     unbounded until ADR 0009 section 7.
+    **The requests that wait for a permit are bounded by the 64 in-flight slots** (ADR 0008 section 4, ADR 0004 section 9), not by
+    the 256 connection permits: a request takes its slot before authentication and keeps it while it waits (amendment #408). During
+    a stall each such slot is therefore held for the 2 s deadline, and when all 64 are, **a request that needs no credential
+    (health, the UI files, a login) waits for a slot too**, up to `api.slot_wait_secs` (default 10), then `503` with
+    `Retry-After: 5`. That is accepted: the slots free themselves every 2 s, and a second limit for public routes would be a
+    second pool to size. The test: 64 lookups against a held lock, then a health request, which is answered once the first slot
+    is free, and `503` at `api.slot_wait_secs` if none is. (Today `wardenlens-core` validates that key but the router's
+    `ConcurrencyLimitLayer` does not use it, so the wait for a slot has no bound of its own.)
     **The bound on outstanding blocking lookups, for the event socket** (amendment #490, replacing "16 plus the sockets open
     since the stall began"): **at most 16**. A re-validation lookup is **not** outside the permits: it takes a lookup permit
     like every other form-A lookup, from the **authenticated share**, because the socket has already authenticated (ADR 0009
@@ -896,7 +917,7 @@ is used:
     **process-wide bound** is also 16 for every form-A credential lookup, those of ADR 0008's long-lived responses (which
     follow this section exactly) included; the joint invariant of this section still caps the long-lived responses at 128.
     W1, with its 16 sockets, asserts an **instrumented outstanding-lookup count** (a counter incremented when
-    the blocking closure starts and decremented when it returns; **this counter also counts the auth-write closures of ADR 0009 section 7 rule 1 and, once #410 lands, the request-path route closures of rule 4, which share the 16 permits**; **not** the runtime's thread count, which also holds the writer's
+    the blocking closure starts and decremented when it returns; **this counter also counts the auth-write closures of ADR 0009 section 7 rule 1 and (since #410) the request-path route closures of rule 4, which share the 16 permits**; **not** the runtime's thread count, which also holds the writer's
     stalled `apply` and lingering idle threads) **at most 16 over the whole 120 s** and that it **falls to 0 when the stall is
     released**. In form B the lookup is a snapshot read and needs no permit.
   **Where re-validation reads (ADR 0009 section 7).** Today (**form A**) the credential lookups (`TokenStore`) go through the
@@ -1217,7 +1238,9 @@ timeouts) are not configurable in v1.
 
 `GET /api/v1/events` follows `/recordings` (`wardenlens-api/src/recordings.rs`): `camera` (optional), `kind` (optional, one
 value), `from`/`to` (RFC 3339, `from > to` is 400; selects events overlapping `[from, to)`; an open event overlaps everything
-after its start), `limit` (default 100, 0 or more than 1,000 is 400, never clamped), `cursor` (opaque, 256 bytes at most),
+after its start; `from == to` is accepted and selects the events that span that instant, `started_at < t <= ended_at`, section 8
+"List query", where `/recordings` answers an empty list), `limit` (default 100, 0 or more than 1,000 is 400, never clamped),
+`cursor` (opaque, 256 bytes at most),
 response `{ "events": [...], "next_cursor": ... }`. `GET /api/v1/events/{id}`: 404 if unknown. Read-only; no mutating event
 route in this epic. The routes are in the committed OpenAPI snapshot (`docs/openapi.json`, #280), **and that includes `GET /api/v1/events/ws`**: the
 upgrade route is documented in `docs/openapi.json` as a `get` operation under `/api/v1/events/ws` (its authentication and the
@@ -1480,7 +1503,7 @@ wins (ADR 0004 convention). Each row's tests include the TEST-9/P6 items named a
 | ONVIF PullPoint source | `SignalSource` for ONVIF per ADR 0002 section 4 (PT5S, host-only pull-point address check) and the section 7 mapping; no sleep between polls; change-detection reset at `Lost` and `Connected` |
 | Baichuan source (`wardenlens-baichuan`) | login plus MSG 31/33 per ADR 0002 section 2, written independently (no neolink code), the section 7 mapping with change detection **reset on reconnect** (the first push after `Connected` re-emits the current level); person/vehicle/animal marked unobserved until #78 |
 | Dahua source (`wardenlens-dahua`) | CGI attach long-poll, digest auth, TCP keepalive and read-idle timeout (heartbeat not honoured), the section 7 mapping |
-| API: `/events` and `/events/ws` | sections 9 and 12; axum `ws` (after owner approval); `serve_connection_with_upgrades`; explicit permit hand-off; self-observed shutdown; the limits table; tests: 16 sockets plus one stuck across graceful shutdown, lag to `resync`, revalidation close 4401, **the 1011 close at the third failed period (`L + 90` to `L + 95 s` per socket, W1), the single outstanding re-validation per socket and the one 16-permit lookup semaphore for every form-A credential lookup (REST and upgrade) with the outstanding-lookup count at most 16 (W1, amendment #490: re-validations take the authenticated share), the credential lookup timeout and the exhausted-semaphore 503**, the per-principal cap above the global cap refused at config load (and the `min(4, max)` default accepted for every global cap from 1 to 64), no credentials in the URL, `Origin` check once sessions exist, per-principal cap, an inbound frame over 125 bytes (1009), a data frame (1008), `max_write_buffer_size` with a peer that never reads |
+| API: `/events` and `/events/ws` | sections 9 and 12; axum `ws` (after owner approval); `serve_connection_with_upgrades`; explicit permit hand-off; self-observed shutdown; the limits table; tests: 16 sockets plus one stuck across graceful shutdown, lag to `resync`, revalidation close 4401, **the 1011 close at the third failed period (`L + 90` to `L + 95 s` per socket, W1), the single outstanding re-validation per socket and the one 16-permit lookup semaphore for every form-A credential lookup (REST and upgrade) with the outstanding-lookup count at most 16 (W1, amendment #490: re-validations take the authenticated share), the `503` of a credential lookup at its one 2 s deadline when no permit or answer arrives (amendment #408)**, the per-principal cap above the global cap refused at config load (and the `min(4, max)` default accepted for every global cap from 1 to 64), no credentials in the URL, `Origin` check once sessions exist, per-principal cap, an inbound frame over 125 bytes (1009), a data frame (1008), `max_write_buffer_size` with a peer that never reads |
 | cli wiring | sources per camera from the registry (ARCH-7), start the service, `api.event_ws_max_connections` and `api.event_ws_per_principal`, config validation |
 | R7 verification | the two-part acceptance test of section 10, with a stalling and a failing store |
 
@@ -1547,7 +1570,7 @@ cost every writer pays, and the checkpoint-off runs were worse, not equal (amend
     alive meanwhile (no close before the third failed period, then 1011 at `L + 90` to `L + 95 s` after each socket's last
     successful check, about 60 to 95 s after the stall), but new connections and revocations wait on the store (a request waits for one of the 16 lookup permits inside its 2 s deadline and answers `503` only when the deadline passes; the
     outstanding blocking lookups stay at most 16, re-validations included, because they take the authenticated share of the same
-    permits, #490; that guarantee covers **unauthenticated** floods, an authenticated flood is left to the per-principal and rate limits). The durable fix is ADR 0009 section
+    permits, #490; that guarantee covers **unauthenticated** floods, an authenticated flood can take all 16 and is accepted without a cap per principal: ADR 0009 open risk 11 names the effects and the remedy). The durable fix is ADR 0009 section
     7's in-memory principal and revocation snapshot; with it, **a revocation takes up to 300 s for new requests and up to about
     390 s for an open socket (closed with 1011, not 4401) while the refresher is stalled** (ADR 0009 section 7 rule 4 and its
     open risk 7 give the 300 s; the three failed periods add at most 90 s), and a store stall fails re-validation only once the
@@ -1674,7 +1697,7 @@ decision is unchanged, only the items below):
 | ADR 0009 section 7 and risk 7 (PR #392): re-validation reads the in-memory snapshot; revocation up to 300 s while the refresher is stalled (**for an open socket about 390 s, corrected in round 2 below**); a store stall no longer fails re-validation until the snapshot is more than 300 s stale | 9 "Where re-validation reads", W1 and W2b (forms A and B; 1011 rule applies to cache or store unavailability as ADR 0009 defines it; the 1011 lands at about 95 s), risk 12 |
 | every events-engine task carries `Blocked by: #390` | Downstream tickets (preamble) |
 | ADR 0009 amendment #404 (round 3): its "Timeouts" has two figures, 2 s for lookups and upgrades and 2.5 s for write steps; the form-B auth-path writes (logout delete and the like) take these 16 lookup permits, so the bound stays 16 + 128 for form A and 16 + 8 login jobs + 2 for form B | 9 lookup bullet |
-| ADR 0009 amendment #404 (round 4): W1's outstanding-lookup counter also counts the auth-write closures and, once #410 lands, every request-path route closure (all under the 16 permits); ADR 0004's `last_used_at` is written by ADR 0009's flusher | 9 lookup bullet, W1 |
+| ADR 0009 amendment #404 (round 4): W1's outstanding-lookup counter also counts the auth-write closures and (since #410) every request-path route closure (all under the 16 permits); ADR 0004's `last_used_at` is written by ADR 0009's flusher | 9 lookup bullet, W1 |
 
 **Amendment #390, round 2** (PR #397 round 1: security BLOCK, reviewer BLOCK, adversary BROKEN; the prototype and M6 and M7 reproduced):
 
@@ -1716,12 +1739,21 @@ decision is unchanged, only the items below):
 | minor: W1 asserts an instrumented outstanding-lookup count, not the runtime thread count | 9, W1 |
 | major (#490 review): re-validation lookups take the authenticated share of the 16 lookup permits, not no permit; the bound on outstanding lookups is 16 and the second term ("plus the sockets") and its rationale are dropped; an unauthenticated flood cannot fail a period | 9 (the bound), W1, risk 12, the downstream API row, ADR 0009 section 7 rule 3 |
 | major (#490 adversary): ticks count from `L`, the start of the upgrade's own lookup, not from the end of the upgrade (a 1.9 s lookup pushed the 1011 to `L + 96.9 s`) | 9 "When the 1011 lands" |
-| minor: `L` for a socket with no successful re-validation: `interval_at(open + 30 s)` with `L` = the upgrade lookup's start; no doubled first lookup | 9 "When the 1011 lands" |
+| minor: `L` for a socket with no successful re-validation: `interval_at(open + 30 s)` with `L` = the upgrade lookup's start; no doubled first lookup (**now `L + 30 s`: the row above**) | 9 "When the 1011 lands" |
 | minor: terminology: "holds no socket-cap permit" where that is meant | 9 |
 | minor: clamp vs refuse: refuse `api.event_ws_per_principal` above `api.event_ws_max_connections` at config load, as ADR 0008 section 7 does; the default is `min(4, max)` so small caps give no warning | 9 limits table, 11, downstream API row, the round-1 row |
 | minor: W1 form B "unless ADR 0009's shared-lock fallback is in use" | W1 |
 | minor: merge main (ADR 0009) before gating | done (the branch merges `origin/main`) |
 | security minors, not this ADR: ADR 0009 form-B auth-path writes leave abandoned threads unbounded (#404); the process-wide ADR 0008 figure (#396) | cited here, owned there |
+
+**Amendment #408** (the minors of round 4 and of #414, checked against the code of today):
+
+| finding | section |
+|---|---|
+| minor: the 1011 window of a socket that was never re-validated | no change: settled by #490 (ticks count from `L`, the start of the upgrade's own lookup), 9 "When the 1011 lands" |
+| minor: `timeout(2 s, acquire_owned())` followed by the lookup reads as two budgets of 2 s | 9 "The credential lookup on the request path" (one `timeout_at`), downstream API row |
+| minor: what bounds the requests that wait for a lookup permit | 9 "The credential lookup on the request path" (the 64 in-flight slots; the effect on requests without a credential) |
+| minor: the port takes `EventLimit`, not `usize`; the meaning of `from == to` (#414) | 2 the port sketch, 8 "List query", 12 |
 
 ## Appendix: prototype and probe sources (synthetic data only; re-runnable)
 

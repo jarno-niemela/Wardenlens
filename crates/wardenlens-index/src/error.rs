@@ -237,7 +237,8 @@ pub enum IndexError {
         op: &'static str,
     },
     /// `COMMIT` failed, so it is not known whether the change is stored. Only
-    /// [`Index::make_event_real`](crate::Index::make_event_real) tells it from the failures before it, which
+    /// [`Index::save_mask_areas`](crate::Index::save_mask_areas) and
+    /// [`Index::make_event_real`](crate::Index::make_event_real) tell it from the failures before it, which
     /// change nothing.
     #[error("{op}: the commit failed: {code:?}")]
     CommitFailed {

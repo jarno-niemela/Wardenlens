@@ -41,6 +41,8 @@ fn world() -> World {
         .with_user("admin-1", Role::Admin)
         .unwrap()
         .with_camera("cam-1", "Garden")
+        .unwrap()
+        .with_mask("cam-1")
         .unwrap();
     let verdicts = [
         Verdict::None,
@@ -173,7 +175,7 @@ fn corrections(f: &Fixture, id: u64) -> usize {
 }
 
 /// Tab goes from the card to its button; Enter keeps the card, says so and leaves the focus on the card. The event is an ordinary
-/// one after a reload, and nobody is sent to a page that does not exist.
+/// one after a reload, and each card with the button leads to the filter page of its camera too.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn an_admin_keeps_an_event_with_the_keyboard() {
@@ -182,7 +184,7 @@ async fn an_admin_keeps_an_event_with_the_keyboard() {
         assert_eq!(eval(f, FITS).await, true, "a phone");
         let heights = eval(f, "[...document.querySelectorAll('[data-hook=event-real]')].every((b) => b.getBoundingClientRect().height >= 44)").await;
         assert_eq!(heights, true, "big enough to press");
-        assert_eq!(eval(f, "document.querySelectorAll('.event-mask').length").await, 0, "no dead link");
+        assert_eq!(eval(f, "document.querySelectorAll('.event-mask').length").await, 3, "a link beside each button");
         let described = format!("document.getElementById({}.getAttribute('aria-describedby')).textContent.includes('Garden')", button(3));
         assert_eq!(eval(f, &described).await, true, "which event a screen reader reads");
 
@@ -201,6 +203,23 @@ async fn an_admin_keeps_an_event_with_the_keyboard() {
         open_recent(f).await;
         wait(f, &format!("{IDS} === '5,3,1'")).await;
         assert_eq!(corrections(f, 3), 1);
+    })
+    .await;
+}
+
+/// From a filtered card to what the camera has learned, and back.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_filtered_card_leads_to_the_filter_page_of_its_camera() {
+    on_recent("admin-1", 1280, async |f| {
+        let link = ".event-card[data-event-id=\"3\"] .event-mask";
+        eval(f, &format!("(() => {{ document.querySelector({link:?}).scrollIntoView({{ block: 'center' }}); return true; }})()")).await;
+        common::click(&f.page(), f.browser().layers(), link).await;
+        wait(f, "location.pathname === '/cameras/cam-1/filter' && document.getElementById('filter-page')?.dataset.cameraId === 'cam-1'").await;
+        wait(f, "document.getElementById('filter-state')?.dataset.state === 'learning'").await;
+        assert_eq!(corrections(f, 3), 0, "the link changes nothing");
+        eval(f, "(() => { history.back(); return true; })()").await;
+        wait(f, "location.pathname === '/recent' && document.querySelectorAll('.event-card').length > 0").await;
     })
     .await;
 }

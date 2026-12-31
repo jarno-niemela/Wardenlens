@@ -41,6 +41,17 @@ pub(crate) fn guarded<F>(paused: bool, test: impl FnOnce() -> F + Send + 'static
 where
     F: std::future::Future<Output = ()>,
 {
+    guarded_for(HANG_GUARD, paused, test);
+}
+
+/// [`guarded`] with a limit of its own, for a test whose slowest run is more than a tenth of the usual one.
+pub(crate) fn guarded_for<F>(
+    limit: std::time::Duration,
+    paused: bool,
+    test: impl FnOnce() -> F + Send + 'static,
+) where
+    F: std::future::Future<Output = ()>,
+{
     let (done, outcome) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let run = std::panic::AssertUnwindSafe(|| {
@@ -53,10 +64,10 @@ where
         });
         let _ = done.send(std::panic::catch_unwind(run));
     });
-    match outcome.recv_timeout(HANG_GUARD) {
+    match outcome.recv_timeout(limit) {
         Ok(Ok(())) => {}
         Ok(Err(panic)) => std::panic::resume_unwind(panic),
-        Err(e) => panic!("the test did not finish in {HANG_GUARD:?}: {e}"),
+        Err(e) => panic!("the test did not finish in {limit:?}: {e}"),
     }
 }
 

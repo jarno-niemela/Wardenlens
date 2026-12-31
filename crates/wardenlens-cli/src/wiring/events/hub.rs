@@ -18,11 +18,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::broadcast;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
-    Event, EventFeed, EventId, EventSubscribe, FeedError, Subscription, Transition,
+    Event, EventFeed, EventId, EventSubscribe, FeedError, Subscription, Transition, VerdictCounts,
 };
 
 use super::queue::{QueueCounters, WriteQueue};
-use super::tally::{Tally, VerdictCounts};
+use super::tally::Tally;
 
 /// The broadcast's capacity, in transitions (ADR 0007 section 6).
 pub(crate) const BROADCAST_CAPACITY: usize = 4_096;
