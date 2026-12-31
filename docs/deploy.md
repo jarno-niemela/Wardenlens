@@ -438,10 +438,15 @@ Before, a login ended after 12 h without use and after 7 days at the latest.
 
 **The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings does (schema version 9). An older version then stops with
 `index schema version 9 is newer than the supported 8` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
-copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is, with one exception.
+copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is, with two exceptions.
 
 **Events of our own motion detection.** Once the index has an event that Wardenlens' own analysis raised (source `analysis`), a version from before that source cannot read it, although the
 schema version is the same. The copy of the state directory from before the update is then the way back too, as above.
+
+**What the cameras have learned.** Since the change of #917 the places with usual motion are stored in a new form. A version from before it starts and records as usual, but cannot read them. It logs
+`the stored motion mask cannot be used; the camera learns again` for each camera and overwrites them at its next save, after 5 minutes to an hour of video. Until it has learned again, often for one to four days,
+**more events are shown**; no real event is hidden by this. The areas that you drew, the recordings and the events stay. To keep what was learned, put back the copy of the state directory from before the update,
+as above; what the index got since then is lost with that. Updating again later needs no step: the new version reads the old form.
 
 Without a copy, version 9 can be turned back into version 8; only the motion settings are lost. **Only on version 9** (`sqlite3 index.db 'PRAGMA user_version'` prints 9), with the service
 stopped, as the owner of the file, and **with `-bail`**: without it `sqlite3` goes on after an error and can store the wrong version, and then no version opens the index.

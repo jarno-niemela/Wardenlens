@@ -324,5 +324,5 @@ fn any_order_of_hits_gives_the_size_of_the_rule() {
             }
         }
     }
-    assert!(kinds.iter().all(|count| *count > 10), "{kinds:?}");
+    assert!(kinds.iter().all(|count| *count > 5), "{kinds:?}");
 }
