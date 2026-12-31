@@ -538,8 +538,7 @@ fn a_registration_is_known_until_the_view_is_another_one() {
     let new = registration(&idx, "cam1");
     assert!(!idx.is_registered(&of).unwrap());
     assert!(idx.is_registered(&new).unwrap());
-    assert_ne!(new.text(), of.text());
-    assert_eq!(new.text().len(), 16);
+    assert_ne!(new.number(), of.number());
 }
 
 /// The lock is held for one short transaction: look up the registration, write, bump, commit.

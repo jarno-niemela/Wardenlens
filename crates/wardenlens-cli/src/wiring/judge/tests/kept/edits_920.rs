@@ -2,7 +2,7 @@
 
 use wardenlens_core::motion::{AreaMark, FilterSwitch, MaskEdit, MaskError, MaskState};
 
-use super::super::super::edit::{Asked, Caller};
+use super::super::super::edit::{Asked, Waiter};
 use super::super::super::port::{self, LIMIT};
 use super::super::areas_920::{edit_of, user};
 use super::*;
@@ -17,7 +17,7 @@ impl Desk {
         desk
     }
 
-    fn asks(&self, marks: &[(AreaMark, CellSet)], filter: FilterSwitch) -> (Asked, Caller) {
+    fn asks(&self, marks: &[(AreaMark, CellSet)], filter: FilterSwitch) -> (Asked, Waiter) {
         let view = self.kept.view(None, None).unwrap();
         Asked::new(MaskEdit {
             revision: user(&view).revision.clone(),

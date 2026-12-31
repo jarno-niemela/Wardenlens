@@ -33,20 +33,20 @@ pub(super) struct Asked {
 }
 
 /// Whoever waits for the end of an edit. When it is dropped, the edit does not begin any more.
-pub(super) struct Caller {
+pub(super) struct Waiter {
     claim: Claim,
     answer: oneshot::Receiver<Look>,
 }
 
 impl Asked {
-    pub(super) fn new(edit: MaskEdit) -> (Self, Caller) {
+    pub(super) fn new(edit: MaskEdit) -> (Self, Waiter) {
         let ((sender, answer), claim) = (oneshot::channel(), Claim::default());
         let asked = Self {
             edit,
             claim: claim.clone(),
             answer: sender,
         };
-        (asked, Caller { claim, answer })
+        (asked, Waiter { claim, answer })
     }
 
     pub(super) fn refuse(self, error: MaskError) {
@@ -77,7 +77,7 @@ impl Asked {
     }
 }
 
-impl Caller {
+impl Waiter {
     /// The answer, or what is known without one: the edit has begun, or it never will.
     pub(super) async fn answer(mut self, limit: std::time::Duration) -> Look {
         match tokio::time::timeout(limit, &mut self.answer).await {
@@ -88,7 +88,7 @@ impl Caller {
     }
 }
 
-impl Drop for Caller {
+impl Drop for Waiter {
     fn drop(&mut self) {
         let _ = self.claim.is_first();
     }

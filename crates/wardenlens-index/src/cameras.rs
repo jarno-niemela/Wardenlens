@@ -128,10 +128,10 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// What tells it from every other one, for a page: a name that means nothing by itself.
+    /// What tells it from every other one of the camera: a random number that means nothing by itself.
     #[must_use]
-    pub fn text(&self) -> String {
-        format!("{:016x}", self.number)
+    pub const fn number(&self) -> i64 {
+        self.number
     }
 }
 

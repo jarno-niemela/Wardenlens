@@ -5,10 +5,10 @@
 //! blocking pool ([`SharedIndex::write`]) and give up after 2.5 s.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::motion::UserAreas;
 use wardenlens_index::{AreasRevision, Index, IndexError, MaskAreas, Registration};
@@ -277,8 +277,31 @@ impl Masks {
 pub(super) struct Place {
     masks: Masks,
     of: Registration,
-    /// `None`: it is not known what is stored, so nothing is written until it is read.
-    areas: Arc<Mutex<Option<Written>>>,
+    areas: Arc<AreasThere>,
+}
+
+/// What is known of the stored areas of one camera.
+struct AreasThere {
+    one_writer: Semaphore,
+    /// `None`: it is not known what is stored, so nothing is written until it is read. Only whoever has the permit
+    /// changes it.
+    written: Mutex<Option<Written>>,
+}
+
+impl AreasThere {
+    async fn turn(&self) -> Result<SemaphorePermit<'_>, StoreError> {
+        // Nobody closes the semaphore, so this error never comes.
+        let turn = self.one_writer.acquire().await;
+        turn.map_err(|_| StoreError::AreasNotKnown)
+    }
+
+    fn written(&self) -> Option<Written> {
+        *self.written.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, written: Option<Written>) {
+        *self.written.lock().unwrap_or_else(PoisonError::into_inner) = written;
+    }
 }
 
 /// The areas as they were written last.
@@ -291,29 +314,33 @@ struct Written {
 
 impl Place {
     pub(super) fn new((masks, of): (Masks, Registration)) -> Self {
-        let areas = Arc::default();
+        let areas = Arc::new(AreasThere {
+            one_writer: Semaphore::new(1),
+            written: Mutex::new(None),
+        });
         Self { masks, of, areas }
     }
 
     /// What a page has to name when it changes areas with so many edits. It is never the same again after
     /// `learn-again`, or for another camera under the id.
     pub(super) fn revision(&self, areas: &UserAreas) -> String {
-        format!("{}-{}", self.of.text(), areas.revision())
+        format!("{:016x}-{}", self.of.number(), areas.revision())
     }
 
     /// Whether the last write of the areas left it open what is stored. Not while one is under way.
     pub(super) fn is_unsure(&self) -> bool {
-        self.areas.try_lock().is_ok_and(|areas| areas.is_none())
+        let turn = self.areas.one_writer.try_acquire();
+        turn.is_ok() && self.areas.written().is_none()
     }
 
     /// Reads both values. The areas can be written from then on, if they can be read.
     pub(super) async fn load(&self) -> Result<Known, StoreError> {
         let Stored { learned, areas } = self.masks.load(&self.of).await?;
-        // Not before: a save that has the turn waits for this lock.
-        let mut written = self.areas.lock().await;
+        // Not before: a save that has the turn of all cameras waits for this one.
+        let _turn = self.areas.turn().await?;
         let areas = areas.decode().map(|(areas, number)| {
             let edits = areas.revision();
-            *written = Some(Written { number, edits });
+            self.areas.set(Some(Written { number, edits }));
             areas
         });
         Ok(Known { learned, areas })
@@ -355,23 +382,23 @@ impl Place {
 
     /// Writes the areas if the stored ones have so many edits.
     async fn write(&self, areas: &UserAreas, edits: u64) -> Result<(), StoreError> {
-        let mut written = self.areas.lock().await;
-        let before = written.ok_or(StoreError::AreasNotKnown)?;
+        let _turn = self.areas.turn().await?;
+        let before = self.areas.written().ok_or(StoreError::AreasNotKnown)?;
         if before.edits != edits {
             return Err(StoreError::Overtaken);
         }
-        *written = None; // until there is an answer
+        self.areas.set(None); // until there is an answer
         let store = &self.masks.store;
         let write = store.save_areas(&self.of, before.number, areas.to_bytes());
         match write.await {
             Ok(number) => {
                 let edits = areas.revision();
-                *written = Some(Written { number, edits });
+                self.areas.set(Some(Written { number, edits }));
                 Ok(())
             }
             Err(error) => {
                 if error.is_unchanged() {
-                    *written = Some(before);
+                    self.areas.set(Some(before));
                 }
                 Err(error)
             }
