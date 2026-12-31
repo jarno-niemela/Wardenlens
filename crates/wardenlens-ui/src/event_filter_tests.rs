@@ -80,7 +80,7 @@ fn failure(error: ApiError, code: Option<&str>) -> CallFailure {
 
 fn read(page: &mut Page, answer: Result<MotionMaskDto, ReadFailure>) {
     let ticket = page.read_started().expect("no change is on its way");
-    page.read_ended(ticket, answer, NOW);
+    assert!(page.read_ended(ticket, answer, NOW), "it is the latest");
 }
 
 /// A page that shows [`mask`].
@@ -422,14 +422,14 @@ fn an_answer_that_was_asked_for_earlier_never_replaces_a_newer_one() {
     let _ = page.press().unwrap();
     page.press_ended(Ok(changed(false)), NOW);
     assert!(!page.is_latest(old));
-    page.read_ended(old, Ok(mask()), NOW);
+    assert!(!page.read_ended(old, Ok(mask()), NOW));
     assert_eq!((page.is_on(), page.change_name()), (Some(false), "saved"));
     // Nor does one that is overtaken by another read.
     let first = page.read_started().unwrap();
     let second = page.read_started().unwrap();
     assert!(page.is_latest(second));
-    page.read_ended(second, Ok(changed(true)), NOW);
-    page.read_ended(first, Err(ReadFailure::UnknownCamera), NOW);
+    assert!(page.read_ended(second, Ok(changed(true)), NOW));
+    assert!(!page.read_ended(first, Err(ReadFailure::UnknownCamera), NOW));
     assert_eq!((page.is_on(), page.failure()), (Some(true), None));
     // The answer of a press that is over is none.
     page.press_ended(Ok(changed(false)), NOW);
@@ -488,6 +488,112 @@ fn the_page_looks_again_only_while_something_is_under_way() {
             format!("As of 2026-01-15 12:00:00 UTC. {tells}")
         );
     }
+}
+
+/// The page of a conflict: a slow read is under way, the press is refused, and the page reads again. Each answer that counts may
+/// start one more read; the slow one does not count.
+#[test]
+fn two_reads_under_way_after_a_conflict_do_not_start_each_other_for_ever() {
+    for slow_ends_first in [true, false] {
+        let mut page = page();
+        let slow = page.read_started().unwrap();
+        let _ = page.press().unwrap();
+        page.press_ended(Err(failure(ApiError::Status(409), Some("outdated"))), NOW);
+        assert_eq!(page.next(), Next::Read);
+        let newest = page.read_started().unwrap();
+        let newer = MotionMaskDto {
+            revision: Some("4-9".to_owned()),
+            ..mask()
+        };
+        if slow_ends_first {
+            assert!(!page.read_ended(slow, Ok(mask()), NOW), "nothing follows");
+            assert_eq!(page.change_name(), "outdated");
+        }
+        assert!(page.is_latest(newest));
+        assert!(page.read_ended(newest, Ok(newer), NOW));
+        assert_eq!(
+            (page.change_name(), page.next()),
+            ("ask-again", Next::Nothing)
+        );
+        if !slow_ends_first {
+            assert!(!page.read_ended(slow, Ok(mask()), NOW));
+            assert_eq!(page.change_name(), "ask-again");
+        }
+    }
+}
+
+#[test]
+fn a_hidden_page_does_not_look_again_and_looks_once_when_it_is_seen() {
+    let mut page = page();
+    assert!(!page.shown(), "no pause has ended");
+    let wait = page.read_started().unwrap();
+    assert!(page.wait_ended(wait, true));
+    assert!(!page.shown());
+    let wait = page.read_started().unwrap();
+    assert!(!page.wait_ended(wait, false));
+    assert!(page.shown());
+    assert!(!page.shown(), "once");
+    // What has begun since makes up for it already.
+    let wait = page.read_started().unwrap();
+    assert!(!page.wait_ended(wait, false));
+    let newer = page.read_started().unwrap();
+    assert!(!page.shown());
+    assert!(!page.wait_ended(wait, true) && !page.wait_ended(wait, false));
+    assert!(!page.shown());
+    assert!(page.wait_ended(newer, true));
+}
+
+#[test]
+fn a_retry_says_that_it_reads_until_it_has_ended() {
+    let mut page = Page::default();
+    let told = |page: &Page| (page.notice(), page.is_failure_told());
+    let failed = ReadFailure::NoConnection;
+    assert_eq!(told(&page), ("Loading\u{2026}", false));
+    read(&mut page, Err(failed));
+    assert_eq!(told(&page), (failed.text(), true));
+    for (answer, then) in [
+        (Err(failed), (failed.text(), true)),
+        (Ok(mask()), ("", false)),
+    ] {
+        page.retry();
+        assert_eq!(told(&page), ("Loading\u{2026}", false));
+        assert_eq!(
+            page.failure(),
+            Some(failed),
+            "the button stays, and the focus on it"
+        );
+        read(&mut page, answer);
+        assert_eq!(told(&page), then);
+    }
+    // A press takes its place, and none begins while one is on its way.
+    read(&mut page, Err(failed));
+    page.retry();
+    let _ = page.press().unwrap();
+    assert_eq!(told(&page), (failed.text(), true));
+    page.retry();
+    assert_eq!(told(&page), (failed.text(), true));
+}
+
+#[test]
+fn loading_that_lasts_says_what_to_do() {
+    const LONG: i64 = 180_000;
+    let mut page = Page::default();
+    let mut at = |state, now| {
+        let ticket = page.read_started().unwrap();
+        page.read_ended(ticket, Ok(MotionMaskDto { state, ..mask() }), now);
+        page.long_loading()
+    };
+    let loading = MaskState::Loading;
+    assert_eq!(at(loading, NOW), None);
+    assert_eq!(at(loading, NOW + LONG - 1), None);
+    assert!(
+        at(loading, NOW + LONG)
+            .unwrap()
+            .contains("restart the service")
+    );
+    assert_eq!(at(MaskState::Active, NOW + LONG), None);
+    assert_eq!(at(loading, NOW + 2 * LONG), None, "it begins anew");
+    assert_eq!(at(loading, NOW), None, "the clock was set back");
 }
 
 #[test]

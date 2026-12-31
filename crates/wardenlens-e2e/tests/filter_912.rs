@@ -224,7 +224,7 @@ async fn a_viewer_reads_everything_and_has_no_switch() {
             "False-alarm filter: Garden path behind the workshop, facing the gate",
             "Active",
             "Only an administrator can switch the filter.",
-            "The camera records whether the filter is on or off.",
+            "Recording goes on whether the filter is on or off.",
             "31 hours of video watched.",
             "By day: 12 squares learned. 8 more squares have moved. The furthest has 4 of the 6 hours it needs.",
             "In infrared, at night: nothing learned yet. 1 more square has moved. The furthest has enough hours.",
@@ -392,6 +392,55 @@ async fn a_request_that_never_ends_is_given_up() {
             eval(f, &format!("[{NOTICE}, {CHANGE}, {CHECKED}, {STATE}]")).await,
             json!(["No connection to the server. Check the network of this device and try again.", "unconfirmed", "true", "active"])
         );
+    })
+    .await;
+}
+
+/// Nobody sees a hidden page, so it asks for nothing; when it is seen again it asks once, and goes on.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn a_hidden_page_does_not_look_again() {
+    with_user("viewer-1", async |f| {
+        let set = |state: &str| format!("(() => {{ Object.defineProperty(document, 'visibilityState', {{ configurable: true, get: () => '{state}' }}); document.dispatchEvent(new Event('visibilitychange')); return true; }})()");
+        f.world().change_mask("cam-a", |m| m.not_analysed = Some(NotAnalysed::WarmingUp)).unwrap();
+        open(f, PAGE).await;
+        // The pause is 50 ms here, and the page tells when one has ended.
+        eval(f, "(() => { const real = window.setTimeout; window.__pauses = 0; window.setTimeout = (run, ms, ...rest) => real.call(window, (...a) => { if (ms === 3000) window.__pauses += 1; run(...a); }, ms === 3000 ? 50 : ms, ...rest); return true; })()").await;
+        wait(f, "window.__pauses >= 2").await;
+        eval(f, &set("hidden")).await;
+        // The pause that was running ends, and no other begins.
+        let quiet = "(() => { const now = window.__pauses; if (window.__last !== now) { window.__last = now; window.__since = performance.now(); } return performance.now() - window.__since > 500; })()";
+        wait(f, quiet).await;
+        let before = requests(f);
+        wait(f, "performance.now() - window.__since > 1000").await;
+        assert_eq!(requests(f), before, "a hidden page asks for nothing");
+        eval(f, "(() => { window.__last = window.__pauses; return true; })()").await;
+        eval(f, &set("visible")).await;
+        wait(f, "window.__pauses >= window.__last + 2").await;
+        assert!(requests(f) > before);
+    })
+    .await;
+}
+
+/// With the keyboard: the page says that it reads, and the focus is not lost with the button.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn trying_again_says_so_and_leaves_the_focus_at_the_heading() {
+    with_user("viewer-1", async |f| {
+        open(f, "/cameras").await;
+        eval(f, "(() => { const real = window.fetch; window.__fail = true; window.fetch = (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; if (!url.endsWith('/motion-mask')) return real(...a); return window.__fail ? Promise.reject(new TypeError('gone')) : new Promise((go) => { window.__go = () => { go(real(...a)); return true; }; }); }; return true; })()").await;
+        f.set_view(1280, Theme::Light).await.unwrap();
+        click(&f.page(), f.browser().layers(), "li[data-camera-id=\"cam-a\"] [data-hook=\"camera-filter\"]").await;
+        wait(f, "!!document.getElementById('filter-retry')").await;
+        eval(f, "(() => { window.__fail = false; return true; })()").await;
+        focus(f, "#filter-retry").await;
+        press_enter(&f.page()).await;
+        wait(f, "typeof window.__go === 'function'").await;
+        wait(f, &format!("{NOTICE} === 'Loading\u{2026}'")).await;
+        assert_eq!(eval(f, "document.activeElement.id").await, "filter-retry");
+        eval(f, "window.__go()").await;
+        wait(f, &format!("{STATE} === 'active' && document.getElementById('filter-retry') === null")).await;
+        wait(f, "document.activeElement.tagName === 'H1'").await;
     })
     .await;
 }

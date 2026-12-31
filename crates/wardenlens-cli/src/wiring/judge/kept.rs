@@ -453,7 +453,7 @@ impl Kept {
                 tracing::warn!(
                     camera = %self.camera,
                     reason,
-                    "the areas drawn by hand cannot be read, and some may be locked; nothing is filtered for this camera"
+                    "the areas drawn by hand cannot be read, and some may be locked, so nothing is filtered for this camera; use the version that wrote them, or `camera learn-again`"
                 );
                 Permission::Unused(Why::AreasUnreadable)
             }

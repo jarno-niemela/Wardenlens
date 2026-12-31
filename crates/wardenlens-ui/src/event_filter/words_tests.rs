@@ -40,8 +40,9 @@ fn every_state_and_every_cause_has_its_own_words() {
         assert_eq!((shown.name, shown.title), (name, title));
         assert!(seen.insert(shown.text), "{name} has a text of its own");
         // Only an active filter hides usual movement; every other text says that events are shown or not hidden.
-        let says_shown =
-            shown.text.contains("very event") || shown.text.contains("no event is hidden");
+        let says_shown = ["very event", "very new event", "no event is hidden"]
+            .iter()
+            .any(|words| shown.text.contains(words));
         assert_eq!(says_shown, state != S::Active, "{name}: {}", shown.text);
         // The words of the ADR are not those of the user, and no time is promised.
         let text = shown.text.to_lowercase();
@@ -62,6 +63,61 @@ fn every_state_and_every_cause_has_its_own_words() {
         }
     }
     assert_eq!(seen.len(), 15);
+}
+
+/// What each of these sentences got wrong or left out before (review of #912).
+#[test]
+fn the_words_are_true_in_every_case_that_leads_to_a_state() {
+    use MaskState as S;
+    use NotAnalysed as N;
+    let rows = [
+        // Two causes: another format, and H.264 with B-frames.
+        (
+            S::NotAnalysed,
+            Some(N::CodecUnsupported),
+            "H.264 video without B-frames",
+        ),
+        (
+            S::NotAnalysed,
+            Some(N::CodecUnsupported),
+            "is of another kind or has B-frames",
+        ),
+        // One comes back by itself, the other at the next start.
+        (
+            S::NotAnalysed,
+            Some(N::DecoderFailed),
+            "usually starts it again by itself",
+        ),
+        (
+            S::NotAnalysed,
+            Some(N::DecoderFailed),
+            "restart the service",
+        ),
+        (
+            S::AreasUnreadable,
+            None,
+            "The log of the service says why, and what to do.",
+        ),
+        // ADR 0017, residual risk 2; and 20 of a camera are kept.
+        (
+            S::Active,
+            None,
+            "In rare cases a person who stays in such a place can be hidden too.",
+        ),
+        (S::Active, None, "lists the latest"),
+        // The other mode may have learned places, and so may this one if they are removed or locked.
+        (S::Learning, None, "No such place is in use at the moment"),
+        (S::Off, None, "What was hidden before stays hidden"),
+    ];
+    for (state, cause, words) in rows {
+        let text = state_text(&MotionMaskDto {
+            state,
+            cause,
+            ..mask()
+        })
+        .text;
+        assert!(text.contains(words), "{words:?} is missing in {text:?}");
+    }
 }
 
 #[test]

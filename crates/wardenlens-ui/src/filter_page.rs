@@ -25,7 +25,7 @@ use crate::routes::Section;
 use crate::session::{SessionState, authed_client, authed_client_abortable};
 use crate::settings::Fact;
 use crate::tiles::{Load, flag};
-use crate::web::{now_ms, sleep_ms};
+use crate::web::{VisibilityWatch, focus_on_page, now_ms, page_visible, sleep_ms};
 
 /// The camera of the page and what is known of its filter. All signals, so the struct is `Copy`.
 #[derive(Clone, Copy)]
@@ -86,10 +86,12 @@ impl Ctx {
         self.call(&GET_MOTION_MASK, None::<()>, move |result| {
             let result = result.map_err(|failure| ReadFailure::from(&failure.error));
             let now = now_ms();
-            let _ = self
+            let counts = self
                 .page
                 .try_update(|page| page.read_ended(ticket, result, now));
-            self.go_on();
+            if counts == Some(true) {
+                self.go_on();
+            }
         });
     }
 
@@ -116,7 +118,11 @@ impl Ctx {
                 };
                 spawn_local(async move {
                     sleep_ms(POLL_MS).await;
-                    if self.page.try_with_untracked(|page| page.is_latest(ticket)) == Some(true) {
+                    let is_visible = page_visible();
+                    let reads = self
+                        .page
+                        .try_update_untracked(|page| page.wait_ended(ticket, is_visible));
+                    if reads == Some(true) {
                         self.read();
                     }
                 });
@@ -179,35 +185,56 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
         let id = camera.clone();
         move || name.get().unwrap_or_else(|| id.clone())
     };
-    let failure = Memo::new(move |_| page.with(Page::failure));
-    let notice = move || match failure.get() {
-        Some(failure) => failure.text(),
-        None if page.with(Page::is_loading) => "Loading\u{2026}",
-        None => "",
+    let notice = move || page.with(Page::notice);
+    let can_retry =
+        Memo::new(move |_| page.with(Page::failure).is_some_and(ReadFailure::can_retry));
+    let watch = StoredValue::new_local(VisibilityWatch::new(move || {
+        if page_visible() && page.try_update_untracked(Page::shown) == Some(true) {
+            ctx.read();
+        }
+    }));
+    on_cleanup(move || {
+        let _ = watch.try_update_value(|watch| *watch = None);
+    });
+    // The retry button goes when a read succeeds, and the keyboard's place with it: then it goes on at the heading.
+    let heading = NodeRef::<leptos::html::H1>::new();
+    let has_retried = StoredValue::new(false);
+    let retry = move |_| {
+        has_retried.set_value(true);
+        page.update(Page::retry);
+        ctx.read();
     };
+    Effect::new(move |_| {
+        if !can_retry.get()
+            && has_retried.try_update_value(std::mem::take) == Some(true)
+            && focus_on_page()
+            && let Some(heading) = heading.get_untracked()
+        {
+            let _ = heading.focus();
+        }
+    });
     let has_mask = Memo::new(move |_| page.with(|p| p.mask().is_some()));
     view! {
         <section class="filter" id=hooks::PAGE data-camera-id=camera>
             <p class="filter-back">
                 <A href=Section::Cameras.path()>"All cameras"</A>
             </p>
-            <h1>{NAME} ": " {title}</h1>
+            <h1 node_ref=heading tabindex="-1">{NAME} ": " {title}</h1>
             // Always present, so that a screen reader hears it change.
             <p
                 id=hooks::NOTICE
                 role="status"
-                class:error=move || failure.get().is_some()
+                class:error=move || page.with(Page::is_failure_told)
                 hidden=move || notice().is_empty()
             >
                 {notice}
             </p>
             {move || {
-                failure
+                can_retry
                     .get()
-                    .is_some_and(ReadFailure::can_retry)
                     .then(|| {
                         view! {
-                            <button id=hooks::RETRY type="button" on:click=move |_| ctx.read()>
+                            <button id=hooks::RETRY type="button" on:click=retry>
                                 "Try again"
                             </button>
                         }
@@ -225,6 +252,7 @@ fn Known(ctx: Ctx) -> impl IntoView {
     let state = Memo::new(move |_| page.with(|p| p.mask().map(state_text)));
     let of_state = move |of: fn(StateText) -> &'static str| move || state.get().map(of);
     let also_off = Memo::new(move |_| page.with(|p| p.mask().and_then(also_off)));
+    let long_loading = Memo::new(move |_| page.with(Page::long_loading));
     let progress =
         Memo::new(move |_| page.with(|p| p.mask().map(|m| progress_lines(m.progress.as_ref()))));
     let counts = Memo::new(move |_| {
@@ -244,6 +272,7 @@ fn Known(ctx: Ctx) -> impl IntoView {
                 <p class="filter-title">{of_state(|s| s.title)}</p>
                 <p>{of_state(|s| s.text)}</p>
                 {move || also_off.get().map(|text| view! { <p>{text}</p> })}
+                {move || long_loading.get().map(|text| view! { <p>{text}</p> })}
             </div>
             {move || if is_admin.get() {
                 view! { <Switch ctx /> }.into_any()
@@ -251,7 +280,7 @@ fn Known(ctx: Ctx) -> impl IntoView {
                 view! { <p class="filter-hint">"Only an administrator can switch the filter."</p> }
                     .into_any()
             }}
-            <p class="filter-hint">"The camera records whether the filter is on or off."</p>
+            <p class="filter-hint">"Recording goes on whether the filter is on or off."</p>
         </div>
         // The picture with the ignored areas (#832) and its editing (#833) come here.
         <div class="filter-part" id=hooks::PROGRESS>
