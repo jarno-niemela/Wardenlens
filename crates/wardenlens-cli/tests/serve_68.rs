@@ -11,6 +11,8 @@
     reason = "integration-test helpers outside #[test] fns; a panic is a failure; small synthetic durations"
 )]
 
+mod serve_child;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -20,6 +22,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
+use serve_child::Serve;
 use tempfile::TempDir;
 
 /// A wait for a `serve` of this test to start or to answer: a hang guard, so a busy host is no failure (#898).
@@ -73,13 +76,15 @@ impl Site {
         self.command(args).stdin(Stdio::null()).output().unwrap()
     }
 
-    fn serve(&self) -> Child {
-        self.command(&["serve"])
+    fn serve(&self) -> Serve {
+        let child = self
+            .command(&["serve"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        Serve(child)
     }
 
     fn http(&self, path: &str, token: Option<&str>) -> Option<(u16, String)> {
@@ -134,7 +139,7 @@ fn signal(child: &Child, sig: Signal) {
     kill_process(pid, sig).unwrap();
 }
 
-fn stderr_of(mut child: Child) -> String {
+fn stderr_of(child: &mut Child) -> String {
     let mut s = String::new();
     child.stderr.take().unwrap().read_to_string(&mut s).unwrap();
     s
@@ -192,7 +197,7 @@ fn it_serves_in_archive_unavailable_mode_refuses_a_second_instance_and_stops_on_
         // A second instance does not start while the first holds the index.
         let mut second = site.serve();
         let (code, _) = wait_exit(&mut second, Duration::from_secs(30));
-        let err = stderr_of(second);
+        let err = stderr_of(&mut second);
         assert_eq!(code, 2, "{err}");
         assert!(
             err.contains("another wardenlens instance is running"),
@@ -201,7 +206,7 @@ fn it_serves_in_archive_unavailable_mode_refuses_a_second_instance_and_stops_on_
 
         signal(&first, sig);
         let (code, took) = wait_exit(&mut first, Duration::from_secs(10));
-        assert_eq!(code, 0, "{}", stderr_of(first));
+        assert_eq!(code, 0, "{}", stderr_of(&mut first));
         assert!(took < Duration::from_secs(10), "{took:?}");
     }
 }
@@ -244,4 +249,20 @@ fn every_startup_refusal_is_exit_2_and_names_its_cause() {
     let out = site.run(&["serve"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("process lock cannot be taken"));
+}
+
+/// A test that fails leaves no `serve` behind.
+#[test]
+fn a_failed_assertion_ends_the_serve() {
+    let child = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+    let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    let failed = std::thread::spawn(move || {
+        let _serve = Serve(child);
+        panic!("this panic is part of the test");
+    });
+    assert!(failed.join().is_err());
+    assert_eq!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    );
 }
