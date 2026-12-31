@@ -223,7 +223,7 @@ body {
 .login h1, .status-page h1 { font-size: 1.5rem; }
 .login form { display: flex; flex-direction: column; gap: 0.5rem; }
 .login input {
-  font: inherit;
+  font: inherit; /* 16 px: Safari on a phone zooms in on a smaller field */
   padding: 0.5rem;
   min-height: 2.75rem;
   border: 1px solid var(--border);
@@ -232,6 +232,8 @@ body {
   color: var(--text);
 }
 .login button { margin-top: 0.5rem; min-height: 2.75rem; background: var(--accent); color: var(--accent-text); }
+.login .reveal { align-self: flex-start; margin-top: 0; background: var(--surface); color: var(--text); }
+.login .reveal[aria-pressed="true"] { background: var(--text); color: var(--surface); }
 .login button:disabled { opacity: 0.6; cursor: progress; }
 .error { color: #b3261e; font-weight: 600; }
 :root[data-theme="dark"] .error { color: #ff8a80; }

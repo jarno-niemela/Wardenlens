@@ -390,6 +390,7 @@ impl Service {
                     id: judgement.event,
                     camera: camera(),
                     verdict: judgement.verdict(),
+                    complete: false,
                     at: Self::at(ms),
                 }
             });

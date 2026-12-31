@@ -101,6 +101,7 @@ impl Rig {
             camera,
             id,
             verdict,
+            is_complete: false,
         })
         .await;
     }
@@ -292,6 +293,7 @@ async fn events_are_read_before_verdicts() {
         camera: cam("cam-a"),
         id: eid(1),
         verdict: USUAL,
+        is_complete: false,
     };
     r.judges.try_send(judged).unwrap();
     let signal = RawSignal::new(

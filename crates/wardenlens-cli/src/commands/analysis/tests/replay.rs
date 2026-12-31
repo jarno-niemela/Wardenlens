@@ -446,7 +446,8 @@ async fn an_event_outside_the_files_hides_no_video() {
     });
     let expected = [
         ("2", "no_video"),
-        ("3", "no_video"),
+        // Longer than an hour.
+        ("3", "bad_time"),
         ("4", "no_video"),
         ("5", "no_video"),
         ("1", "gap"),

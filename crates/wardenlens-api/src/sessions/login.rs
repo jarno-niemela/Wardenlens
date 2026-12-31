@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::SessionUsers;
 use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::CONTENT_LENGTH;
+use axum::http::header::{CONTENT_LENGTH, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use secrecy::SecretString;
@@ -27,8 +27,8 @@ use wardenlens_core::user::{UserRecord, Username};
 use super::admission::Held;
 use super::job::{self, Job, Outcome, Resolution};
 use super::{
-    BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, Refusal, STORE_STEP, SessionService,
-    bootstrap_response, is_json, read_failure, too_many, unavailable,
+    BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, STORE_STEP, SessionService, bootstrap_response,
+    is_json, read_failure, too_many, unavailable,
 };
 use crate::error::{ErrorBody, coded_response, error_response};
 use crate::session_codec::{digest, read_session_cookie};
@@ -42,7 +42,7 @@ use crate::session_codec::{digest, read_session_cookie};
     reason = "the fields are documented in the OpenAPI schema only"
 )]
 pub(crate) struct LoginRequest {
-    /// The login name; lowercased by the server.
+    /// The login name; the server ignores spaces and line breaks around it and lowercases it.
     username: String,
     /// The password, 1 to 256 bytes are checked; never logged.
     password: String,
@@ -54,18 +54,79 @@ fn peer_ip(req: &Request) -> Option<IpAddr> {
         .map(|c| c.0.ip())
 }
 
+/// Longest part of a refused `Origin` in a log line, characters.
+const LOGGED_ORIGIN_CHARS: usize = 128;
+
+/// Why a login was refused before its password was looked at. The names are in the log line.
+#[derive(Debug, Clone, Copy)]
+enum Early {
+    /// No `Origin`, several, or one that is not configured.
+    Origin,
+    /// Plain HTTP from another host.
+    Transport,
+    /// Not `application/json`.
+    ContentType,
+    /// `Content-Length` missing, repeated or not a number.
+    Length,
+    /// The declared or the real body is over [`MAX_LOGIN_BODY`].
+    TooLarge,
+    /// The body was not complete within [`BODY_DEADLINE`].
+    BodyTimeout,
+    /// The body could not be read to its end.
+    BodyBroken,
+    /// The body is not a JSON object with exactly a name and a password.
+    BodyNotALogin,
+}
+
+impl Early {
+    fn response(self) -> Response {
+        match self {
+            Self::Origin => coded_response(StatusCode::FORBIDDEN, "origin_not_allowed"),
+            Self::Transport => coded_response(StatusCode::FORBIDDEN, "insecure_transport"),
+            Self::ContentType => {
+                coded_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+            }
+            Self::Length | Self::BodyBroken | Self::BodyNotALogin => {
+                error_response(StatusCode::BAD_REQUEST)
+            }
+            Self::TooLarge => error_response(StatusCode::PAYLOAD_TOO_LARGE),
+            Self::BodyTimeout => error_response(StatusCode::REQUEST_TIMEOUT),
+        }
+    }
+}
+
+/// The `Origin` of a request as a log line shows it: quoted, escaped and cut, or a word without quotes. A value with a
+/// user part is not shown: no browser sends one, and it could hold a name and a password.
+fn logged_origin(headers: &HeaderMap) -> String {
+    let mut it = headers.get_all(ORIGIN).iter();
+    let Some(value) = it.next() else {
+        return "absent".to_owned();
+    };
+    if it.next().is_some() {
+        return "several".to_owned();
+    }
+    match value.to_str() {
+        Ok(text) if !text.contains('@') => {
+            let mut chars = text.chars();
+            let shown: String = chars.by_ref().take(LOGGED_ORIGIN_CHARS).collect();
+            let cut = if chars.next().is_some() { "..." } else { "" };
+            format!("{shown:?}{cut}")
+        }
+        _ => "unreadable".to_owned(),
+    }
+}
+
 /// The declared length: required, a decimal number, one header.
-fn declared_length(headers: &HeaderMap) -> Result<usize, Refusal> {
-    let bad = || Box::new(error_response(StatusCode::BAD_REQUEST));
+fn declared_length(headers: &HeaderMap) -> Result<usize, Early> {
     let mut it = headers.get_all(CONTENT_LENGTH).iter();
     let (Some(v), None) = (it.next(), it.next()) else {
-        return Err(bad());
+        return Err(Early::Length);
     };
-    let text = v.to_str().map_err(|_| bad())?;
+    let text = v.to_str().map_err(|_| Early::Length)?;
     if text.is_empty() || text.len() > 10 || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
+        return Err(Early::Length);
     }
-    text.parse::<usize>().map_err(|_| bad())
+    text.parse::<usize>().map_err(|_| Early::Length)
 }
 
 impl<U, S> SessionService<U, S>
@@ -75,31 +136,37 @@ where
 {
     /// The checks made from the request head alone (ADR 0009 section 5.1): a refusal holds
     /// nothing and charges nothing.
-    fn check_head(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<(), Refusal> {
+    fn check_head(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<(), Early> {
         if !self.origin_allowed(headers) {
-            return Err(Box::new(coded_response(
-                StatusCode::FORBIDDEN,
-                "origin_not_allowed",
-            )));
+            return Err(Early::Origin);
         }
         // A missing peer address is treated as non-loopback: fail closed.
         let loopback = peer.is_some_and(|ip| ip.to_canonical().is_loopback());
         if !self.cfg.tls && !loopback {
-            return Err(Box::new(coded_response(
-                StatusCode::FORBIDDEN,
-                "insecure_transport",
-            )));
+            return Err(Early::Transport);
         }
         if !is_json(headers) {
-            return Err(Box::new(coded_response(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_media_type",
-            )));
+            return Err(Early::ContentType);
         }
         if declared_length(headers)? > MAX_LOGIN_BODY {
-            return Err(Box::new(error_response(StatusCode::PAYLOAD_TOO_LARGE)));
+            return Err(Early::TooLarge);
         }
         Ok(())
+    }
+
+    /// Answers a refusal before the password check and logs it, sampled; a refused origin has its own count (#919).
+    fn refuse_early(&self, reason: Early, peer: Option<IpAddr>, origin: &str) -> Response {
+        let sampled = match reason {
+            Early::Origin => self.sample_refused_origin(),
+            _ => self.sample_early_refusal(),
+        };
+        if sampled {
+            tracing::warn!(
+                peer = peer.map(tracing::field::display), ?reason, %origin,
+                "login refused before the password check (sampled)"
+            );
+        }
+        reason.response()
     }
 
     fn refused(&self, r: Refused, peer: IpAddr, name_digest: Option<&str>) -> Response {
@@ -136,17 +203,17 @@ where
 /// Reads the body under the 2 s deadline and the 4 KiB limit. The caller's armed
 /// [`LoginAdmission`](super::admission::LoginAdmission) charges every end without a
 /// verification (section 5.1), so a failure here records nothing itself.
-async fn read_body(req: Request) -> Result<axum::body::Bytes, Refusal> {
+async fn read_body(req: Request) -> Result<axum::body::Bytes, Early> {
     let read = tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), MAX_LOGIN_BODY));
-    let failure = match read.await {
-        Ok(Ok(bytes)) => return Ok(bytes),
-        Ok(Err(e)) => read_failure(&e),
-        Err(_) => StatusCode::REQUEST_TIMEOUT,
-    };
-    Err(Box::new(error_response(failure)))
+    match read.await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) if read_failure(&e) == StatusCode::PAYLOAD_TOO_LARGE => Err(Early::TooLarge),
+        Ok(Err(_)) => Err(Early::BodyBroken),
+        Err(_) => Err(Early::BodyTimeout),
+    }
 }
 
-/// The parsed body, or the `400`.
+/// The parsed body, or `None` for the `400`.
 fn parse_body(bytes: &[u8]) -> Option<(String, SecretString)> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -189,8 +256,9 @@ where
     S: SessionStore + Send + Sync + 'static,
 {
     let ip = peer_ip(&req);
-    if let Err(resp) = svc.check_head(req.headers(), ip) {
-        return *resp;
+    let origin = logged_origin(req.headers());
+    if let Err(reason) = svc.check_head(req.headers(), ip) {
+        return svc.refuse_early(reason, ip, &origin);
     }
     // No peer address (the listener was not served with connect info): there is no key to
     // admit, throttle or charge, and sharing one would let a client spend everybody's budget. The
@@ -219,12 +287,12 @@ where
     }
     let bytes = match read_body(req).await {
         Ok(b) => b,
-        Err(resp) => return *resp,
+        Err(reason) => return svc.refuse_early(reason, ip, &origin),
     };
     let Some((username, password)) = parse_body(&bytes) else {
-        return error_response(StatusCode::BAD_REQUEST);
+        return svc.refuse_early(Early::BodyNotALogin, ip, &origin);
     };
-    let lowered = username.to_ascii_lowercase();
+    let lowered = username.trim().to_ascii_lowercase();
     let name_key = NameKey::from_submitted(&lowered);
     let name_digest = svc.name_digest(name_key.as_str());
     // Reserve before the user scan, so a flood cannot make every attempt pay for the store first.

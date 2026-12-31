@@ -86,23 +86,15 @@ impl Picture {
 /// The open events: always one that only the camera reports, and ours, if it is open.
 pub(super) fn snapshot(ours: Option<u64>) -> impl Iterator<Item = (EventId, EventSources)> {
     let theirs = (999, EventSources::of(EventSource::Onvif));
-    let ours = ours.map(|id| (id, EventSources::EMPTY.with_analysis()));
+    let ours = ours.map(|id| (id, EventSources::of(EventSource::Analysis)));
     let open = [Some(theirs), ours].into_iter().flatten();
     open.map(|(id, sources)| (EventId::new(id).unwrap(), sources))
 }
 
-/// The open events of the engine. `Cgi` stands in for the analysis there.
+/// The open events of the engine.
 pub(super) fn open_events(engine: &Engine) -> Vec<(EventId, EventSources)> {
-    let as_analysis = |sources: EventSources, source| match source {
-        EventSource::Cgi => sources.with_analysis(),
-        source => sources.with(source),
-    };
     let open = engine.open_events();
-    open.map(|event| {
-        let sources = event.sources.iter().fold(EventSources::EMPTY, as_analysis);
-        (event.id, sources)
-    })
-    .collect()
+    open.map(|event| (event.id, event.sources)).collect()
 }
 
 /// The rules with a clock. Every frame comes 200 ms after the last one.

@@ -5,7 +5,7 @@
 //! (never written to any browser storage, `tests/login_storage_scan.rs` scans the sources for that) and is redacted
 //! from `Debug`.
 
-use crate::api::client::{ApiError, encode_query_value};
+use crate::api::client::{ApiError, CallFailure, encode_query_value};
 use crate::api::types::{Bootstrap, Secret};
 use crate::routes::{LOGIN_PATH, Route, resolve};
 
@@ -21,6 +21,8 @@ pub mod hooks {
     pub const LOGIN_USERNAME: &str = "login-username";
     /// The password `<input>`.
     pub const LOGIN_PASSWORD: &str = "login-password";
+    /// The `<button>` that shows and hides the password; `aria-pressed` is `true` while it is shown.
+    pub const LOGIN_REVEAL: &str = "login-reveal";
     /// The submit `<button>`.
     pub const LOGIN_SUBMIT: &str = "login-submit";
     /// The error paragraph of the login form (`role="alert"`), present only while there is an error.
@@ -47,6 +49,7 @@ pub mod hooks {
         LOGIN_FORM,
         LOGIN_USERNAME,
         LOGIN_PASSWORD,
+        LOGIN_REVEAL,
         LOGIN_SUBMIT,
         LOGIN_ERROR,
         SIGNIN_UNAVAILABLE,
@@ -280,11 +283,16 @@ impl SessionState {
     }
 }
 
-/// Why a login did not succeed, from the response status.
+/// Why a login did not succeed, from the response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginFailure {
-    /// `401` (wrong credentials, one body for every cause) or `403` (`origin_not_allowed`, `insecure_transport`).
+    /// `401` (wrong credentials, one body for every cause) or a `403` without a known code.
     Refused,
+    /// [`LoginFailure::Refused`] for a password that begins or ends with white space, which is easy to paste and hard to see.
+    RefusedWithEdgeSpace,
+    /// `403 origin_not_allowed` or `insecure_transport`: the password was not looked at. The address is not configured, or
+    /// the browser hid it (`Origin: null`); the page cannot tell which.
+    Address,
     /// `429`: throttled.
     Throttled,
     /// `503`: sign-in is unavailable.
@@ -304,15 +312,47 @@ impl LoginFailure {
         }
     }
 
+    /// [`Self::Address`] for a `403` whose code says that the server refused where the request comes from, else `None`: then
+    /// [`Self::from_error`] decides.
+    pub fn from_address_code(failure: &CallFailure) -> Option<Self> {
+        let known = matches!(
+            failure.code.as_deref(),
+            Some("origin_not_allowed" | "insecure_transport")
+        );
+        (failure.error == ApiError::Status(403) && known).then_some(Self::Address)
+    }
+
+    /// The failure of a login with a password that has white space at an end (`edge_space`, [`has_edge_space`]) or not.
+    #[must_use]
+    pub const fn with_edge_space(self, edge_space: bool) -> Self {
+        match self {
+            Self::Refused if edge_space => Self::RefusedWithEdgeSpace,
+            other => other,
+        }
+    }
+
     /// The message shown under the form. It never says which part of the credentials was wrong.
     pub const fn message(self) -> &'static str {
         match self {
             Self::Refused => "Sign-in failed. Check the username and password and try again.",
+            Self::RefusedWithEdgeSpace => {
+                "Sign-in failed. Check the username and password and try again. The password you entered begins or ends with a \
+                 space or a line break."
+            }
+            Self::Address => {
+                "The server did not accept this address or this browser. Open Wardenlens at one of the addresses configured for it, or try another browser."
+            }
             Self::Throttled => "Too many attempts. Wait a few minutes and try again.",
             Self::Unavailable => "Sign-in unavailable.",
             Self::Other => "Sign-in did not complete. Try again.",
         }
     }
+}
+
+/// Whether `password` begins or ends with a space, a line break or other white space. It is sent as it is; a refused login
+/// says so ([`LoginFailure::RefusedWithEdgeSpace`]).
+pub fn has_edge_space(password: &str) -> bool {
+    password.trim() != password
 }
 
 /// The login path that remembers `requested`: `/login?next=<percent-encoded route>`. A path that is not a route of this
@@ -802,6 +842,8 @@ mod tests {
         }
         let messages = [
             LoginFailure::Refused,
+            LoginFailure::RefusedWithEdgeSpace,
+            LoginFailure::Address,
             LoginFailure::Throttled,
             LoginFailure::Unavailable,
             LoginFailure::Other,
@@ -814,6 +856,98 @@ mod tests {
             }
         }
         assert!(LoginFailure::Unavailable.message().contains("unavailable"));
+    }
+
+    /// #919: only a `403` with one of the two codes is the address; its text blames neither the name nor the password.
+    #[test]
+    fn a_403_with_a_known_code_is_the_address_and_any_other_answer_keeps_its_text() {
+        let failure = |error: ApiError, code: Option<&str>| CallFailure {
+            error,
+            code: code.map(str::to_owned),
+            retry_after: None,
+        };
+        for (error, code, want) in [
+            (
+                ApiError::Status(403),
+                Some("origin_not_allowed"),
+                LoginFailure::Address,
+            ),
+            (
+                ApiError::Status(403),
+                Some("insecure_transport"),
+                LoginFailure::Address,
+            ),
+            (
+                ApiError::Status(403),
+                Some("csrf_failed"),
+                LoginFailure::Refused,
+            ),
+            (ApiError::Status(403), Some(""), LoginFailure::Refused),
+            (ApiError::Status(403), None, LoginFailure::Refused),
+            (
+                ApiError::Unauthenticated,
+                Some("origin_not_allowed"),
+                LoginFailure::Refused,
+            ),
+            (
+                ApiError::Status(503),
+                Some("origin_not_allowed"),
+                LoginFailure::Unavailable,
+            ),
+            (
+                ApiError::Status(429),
+                Some("too_many_attempts"),
+                LoginFailure::Throttled,
+            ),
+            (
+                ApiError::Status(500),
+                Some("insecure_transport"),
+                LoginFailure::Other,
+            ),
+        ] {
+            let failure = failure(error.clone(), code);
+            let got = LoginFailure::from_address_code(&failure)
+                .unwrap_or_else(|| LoginFailure::from_error(&failure.error));
+            assert_eq!(got, want, "{error:?} {code:?}");
+        }
+        let text = LoginFailure::Address.message();
+        assert!(text.contains("this address or this browser"), "{text}");
+        for word in ["password", "username", "http", "://"] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+    }
+
+    #[test]
+    fn white_space_at_an_end_of_the_password_is_named_only_when_the_login_was_refused() {
+        for (password, want) in [
+            ("", false),
+            ("abc", false),
+            ("a b\nc", false),
+            (" abc", true),
+            ("abc ", true),
+            ("abc\n", true),
+            ("\r\nabc", true),
+            ("abc\u{a0}", true),
+            (" ", true),
+        ] {
+            assert_eq!(has_edge_space(password), want, "{password:?}");
+        }
+        for failure in [
+            LoginFailure::Address,
+            LoginFailure::Throttled,
+            LoginFailure::Unavailable,
+            LoginFailure::Other,
+        ] {
+            assert_eq!(failure.with_edge_space(true), failure);
+        }
+        assert_eq!(
+            LoginFailure::Refused.with_edge_space(false),
+            LoginFailure::Refused
+        );
+        let named = LoginFailure::Refused.with_edge_space(true);
+        assert_eq!(named, LoginFailure::RefusedWithEdgeSpace);
+        assert!(named.message().starts_with(LoginFailure::Refused.message()));
+        assert!(named.message().contains("begins or ends with a space"));
     }
 
     #[test]

@@ -33,7 +33,7 @@ fn filtered(idx: &mut Index, id: u64, end: i64) {
         .unwrap();
 }
 
-/// The stored verdict code, also of a row whose source this build cannot read yet.
+/// The stored verdict code.
 fn code(idx: &Index, id: u64) -> i64 {
     idx.conn
         .query_row("SELECT verdict FROM events WHERE id = ?1", [n(id)], |r| {
@@ -504,6 +504,7 @@ impl Run {
             id: eid(id),
             camera: cam("cam1"),
             verdict,
+            complete: false,
             at: at(s),
         })
     }
@@ -559,4 +560,67 @@ fn no_filtered_event_that_the_engine_kept_at_the_crash_stays_hidden() {
         }
         assert!(kept >= 3 && let_go >= 1, "{hold}: {kept} {let_go}");
     }
+}
+
+/// The same for an event of the analysis that stays filtered with complete evidence. Its video was
+/// lost, and its close may have waited 2 minutes for the hourly limit, with a much older end. A crash
+/// while the engine keeps it shows it; one after that does not.
+#[test]
+fn an_event_with_complete_evidence_is_shown_again_after_a_crash_while_it_was_kept() {
+    const LOST_AT: u64 = 5_000;
+    for closes in [2_000, 7_000, 127_000] {
+        for (ago, is_kept) in [(0, true), (29_999, true), (30_000, false)] {
+            let mut run = Run::new(5_000);
+            run.frame(0);
+            let motion = RawSignal::new(
+                cam("cam1"),
+                EventKind::Motion,
+                EventSource::Analysis,
+                SignalState::Active,
+                at(0),
+            );
+            run.step(EngineInput::Signal(motion));
+            run.frame(2_500);
+            run.judge(1, FILTERED, 3_000);
+            run.frame(LOST_AT);
+            run.step(EngineInput::Judged {
+                id: eid(1),
+                camera: cam("cam1"),
+                verdict: FILTERED,
+                complete: true,
+                at: at(LOST_AT + 1_500),
+            });
+            // The rules put the time of the last movement on it.
+            let closed = LOST_AT + closes;
+            run.step(EngineInput::Tick(at(closed)));
+            run.step(EngineInput::Lost {
+                camera: cam("cam1"),
+                source: EventSource::Analysis,
+                at: Arrival {
+                    wall: at(LOST_AT).wall,
+                    mono: at(closed).mono,
+                },
+            });
+            let event = run.idx.get_event(eid(1)).unwrap().unwrap();
+            assert!(!event.is_open());
+            assert_eq!(event.verdict(), FILTERED, "{closes}");
+            let crash = closed + ago;
+            video(&mut run.idx, "cam1", T + n(crash), Tier::Hot);
+            run.idx.recover_open_events(ms(T + n(crash) + 1)).unwrap();
+            let shown = verdict_of(&run.idx, 1) == Verdict::None;
+            assert!(shown || !is_kept, "{closes} {ago}");
+            // What the engine would have done.
+            assert_eq!(run.judge(1, Verdict::None, crash) == 1, is_kept);
+        }
+    }
+    // Long over: it stays hidden.
+    let (_f, mut idx) = open_new();
+    let bit = EventSource::Analysis.source_bit();
+    filtered(&mut idx, 1, CRASH - 300_000);
+    idx.conn
+        .execute("UPDATE events SET sources = ?1", [bit])
+        .unwrap();
+    video(&mut idx, "cam1", CRASH, Tier::Hot);
+    idx.recover_open_events(ms(STARTED)).unwrap();
+    assert_eq!(verdict_of(&idx, 1), FILTERED);
 }

@@ -1199,6 +1199,7 @@ fn invalid_transition_is_counted_not_panicked_on() {
         hold: None,
         verdict: Verdict::None,
         second_look: false,
+        complete: false,
     };
     let cam = camera('a');
     let mut out = Vec::new();

@@ -155,7 +155,8 @@ pub enum EngineInput {
     /// The video analysis of `camera` works: a lease of 5 s from `at`, the arrival of the newest
     /// valid frame, to be renewed every second. While it runs a `motion` event opens as `Pending`;
     /// when it ends, every `Pending` or `Filtered` event the engine holds for the camera becomes
-    /// `None` (ADR 0017 section 6).
+    /// `None` (ADR 0017 section 6), except for complete evidence (see `Judged`), which each of these
+    /// inputs ends.
     Analysis {
         /// The camera.
         camera: CameraId,
@@ -169,6 +170,11 @@ pub enum EngineInput {
     ///
     /// `Filtered` for a closed event is refused unless the newest valid frame was at most 2 s old at
     /// the close. If that event latched its sources, they are released and count as active again.
+    ///
+    /// With `complete` evidence, a `Filtered` event whose only source is the analysis stays so when the
+    /// lease ends, and also closes so without a frame of the last 2 s (ADR 0019 section 4). For any
+    /// other event it changes nothing. It holds until the next `Analysis` or `Judged` without it,
+    /// until another source joins the event, or until `VideoArrives` or `JudgeEnded` ends it.
     Judged {
         /// The event.
         id: EventId,
@@ -176,7 +182,26 @@ pub enum EngineInput {
         camera: CameraId,
         /// The verdict.
         verdict: Verdict,
+        /// The video is lost, and the judge has seen everything up to there, without any doubt.
+        complete: bool,
         /// When the evidence arrived.
+        at: Arrival,
+    },
+    /// Video of `camera` arrives again after a silence, whether anybody can judge it or not. If no
+    /// `Analysis` follows within 10 s, no evidence is complete any more: somebody may be in that
+    /// video. Then an event that only complete evidence hid becomes `None` (ADR 0019 section 4). Only
+    /// the first of these inputs since the last `Analysis` counts.
+    VideoArrives {
+        /// The camera.
+        camera: CameraId,
+        /// When it arrived.
+        at: Arrival,
+    },
+    /// Nobody judges the events of `camera` any more, so no evidence is complete.
+    JudgeEnded {
+        /// The camera.
+        camera: CameraId,
+        /// When that was noticed.
         at: Arrival,
     },
     /// The service stops: every open event closes as `restart`. No verdict is awaited any more, so
@@ -336,8 +361,11 @@ impl Engine {
                 id,
                 camera,
                 verdict,
+                complete,
                 at,
-            } => self.judged(id, &camera, verdict, at, out),
+            } => self.judged(id, &camera, (verdict, complete), at, out),
+            EngineInput::VideoArrives { camera, at } => self.video_arrives(&camera, at, out),
+            EngineInput::JudgeEnded { camera, at } => self.judge_ended(&camera, at, out),
             EngineInput::Shutdown(at) => self.shutdown(at, out),
         }
     }
@@ -543,6 +571,14 @@ mod prop_tests;
     reason = "test arithmetic on small bounded values"
 )]
 mod verdict_tests;
+
+#[cfg(test)]
+#[path = "engine_complete_tests.rs"]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small bounded values"
+)]
+mod complete_tests;
 
 #[cfg(test)]
 #[path = "engine_verdict_prop_tests.rs"]

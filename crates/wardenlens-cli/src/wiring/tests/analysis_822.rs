@@ -19,7 +19,7 @@ use wardenlens_core::time::{MonoMs, MonotonicClock};
 use wardenlens_decode::{DECODER_ARGS, DecoderCommand};
 use wardenlens_ingest::{CancelToken, InstantClock, SupervisorConfig};
 
-use super::super::analysis::{self, Input, Read, Reader, State, View};
+use super::super::analysis::{self, Input, Read, Reader, Silence, State, View};
 use super::super::live::{Holder, SubCamera, SubSpec};
 use super::events_315::{Scripted, Ws, events_of, motion_starts};
 use super::live_302::{
@@ -599,6 +599,34 @@ async fn the_video_of_a_camera_becomes_reports_after_a_warm_up_of_5_s() {
     decoder.assert_reaped();
 }
 
+/// The camera sends nothing more. Whether that is all depends on what the decoder made of its last video.
+#[tokio::test]
+async fn a_silent_camera_is_told_from_a_decoder_that_gives_nothing() {
+    let mute = LOCKSTEP.replace(
+        "then head -c 576000 /dev/zero",
+        "then n=$((n+1)); [ $n -gt 3 ] || head -c 576000 /dev/zero",
+    );
+    for (body, more, expected) in [
+        (LOCKSTEP, 0, Silence::Complete),
+        (&mute, 0, Silence::Complete),
+        (&mute, 3, Silence::Doubt),
+    ] {
+        let decoder = FakeDecoder::new(body);
+        let mut camera = Lockstep::new(&decoder);
+        for _ in 0..3 {
+            camera.second().await;
+        }
+        let silence = camera.reader.silence();
+        assert!(matches!(silence, Silence::LookAgain(_)), "{silence:?}");
+        for _ in 0..more {
+            camera.send();
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(camera.reader.silence(), expected, "{more}");
+        camera.bench.stop().await;
+    }
+}
+
 /// The decoder says that a picture is damaged, on time and without a gap. Only the mark on the frame shows it.
 #[tokio::test]
 async fn damaged_video_starts_the_warm_up_again() {
@@ -943,11 +971,15 @@ fn payloads(clip: &[u8], kind: [u8; 4]) -> Vec<&[u8]> {
 
 /// Picture `n` of the clip, played again and again, 10 per second.
 fn picture(n: u32) -> Frame {
-    let samples = payloads(CLIP, *b"mdat");
-    assert_eq!(samples.len(), 30);
+    picture_of(CLIP, n)
+}
+
+/// The same of another clip whose every tenth picture is a keyframe.
+fn picture_of(clip: &[u8], n: u32) -> Frame {
+    let samples = payloads(clip, *b"mdat");
     let params = (n == 0).then(|| {
         // One SPS after 6 bytes, then the number of PPSs and one PPS, each with its length.
-        let avcc = payloads(CLIP, *b"avcC")[0];
+        let avcc = payloads(clip, *b"avcC")[0];
         let unit = |at: usize| {
             let len = usize::from(u16::from_be_bytes([avcc[at], avcc[at + 1]]));
             avcc[at + 2..at + 2 + len].to_vec()
@@ -957,7 +989,7 @@ fn picture(n: u32) -> Frame {
         H264Params::new(sps, pps)
     });
     Frame::new(
-        samples[usize::try_from(n % 30).unwrap()].to_vec(),
+        samples[usize::try_from(n).unwrap() % samples.len()].to_vec(),
         n.is_multiple_of(10),
         n * 9000,
         Timestamp::from_unix_millis(base() + i64::from(n) * 100),
@@ -1068,5 +1100,6 @@ async fn a_real_decoder_shows_what_moves() {
 mod adversary;
 mod adversary_r2;
 mod adversary_r3;
+mod lost_video_858;
 mod refusals;
 mod restart_827;

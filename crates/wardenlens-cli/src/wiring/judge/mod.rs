@@ -10,9 +10,22 @@
 //! [`kept`] says when it is read and saved, and [`store`] how that stays behind the events.
 //!
 //! **Whatever goes wrong, the event is shown.** The task renews the lease of the engine only with a valid frame in its
-//! hand. No frames, a warm-up, a decoder that hangs, a judge that hangs or has ended: the lease runs out 5 s after the
+//! hand. No valid frame, a decoder that hangs, a judge that hangs or has ended: the lease runs out 5 s after the
 //! newest frame, and the engine shows what was filtered or pending. A report the task was too slow for is a hole in the
 //! numbers of the frames, which the judge takes for doubt. A verdict that comes too late is refused by the engine.
+//!
+//! **Lost video** is the exception (ADR 0019 section 4). When no report comes for [`SILENCE`] and no video has arrived
+//! that this task has not seen ([`Silence`]), it tells the engine once which events are filtered with complete evidence.
+//! Those that only the analysis reported then stay filtered without a lease. If the task hangs or lags, if the decoder finds
+//! nothing it can decode, hangs or gets no processor time, or if the analysis does not finish a frame, nothing is told.
+//! What the task said ends in three ways:
+//!
+//! * the next valid frame of new video renews the lease;
+//! * the task finds that video went unseen, before the loss or after it, and takes it back. It looks at every report, and
+//!   whenever the decoder says something new;
+//! * the engine does so without this task: when it has ended, or 10 s after [`tell_of_video`] said that video arrives
+//!   again, if no valid frame was judged by then.
+//!
 //! [`events::judges`](super::events) says what happens when one of the queues is full.
 //!
 //! **Stop.** The task ends with the reports of its camera, or with the engine, and gives the mask back, which
@@ -25,27 +38,34 @@ mod store;
 #[cfg(test)]
 pub(super) mod tests;
 
-use tokio::sync::mpsc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::motion::{
     Activity, Judgement, Mode, MotionJudge, MotionMask, RaisedBy, Sensitivity,
 };
 use wardenlens_core::time::{DurationMs, MonoMs};
+use wardenlens_decode::Intake;
 use wardenlens_index::Registration;
 use wardenlens_ingest::CancelToken;
 
 use self::kept::Kept;
 use self::log::Lines;
 pub(super) use self::store::Masks;
-use super::analysis::{Arrived, Read, View};
+use super::analysis::{Arrived, PAUSE, Read, Silence, View};
 use super::events::{FromJudge, NOTICE_CAPACITY, Notice};
 use super::within;
 
 /// The lease is renewed with the first valid frame this long after the last one that did: every second, since the
 /// frame after it would come later than that.
 const RENEW_AFTER: DurationMs = DurationMs::from_millis(800);
+/// Video is lost when no report came for this long. Longer than the longest step between two frames that the analyser
+/// takes for continuous video (1 s), and shorter than the 2 s after which the rules of the analysis end their event: the
+/// engine must know that the evidence is complete before it hears of the loss.
+const SILENCE: Duration = Duration::from_millis(1_500);
 
 /// One camera, as [`start`] gets it.
 pub(super) struct Input {
@@ -69,8 +89,15 @@ pub(super) fn start(
 ) -> Service {
     let tasks = cameras.into_iter().map(|input| {
         let id = input.camera.clone();
+        let video = tell_of_video(id.clone(), input.view.reports.video(), engine.clone());
         let work = watched(id.clone(), run(input, engine.clone()), stop.clone());
-        (id, tokio::spawn(work))
+        let both = async move {
+            // In a task of its own: it goes on when the judge hangs, and ends with it.
+            let mut beside = JoinSet::new();
+            beside.spawn(video);
+            work.await
+        };
+        (id, tokio::spawn(both))
     });
     Service(tasks.collect())
 }
@@ -93,6 +120,32 @@ async fn watched(
         );
     }
     result.and_then(Result::ok)
+}
+
+/// Tells the engine when video arrives after a silence, so that it knows how long nobody has judged it.
+async fn tell_of_video(
+    camera: CameraId,
+    mut video: watch::Receiver<Intake>,
+    engine: mpsc::Sender<FromJudge>,
+) {
+    let mut last = video.borrow_and_update().newest;
+    while video.changed().await.is_ok() {
+        let newest = video.borrow_and_update().newest;
+        let waited = last
+            .zip(newest)
+            .map(|(last, newest)| newest.saturating_duration_since(last));
+        last = newest;
+        if waited.is_some_and(|waited| waited >= PAUSE) {
+            let camera = camera.clone();
+            if engine
+                .send(FromJudge::VideoArrives { camera })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 impl Service {
@@ -133,9 +186,12 @@ impl Service {
 async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
     let (notices, mut told) = mpsc::channel(NOTICE_CAPACITY);
     let mut reports = input.view.reports.reader();
+    let mut video = input.view.reports.video();
     let camera = input.camera.clone();
     let mut judge = Judge::new(input);
     let mut out = vec![FromJudge::Join { camera, notices }];
+    // When the video counts as lost, unless that was said already.
+    let mut silent_at = None;
     loop {
         for message in out.drain(..) {
             if engine.send(message).await.is_err() {
@@ -151,10 +207,28 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>) -> Kept {
             },
             done = judge.kept.job() => judge.kept.take(done),
             read = reports.next() => match read {
-                Some(Read::Report(arrived)) => judge.observe(&arrived, &mut out),
+                Some(Read::Report(arrived)) => {
+                    judge.video = reports.video();
+                    judge.observe(&arrived, &mut out);
+                    silent_at = Instant::now().checked_add(SILENCE);
+                }
                 Some(Read::Missed(reports)) => judge.missed(reports),
                 None => return judge.kept,
             },
+            // The decoder may end with the last video inside, and then no report says so.
+            Ok(()) = video.changed(), if judge.lost.is_some() => {
+                judge.video = *video.borrow_and_update();
+                judge.check_loss(&mut out);
+            }
+            () = sleep_until(silent_at.unwrap_or_else(Instant::now)), if silent_at.is_some() => {
+                judge.video = reports.video();
+                silent_at = None;
+                match reports.silence() {
+                    Silence::Complete => judge.lose_video(&mut out),
+                    Silence::Doubt => judge.doubt_loss(&mut out),
+                    Silence::LookAgain(at) => silent_at = Some(at),
+                }
+            }
         }
     }
 }
@@ -169,6 +243,13 @@ struct Judge {
     mode: Option<Mode>,
     /// The frame that renewed the lease last.
     renewed: Option<MonoMs>,
+    /// When the last frame arrived, and when it was read.
+    last: Option<(MonoMs, Instant)>,
+    /// The video, as of the last report or silence.
+    video: Intake,
+    /// The video at the last loss, for as long as the engine relies on complete evidence. That is never so for an event
+    /// that the camera reports.
+    lost: Option<Intake>,
     lines: Lines,
 }
 
@@ -187,6 +268,9 @@ impl Judge {
             events: MotionJudge::new(),
             mode: None,
             renewed: None,
+            last: None,
+            video: Intake::default(),
+            lost: None,
             lines: Lines::default(),
         }
     }
@@ -207,6 +291,18 @@ impl Judge {
     fn observe(&mut self, arrived: &Arrived, out: &mut Vec<FromJudge>) {
         let (report, at) = (arrived.report.report(), arrived.at);
         self.mode = Some(report.mode);
+        self.last = Some((at, Instant::now()));
+        self.check_loss(out);
+        // A warm-up says nothing about the picture. Everything else is a frame that was judged.
+        let is_valid = !matches!(report.activity, Activity::WarmingUp);
+        // The decoder may give its last frames only when it ends. They are judged, but no video has come back.
+        let is_new = self
+            .lost
+            .is_none_or(|lost| lost.newest != self.video.newest);
+        if !is_valid && !is_new {
+            // Damaged, so nobody can judge that video.
+            self.doubt_loss(out);
+        }
         let mut found = Vec::new();
         self.events
             .observe(&report, None, at, self.kept.usable(), &mut found);
@@ -223,15 +319,55 @@ impl Judge {
                 "a place with usual motion was learned"
             );
         }
-        // A warm-up says nothing about the picture. Everything else is a frame that was judged.
-        let is_valid = !matches!(report.activity, Activity::WarmingUp);
         let is_due = self
             .renewed
             .is_none_or(|last| at.saturating_duration_since(last) >= RENEW_AFTER);
-        if is_valid && is_due {
-            self.renewed = Some(at);
+        if is_valid && is_due && is_new {
+            (self.renewed, self.lost) = (Some(at), None);
             let camera = self.camera.clone();
             out.push(FromJudge::Analysed { camera, frame: at });
+        }
+    }
+
+    /// Nothing comes any more, and everything that came was judged.
+    fn lose_video(&mut self, out: &mut Vec<FromJudge>) {
+        self.pass_time();
+        let mut found = Vec::new();
+        self.events.judge_last_frames(&mut found);
+        self.events.lose_video(&mut found);
+        self.lost = None;
+        if found.iter().any(|judgement| judgement.is_complete) {
+            self.lost = Some(self.video);
+            // The next valid frame renews the lease whenever it arrived, which ends all this in the engine.
+            self.renewed = None;
+        }
+        self.tell(&found, out);
+    }
+
+    /// Whatever waits for the end of a loss is shown if video went unseen since then.
+    fn check_loss(&mut self, out: &mut Vec<FromJudge>) {
+        let lost = self.lost.map(|lost| lost.frames);
+        if lost.is_some_and(|frames| self.video.unseen_after >= Some(frames)) {
+            self.doubt_loss(out);
+        }
+    }
+
+    /// Video has arrived that nobody saw. Whatever waited for the end of a loss is shown.
+    fn doubt_loss(&mut self, out: &mut Vec<FromJudge>) {
+        if self.lost.take().is_some() {
+            self.pass_time();
+            let mut found = Vec::new();
+            self.events.doubt_loss(&mut found);
+            self.tell(&found, out);
+        }
+    }
+
+    /// The time goes on though no frame says so.
+    fn pass_time(&mut self) {
+        if let Some((at, read)) = self.last {
+            let since = u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.events
+                .pass_time(at.saturating_add(DurationMs::from_millis(since)));
         }
     }
 
@@ -249,6 +385,7 @@ impl Judge {
                 camera: self.camera.clone(),
                 id: judgement.event,
                 verdict: judgement.verdict(),
+                is_complete: judgement.is_complete,
             });
         }
     }

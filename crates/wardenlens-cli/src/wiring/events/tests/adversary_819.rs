@@ -86,6 +86,7 @@ fn the_store_ends_with_the_last_verdict_and_end_of_every_event_whatever_the_queu
                         id,
                         camera,
                         verdict,
+                        complete: false,
                         at,
                     };
                     engine.step(input, &mut out);

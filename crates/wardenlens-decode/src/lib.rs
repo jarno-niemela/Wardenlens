@@ -5,7 +5,7 @@
 //!
 //! * [`decode_child`], the launcher: the internal subcommand `wardenlens decode-child`, which limits itself and then becomes the decoder.
 //! * [`supervise`], the supervisor: starts that child without a shell and with an empty environment, feeds it the fragments of a live subscription,
-//!   and yields [`Frame`]s and the cause of every end. Every queue is bounded, every wait has a deadline, and no child outlives its session.
+//!   and yields [`Frame`]s and the cause of every end. [`Intake`] says whether video arrived that no frame shows. Every queue is bounded, every wait has a deadline, and no child outlives its session.
 //!
 //! # Tests
 //! The supervisor is tested with shell scripts as decoders, and with the system's ffmpeg if there is one (`WARDENLENS_REQUIRE_DECODER=1`: a missing
@@ -21,6 +21,7 @@ mod command;
 mod delay;
 mod end;
 mod frame;
+mod intake;
 mod launcher;
 mod pace;
 mod refusal;
@@ -34,6 +35,7 @@ mod watchdog;
 pub use command::{DecoderCommand, RelativePath};
 pub use end::{DecodeEnd, Ended};
 pub use frame::{DecoderEvent, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, Frame, LUMA_BYTES};
+pub use intake::Intake;
 pub use launcher::decode_child;
 pub use supervisor::{Decoder, supervise};
 

@@ -5,6 +5,7 @@
 - Ticket: #275 (epic #17)
 - Consumed by ADR 0013 (#279): sections 1 (a viewer token for the staging restream), 3.3 (staging cookie name), 6.4 (`environment` badge) and 8 (TLS, `allowed_origins` with the staging port); no change to this ADR, except that risk 8 now points to ADR 0013, which gives staging **its own host name** (not a subdomain of production's) so the shared-host-name cookie exposure does not arise between the two instances.
 - Amended by: #420 (request-path busy timeout, pre-auth reserve, download deadline), #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
+- Amended by #919: sections 2.2, 4.2, 5.3 and 9 (the name is trimmed, the referrer policy of requests, the log line of a login refused before the password check)
 - Amended by: **ADR 0016 (#496)**: Options item 5 "Crypto provider" (section C.5 of the tickets) and Owner action 1 (the rustls provider, its feature
   guard and the `aws-lc-rs`/`aws-lc-sys` ban) are superseded: the provider is `aws_lc_rs`, because only it has the hybrid group `X25519MLKEM768`.
 - Amended by ADR 0020 (#876): sections 1, 2.6, 3.3 to 3.6, 5 (passkey logins and the fresh check use this throttle too), 6.2, 7 (a write of `last_seen_ms` moves `expires_at_ms` with it), 8.2 and Consequences (users and API keys over the web, a login that lasts while it is used, what ends a login, rights of
@@ -114,7 +115,7 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    secret the service must replay, which is what the vault of ADR 0006 is for. A copy of the index does not yield passwords, only
    a 64 MiB-per-guess cracking job. (The Tapo cloud password of ADR 0012 is a replayed secret and goes to the vault.)
 2. **Username** (core, `Username::parse`): 1 to 32 bytes of `[a-z0-9._-]`, first character `[a-z0-9]`. Uppercase is **refused at
-   creation** (never silently lowered); the login route lowercases (ASCII) the submitted name before parsing and treats a name
+   creation** (never silently lowered); the login route trims (white space) and then lowercases (ASCII) the submitted name before parsing and treats a name
    that does not parse as an unknown user (it still pays the dummy verification, section 2.5). At most **64 users**.
 3. **Password rules** (checked at `user add` and `user passwd`, not at login): 12 to 256 bytes of UTF-8, no NUL, not equal to the
    username. There are no composition rules. A common-password list is **not built** (open risk 6).
@@ -258,7 +259,9 @@ authentication**, except where it says a bearer client's `Origin` is checked **w
   when absent; an IPv6 host is compared in its canonical form. It is **never** made against the request `Host` header alone,
   because a DNS-rebound request carries the attacker's name in `Host` and the victim's cookie.
 - `Origin` **must be in the set when present** (any method, any credential). `null`, a value that does not parse as
-  `scheme://host[:port]` with nothing else, or more than one `Origin` header is `403 origin_not_allowed`.
+  `scheme://host[:port]` with nothing else, or more than one `Origin` header is `403 origin_not_allowed`. The UI sends its requests with the
+  referrer policy `same-origin`, because under the page's `no-referrer` the Fetch standard turns the `Origin` of a `POST`, `PUT` or `DELETE` into
+  `null` (#919); `null` stays refused, because a sandboxed frame or any page that hides its origin sends the same.
 - **A cookie-authenticated unsafe method (`POST`, `PUT`, `PATCH`, `DELETE`) and a cookie-authenticated WebSocket upgrade
   REQUIRE `Origin`**; its absence is `403 origin_not_allowed`. A bearer-token client may omit it. The login `POST /api/v1/session`
   (unauthenticated, so the cookie rule above does not apply) also requires `Origin`: it is the login-CSRF defence.
@@ -509,7 +512,7 @@ failure, and the reservation is released; the busy timeout is 500 ms during the 
 
 | scope | limit per 15 min | kind | key |
 |---|---|---|---|
-| **(username, peer) pair** | **5** | hard | the lowercased submitted name truncated to 64 bytes (whether or not the user exists, so a `429` is not an existence oracle) and the **full canonical address** of the peer |
+| **(username, peer) pair** | **5** | hard | the trimmed, then lowercased submitted name truncated to 64 bytes (whether or not the user exists, so a `429` is not an existence oracle) and the **full canonical address** of the peer |
 | **username-wide** | **20 soft; 100 hard ceiling** | soft, then hard | the name alone |
 | **peer** | **20** | hard (soft for loopback) | IPv4: the full address; **IPv6: the /64, for every peer, local or remote, except peers inside the Tailscale IPv6 prefix, which are keyed on the full address**; loopback is one key and is soft. Every admitted login that ends without a verification (a 408, a late 400, a reset, a post-body 429) records one failure here, peer scope only (5.1) |
 | **all logins** | **60** | soft | one global bucket |
@@ -599,8 +602,8 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
     row** (and the 8-session eviction is not applied).
   - (#293) The `Public` match precedes authentication: a login carrying an expired, revoked or malformed cookie is processed (no
     `401`, nothing cleared); the 8-slot admission is taken before the body read.
-- The log line for a failure carries the peer and the **first 8 hex digits of `HMAC-SHA256(random per-start key, lowercased
-  name)`** (a random key, so the digest cannot be reversed by a dictionary of names, and a name typed as a password stays secret),
+- The log line for a failure carries the peer and the **first 8 hex digits of `HMAC-SHA256(random per-start key, trimmed,
+  then lowercased name)`** (a random key, so the digest cannot be reversed by a dictionary of names, and a name typed as a password stays secret),
   never the name or the password; sampled one in 64 as the token failures are.
 
 > Amended by ADR 0015 (#372): a connection on the proxy listener has its own soft peer key, and the full-address key applies only to direct tailnet sources on a tailnet-bound listener (ADR 0015 section 4).
@@ -975,7 +978,8 @@ https origin.
 
 ### 9. What is logged and never logged
 
-Logged: login success and failure (peer, name digest, outcome), logout, user create/disable/passwd/role (by the CLI; the stored change log is ADR 0020 section 9), TLS reload
+Logged: login success and failure (peer, name digest, outcome), a login refused before the password check (#919: peer, reason, and the `Origin`
+quoted, escaped and cut to 128 characters, never the name; one in 64, refused origins by a count of their own), logout, user create/disable/passwd/role (by the CLI; the stored change log is ADR 0020 section 9), TLS reload
 success and failure with the typed cause, snapshot staleness. **Never** logged or put in an error: a password, a session id, a CSRF
 token, a hash string, a private key or its path's content, a cookie or `Set-Cookie` value, a bearer token (SEC-6).
 

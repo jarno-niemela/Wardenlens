@@ -25,6 +25,11 @@ pub(crate) struct Delay {
 }
 
 impl Delay {
+    /// The longest delay of the last [`WINDOW`] frames; `None` before the first one.
+    pub(crate) fn longest(&self) -> Option<u64> {
+        self.recent.iter().max().copied()
+    }
+
     /// Forgets everything: a gap was reported, and the first frame after it is the new measure.
     pub(crate) fn restart(&mut self) {
         *self = Self::default();
