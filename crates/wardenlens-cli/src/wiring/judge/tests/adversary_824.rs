@@ -269,7 +269,7 @@ async fn a_judge_that_ends_leaves_nothing_hidden() {
         world.play(&plant(10)).await;
         assert_eq!(world.told().await.last().unwrap().2, USUAL);
         if by_force {
-            world.judges.0[0].1.abort();
+            world.judges.tasks[0].1.abort();
         } else {
             world.cameras[0].reports = None;
         }

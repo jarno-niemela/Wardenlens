@@ -41,7 +41,7 @@ pub(super) fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
 }
 
 /// One slot in which these cells were hit.
-fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
+pub(super) fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
     let finished = Finished {
         hits: hit(cells, 9),
         is_crowded: false,
@@ -51,14 +51,14 @@ fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
 }
 
 /// Goes to the last slot of the block and ends it.
-fn end_block(mask: &mut MotionMask) -> SlotEnd {
+pub(super) fn end_block(mask: &mut MotionMask) -> SlotEnd {
     (mask.history.hour, mask.history.slot) = (7, 11);
     slot(mask, Mode::Day, &QUIET)
 }
 
 /// What a place needs to be learned: 2 hours in each of 4 blocks. Returns the ends of
 /// the slots with hits.
-fn teach(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> Vec<SlotEnd> {
+pub(super) fn teach(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> Vec<SlotEnd> {
     let mut ends = Vec::new();
     for _ in 0..4 {
         for _ in 0..2 {
@@ -399,6 +399,34 @@ fn edited_areas_are_those_of_the_mask_after_the_edit() {
     assert_ne!(*mask.areas(), stored);
     assert_eq!(mask.areas().cells(Removed), stored.cells(Removed));
     assert_eq!(mask.areas().revision(), stored.revision());
+}
+
+/// The write of the new cells is lost, or another one with other marks is stored instead.
+#[test]
+fn cells_that_became_new_are_still_new_when_the_areas_are_read_again() {
+    let (left, right) = (block(5, 5, 2, 2), block(20, 5, 2, 2));
+    for mode in MODES {
+        let mut mask = MotionMask::new();
+        let old = mask.areas().clone();
+        let _ = teach(&mut mask, mode, &union(&[left, right]));
+        let now = mask.areas().clone();
+        assert!(!mask.reread_areas(now.clone()), "nothing to store");
+        assert_eq!(*mask.areas(), now);
+
+        let mut same = mask.clone();
+        assert!(same.reread_areas(old.clone()), "they have to be stored");
+        assert_eq!(same.new_cells(mode), union(&[left, right]));
+
+        let removed = {
+            let mut other = MotionMask::new();
+            other.edit_areas(&edit(&[(Removed, left)]));
+            other.areas().clone()
+        };
+        assert!(mask.reread_areas(removed));
+        assert_eq!(mask.new_cells(mode), right, "only what is still learned");
+        assert_eq!(*mask.learned(mode), right);
+        assert_eq!(mask.areas().revision(), 1);
+    }
 }
 
 pub(super) fn restarted(mask: &MotionMask) -> MotionMask {

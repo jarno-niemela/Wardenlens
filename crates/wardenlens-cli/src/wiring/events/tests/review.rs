@@ -178,13 +178,7 @@ impl Rig {
 
     async fn verdict(&self, id: u64, verdict: Verdict) {
         self.frame().await;
-        let (camera, id) = (cam("cam-a"), eid(id));
-        let verdict = FromJudge::Judged {
-            camera,
-            id,
-            verdict,
-            is_complete: false,
-        };
+        let verdict = super::judges::judged(id, super::judges::finding(verdict));
         self.service.judges().send(verdict).await.unwrap();
         settle().await;
     }

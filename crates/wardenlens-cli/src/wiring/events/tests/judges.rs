@@ -9,15 +9,36 @@ use wardenlens_core::events::{
     Engine, EnginePolicy, EventFeed, EventSources, EventSubscribe, FilterReason, OpenTimes,
     SignalState, Verdict,
 };
+use wardenlens_core::motion::{Finding, Judgement};
 use wardenlens_core::time::{DurationMs, MonotonicClock};
 use wardenlens_ingest::InstantClock;
 
 use super::super::engine_task::{self, Item};
 use super::super::hub::Hub;
-use super::super::tally::VerdictCounts;
 use super::*;
+use wardenlens_core::events::VerdictCounts;
 
 const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
+
+/// What a judge finds when it says this.
+pub(super) fn finding(verdict: Verdict) -> Finding {
+    match verdict {
+        Verdict::Real => Finding::MovedOutside,
+        Verdict::Filtered(_) => Finding::UsualMotion,
+        Verdict::None | Verdict::Pending => Finding::NoEvidence,
+    }
+}
+
+pub(super) fn judged(id: u64, finding: Finding) -> FromJudge {
+    FromJudge::Judged {
+        camera: cam("cam-a"),
+        judgement: Judgement {
+            event: eid(id),
+            finding,
+            is_complete: false,
+        },
+    }
+}
 
 struct Rig {
     intake: mpsc::Sender<Item>,
@@ -96,14 +117,7 @@ impl Rig {
     }
 
     async fn verdict(&self, id: u64, verdict: Verdict) {
-        let (camera, id) = (cam("cam-a"), eid(id));
-        self.judge(FromJudge::Judged {
-            camera,
-            id,
-            verdict,
-            is_complete: false,
-        })
-        .await;
+        self.judge(judged(id, finding(verdict))).await;
     }
 
     async fn next(&mut self) -> Transition {
@@ -289,13 +303,7 @@ async fn a_judge_that_has_ended_does_no_harm_and_can_be_replaced() {
 async fn events_are_read_before_verdicts() {
     let mut r = rig();
     r.frame(0).await;
-    let judged = FromJudge::Judged {
-        camera: cam("cam-a"),
-        id: eid(1),
-        verdict: USUAL,
-        is_complete: false,
-    };
-    r.judges.try_send(judged).unwrap();
+    r.judges.try_send(judged(1, Finding::UsualMotion)).unwrap();
     let signal = RawSignal::new(
         cam("cam-a"),
         EventKind::Motion,
@@ -327,6 +335,36 @@ async fn a_refused_verdict_is_logged_with_its_event() {
     assert_eq!(refused("event=1 "), 2, "taken, or nothing new");
     assert_eq!(r.next().await.event.verdict(), Verdict::None);
     assert_eq!(r.next().await.event.verdict(), Verdict::Real);
+}
+
+/// Hours of wind are one event after the other, each one cut at `max_open`. If the judge is in doubt about the one that
+/// was cut, its source has to say "inactive" first, so a person who comes then is no event. If only the switch shows it, the
+/// next event opens at once and the person is in it.
+#[tokio::test(start_paused = true)]
+async fn after_hours_of_wind_with_the_filter_off_a_person_is_shown() {
+    for (finding, opened) in [(Finding::FilterOff, 3), (Finding::NoEvidence, 1)] {
+        let mut r = rig();
+        for second in 0..150 {
+            r.frame(second * 1000).await;
+            if second % 60 == 0 {
+                r.motion(SignalState::Active).await;
+            }
+            if second % 10 == 1 {
+                r.judge(judged(1 + second / 60, finding)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let person = judged(3, Finding::MovedOutside);
+        r.judge(person).await;
+        let mut events = Vec::new();
+        while let Ok(Ok(t)) = tokio::time::timeout(Duration::from_millis(1), r.feed.recv()).await {
+            events.push((t.change, t.event.id().get(), t.event.verdict()));
+        }
+        let of = |change| events.iter().filter(|e| e.0 == change).count();
+        assert_eq!(of(Change::Opened), opened, "{events:?}");
+        let is_shown = events.contains(&(Change::Updated, 3, Verdict::Real));
+        assert_eq!(is_shown, finding == Finding::FilterOff, "{events:?}");
+    }
 }
 
 /// Numbers that nobody counted are not told as zero.

@@ -150,6 +150,19 @@ impl Index {
         })
     }
 
+    /// Whether the camera is still the one of this registration.
+    ///
+    /// # Errors
+    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
+    pub fn is_registered(&self, of: &Registration) -> Result<bool, IndexError> {
+        let op = "read camera registration";
+        match of_registration(&self.conn, sql::REGISTRATION_EXISTS, of, op, |_| Ok(())) {
+            Ok(()) => Ok(true),
+            Err(IndexError::CameraNotRegistered) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The areas a user drew for a camera; `None` when there never were any, which is
     /// [`AreasRevision::default`].
     ///
@@ -184,6 +197,8 @@ impl Index {
     ///   repairs that, because it could hide another edit. The way out is [`Index::forget_view`], or
     ///   removing the camera and adding it again; both also delete what was learned.
     /// - [`IndexError::Busy`], [`IndexError::Sqlite`].
+    ///
+    /// Nothing has changed after any of these. After [`IndexError::CommitFailed`] it is not known.
     pub fn save_mask_areas(
         &mut self,
         of: &Registration,
@@ -193,7 +208,7 @@ impl Index {
         let op = "save mask areas";
         check_size(areas, "areas", MAX_AREAS_BYTES)?;
         let camera = of.camera.as_str();
-        sql::write_tx(&mut self.conn, op, |w| {
+        let written = sql::write_tx_told(&mut self.conn, op, |w| {
             let current = of_registration(w.read_conn(), sql::AREAS_REVISION, of, op, |r| {
                 Ok(revision_col(r.get_ref(0)?))
             })??;
@@ -205,7 +220,14 @@ impl Index {
                 .map_err(|_| corrupt("areas_revision"))?;
             w.write(sql::SAVE_MASK_AREAS, params![camera, next, areas])
                 .map_err(IndexError::sqlite(op))?;
-            Ok(AreasRevision(current.0.saturating_add(1)))
-        })
+            Ok(Some(AreasRevision(current.0.saturating_add(1))))
+        });
+        let commit_failed = |code| IndexError::CommitFailed { op, code };
+        match written {
+            Ok(written) => written.ok_or_else(|| commit_failed(None)), // it always writes
+            Err(sql::TxError::Before(error)) => Err(error),
+            Err(sql::TxError::Commit(IndexError::Sqlite { code, .. })) => Err(commit_failed(code)),
+            Err(sql::TxError::Commit(_)) => Err(commit_failed(None)),
+        }
     }
 }

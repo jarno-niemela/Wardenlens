@@ -176,6 +176,12 @@ impl ModeHistory {
         }
     }
 
+    /// The hours with motion of each cell in the blocks that count.
+    pub(super) fn hours_of_cells(&self) -> impl Iterator<Item = (Cell, u16)> {
+        let hours = |history: &CellHistory| history.hours.iter().map(|h| u16::from(*h)).sum();
+        Cell::all().zip(self.cells.iter().map(hours))
+    }
+
     fn next_block(&mut self, added: &CellSet) {
         for (cell, history) in Cell::all().zip(&mut self.cells) {
             history.next_block(added.contains(cell), self.learned.contains(cell));

@@ -177,7 +177,7 @@ fn damaged(mut frame: Frame) -> Frame {
 /// A real decoder, the analysis, the judge and the engine in one piece: 14 s of video, and what is left of the event.
 fn is_left(is_damaged: bool, expected: &'static str) {
     guarded_for(WHOLE_RUN, true, move || async move {
-        if let Some((before, after)) = verdicts_of(is_damaged).await {
+        if let Some((before, after)) = Box::pin(verdicts_of(is_damaged)).await {
             assert_eq!(
                 (before.as_str(), after.as_str()),
                 ("filtered usual_motion", expected)

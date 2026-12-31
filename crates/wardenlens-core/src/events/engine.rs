@@ -31,6 +31,7 @@ use super::engine_key::{BURST, KeyState};
 #[cfg(test)]
 use super::engine_rules::clamp_end;
 use super::engine_rules::{Shared, Who, is_clamp, wall_before};
+use super::engine_verdict::Word;
 use super::{
     Arrival, EndReason, EventId, EventKind, EventSource, EventSources, RawSignal, SignalState,
     Transition, Verdict,
@@ -204,6 +205,17 @@ pub enum EngineInput {
         /// When that was noticed.
         at: Arrival,
     },
+    /// The event would be `Filtered`, but the user does not want filtering: the verdict is `None`, and
+    /// that is the only doubt. As a filtered one it does not silence its sources at `max_open`, with the
+    /// same conditions (ADR 0017 section 12). A later `Judged` or a lost analysis takes that back.
+    FilterOff {
+        /// The event.
+        id: EventId,
+        /// Its camera.
+        camera: CameraId,
+        /// When the evidence arrived.
+        at: Arrival,
+    },
     /// The service stops: every open event closes as `restart`. No verdict is awaited any more, so
     /// what was `Pending` or `Filtered`, open or closed at most 30 s ago, becomes `None`.
     Shutdown(Arrival),
@@ -363,7 +375,13 @@ impl Engine {
                 verdict,
                 complete,
                 at,
-            } => self.judged(id, &camera, (verdict, complete), at, out),
+            } => {
+                let word = Word::Judged { verdict, complete };
+                self.judged(id, &camera, word, at, out);
+            }
+            EngineInput::FilterOff { id, camera, at } => {
+                self.judged(id, &camera, Word::FilterOff, at, out);
+            }
             EngineInput::VideoArrives { camera, at } => self.video_arrives(&camera, at, out),
             EngineInput::JudgeEnded { camera, at } => self.judge_ended(&camera, at, out),
             EngineInput::Shutdown(at) => self.shutdown(at, out),
@@ -587,3 +605,7 @@ mod complete_tests;
     reason = "test arithmetic on small bounded values"
 )]
 mod verdict_prop_tests;
+
+#[cfg(test)]
+#[path = "engine_filter_off_tests.rs"]
+mod filter_off_tests;

@@ -30,9 +30,16 @@ pub enum Finding {
     /// Doubt: something lately travelled inside the mask, as far as what never teaches the
     /// mask: 4 cells. Cloth and plants stay in their place.
     Travelled,
+    /// Doubt: from this frame on nobody knows whether the mask is what the user wants
+    /// ([`MotionJudge::doubt_mask`](super::MotionJudge::doubt_mask)).
+    MaskNotKnown,
     /// Doubt: the mask covers too much of the picture
     /// ([`MaskUse::TooLarge`](super::MaskUse::TooLarge)).
     MaskTooLarge,
+    /// The only doubt: something would filter the event, but the user does not want that
+    /// for this camera ([`UserAreas::filter`](super::super::UserAreas::filter)). It
+    /// goes to the engine as `EngineInput::FilterOff`.
+    FilterOff,
     /// R4: something moved inside the mask as it usually does, and there was no
     /// doubt.
     UsualMotion,
@@ -59,8 +66,19 @@ impl Finding {
             | Self::WideChange
             | Self::SeenOutside
             | Self::Travelled
+            | Self::MaskNotKnown
             | Self::MaskTooLarge
+            | Self::FilterOff
             | Self::NoEvidence => Verdict::None,
+        }
+    }
+
+    /// What is left of it if the user did not want filtering (`is_off`): nothing filters then.
+    pub(super) const fn heeding(self, is_off: bool) -> Self {
+        if is_off && matches!(self.verdict(), Verdict::Filtered(_)) {
+            Self::FilterOff
+        } else {
+            self
         }
     }
 
@@ -77,7 +95,9 @@ impl Finding {
             Self::WideChange => "wide_change",
             Self::SeenOutside => "seen_outside",
             Self::Travelled => "travelled",
+            Self::MaskNotKnown => "mask_not_known",
             Self::MaskTooLarge => "mask_too_large",
+            Self::FilterOff => "filter_off",
             Self::UsualMotion => "usual_motion",
             Self::NoEvidence => "no_evidence",
         }
@@ -90,7 +110,7 @@ impl Finding {
 /// these frames belongs to the event, so one number per finding answers for
 /// every event, whenever it began.
 #[derive(Debug, Clone)]
-pub(super) struct Findings([(Finding, Option<u64>); 11]);
+pub(super) struct Findings([(Finding, Option<u64>); 12]);
 
 impl Findings {
     /// In the order in which they decide: what is real, then any doubt, then what
@@ -106,6 +126,7 @@ impl Findings {
         (Finding::WideChange, None),
         (Finding::SeenOutside, None),
         (Finding::Travelled, None),
+        (Finding::MaskNotKnown, None),
         (Finding::MaskTooLarge, None),
         (Finding::UsualMotion, None),
     ]);

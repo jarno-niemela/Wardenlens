@@ -490,6 +490,57 @@ fn a_busy_index_refuses_a_save_as_transient_and_still_reads() {
     );
 }
 
+/// Only after a failed `COMMIT` nobody knows what is stored. Everything before it rolls the write back, also a row that
+/// cannot be read (#920).
+#[test]
+fn only_a_failed_commit_of_the_areas_is_told_as_one() {
+    let (_f, mut idx, of) = with_camera();
+    let first = idx.save_mask_areas(&of, NEVER, b"one").unwrap();
+    let trigger = |body: &str| {
+        format!("CREATE TEMP TRIGGER fail AFTER UPDATE ON motion_masks BEGIN {body}; END;")
+    };
+    let run = |idx: &Index, sql: &str| idx.conn.execute_batch(sql).unwrap();
+
+    run(&idx, &trigger("SELECT RAISE(ABORT, 'no')"));
+    let before = idx.save_mask_areas(&of, first, b"two").unwrap_err();
+    assert!(
+        !matches!(before, IndexError::CommitFailed { .. }),
+        "{before:?}"
+    );
+    assert_eq!(areas(&idx, "cam1"), Some((b"one".to_vec(), 1)));
+    run(&idx, "DROP TRIGGER fail");
+
+    // A deferred foreign key without its parent is refused by the COMMIT.
+    run(
+        &idx,
+        "PRAGMA foreign_keys = ON; CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY); \
+         CREATE TEMP TABLE child (id INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);",
+    );
+    run(&idx, &trigger("INSERT INTO child VALUES (1)"));
+    let commit = idx.save_mask_areas(&of, first, b"two").unwrap_err();
+    let code = Some(rusqlite::ErrorCode::ConstraintViolation);
+    assert!(
+        matches!(commit, IndexError::CommitFailed { code: c, .. } if c == code),
+        "{commit:?}"
+    );
+    run(&idx, "DROP TRIGGER fail");
+
+    // The connection can be used again.
+    idx.save_mask_areas(&of, first, b"two").unwrap();
+    assert_eq!(areas(&idx, "cam1"), Some((b"two".to_vec(), 2)));
+}
+
+#[test]
+fn a_registration_is_known_until_the_view_is_another_one() {
+    let (_f, mut idx, of) = with_camera();
+    assert!(idx.is_registered(&of).unwrap());
+    let _ = idx.forget_view(&cam("cam1")).unwrap();
+    let new = registration(&idx, "cam1");
+    assert!(!idx.is_registered(&of).unwrap());
+    assert!(idx.is_registered(&new).unwrap());
+    assert_ne!(new.number(), of.number());
+}
+
 /// The lock is held for one short transaction: look up the registration, write, bump, commit.
 #[test]
 fn a_save_is_one_transaction_of_few_statements() {

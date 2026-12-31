@@ -48,6 +48,11 @@
 //! `GET /api/v1/events` (ADR 0007 section 12, `events` module) lists events newest first through
 //! the same events port; without [`with_events`] it answers `503`.
 //!
+//! # Motion mask
+//!
+//! `GET` and `PUT /api/v1/cameras/{id}/motion-mask` (ADR 0017 section 8, `motion_mask` module) show and change the mask of a
+//! camera through the port [`with_motion_masks`] gives a finished router; without it both answer `503`.
+//!
 //! # Clips and recaps
 //!
 //! `GET /api/v1/cameras/{id}/clip` and `/recap` (ADR 0008 section 10, `clips` module) are media
@@ -119,6 +124,7 @@ mod events;
 mod events_ws;
 mod headers;
 mod live;
+mod motion_mask;
 mod password;
 mod recordings;
 mod revalidation;
@@ -175,6 +181,7 @@ pub use crate::events_ws::{
 };
 use crate::headers::{is_api_path, security_headers};
 pub use crate::live::{LiveSettings, with_live};
+pub use crate::motion_mask::with_motion_masks;
 pub use crate::password::{PasswordError, hash_new_password, verify_stored};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::routes::with_remote_status;
@@ -435,6 +442,7 @@ where
         .merge(events)
         .routes(routes!(events::list_events))
         .routes(routes!(event_verdict::set_event_verdict))
+        .merge(motion_mask::routes())
         .routes(routes!(live::capabilities::live_capabilities))
         .merge(recordings)
         .merge(clips)
