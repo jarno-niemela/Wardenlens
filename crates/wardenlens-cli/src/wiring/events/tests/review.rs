@@ -183,6 +183,7 @@ impl Rig {
             camera,
             id,
             verdict,
+            is_complete: false,
         };
         self.service.judges().send(verdict).await.unwrap();
         settle().await;

@@ -118,10 +118,14 @@ impl Findings {
         }
     }
 
-    /// What decides an event whose frames begin with `first`. `is_ours`: the
-    /// analysis is among its sources.
-    pub(super) fn since(&self, first: u64, is_ours: bool) -> Option<Finding> {
+    /// What decides an event whose frames begin with `first`. Frames that are missing
+    /// before `resumed` do not count. `is_ours`: the analysis is among its sources.
+    pub(super) fn since(&self, first: u64, resumed: u64, is_ours: bool) -> Option<Finding> {
         let mut found = self.0.iter().filter(|(finding, from)| {
+            let first = match finding {
+                Finding::MissingFrames => first.max(resumed),
+                _ => first,
+            };
             *from >= Some(first) && (is_ours || !finding.needs_analysis())
         });
         found.next().map(|(finding, _)| *finding)

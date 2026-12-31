@@ -17,8 +17,11 @@ const LEASE_MS: u64 = 5_000;
 pub(crate) const PENDING_MS: u64 = 10_000;
 /// The same with a second look running.
 const SECOND_LOOK_MS: u64 = 30_000;
+/// When video arrives again, a valid frame must come within this time, or no evidence is complete any more.
+/// One warm-up of 5 s fits in, a second one does not.
+const UNJUDGED_MS: u64 = 10_000;
 /// How long a closed event is kept for a late verdict.
-const KEEP_MS: u64 = 30_000;
+pub(crate) const KEEP_MS: u64 = 30_000;
 /// Closed events kept per camera. The open limit allows 10 + 3 opens in [`KEEP_MS`] and one event
 /// was open before, so the engine's own policy never needs more.
 const MAX_KEPT: usize = 14;
@@ -73,7 +76,22 @@ impl OpenEv {
 
     /// True while a lost analysis would change the verdict.
     fn needs_analysis(&self) -> bool {
-        self.verdict.may_become(Verdict::None)
+        self.verdict.may_become(Verdict::None) && !self.stays_filtered()
+    }
+
+    /// Another source has joined, so complete evidence keeps nothing any more. If the lease is over, the
+    /// event is shown at once.
+    pub(super) fn settle_after_join(&mut self, is_analysed: bool) {
+        if !is_analysed && self.needs_analysis() {
+            self.turn(Verdict::None);
+        }
+    }
+
+    /// Whether the event stays filtered without the analysis (ADR 0019 section 4): only the analysis
+    /// reported it, so nobody says that something went on after its last frame, and the evidence up to
+    /// there is complete. A source that joins later ends this.
+    fn stays_filtered(&self) -> bool {
+        self.complete && self.seen.is_only_analysis() && self.verdict.filter_reason().is_some()
     }
 
     /// When a pending verdict runs out; `None` for any other verdict.
@@ -97,7 +115,7 @@ impl OpenEv {
 
 impl KeyState {
     /// The first instant at which the analysis counts as lost.
-    fn lease_end(&self) -> u64 {
+    pub(super) fn lease_end(&self) -> u64 {
         self.frame.map_or(0, |frame| frame.saturating_add(LEASE_MS))
     }
 
@@ -110,8 +128,8 @@ impl KeyState {
         }
     }
 
-    /// The earliest verdict timer: the end of the lease while an event depends on it, or the
-    /// deadline of a pending verdict.
+    /// The earliest verdict timer: the end of the lease while an event depends on it, the deadline of
+    /// a pending verdict, or that of video that nobody judges while complete evidence hides an event.
     pub(super) fn verdict_due(&self) -> Option<(u64, DueKind)> {
         let held = || self.kept.iter().map(|k| &k.ev).chain(&self.ev);
         let lease = held()
@@ -121,7 +139,9 @@ impl KeyState {
             .filter_map(OpenEv::verdict_deadline)
             .min()
             .map(|deadline| (deadline, DueKind::Verdict));
-        lease.into_iter().chain(pending).min()
+        let unjudged = self.unjudged.filter(|_| held().any(OpenEv::stays_filtered));
+        let unjudged = unjudged.map(|since| (since.saturating_add(UNJUDGED_MS), DueKind::Unjudged));
+        lease.into_iter().chain(pending).chain(unjudged).min()
     }
 
     /// Drops the kept events whose time is over at `now`, with the verdict they have. Not a timer:
@@ -136,9 +156,18 @@ impl KeyState {
             || self.kept.iter().any(|k| k.ev.id == id && k.is_kept(now))
     }
 
-    /// The analysis saw a valid frame that arrived at `frame`; the newest one counts.
+    /// The analysis saw a valid frame that arrived at `frame`; the newest one counts. The video goes on,
+    /// so no evidence is complete any more.
     pub(super) fn saw_frame(&mut self, frame: u64) {
         self.frame = self.frame.max(Some(frame));
+        self.unjudged = None;
+        self.forget_complete();
+    }
+
+    fn forget_complete(&mut self) {
+        for e in self.kept.iter_mut().map(|k| &mut k.ev).chain(&mut self.ev) {
+            e.complete = false;
+        }
     }
 
     /// Whether the newest valid frame is at most [`FRESH_MS`] old at `now`.
@@ -147,11 +176,11 @@ impl KeyState {
             .is_some_and(|frame| now.saturating_sub(frame) <= FRESH_MS)
     }
 
-    /// Whether `verdict` can stand when its event closes at `now`: a filtered one only with a fresh
-    /// frame, a pending one only while the lease runs.
-    fn stands_at_close(&self, verdict: Verdict, now: u64) -> bool {
-        match verdict {
-            Verdict::Filtered(_) => self.is_fresh(now),
+    /// Whether the verdict of `e` can stand when it closes at `now`: a filtered one only with a fresh
+    /// frame or complete evidence, a pending one only while the lease runs.
+    fn stands_at_close(&self, e: &OpenEv, now: u64) -> bool {
+        match e.verdict {
+            Verdict::Filtered(_) => self.is_fresh(now) || e.stays_filtered(),
             Verdict::Pending => now < self.lease_end(),
             Verdict::None | Verdict::Real => true,
         }
@@ -159,7 +188,7 @@ impl KeyState {
 
     /// Settles the verdict of `e` for its close at `now`; the `Closed` transition carries it.
     pub(super) fn settle_at_close(&self, e: &mut OpenEv, now: u64) {
-        if !self.stands_at_close(e.verdict, now) {
+        if !self.stands_at_close(e, now) {
             e.turn(Verdict::None);
         }
     }
@@ -199,7 +228,9 @@ impl Shared {
         lease: bool,
     ) {
         k.forget_kept(d);
-        let over = |e: &OpenEv| lease || e.verdict_deadline().is_some_and(|due| due <= d);
+        let over = |e: &OpenEv| {
+            (lease && e.needs_analysis()) || e.verdict_deadline().is_some_and(|due| due <= d)
+        };
         for Kept { ev, end, .. } in k.kept.iter_mut().filter(|kept| over(&kept.ev)) {
             let touched = ev.wall_at(d);
             self.change_verdict(out, who, ev, Some(*end), Verdict::None, touched);
@@ -210,25 +241,56 @@ impl Shared {
         }
     }
 
-    /// Applies a verdict for event `id` of the key, open or kept, that arrived at `now`.
+    /// The evidence of an event may have ceased to be complete at instant `now`. If the lease is over by
+    /// then, whatever depended on it alone is shown at once: its timer would lie in the past.
+    fn settle_without_lease(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        now: u64,
+    ) {
+        if now >= k.lease_end() {
+            self.on_verdict_due(out, who, k, now, true);
+        }
+    }
+
+    /// From instant `now` on no evidence is complete: whoever is in the video now, nobody has seen him.
+    pub(super) fn end_complete(
+        &mut self,
+        out: &mut Vec<Transition>,
+        who: Who<'_>,
+        k: &mut KeyState,
+        now: u64,
+    ) {
+        k.forget_complete();
+        self.settle_without_lease(out, who, k, now);
+    }
+
+    /// Applies a verdict for event `id` of the key, open or kept, that arrived at `now`. `complete`:
+    /// the judge has seen all there is.
     pub(super) fn judge(
         &mut self,
         out: &mut Vec<Transition>,
         who: Who<'_>,
         k: &mut KeyState,
         id: EventId,
-        to: Verdict,
+        (to, complete): (Verdict, bool),
         (wall, now): (UnixMs, u64),
     ) {
         k.forget_kept(now);
         let turn = if let Some(e) = k.ev.as_mut().filter(|e| e.id == id) {
-            Some(self.change_verdict(out, who, e, None, to, wall))
+            let turn = self.change_verdict(out, who, e, None, to, wall);
+            e.complete = complete && turn != Turn::Refused;
+            Some(turn)
         } else if let Some(kept) = k.kept.iter_mut().find(|kept| kept.ev.id == id) {
             let hide = to.filter_reason().is_some();
-            if hide && !kept.fresh {
+            if hide && !kept.fresh && kept.ev.verdict != to {
+                kept.ev.complete = false;
                 Some(Turn::Refused)
             } else {
                 let turn = self.change_verdict(out, who, &mut kept.ev, Some(kept.end), to, wall);
+                kept.ev.complete = complete && turn != Turn::Refused;
                 if hide && turn == Turn::Changed {
                     let (latched, end) = (kept.latched, kept.end.0);
                     self.unlatch(out, who, k, latched, wall.max(end), now);
@@ -238,6 +300,7 @@ impl Shared {
         } else {
             None
         };
+        self.settle_without_lease(out, who, k, now);
         let c = &mut self.counters;
         match turn {
             Some(Turn::Unchanged | Turn::Changed) => {}
@@ -320,7 +383,8 @@ impl Shared {
     }
 
     /// The service stops at `wall`: the analysis is lost and no late verdict will come. The open
-    /// event is settled by its close, which follows.
+    /// event is settled by its close, which follows. What was not seen may be in the part of the video that
+    /// nobody has analysed yet, so complete evidence does not count here.
     pub(super) fn stop_analysis(
         &mut self,
         out: &mut Vec<Transition>,
@@ -331,6 +395,9 @@ impl Shared {
     ) {
         k.forget_kept(now);
         k.frame = None;
+        if let Some(e) = &mut k.ev {
+            e.complete = false;
+        }
         for Kept { mut ev, end, .. } in std::mem::take(&mut k.kept) {
             self.change_verdict(out, who, &mut ev, Some(end), Verdict::None, wall);
         }
@@ -363,6 +430,56 @@ impl Engine {
             k.forget_kept(m);
             // The frame's own arrival, not the engine clock: a late report must not stretch the lease.
             k.saw_frame(at.mono.as_millis());
+            let who = Who {
+                camera,
+                kind: JUDGED_KIND,
+            };
+            self.shared.settle_without_lease(out, who, k, m);
+            sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
+        }
+    }
+
+    /// `EngineInput::VideoArrives`. Without a key there is no event.
+    pub(super) fn video_arrives(
+        &mut self,
+        camera: &CameraId,
+        at: Arrival,
+        out: &mut Vec<Transition>,
+    ) {
+        self.with_motion(camera, at, out, |_, _, k, m, _| {
+            k.unjudged.get_or_insert(m);
+        });
+    }
+
+    /// `EngineInput::JudgeEnded`.
+    pub(super) fn judge_ended(
+        &mut self,
+        camera: &CameraId,
+        at: Arrival,
+        out: &mut Vec<Transition>,
+    ) {
+        self.with_motion(camera, at, out, |shared, who, k, m, out| {
+            shared.end_complete(out, who, k, m);
+        });
+    }
+
+    /// Does `work` on the `motion` key of `camera`, if there is one, at the instant of `at`.
+    fn with_motion(
+        &mut self,
+        camera: &CameraId,
+        at: Arrival,
+        out: &mut Vec<Transition>,
+        work: impl FnOnce(&mut Shared, Who<'_>, &mut KeyState, u64, &mut Vec<Transition>),
+    ) {
+        let m = self.advance(at);
+        self.expire(at.wall, m, out);
+        let kinds = self.keys.get_mut(camera);
+        if let Some(k) = kinds.and_then(|kinds| kinds.get_mut(&JUDGED_KIND)) {
+            let who = Who {
+                camera,
+                kind: JUDGED_KIND,
+            };
+            work(&mut self.shared, who, k, m, out);
             sync(&mut self.deadlines, &self.shared, camera, JUDGED_KIND, k);
         }
     }
@@ -372,7 +489,7 @@ impl Engine {
         &mut self,
         id: EventId,
         camera: &CameraId,
-        verdict: Verdict,
+        verdict: (Verdict, bool),
         at: Arrival,
         out: &mut Vec<Transition>,
     ) {

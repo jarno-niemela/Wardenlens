@@ -303,6 +303,9 @@ impl EventKind {
 
 /// Channel an event arrives on.
 ///
+/// A catalogue entry says what a camera sends, so it cannot name
+/// [`Analysis`](Self::Analysis): that one is refused like an unknown name.
+///
 /// ADR 0007 section 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -314,15 +317,18 @@ pub enum EventSource {
     Baichuan,
     /// Vendor CGI long-poll.
     Cgi,
+    /// The analysis of the video by this service (ADR 0019 section 3), not a channel of the camera.
+    #[serde(skip_deserializing)]
+    Analysis,
 }
 
 impl EventSource {
     /// Every channel.
     ///
     /// ADR 0007 section 1.
-    pub const ALL: [Self; 3] = [Self::Onvif, Self::Baichuan, Self::Cgi];
+    pub const ALL: [Self; 4] = [Self::Onvif, Self::Baichuan, Self::Cgi, Self::Analysis];
 
-    /// Stable lowercase name, as used in the TOML files.
+    /// Stable lowercase name, as used in the API and, except for the analysis, in the TOML files.
     ///
     /// ADR 0007 section 1.
     #[must_use]
@@ -331,6 +337,7 @@ impl EventSource {
             Self::Onvif => "onvif",
             Self::Baichuan => "baichuan",
             Self::Cgi => "cgi",
+            Self::Analysis => "analysis",
         }
     }
 
@@ -341,17 +348,19 @@ impl EventSource {
             Self::Onvif => 0,
             Self::Baichuan => 1,
             Self::Cgi => 2,
+            Self::Analysis => 3,
         }
     }
 
     /// The channel's bit in the stored `sources` mask (ADR 0007 section 1): `onvif` 1,
-    /// `baichuan` 2, `cgi` 4; 8 is reserved for the Phase 3 analysis source. An exhaustive `match`.
+    /// `baichuan` 2, `cgi` 4, `analysis` 8. An exhaustive `match`.
     #[must_use]
     pub const fn source_bit(self) -> u8 {
         match self {
             Self::Onvif => 1,
             Self::Baichuan => 2,
             Self::Cgi => 4,
+            Self::Analysis => 8,
         }
     }
 }
@@ -536,7 +545,7 @@ support = "community"
 
     #[test]
     fn event_source_all_is_complete_and_in_ordinal_order() {
-        assert_eq!(EventSource::ALL.len(), 3);
+        assert_eq!(EventSource::ALL.len(), 4);
         for (i, s) in EventSource::ALL.iter().enumerate() {
             assert_eq!(s.ordinal(), i, "{s:?}");
         }

@@ -4,7 +4,9 @@ use js_sys::Uint8Array;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, RequestCredentials, RequestInit, RequestMode, RequestRedirect};
+use web_sys::{
+    Headers, ReferrerPolicy, RequestCredentials, RequestInit, RequestMode, RequestRedirect,
+};
 
 use crate::api::client::{MAX_BODY, Request, Response, Transport, TransportError};
 use crate::api::resilience::Sleeper;
@@ -57,6 +59,13 @@ async fn send_fetch(
     init.set_mode(RequestMode::SameOrigin);
     init.set_credentials(RequestCredentials::SameOrigin);
     init.set_redirect(RequestRedirect::Error);
+    // The page has `Referrer-Policy: no-referrer`. With it a browser that follows the Fetch standard (Safari, every browser on
+    // an iPhone) sends `Origin: null` for a changing request, which the server refuses (#919). "Append a request `Origin`
+    // header", https://fetch.spec.whatwg.org/#append-a-request-origin-header: "Otherwise, if request's method is neither `GET`
+    // nor `HEAD`, then: If request's mode is not "cors", then switch on request's referrer policy: "no-referrer": Set
+    // serializedOrigin to `null`. [...] "same-origin": If request's origin is not same origin with request's current URL's
+    // origin, then set serializedOrigin to `null`." Chrome sends the real origin either way.
+    init.set_referrer_policy(ReferrerPolicy::SameOrigin);
     let headers = Headers::new().map_err(|_| TransportError::Network)?;
     for (name, value) in &req.headers {
         headers

@@ -128,6 +128,39 @@ fn an_event_is_counted_once_per_camera() {
     assert_eq!(told.collect::<Vec<_>>(), expected);
 }
 
+/// Whatever the order, each different entry of an event is counted once, and a repeated one never.
+#[test]
+fn the_order_of_the_entries_does_not_matter() {
+    let of = |label: &str| json!({"cam": "a", "event": 1, "start_ms": START, "end_ms": START, "label": label});
+    for order in [
+        ["real", "real", "wind"],
+        ["real", "wind", "real"],
+        ["wind", "real", "real"],
+    ] {
+        let mut told: Vec<_> = parsed(&json!(order.map(of)))
+            .into_iter()
+            .map(|entry| (entry.label.map(Label::as_str), entry.event.err()))
+            .collect();
+        told.sort_unstable();
+        let expected = [
+            (None, Some("duplicate_event")),
+            (Some("real"), Some("contradiction")),
+            (Some("wind"), Some("contradiction")),
+        ];
+        assert_eq!(told, expected, "{order:?}");
+    }
+}
+
+/// The service ends an event after an hour at most, so a longer one has a wrong time.
+#[test]
+fn an_event_of_more_than_an_hour_has_a_bad_time() {
+    let hour = 3_600_000;
+    for (length, why) in [(hour, None), (hour + 1, Some("bad_time"))] {
+        let entry = json!({"cam": "a", "event": 1, "start_ms": START, "end_ms": START + length, "label": "wind"});
+        assert_eq!(parsed(&json!([entry]))[0].event.err(), why, "{length}");
+    }
+}
+
 /// The file is read whole, so what it can cost is bounded.
 #[test]
 fn too_many_entries_are_refused() {

@@ -76,7 +76,7 @@ const KIND_NAMES: [&str; 8] = [
     "smart_event",
 ];
 /// The channels an event carries.
-const SOURCE_NAMES: [&str; 3] = ["onvif", "baichuan", "cgi"];
+const SOURCE_NAMES: [&str; 4] = ["onvif", "baichuan", "cgi", "analysis"];
 /// The reasons a closed event carries.
 const END_REASON_NAMES: [&str; 5] = [
     "stopped",

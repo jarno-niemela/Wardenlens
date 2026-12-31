@@ -1721,6 +1721,30 @@ mod filtered {
         }
     }
 
+    /// An event that the analysis of the video raised (#858) is one like any other: read, listed and filtered.
+    #[test]
+    fn an_event_of_the_analysis_is_listed_like_one_of_the_camera() {
+        let read = |sources: &str, verdict: &str| -> EventDto {
+            let text = format!(
+                r#"{{"id":1,"camera":"cam-1","kind":"motion","sources":{sources},"started_at":{NOON},"ended_at":null,"end_reason":null,"truncated":false,"verdict":"{verdict}","filter_reason":null}}"#
+            );
+            serde_json::from_str(&text).expect("an event")
+        };
+        for sources in [r#"["onvif"]"#, r#"["analysis"]"#, r#"["onvif","analysis"]"#] {
+            for verdict in ["none", "real"] {
+                let (mut f, q) = feed(Show::Shown, vec![], None);
+                f.apply_live(&q, read(sources, verdict));
+                assert_eq!(ids(&f), [1], "{sources} {verdict}");
+            }
+            let (mut f, q) = feed(Show::Shown, vec![read(sources, "pending")], None);
+            assert_eq!(ids(&f), [1], "{sources}");
+            let mut hidden = read(sources, "filtered");
+            hidden.filter_reason = Some("usual_motion".to_owned());
+            f.apply_live(&q, hidden);
+            assert_eq!(ids(&f), [0_u64; 0], "{sources}");
+        }
+    }
+
     #[test]
     fn a_live_event_leaves_when_it_is_filtered_and_comes_back_at_its_place() {
         for end in [None, Some(NOON - 19 * SEC)] {

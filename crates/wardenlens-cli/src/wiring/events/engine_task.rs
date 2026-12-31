@@ -90,16 +90,25 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
                 FromJudge::Analysed { camera, frame } => {
                     Some(EngineInput::Analysis { camera, at: now().at(frame) })
                 }
+                FromJudge::VideoArrives { camera } => {
+                    Some(EngineInput::VideoArrives { camera, at: now() })
+                }
                 // Not the time of the evidence: a verdict that waited here must meet its deadline.
-                FromJudge::Judged { camera, id, verdict } => {
-                    Some(EngineInput::Judged { id, camera, verdict, at: now() })
+                FromJudge::Judged { camera, id, verdict, is_complete: complete } => {
+                    Some(EngineInput::Judged { id, camera, verdict, complete, at: now() })
                 }
                 FromJudge::MadeReal { event, is_change } => {
                     steps.made_real(event, is_change, now());
                     None
                 }
             },
-            _ = ticker.tick() => Some(EngineInput::Tick(now())),
+            _ = ticker.tick() => {
+                for camera in steps.judges.ended() {
+                    let at = now();
+                    steps.step(EngineInput::JudgeEnded { camera, at }, at.mono);
+                }
+                Some(EngineInput::Tick(now()))
+            },
         };
         match input {
             Some(input @ EngineInput::Judged { id, .. }) => steps.judged(id, input, now().mono),

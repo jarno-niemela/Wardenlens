@@ -24,6 +24,11 @@ pub(super) const DOUBT_WINDOW: u64 = 25;
 /// Frames with cells outside the mask, anywhere in an event, that are doubt (R0).
 pub(super) const DOUBT_FRAMES_OF_EVENT: usize = 5;
 
+/// Frames up to lost video that must all be there, without a cell outside the mask or
+/// anything larger than usual, for complete evidence (5 s, ADR 0019 section 4). They
+/// belong to the event or to its look-back.
+pub(super) const COMPLETE_FRAMES: u64 = 25;
+
 /// The way of a track is remembered in this many parts,
 pub(super) const WAY_PARTS: usize = 3;
 /// each of this many frames (5 s). The last one is being filled, so a way counts
@@ -49,3 +54,6 @@ pub(super) const KEPT_ARRIVALS: usize = 225;
 /// Events judged at a time. Not from the ADR: one is open, and the engine keeps
 /// at most 14 closed ones for a late verdict.
 pub(super) const MOST_EVENTS: usize = 15;
+/// Events that are judged to the end and that lost video could still show: as long as
+/// the engine keeps them. It keeps at most 14.
+pub(super) const MOST_SETTLED: usize = 14;

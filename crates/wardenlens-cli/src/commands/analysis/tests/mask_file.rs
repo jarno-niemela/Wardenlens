@@ -165,6 +165,21 @@ fn a_mask_file_is_not_put_among_the_recordings() {
     }
 }
 
+/// A file of another name in the directory of a day says nothing about the others in it.
+#[test]
+fn one_recording_is_enough_to_know_a_directory_of_the_recorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("door/2026-01-31");
+    std::fs::create_dir_all(&day).unwrap();
+    let [clip, recording] = ["clip.mp4", "134500-000.mp4"].map(|name| day.join(name));
+    let place = dir.path().join("door/masks");
+    for order in [[&*clip, &*recording], [&*recording, &*clip]] {
+        let result = create(&place, &camera(&order));
+        let is_right = matches!(result, Err(MaskFileError::AmongRecordings));
+        assert!(is_right, "{order:?} {result:?}");
+    }
+}
+
 #[test]
 fn a_mask_file_never_replaces_another_file() {
     let dir = tempfile::tempdir().unwrap();

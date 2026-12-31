@@ -134,6 +134,7 @@ impl World {
             id: eid(id),
             camera,
             verdict,
+            complete: false,
             at,
         });
     }

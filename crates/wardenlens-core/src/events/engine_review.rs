@@ -48,6 +48,7 @@ impl Engine {
                     id,
                     camera,
                     verdict,
+                    complete: false,
                     at,
                 },
                 out,

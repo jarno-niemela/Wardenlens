@@ -62,6 +62,7 @@ impl Run {
             id: id(n),
             camera: camera(cam),
             verdict,
+            complete: false,
             at: arrival(T0 + i64::try_from(mono).unwrap(), mono),
         }))
     }
@@ -352,6 +353,7 @@ fn a_verdict_gives_one_updated_with_the_whole_event_and_the_same_again_gives_non
         id: id(1),
         camera: camera('a'),
         verdict: v,
+        complete: false,
         at: arrival(T0 + 700, mono),
     };
     let out = r.step(judged(USUAL, 600));
@@ -394,6 +396,7 @@ fn a_verdict_on_a_closed_event_keeps_its_end() {
             id: id(1),
             camera: camera('a'),
             verdict: REAL,
+            complete: false,
             at: arrival(T0 + 600, 600),
         });
         assert_eq!(got(&out), updated(1, REAL));
@@ -768,6 +771,7 @@ fn an_event_that_is_filtered_after_it_latched_releases_its_source() {
         id: id(5),
         camera: camera('a'),
         verdict: USUAL,
+        complete: false,
         at: arrival(T0 + 60_000, 61_000),
     });
     assert_eq!(
@@ -809,6 +813,7 @@ fn a_late_release_touches_only_a_source_that_is_still_silent() {
         id: id(5),
         camera: camera('a'),
         verdict: USUAL,
+        complete: false,
         at: arrival(T0 + 61_000, 61_000),
     });
     assert_eq!(
@@ -839,6 +844,7 @@ fn every_input(at: Arrival) -> Vec<EngineInput> {
             id: id(1),
             camera: camera('a'),
             verdict: REAL,
+            complete: false,
             at,
         },
     ]
@@ -890,6 +896,7 @@ fn only_the_open_event_keeps_the_old_clock_in_endless_motion() {
                     id: t.event.id(),
                     camera: camera('a'),
                     verdict: USUAL,
+                    complete: false,
                     at,
                 });
             }

@@ -100,6 +100,7 @@ impl Run {
             id,
             camera,
             verdict,
+            complete: false,
             at,
         })
     }
@@ -343,4 +344,35 @@ fn a_repeat_is_told_only_if_the_engine_holds_another_verdict() {
     // No number is used up for nothing: a subscriber would take that for a lost message.
     let next = r.0.made_real(repeat, at(31_000), &mut out).unwrap();
     assert_eq!(next.seq, seq + 1);
+}
+
+/// #858 keeps an event of our own analysis filtered over lost video. The click ends that for good, also
+/// when the judge says once more that its evidence is complete.
+#[test]
+fn an_event_that_complete_evidence_hides_becomes_real_for_good() {
+    let complete = |ms| EngineInput::Judged {
+        id: id(1),
+        camera: cam("a"),
+        verdict: USUAL,
+        complete: true,
+        at: at(ms),
+    };
+    let ours = |state, ms| {
+        let source = EventSource::Analysis;
+        EngineInput::Signal(RawSignal::new(cam("a"), MOTION, source, state, at(ms)))
+    };
+    let mut r = Run::new();
+    r.frame(0);
+    r.step(ours(SignalState::Active, 0));
+    assert_eq!(r.step(complete(500)), [(1, Change::Updated, USUAL)]);
+    // The video is lost, the lease is long over, and the event is still filtered.
+    assert_eq!(r.step(EngineInput::Tick(at(20_000))), []);
+    let real = Verdict::Real;
+    assert_eq!(r.click(1, 20_100), (true, vec![(1, Change::Updated, real)]));
+    assert_eq!(r.step(complete(20_200)), []);
+    assert_eq!(
+        r.step(ours(SignalState::Inactive, 20_300)),
+        [(1, Change::Closed, real)]
+    );
+    assert_eq!(r.step(complete(20_400)), []);
 }
