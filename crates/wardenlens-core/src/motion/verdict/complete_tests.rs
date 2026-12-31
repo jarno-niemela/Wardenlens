@@ -614,3 +614,32 @@ fn a_camera_that_comes_back_does_not_show_the_plant_of_before() {
     }
     assert_eq!(chain.verdicts(), [USUAL]);
 }
+
+// ---------------------------------------------------------------- the switch
+
+/// What the user does not want hidden is never named as complete, whatever was said before the switch.
+#[test]
+fn with_the_filter_off_no_evidence_is_complete() {
+    let mut stage = filtered(40);
+    assert_eq!(would_lose(&stage), [1]);
+    let mut lost = stage.clone();
+    assert_eq!(lose(&mut lost), [1]);
+    for stage in [&mut stage, &mut lost] {
+        stage.judge.set_filter(FilterSwitch::Off);
+        assert_eq!(lose(stage), [0; 0], "without a frame");
+        warm_up(stage, 1);
+        assert_eq!(stage.verdict(1), NONE, "and shown with the next one");
+        assert_eq!(would_lose(stage), [0; 0]);
+    }
+}
+
+/// An event that is over keeps its verdict.
+#[test]
+fn the_switch_does_not_reach_an_event_that_was_judged_to_its_end() {
+    let mut stage = filtered(40);
+    stage.close(1);
+    stage.play(&plant(5));
+    stage.judge.set_filter(FilterSwitch::Off);
+    stage.play(&plant(5));
+    assert_eq!(lose(&mut stage), [1]);
+}

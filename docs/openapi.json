@@ -163,6 +163,15 @@
         ],
         "type": "object"
       },
+      "CellDto": {
+        "description": "Two numbers: the column (0 to 31) and the row (0 to 23) of a cell.",
+        "items": {
+          "format": "int32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": "array"
+      },
       "ConnectionDto": {
         "description": "Live connection state with the time it was entered.",
         "properties": {
@@ -219,6 +228,31 @@
           "degraded"
         ],
         "type": "string"
+      },
+      "CountsDto": {
+        "description": "The closed `motion` events of the camera since the service started, each once, by the verdict of the analysis.",
+        "properties": {
+          "filtered": {
+            "$ref": "#/components/schemas/FilteredDto"
+          },
+          "none": {
+            "description": "Shown without a judgement.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "real": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "real",
+          "none",
+          "filtered"
+        ],
+        "type": "object"
       },
       "ErrorBody": {
         "description": "Body of every error response.",
@@ -389,6 +423,32 @@
         ],
         "type": "string"
       },
+      "FilteredDto": {
+        "description": "The filtered events by reason.",
+        "properties": {
+          "light_change": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "streak": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "usual_motion": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "usual_motion",
+          "streak",
+          "light_change"
+        ],
+        "type": "object"
+      },
       "Health": {
         "description": "Response body of the health endpoint.",
         "properties": {
@@ -422,6 +482,48 @@
         "required": [
           "kind",
           "at"
+        ],
+        "type": "object"
+      },
+      "LearnedAreaDto": {
+        "description": "Connected learned cells.",
+        "properties": {
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": "array"
+          },
+          "new": {
+            "description": "It has a cell that no admin has seen.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cells",
+          "new"
+        ],
+        "type": "object"
+      },
+      "LearnedDto": {
+        "description": "What is learned in each mode.",
+        "properties": {
+          "day": {
+            "items": {
+              "$ref": "#/components/schemas/LearnedAreaDto"
+            },
+            "type": "array"
+          },
+          "infrared": {
+            "items": {
+              "$ref": "#/components/schemas/LearnedAreaDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "day",
+          "infrared"
         ],
         "type": "object"
       },
@@ -593,6 +695,55 @@
         ],
         "type": "object"
       },
+      "MaskStateDto": {
+        "description": "What the mask does with the events of the camera now. Only `active` filters usual motion.",
+        "enum": [
+          "loading",
+          "areas_unreadable",
+          "not_analysed",
+          "off",
+          "learning",
+          "active",
+          "too_large"
+        ],
+        "type": "string"
+      },
+      "ModeDto": {
+        "description": "By day, or in infrared at night.",
+        "enum": [
+          "day",
+          "infrared"
+        ],
+        "type": "string"
+      },
+      "ModeProgressDto": {
+        "description": "What is learned in one mode, and what may follow.",
+        "properties": {
+          "learned_cells": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "most_hours": {
+            "description": "The most such hours of one of them. A cell needs 6, the first about a day of video before the last.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "moved_cells": {
+            "description": "Cells that are neither learned nor removed nor locked and had an hour with motion in the last 14 days of video.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "learned_cells",
+          "moved_cells",
+          "most_hours"
+        ],
+        "type": "object"
+      },
       "ModelDto": {
         "description": "Catalogue model of a camera.",
         "properties": {
@@ -608,6 +759,186 @@
           "model"
         ],
         "type": "object"
+      },
+      "MotionMaskDto": {
+        "description": "The motion mask of a camera. With the states `loading` and `areas_unreadable` all fields that a `PUT` sends are null.",
+        "properties": {
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "cause": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NotAnalysedDto",
+                "description": "Only with the state `not_analysed`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "columns": {
+            "description": "The width of the grid in cells.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/CountsDto"
+          },
+          "filter": {
+            "description": "Whether events may be filtered at all.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "learned": {
+            "$ref": "#/components/schemas/LearnedDto"
+          },
+          "locked": {
+            "description": "Never ignored.",
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModeDto",
+                "description": "The mode in use; null before the first frame."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProgressDto",
+                "description": "Null if it is not known."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "read_in_block": {
+            "description": "To be sent back by a `PUT`, so that a page that was left open does not begin a removal anew that has ended.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "removed": {
+            "description": "Forgotten, and not learned for 14 days of video.",
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "What the next `PUT` must send. Only a `PUT` changes it, or another view of the camera.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "description": "Its height.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MaskStateDto"
+          }
+        },
+        "required": [
+          "columns",
+          "rows",
+          "state",
+          "learned",
+          "counts"
+        ],
+        "type": "object"
+      },
+      "MotionMaskRequest": {
+        "additionalProperties": false,
+        "description": "The areas and the switch that replace those of the camera. A cell can be listed once in all three lists.",
+        "properties": {
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": "array"
+          },
+          "filter": {
+            "description": "Off: no event of the camera is filtered; the learning goes on.",
+            "type": "boolean"
+          },
+          "locked": {
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": "array"
+          },
+          "read_in_block": {
+            "description": "`read_in_block` as it was read.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "`revision` as it was read.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "read_in_block",
+          "filter",
+          "added",
+          "removed",
+          "locked"
+        ],
+        "type": "object"
+      },
+      "NotAnalysedDto": {
+        "description": "Why the video of the camera is not analysed.",
+        "enum": [
+          "disabled",
+          "no_sub_stream",
+          "codec_unsupported",
+          "source_down",
+          "decoder_missing",
+          "sandbox_unavailable",
+          "decoder_failed",
+          "warming_up"
+        ],
+        "type": "string"
       },
       "Preferences": {
         "description": "A user's UI preferences. Every field is optional on `PUT` (a missing one is its default) and\nout-of-range values are refused with `422`.",
@@ -649,6 +980,40 @@
           "tile_min_height",
           "recent_motion_minutes",
           "recap_speed"
+        ],
+        "type": "object"
+      },
+      "ProgressDto": {
+        "description": "How far the learning is, in analysed video: whole blocks of 8 hours, hours and slots of 5 minutes.",
+        "properties": {
+          "blocks": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "day": {
+            "$ref": "#/components/schemas/ModeProgressDto"
+          },
+          "hours": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "infrared": {
+            "$ref": "#/components/schemas/ModeProgressDto"
+          },
+          "slots": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "blocks",
+          "hours",
+          "slots",
+          "day",
+          "infrared"
         ],
         "type": "object"
       },
@@ -932,7 +1297,7 @@
     }
   },
   "info": {
-    "description": "Read-only API of the Wardenlens NVR.",
+    "description": "API of the Wardenlens NVR.",
     "license": {
       "name": ""
     },
@@ -1472,6 +1837,203 @@
           }
         },
         "summary": "Streams a camera's live video as fragmented MP4 over a WebSocket."
+      }
+    },
+    "/api/v1/cameras/{id}/motion-mask": {
+      "get": {
+        "operationId": "get_motion_mask",
+        "parameters": [
+          {
+            "description": "Camera id: a lowercase slug of at most 32 characters",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MotionMaskDto"
+                }
+              }
+            },
+            "description": "The mask"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The id is not a valid camera id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such camera"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`other_view`: the camera was changed since the service started, which must be started again"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The mask cannot be read for now; `Retry-After: 5`"
+          }
+        },
+        "summary": "The motion mask of a camera: what it has learned, the areas of the user, and what the mask does now."
+      },
+      "put": {
+        "description": "The answer is the mask as it is then, once the change is stored.",
+        "operationId": "put_motion_mask",
+        "parameters": [
+          {
+            "description": "Camera id: a lowercase slug of at most 32 characters",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MotionMaskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MotionMaskDto"
+                }
+              }
+            },
+            "description": "Stored; the mask as it is now"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A malformed id or body, or a cell that is outside the grid, listed twice or in two lists"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden` (not an admin), `csrf_failed` or `origin_not_allowed`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such camera"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing has changed. `outdated`: the areas were changed since they were read; `loading`: what is stored is not known yet; `areas_unreadable`: the stored areas cannot be read; `other_view`: the camera was changed since the service started, which must be started again"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body is over 16 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unavailable`: nothing has changed, try again later (`Retry-After: 5`); `not_known_yet`: no result after 5 s, the change may still come"
+          }
+        },
+        "summary": "Replaces the areas and the switch of a camera, from the next frame on."
       }
     },
     "/api/v1/cameras/{id}/recap": {

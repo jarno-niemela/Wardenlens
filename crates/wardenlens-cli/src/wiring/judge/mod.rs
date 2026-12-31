@@ -90,7 +90,8 @@ pub(super) fn start(
     let tasks = cameras.into_iter().map(|input| {
         let id = input.camera.clone();
         let video = tell_of_video(id.clone(), input.view.reports.video(), engine.clone());
-        let work = watched(id.clone(), run(input, engine.clone()), stop.clone());
+        let work = Box::pin(run(input, engine.clone()));
+        let work = watched(id.clone(), work, stop.clone());
         let both = async move {
             // In a task of its own: it goes on when the judge hangs, and ends with it.
             let mut beside = JoinSet::new();

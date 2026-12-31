@@ -30,7 +30,7 @@ fn hit(cells: &CellSet, size: u8) -> Hits {
     hits
 }
 
-fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
+pub(super) fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
     let all = marks.iter().flat_map(|(mark, cells)| {
         let places: Vec<_> = cells.iter().collect();
         places
@@ -41,7 +41,7 @@ fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
 }
 
 /// One slot in which these cells were hit.
-fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
+pub(super) fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
     let finished = Finished {
         hits: hit(cells, 9),
         is_crowded: false,
@@ -51,14 +51,14 @@ fn slot(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> SlotEnd {
 }
 
 /// Goes to the last slot of the block and ends it.
-fn end_block(mask: &mut MotionMask) -> SlotEnd {
+pub(super) fn end_block(mask: &mut MotionMask) -> SlotEnd {
     (mask.history.hour, mask.history.slot) = (7, 11);
     slot(mask, Mode::Day, &QUIET)
 }
 
 /// What a place needs to be learned: 2 hours in each of 4 blocks. Returns the ends of
 /// the slots with hits.
-fn teach(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> Vec<SlotEnd> {
+pub(super) fn teach(mask: &mut MotionMask, mode: Mode, cells: &CellSet) -> Vec<SlotEnd> {
     let mut ends = Vec::new();
     for _ in 0..4 {
         for _ in 0..2 {

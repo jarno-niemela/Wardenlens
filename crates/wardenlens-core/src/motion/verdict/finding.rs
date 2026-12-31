@@ -33,6 +33,10 @@ pub enum Finding {
     /// Doubt: the mask covers too much of the picture
     /// ([`MaskUse::TooLarge`](super::MaskUse::TooLarge)).
     MaskTooLarge,
+    /// The only doubt: something would filter the event, but the user does not want that
+    /// for this camera ([`MotionJudge::set_filter`](super::MotionJudge::set_filter)). It
+    /// goes to the engine as `EngineInput::FilterOff`.
+    FilterOff,
     /// R4: something moved inside the mask as it usually does, and there was no
     /// doubt.
     UsualMotion,
@@ -60,6 +64,7 @@ impl Finding {
             | Self::SeenOutside
             | Self::Travelled
             | Self::MaskTooLarge
+            | Self::FilterOff
             | Self::NoEvidence => Verdict::None,
         }
     }
@@ -78,6 +83,7 @@ impl Finding {
             Self::SeenOutside => "seen_outside",
             Self::Travelled => "travelled",
             Self::MaskTooLarge => "mask_too_large",
+            Self::FilterOff => "filter_off",
             Self::UsualMotion => "usual_motion",
             Self::NoEvidence => "no_evidence",
         }
