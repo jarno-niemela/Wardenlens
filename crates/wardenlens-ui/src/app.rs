@@ -26,8 +26,8 @@ use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
-    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, authed_client, guard,
-    has_edge_space, hooks,
+    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, after_question,
+    ask_before_login, authed_client, guard, has_edge_space, hooks,
 };
 use crate::settings_page::{SettingsReady, settings_page};
 use crate::theme::Theme;
@@ -60,6 +60,25 @@ fn fetch_session(state: RwSignal<SessionState>) {
         state.set(SessionState::from_bootstrap(result));
     });
 }
+
+/// Asks the server once whether there is a session, after a `401` ended the one whose token is `refused`. `asking` keeps
+/// the login away until the answer is here, also when a second late `401` arrives meanwhile.
+fn ask_for_session(state: RwSignal<SessionState>, asking: RwSignal<bool>, refused: String) {
+    asking.set(true);
+    state.set(SessionState::Loading);
+    spawn_local(async move {
+        let result = fetch_bootstrap(&FetchTransport, &BrowserSleeper).await;
+        state.set(after_question(
+            &refused,
+            SessionState::from_bootstrap(result),
+        ));
+        asking.set(false);
+    });
+}
+
+/// Set when the server has confirmed a logout: the login then shows without a question.
+#[derive(Clone, Copy)]
+struct SignedOut(RwSignal<bool>);
 
 /// The router's full path (pathname, search, hash) as `Url::to_full_path` builds it; `None` once disposed.
 fn router_full_path(location: &Location) -> Option<String> {
@@ -130,10 +149,25 @@ fn Root() -> impl IntoView {
             }
         });
     });
-    Effect::new(move |_| {
+    let asking = RwSignal::new(false);
+    let signed_out = RwSignal::new(false);
+    provide_context(SignedOut(signed_out));
+    // The value is the token of the session the page is signed in with.
+    Effect::new(move |last: Option<Option<String>>| {
         let current = state.get();
         let path = location.pathname.get();
         let next = query.with(|q| q.get("next"));
+        if asking.get() {
+            return None;
+        }
+        let last = last.flatten();
+        if let Some(refused) =
+            ask_before_login(last.as_deref(), &current, signed_out.get_untracked())
+        {
+            ask_for_session(state, asking, refused);
+            return None;
+        }
+        signed_out.set(false);
         if let Some(target) = guard(&current, &path, next.as_deref()) {
             navigate(
                 &target,
@@ -143,6 +177,7 @@ fn Root() -> impl IntoView {
                 },
             );
         }
+        current.csrf_token()
     });
 
     // Memos, so that moving between sections does not rebuild the shell (and reset its local state). The key is the
@@ -489,6 +524,7 @@ fn TopBar(
     logout_failed: RwSignal<bool>,
 ) -> impl IntoView {
     let theme = RwSignal::new(Theme::default());
+    let signed_out = use_context::<SignedOut>();
     let on_logout = move |_| {
         // Without a session there is nothing to end (and no CSRF token to send).
         if state.get_untracked().csrf_token().is_none() {
@@ -498,12 +534,18 @@ fn TopBar(
         spawn_local(async move {
             // The one API entry reads the CSRF token now. On 403 csrf_failed it fetches the bootstrap once and hands it to
             // the session; the logout is not replayed (ADR 0009 section 3.2), so the failure is shown and the next click
-            // uses the new token. A 401 ends the session, which is what a logout wants anyway.
+            // uses the new token. A 401 ends the session as for any call: the page asks for a newer one before the login.
             let result = authed_client(state)
                 .call::<(), ()>(&LOGOUT, &[], &[], None)
                 .await;
             match LogoutOutcome::from_result(&result) {
-                LogoutOutcome::SignedOut => state.set(SessionState::Anonymous),
+                LogoutOutcome::SignedOut if result.is_ok() => {
+                    if let Some(SignedOut(confirmed)) = signed_out {
+                        confirmed.set(true);
+                    }
+                    state.set(SessionState::Anonymous);
+                }
+                LogoutOutcome::SignedOut => {}
                 LogoutOutcome::Failed => logout_failed.set(true),
             }
         });

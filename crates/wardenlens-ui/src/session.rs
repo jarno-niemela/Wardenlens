@@ -387,6 +387,34 @@ pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<Str
     }
 }
 
+/// The token of the session that a `401` just ended, if the page has to ask the server once whether there is a session
+/// before it shows the login; `None`: no question. `last` is the token the page was signed in with until now. After a
+/// logout that the server confirmed (`signed_out`) there is nothing to ask.
+///
+/// A `401` can answer a request that was sent with the cookie of an older session, while a login in another tab has
+/// already brought a new one. The server then leaves the cookie alone (ADR 0020 section 2), so the question finds it.
+pub fn ask_before_login(
+    last: Option<&str>,
+    now: &SessionState,
+    signed_out: bool,
+) -> Option<String> {
+    match now {
+        SessionState::Anonymous if !signed_out => last.map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// The state after the question of [`ask_before_login`] was answered. The session that was refused does not come back: a
+/// server that says `401` to its requests and still knows it would send the page round for ever.
+#[must_use]
+pub fn after_question(refused: &str, answer: SessionState) -> SessionState {
+    if answer.csrf_token().as_deref() == Some(refused) {
+        SessionState::Anonymous
+    } else {
+        answer
+    }
+}
+
 /// Where a page's session lives: a signal in the browser, a plain cell in the native tests. The one thing the API entry
 /// needs from it (`SessionLink`, below).
 pub trait StateCell: Clone + 'static {
@@ -587,6 +615,42 @@ mod tests {
 
     fn active() -> SessionState {
         SessionState::from_bootstrap(Ok(body("production")))
+    }
+
+    #[test]
+    fn a_401_is_asked_about_once_before_the_login() {
+        let token = active().csrf_token();
+        let last = token.as_deref();
+        let gone = SessionState::Anonymous;
+        assert_eq!(ask_before_login(last, &gone, false), token);
+        // Not after a confirmed logout, not at the start of the page, and only when the session is gone.
+        assert_eq!(ask_before_login(last, &gone, true), None);
+        assert_eq!(ask_before_login(None, &gone, false), None);
+        for state in [
+            SessionState::Loading,
+            SessionState::Unavailable,
+            SessionState::Failed,
+            active(),
+        ] {
+            assert_eq!(ask_before_login(last, &state, false), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_answer_counts_unless_it_is_the_session_that_was_refused() {
+        // A login in another tab has another token.
+        assert_eq!(after_question("OTHER-SESSION-TOKEN", active()), active());
+        assert_eq!(
+            after_question("CSRF-TOKEN-VALUE", active()),
+            SessionState::Anonymous
+        );
+        for state in [
+            SessionState::Anonymous,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            assert_eq!(after_question("CSRF-TOKEN-VALUE", state.clone()), state);
+        }
     }
 
     #[test]
