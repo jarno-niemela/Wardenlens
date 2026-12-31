@@ -115,6 +115,9 @@ pub struct SessionInfo {
     pub ui_bundle: Option<String>,
     /// An admin generated the password: the user chooses their own before anything else.
     pub must_change_password: bool,
+    /// The token of the last fresh check (ADR 0020 section 5), only here and only as long as the page has this session. The
+    /// server says when it is too old.
+    fresh: Option<Secret>,
     /// The CSRF token; redacted from `Debug`.
     csrf: Secret,
 }
@@ -128,8 +131,14 @@ impl SessionInfo {
             role: body.user.role,
             ui_bundle: body.ui_bundle,
             must_change_password: body.must_change_password.unwrap_or(false),
+            fresh: body.fresh.map(|check| check.fresh_token),
             csrf: body.csrf_token,
         }
+    }
+
+    /// Whether the user is an admin. It only decides what the page offers; the server decides what is allowed.
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
     }
 
     /// The CSRF token to hand to `Client::with_csrf`.
@@ -218,8 +227,8 @@ impl SessionState {
     }
 
     /// The key of the view this state builds: equal keys mean "keep the view", different keys mean "rebuild it". A
-    /// signed-in state's key is its user, role, environment and whether the password must be changed, so a new token for the same identity keeps the view
-    /// and another identity rebuilds it.
+    /// signed-in state's key is its user, role, environment and whether the password must be changed, so a new token for the
+    /// same identity keeps the view and another identity rebuilds it.
     pub fn view_key(&self) -> ViewKey {
         match self {
             Self::Loading => ViewKey::Loading,
@@ -277,6 +286,29 @@ impl SessionState {
                 self.after_refresh(refetched)
             }
             _ => self.clone(),
+        }
+    }
+
+    /// The state after a fresh check that began while the session's token was `captured` (`Some`: its token), or after the
+    /// server refused the token of the last one (`None`). Another session than that one keeps what it has.
+    #[must_use]
+    pub fn after_check(&self, captured: Option<&str>, fresh: Option<Secret>) -> Self {
+        match self {
+            Self::Active(info) if captured == Some(info.csrf.expose()) => {
+                Self::Active(SessionInfo {
+                    fresh,
+                    ..info.clone()
+                })
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// The token of the last fresh check of this session.
+    pub fn fresh_token(&self) -> Option<Secret> {
+        match self {
+            Self::Active(info) => info.fresh.clone(),
+            _ => None,
         }
     }
 
@@ -1247,5 +1279,46 @@ mod tests {
         ];
         let set: std::collections::BTreeSet<_> = names.iter().collect();
         assert_eq!(set.len(), names.len());
+    }
+
+    /// The token of a check: of the session it was made in only, never in a `Debug` text, and gone when the session is read
+    /// again.
+    #[test]
+    fn a_fresh_check_belongs_to_its_session() {
+        let secret = |text: &str| Some(Secret::new(text.to_owned()));
+        let mut boot = body("production");
+        boot.csrf_token = Secret::new("T".to_owned());
+        let state = SessionState::from_bootstrap(Ok(boot.clone()));
+        assert_eq!(state.fresh_token(), None);
+        let checked = state.after_check(Some("T"), secret("FRESH-1"));
+        assert_eq!(checked.fresh_token(), secret("FRESH-1"));
+        assert!(!format!("{checked:?}").contains("FRESH-1"));
+        // The answer of another session changes nothing, and neither does its refusal.
+        for captured in [None, Some("OLD")] {
+            assert_eq!(checked.after_check(captured, None), checked);
+            assert_eq!(state.after_check(captured, secret("X")), state);
+        }
+        assert_eq!(checked.after_check(Some("T"), None), state);
+        assert_eq!(SessionState::from_bootstrap(Ok(boot)).fresh_token(), None);
+        for ended in [SessionState::Anonymous, SessionState::Loading] {
+            assert_eq!(ended.after_check(None, secret("X")).fresh_token(), None);
+        }
+    }
+
+    #[test]
+    fn only_the_role_admin_is_an_admin() {
+        for (role, want) in [
+            ("admin", true),
+            ("viewer", false),
+            ("Admin", false),
+            ("", false),
+        ] {
+            let mut boot = body("production");
+            boot.user.role = role.to_owned();
+            let SessionState::Active(info) = SessionState::from_bootstrap(Ok(boot)) else {
+                panic!("signed in");
+            };
+            assert_eq!(info.is_admin(), want, "{role:?}");
+        }
     }
 }

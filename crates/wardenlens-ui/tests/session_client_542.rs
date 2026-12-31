@@ -24,9 +24,10 @@ use wardenlens_ui::api::client::{
     ApiError, CSRF_HEADER, CallFailure, FRESH_HEADER, Request, Response, Transport, TransportError,
 };
 use wardenlens_ui::api::ops::{
-    CHANGE_OWN_PASSWORD, GET_MY_KEYS, GET_MY_PASSKEYS, GET_PREFERENCES, GET_SESSION, GET_STORAGE,
-    HEALTH, LIST_CAMERAS, LIST_EVENTS, LIST_RECORDINGS, LOGOUT, Method, OPS, Op, OpKind,
-    PUT_PREFERENCES,
+    ADD_USER, CHANGE_OWN_PASSWORD, CHANGE_USER, DELETE_USER, GET_MY_KEYS, GET_MY_PASSKEYS,
+    GET_PREFERENCES, GET_SESSION, GET_STORAGE, GET_USER_ACCESS, HEALTH, LIST_CAMERAS, LIST_EVENTS,
+    LIST_RECORDINGS, LIST_USERS, LOGOUT, Method, OPS, Op, OpKind, PUT_PREFERENCES, RESET_PASSWORD,
+    VERIFY_SESSION,
 };
 use wardenlens_ui::api::resilience::{SessionClient, SessionLink};
 use wardenlens_ui::api::types::{Bootstrap, Secret};
@@ -179,6 +180,13 @@ fn page_operations() -> Vec<Row> {
         ("own password: change", &CHANGE_OWN_PASSWORD, vec![]),
         ("own password: passkeys", &GET_MY_PASSKEYS, vec![]),
         ("own password: keys", &GET_MY_KEYS, vec![]),
+        ("users: list", &LIST_USERS, vec![]),
+        ("users: add", &ADD_USER, vec![]),
+        ("users: check", &VERIFY_SESSION, vec![]),
+        ("users: change", &CHANGE_USER, vec![]),
+        ("users: delete", &DELETE_USER, vec![]),
+        ("users: access", &GET_USER_ACCESS, vec![]),
+        ("users: password", &RESET_PASSWORD, vec![]),
     ]
 }
 
@@ -189,7 +197,7 @@ fn every_page_operation_carries_the_csrf_header_exactly_once() {
         let script = Script::new(vec![reply(500, "{}")]);
         let session = cell("TOKEN-1");
         let client = SessionClient::new(&script, session);
-        let _ = block_on(client.call::<serde_json::Value, ()>(op, &[], &query, None));
+        let _ = block_on(client.call::<serde_json::Value, ()>(op, &ids(op), &query, None));
         assert_eq!(script.count(), 1, "{page}");
         assert_eq!(script.headers_of(0), vec!["TOKEN-1".to_owned()], "{page}");
     }
@@ -229,7 +237,7 @@ fn a_get_that_fails_csrf_recovers_with_one_refetch_and_one_repeat() {
         let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, CAMERAS)]);
         let session = cell("OLD");
         let client = SessionClient::new(&script, session.clone());
-        let result = block_on(client.get::<serde_json::Value>(op, &[], &query));
+        let result = block_on(client.get::<serde_json::Value>(op, &ids(op), &query));
         // A body that does not decode as the operation's type is still a recovered call: the replay was answered 200.
         assert!(
             matches!(result, Ok(_) | Err(ApiError::Decode)),
@@ -617,11 +625,17 @@ fn page_source(file: &str) -> String {
     text.split("#[cfg(test)]").next().unwrap_or("").to_owned()
 }
 
+/// A value for each path parameter of an operation.
+fn ids(op: &Op) -> Vec<(&'static str, &'static str)> {
+    op.path_params.iter().map(|name| (*name, "1")).collect()
+}
+
 /// The constant of an operation whose name is not its id in capitals.
 fn constant_of(id: &str) -> Option<&'static str> {
     match id {
         "my_keys" => Some("GET_MY_KEYS"),
         "my_passkeys" => Some("GET_MY_PASSKEYS"),
+        "user_access" => Some("GET_USER_ACCESS"),
         _ => None,
     }
 }
@@ -653,6 +667,7 @@ fn every_operation_a_page_names_is_in_the_table() {
         "preferences_owner.rs",
         "settings_page.rs",
         "own_password_page.rs",
+        "users_page.rs",
         "session.rs",
         "app.rs",
     ] {

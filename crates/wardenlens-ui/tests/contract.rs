@@ -448,6 +448,11 @@ fn check_type(
     let schema = spec
         .pointer(&format!("/components/schemas/{name}"))
         .ok_or_else(|| format!("schema {name} is not in the spec"))?;
+    if dir == Direction::Request
+        && let Some(branches) = one_key_union(schema)
+    {
+        return check_one_key_union(spec, types, name, fields, &branches);
+    }
     let r = resolve(spec, schema, 0)?;
     check_fields(spec, types, name, fields, &r, dir, 0)?;
     // The body schema itself: it must be an object and nothing else (not null, not a string).
@@ -462,6 +467,64 @@ fn check_type(
             "{name} body must be exactly an object, the spec allows {:?}",
             r.kinds
         ));
+    }
+    Ok(())
+}
+
+/// The branches of a `oneOf` of objects with one required property each and nothing else, as utoipa writes a Rust enum whose
+/// variants carry a value (`{"role": ..}` or `{"disabled": ..}`); `None` for any other schema.
+fn one_key_union(schema: &Value) -> Option<Vec<(String, Value)>> {
+    let obj = schema.as_object()?;
+    if obj.keys().any(|k| k != "oneOf" && k != "description") {
+        return None;
+    }
+    let branches = obj.get("oneOf")?.as_array()?;
+    let one_key = |branch: &Value| {
+        let b = branch.as_object()?;
+        let known = ["type", "description", "properties", "required"];
+        let (props, required) = (b.get("properties")?.as_object()?, b.get("required")?);
+        let key = props.keys().next()?.clone();
+        let exact = props.len() == 1
+            && *required == json!([key])
+            && b.get("type") == Some(&json!("object"))
+            && b.keys().all(|k| known.contains(&k.as_str()));
+        exact.then(|| (key, branch.clone()))
+    };
+    (branches.len() > 1).then_some(())?;
+    branches.iter().map(one_key).collect()
+}
+
+/// The client's type for such a union has one optional field for each branch, no more and no fewer, and every field fits its
+/// branch. That exactly one is set is up to the code that builds it (tested there: `users_tests.rs`).
+fn check_one_key_union(
+    spec: &Value,
+    types: &[TypeInfo],
+    name: &str,
+    fields: &[Field],
+    branches: &[(String, Value)],
+) -> Res {
+    let keys: BTreeSet<&str> = branches.iter().map(|(key, _)| key.as_str()).collect();
+    let ours: BTreeSet<&str> = fields.iter().map(|f| f.name).collect();
+    if keys.len() != branches.len() || keys != ours {
+        return Err(format!(
+            "{name}: the client has {ours:?}, the spec one of {keys:?}"
+        ));
+    }
+    for (key, branch) in branches {
+        for f in fields.iter().filter(|f| f.name == key) {
+            if f.required {
+                return Err(format!(
+                    "{name}.{key} is always sent, but the spec takes only one of {keys:?}"
+                ));
+            }
+            // Sent alone, the field is what the branch requires.
+            let alone = Field {
+                required: true,
+                ..*f
+            };
+            let r = resolve(spec, branch, 0)?;
+            check_fields(spec, types, name, &[alone], &r, Direction::Request, 0)?;
+        }
     }
     Ok(())
 }
@@ -872,8 +935,14 @@ fn every_operation_exists_in_openapi() {
 fn every_declared_type_matches_openapi_as_a_response() {
     let spec = load_spec();
     for t in TYPES {
-        check_type(&spec, TYPES, t.schema, t.fields, Direction::Response)
-            .unwrap_or_else(|e| panic!("{e}"));
+        // A union of one-key objects is only ever sent; an operation that answers with one fails in `check_op`.
+        let is_union = one_key_union(&spec["components"]["schemas"][t.schema]).is_some();
+        let dir = if is_union {
+            Direction::Request
+        } else {
+            Direction::Response
+        };
+        check_type(&spec, TYPES, t.schema, t.fields, dir).unwrap_or_else(|e| panic!("{e}"));
     }
 }
 
@@ -3426,4 +3495,58 @@ fn the_verdicts_and_reasons_the_ui_reads_are_the_specifications() {
             "{verdict}"
         );
     }
+}
+
+/// The union of one-key objects (`UserChangeRequest`): one optional field for each branch, each of the branch's kind.
+#[test]
+fn a_union_of_one_key_objects_takes_one_optional_field_for_each_key() {
+    let branch = |key: &str, kind: &str| json!({ "type": "object", "properties": { key: { "type": kind } }, "required": [key] });
+    let spec = |branches: Value| json!({ "components": { "schemas": { "T": { "description": "d", "oneOf": branches } } } });
+    let field = |name, kind, required| Field::new(name, kind, required);
+    let good = spec(json!([branch("a", "string"), branch("b", "boolean")]));
+    let both = [
+        field("a", Kind::String, false),
+        field("b", Kind::Boolean, false),
+    ];
+    let request =
+        |spec: &Value, fields: &[Field]| check_type(spec, &[], "T", fields, Direction::Request);
+    assert_eq!(request(&good, &both), Ok(()));
+    // Only what a client builds: an answer of this shape stays unsupported.
+    assert!(check_type(&good, &[], "T", &both, Direction::Response).is_err());
+    for (fields, why) in [
+        (vec![both[0]], "the client has"),
+        (
+            vec![both[0], both[1], field("c", Kind::String, false)],
+            "the client has",
+        ),
+        (
+            vec![both[0], field("b", Kind::Boolean, true)],
+            "is always sent",
+        ),
+        (
+            vec![both[0], field("b", Kind::String, false)],
+            "does not fit",
+        ),
+    ] {
+        let error = request(&good, &fields).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+    let mut loose = branch("b", "boolean");
+    loose["required"] = json!([]);
+    let mut two = branch("b", "boolean");
+    two["properties"]["c"] = json!({ "type": "string" });
+    let mut closed = branch("b", "boolean");
+    closed["additionalProperties"] = json!(false);
+    for other in [
+        loose,
+        two,
+        closed,
+        json!({ "type": "string" }),
+        json!({ "type": "null" }),
+    ] {
+        let spec = spec(json!([branch("a", "string"), other]));
+        assert!(request(&spec, &both).is_err(), "{spec}");
+    }
+    let twice = spec(json!([branch("a", "string"), branch("a", "string")]));
+    assert!(request(&twice, &both[..1]).is_err());
 }

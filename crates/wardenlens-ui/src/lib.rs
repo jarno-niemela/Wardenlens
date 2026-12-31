@@ -24,6 +24,7 @@ pub mod stream;
 pub mod theme;
 pub mod tiles;
 pub mod timeline;
+pub mod users;
 pub mod verdict;
 
 #[cfg(target_arch = "wasm32")]
@@ -54,6 +55,8 @@ mod recorded;
 mod settings_page;
 #[cfg(target_arch = "wasm32")]
 mod shared_socket;
+#[cfg(target_arch = "wasm32")]
+mod users_page;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 

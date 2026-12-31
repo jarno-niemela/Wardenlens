@@ -409,6 +409,10 @@ refuses to start with it. Before `docker compose up -d` with the new image:
 The first admin is made on the host: `docker compose run --rm wardenlens user add <name> --role admin`. All `user` commands also work while the service
 runs (`docker compose exec wardenlens wardenlens user ...`), and without any admin. Open video of a user whose logins ended stops within about 30 s.
 
+From then on an admin needs no shell: Settings, "Manage users" adds, disables and deletes users, gives another role and makes a new password. The new
+password is shown once; without HTTPS the browser does not let the page copy it, so the page selects it for a copy by hand. The table below is for when
+no admin can sign in.
+
 | what happened | command |
 |---|---|
 | a password is forgotten | `user passwd <name>`: asks for the new one and ends the logins of that user. A name that is locked after too many failed logins stays locked with the new password too: wait 15 minutes, or restart the service |

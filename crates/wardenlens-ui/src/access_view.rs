@@ -12,7 +12,6 @@ pub(crate) enum Whose {
     /// The person at the page.
     Own,
     /// Another user, by name.
-    #[expect(dead_code, reason = "the Users page (#880) comes with the next commit")]
     Of(String),
 }
 

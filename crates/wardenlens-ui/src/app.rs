@@ -33,6 +33,7 @@ use crate::session::{
 use crate::settings_page::{SettingsReady, settings_page};
 use crate::theme::Theme;
 use crate::tiles::Load;
+use crate::users_page::users_page;
 use crate::web::{
     BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme,
     is_plain_click_on_shown_link, push_path_if_absent, set_ready,
@@ -528,6 +529,7 @@ fn Shell(
                         match settings_view.get() {
                             SettingsView::Index => settings_page(state, preferences).into_any(),
                             SettingsView::OwnPassword => own_password_page(state).into_any(),
+                            SettingsView::Users => users_page(state).into_any(),
                         }
                     }
                     Route::NotFound => view! { <NotFound /> }.into_any(),

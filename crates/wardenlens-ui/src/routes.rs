@@ -162,6 +162,8 @@ pub enum SettingsView {
     Index,
     /// The own password (task #881).
     OwnPassword,
+    /// The users, for admins (task #880).
+    Users,
 }
 
 impl SettingsView {
@@ -169,6 +171,7 @@ impl SettingsView {
     pub fn of(path: &str) -> Self {
         match path {
             p if p == Self::OwnPassword.path() => Self::OwnPassword,
+            p if p == Self::Users.path() => Self::Users,
             _ => Self::Index,
         }
     }
@@ -178,6 +181,7 @@ impl SettingsView {
         match self {
             Self::Index => "/settings",
             Self::OwnPassword => "/settings/password",
+            Self::Users => "/settings/users",
         }
     }
 }
@@ -546,13 +550,18 @@ mod tests {
     /// Every page under Settings is a route of the section, and an address that names none shows the settings.
     #[test]
     fn a_settings_path_names_its_view() {
-        for view in [SettingsView::Index, SettingsView::OwnPassword] {
+        for view in [
+            SettingsView::Index,
+            SettingsView::OwnPassword,
+            SettingsView::Users,
+        ] {
             assert_eq!(SettingsView::of(view.path()), view);
             assert_eq!(resolve(view.path()), Route::Section(Section::Settings));
         }
         for path in [
             "/settings/other",
             "/settings/password/x",
+            "/settings/users/1",
             "/settings/Password",
             "/live/password",
             "/",
