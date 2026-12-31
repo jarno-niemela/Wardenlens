@@ -198,6 +198,19 @@ async fn a_stop_after_a_change_without_an_answer_tells_what_is_lost() {
         let lines = log.matching(LOST).len();
         assert_eq!(lines, usize::from(has_learned), "{is_read_again}");
     }
+    // The last save is still on its way, and nobody waits for it.
+    let log = ThreadLog::start();
+    let store = FakeStore::new(vec![Ok(nothing()), Err(in_use())], vec![]).shut();
+    let failure = StoreError::Unfinished;
+    store.area_failures.lock().unwrap().push_back(failure);
+    let mut desk = Desk::ready(&store).await;
+    desk.show(true);
+    let (asked, _caller) = desk.asks(&[], FilterSwitch::Off);
+    desk.kept.begin(asked);
+    desk.wait(FRAME).await;
+    assert_eq!(desk.kept.text(Mode::Day), "loading");
+    desk.kept.finish(soon()).await;
+    assert_eq!(log.matching(LOST).len(), 1);
     // Before the first read is over nothing is known, so nothing is lost.
     let log = ThreadLog::start();
     let store = FakeStore::new(vec![Err(in_use())], vec![]);
