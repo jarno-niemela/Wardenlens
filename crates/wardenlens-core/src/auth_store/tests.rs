@@ -77,6 +77,12 @@ impl SessionStore for Fake {
     async fn flush_last_seen(&self, _: &[SessionUse]) -> Result<(), AuthStoreError> {
         Ok(())
     }
+    async fn count_active(
+        &self,
+        _: UnixMs,
+    ) -> Result<Vec<(crate::user::UserId, u32)>, AuthStoreError> {
+        Ok(Vec::new())
+    }
     async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }

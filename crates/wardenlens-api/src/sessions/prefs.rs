@@ -14,7 +14,9 @@ use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
 use wardenlens_core::preferences::{PREFERENCES_MAX_BYTES, UiPreferences};
 use wardenlens_core::time::UnixMs;
 
-use super::{SessionService, is_json, no_store, read_failure, unauthorized, unavailable};
+use super::{
+    SessionService, is_json, no_store, parse_object, read_failure, unauthorized, unavailable,
+};
 use crate::auth::session_of;
 use crate::error::{ErrorBody, coded_response, error_response};
 
@@ -117,12 +119,7 @@ where
     };
     // A wrong shape or type is a `400`; a number core refuses (or that does not fit the field's
     // type) is a `422`. Validation is core's `UiPreferences::new`, not a copy of its ranges.
-    // serde would also accept a positional array for a struct; only an object is preferences.
-    let object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
-    let wire = object
-        .then(|| serde_json::from_slice::<Wire>(&bytes).ok())
-        .flatten();
-    let Some(wire) = wire else {
+    let Some(wire) = parse_object::<Wire>(&bytes) else {
         return error_response(StatusCode::BAD_REQUEST);
     };
     let Some(prefs) = wire.validate() else {
@@ -136,7 +133,7 @@ where
         .set_preferences(&a.session.digest, a.user.id, &prefs, now);
     match saved.await {
         Ok(ChangeOutcome::Changed) => json_prefs(prefs),
-        Ok(ChangeOutcome::NotFound) => unauthorized(Some(svc.clearing())),
+        Ok(ChangeOutcome::NotFound) => unauthorized(),
         Err(e) => {
             tracing::error!(cause = %e, "preferences could not be saved");
             unavailable()

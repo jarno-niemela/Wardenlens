@@ -107,6 +107,7 @@ fn tokens() -> Vec<ReadSql> {
         sql::ADMIN_OF_SESSION,
         sql::OWN_SESSION,
         sql::FIND_SESSION,
+        sql::COUNT_ACTIVE_SESSIONS,
         sql::GET_APP_ID,
         sql::USER_VERSION,
         sql::OBJECT_COUNT,

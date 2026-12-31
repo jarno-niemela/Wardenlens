@@ -24,11 +24,11 @@ use wardenlens_core::auth_store::SessionStore;
 use wardenlens_core::throttle::{NameKey, Peer, Refused, Scope};
 use wardenlens_core::user::{UserRecord, Username};
 
-use super::admission::Held;
-use super::job::{self, Job, Outcome, Resolution};
+use super::admission::{Held, LoginAdmission};
+use super::job::{self, Granted, Job, Outcome, Purpose, Resolution};
 use super::{
-    BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, STORE_STEP, SessionService, bootstrap_response,
-    is_json, read_failure, too_many, unavailable,
+    BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, Refusal, STORE_STEP, SessionService,
+    bootstrap_response, is_json, read_failure, too_many, unavailable,
 };
 use crate::error::{ErrorBody, coded_response, error_response};
 use crate::session_codec::{digest, read_session_cookie};
@@ -48,7 +48,7 @@ pub(crate) struct LoginRequest {
     password: String,
 }
 
-fn peer_ip(req: &Request) -> Option<IpAddr> {
+pub(super) fn peer_ip(req: &Request) -> Option<IpAddr> {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip())
@@ -59,7 +59,7 @@ const LOGGED_ORIGIN_CHARS: usize = 128;
 
 /// Why a login was refused before its password was looked at. The names are in the log line.
 #[derive(Debug, Clone, Copy)]
-enum Early {
+pub(super) enum Early {
     /// No `Origin`, several, or one that is not configured.
     Origin,
     /// Plain HTTP from another host.
@@ -68,7 +68,7 @@ enum Early {
     ContentType,
     /// `Content-Length` missing, repeated or not a number.
     Length,
-    /// The declared or the real body is over [`MAX_LOGIN_BODY`].
+    /// The declared or the real body is over the limit ([`MAX_LOGIN_BODY`] for a login).
     TooLarge,
     /// The body was not complete within [`BODY_DEADLINE`].
     BodyTimeout,
@@ -79,7 +79,7 @@ enum Early {
 }
 
 impl Early {
-    fn response(self) -> Response {
+    pub(super) fn response(self) -> Response {
         match self {
             Self::Origin => coded_response(StatusCode::FORBIDDEN, "origin_not_allowed"),
             Self::Transport => coded_response(StatusCode::FORBIDDEN, "insecure_transport"),
@@ -129,6 +129,13 @@ fn declared_length(headers: &HeaderMap) -> Result<usize, Early> {
     text.parse::<usize>().map_err(|_| Early::Length)
 }
 
+/// A password check that was let in ([`SessionService::enter`]).
+pub(super) struct Entered<U, S> {
+    pub(super) admission: LoginAdmission<U, S>,
+    peer: Peer,
+    pub(super) ip: IpAddr,
+}
+
 impl<U, S> SessionService<U, S>
 where
     U: SessionUsers + Send + Sync + 'static,
@@ -136,7 +143,12 @@ where
 {
     /// The checks made from the request head alone (ADR 0009 section 5.1): a refusal holds
     /// nothing and charges nothing.
-    fn check_head(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Result<(), Early> {
+    pub(super) fn check_head(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+        max_body: usize,
+    ) -> Result<(), Early> {
         if !self.origin_allowed(headers) {
             return Err(Early::Origin);
         }
@@ -148,7 +160,7 @@ where
         if !is_json(headers) {
             return Err(Early::ContentType);
         }
-        if declared_length(headers)? > MAX_LOGIN_BODY {
+        if declared_length(headers)? > max_body {
             return Err(Early::TooLarge);
         }
         Ok(())
@@ -167,6 +179,60 @@ where
             );
         }
         reason.response()
+    }
+
+    /// Lets a password check in, before its body is read (ADR 0009 section 5.1): eight slots and one
+    /// check per peer key. The admission is armed: every end that does not disarm it charges the
+    /// peer. A peer key already at its hard limit is refused with the guard disarmed (that refusal
+    /// costs the server no slot time).
+    ///
+    /// Without a peer address (the listener was not served with connect info) there is no key to
+    /// admit, throttle or charge, and sharing one would let a client spend everybody's budget: it
+    /// fails closed, holding nothing.
+    pub(super) fn enter(self: &Arc<Self>, ip: Option<IpAddr>) -> Result<Entered<U, S>, Refusal> {
+        let Some(ip) = ip else {
+            if self.sample_refusal() {
+                tracing::warn!("login refused: the request carries no peer address");
+            }
+            return Err(Box::new(unavailable()));
+        };
+        let peer = Peer::new(ip);
+        let mut admission = self
+            .admit(peer.key())
+            .map_err(|_| Box::new(unavailable()))?;
+        let peeked = self.throttle().peek_peer(self.now(), peer.key());
+        if let Err(r) = peeked {
+            admission.disarm();
+            return Err(Box::new(self.refused(r, ip, None)));
+        }
+        Ok(Entered {
+            admission,
+            peer,
+            ip,
+        })
+    }
+
+    /// Reserves one attempt for a lowercase name; also returns what a log line says about the name.
+    pub(super) fn reserve(
+        self: &Arc<Self>,
+        name: &str,
+        entered: &mut Entered<U, S>,
+    ) -> Result<(Held<U, S>, String), Refusal> {
+        let name_key = NameKey::from_submitted(name);
+        let name_digest = self.name_digest(name_key.as_str());
+        let reserved = self
+            .throttle()
+            .try_reserve(self.now(), &name_key, &entered.peer);
+        match reserved {
+            Ok(r) => Ok((Held::new(Arc::clone(self), r), name_digest)),
+            Err(r) => {
+                // A capacity refusal is the server's own limit: uncharged. Any other scope charges.
+                if r.scope == Scope::Capacity {
+                    entered.admission.disarm();
+                }
+                Err(Box::new(self.refused(r, entered.ip, Some(&name_digest))))
+            }
+        }
     }
 
     fn refused(&self, r: Refused, peer: IpAddr, name_digest: Option<&str>) -> Response {
@@ -200,11 +266,11 @@ where
     }
 }
 
-/// Reads the body under the 2 s deadline and the 4 KiB limit. The caller's armed
+/// Reads the body under the 2 s deadline and the limit. The caller's armed
 /// [`LoginAdmission`](super::admission::LoginAdmission) charges every end without a
 /// verification (section 5.1), so a failure here records nothing itself.
-async fn read_body(req: Request) -> Result<axum::body::Bytes, Early> {
-    let read = tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), MAX_LOGIN_BODY));
+pub(super) async fn read_body(req: Request, max_body: usize) -> Result<axum::body::Bytes, Early> {
+    let read = tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), max_body));
     match read.await {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(e)) if read_failure(&e) == StatusCode::PAYLOAD_TOO_LARGE => Err(Early::TooLarge),
@@ -221,11 +287,7 @@ fn parse_body(bytes: &[u8]) -> Option<(String, SecretString)> {
         username: String,
         password: String,
     }
-    // serde would also accept a positional array for a struct; only an object is a login.
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return None;
-    }
-    let raw: Raw = serde_json::from_slice(bytes).ok()?;
+    let raw: Raw = super::parse_object(bytes)?;
     Some((raw.username, SecretString::from(raw.password)))
 }
 
@@ -257,35 +319,17 @@ where
 {
     let ip = peer_ip(&req);
     let origin = logged_origin(req.headers());
-    if let Err(reason) = svc.check_head(req.headers(), ip) {
+    if let Err(reason) = svc.check_head(req.headers(), ip, MAX_LOGIN_BODY) {
         return svc.refuse_early(reason, ip, &origin);
     }
-    // No peer address (the listener was not served with connect info): there is no key to
-    // admit, throttle or charge, and sharing one would let a client spend everybody's budget. The
-    // login fails closed, holding nothing (ADR 0009 section 5.1).
-    let Some(peer_addr) = ip else {
-        if svc.sample_refusal() {
-            tracing::warn!("login refused: the request carries no peer address");
-        }
-        return unavailable();
-    };
     // The login ignores every credential, but a single valid session cookie is revoked inside
     // the insert transaction (section 3.5).
     let revoke = read_session_cookie(req.headers(), svc.cookie).map(|id| digest(&id));
-    let peer = Peer::new(peer_addr);
-    // Eight slots and one login per peer key, both before the body is read. Armed: every end
-    // that is not disarmed below charges the peer (the unverified-login charge, section 5.1).
-    let Ok(mut admission) = svc.admit(peer.key()) else {
-        return unavailable();
+    let mut entered = match svc.enter(ip) {
+        Ok(e) => e,
+        Err(refusal) => return *refusal,
     };
-    // The admission peek: a peer key already at its hard limit is refused before the body, with
-    // the guard disarmed (that refusal costs the server no slot time).
-    let peeked = svc.throttle().peek_peer(svc.now(), peer.key());
-    if let Err(r) = peeked {
-        admission.disarm();
-        return svc.refused(r, peer_addr, None);
-    }
-    let bytes = match read_body(req).await {
+    let bytes = match read_body(req, MAX_LOGIN_BODY).await {
         Ok(b) => b,
         Err(reason) => return svc.refuse_early(reason, ip, &origin),
     };
@@ -293,20 +337,14 @@ where
         return svc.refuse_early(Early::BodyNotALogin, ip, &origin);
     };
     let lowered = username.trim().to_ascii_lowercase();
-    let name_key = NameKey::from_submitted(&lowered);
-    let name_digest = svc.name_digest(name_key.as_str());
     // Reserve before the user scan, so a flood cannot make every attempt pay for the store first.
-    let reserved = svc.throttle().try_reserve(svc.now(), &name_key, &peer);
-    let reservation = match reserved {
-        Ok(r) => Held::new(Arc::clone(&svc), r),
-        Err(r) => {
-            // A capacity refusal is the server's own limit: uncharged. Any other scope charges.
-            if r.scope == Scope::Capacity {
-                admission.disarm();
-            }
-            return svc.refused(r, peer_addr, Some(&name_digest));
-        }
+    let (reservation, name_digest) = match svc.reserve(&lowered, &mut entered) {
+        Ok(r) => r,
+        Err(refusal) => return *refusal,
     };
+    let Entered {
+        mut admission, ip, ..
+    } = entered;
     let Ok(user) = svc.find_user(&lowered).await else {
         // The store failed, not the client: released, never a counted failure, never charged.
         admission.disarm();
@@ -318,21 +356,27 @@ where
         admission,
         user,
         password,
-        revoke,
+        purpose: Purpose::Login { revoke },
         name_digest,
-        peer: peer_addr,
+        peer: ip,
     };
     respond(&svc, job::run(&svc, job).await)
 }
 
 fn respond<U, S>(svc: &SessionService<U, S>, outcome: Outcome) -> Response {
     match outcome {
-        Outcome::Granted(g) => {
-            let cookie = svc.session_cookie(&g.id, &g.record, g.record.created_at);
-            let body: Bootstrap = svc.bootstrap(&g.user, &g.id, &g.record);
-            bootstrap_response(body, Some(cookie))
-        }
-        Outcome::Unauthorized => super::unauthorized(None),
+        Outcome::Granted(g) => granted(svc, &g),
+        // One answer for every cause; `Confirmed` is no outcome of a login.
+        Outcome::WrongPassword | Outcome::UserChanged | Outcome::Confirmed => super::unauthorized(),
         Outcome::Unavailable => unavailable(),
     }
+}
+
+/// The answer with a new session: the bootstrap, its cookie and a fresh check, because the password
+/// was just asked. Without a random source the page has to ask again.
+pub(super) fn granted<U, S>(svc: &SessionService<U, S>, g: &Granted) -> Response {
+    let cookie = svc.session_cookie(&g.id, &g.record, g.record.created_at);
+    let mut body: Bootstrap = svc.bootstrap(&g.user, &g.id, &g.record);
+    body.fresh = svc.fresh.grant(&g.record.digest).ok();
+    bootstrap_response(body, Some(cookie))
 }

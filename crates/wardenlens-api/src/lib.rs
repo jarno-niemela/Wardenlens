@@ -78,7 +78,7 @@
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
 //! 1. `SetSensitiveRequestHeadersLayer` marks `Authorization`, `Cookie`, `Proxy-Authorization`
-//!    and `X-Wardenlens-Csrf` sensitive before anything can log them, so it must wrap the
+//!    `X-Wardenlens-Csrf` and `X-Wardenlens-Fresh` sensitive before anything can log them, so it must wrap the
 //!    trace layer.
 //! 2. `TraceLayer` logs requests and responses (headers redacted by 1). The span records
 //!    the method and the path, never the query string; a path segment containing `wl_`
@@ -299,6 +299,8 @@ fn with_layers(router: Router, limits: Limits) -> Router {
             PROXY_AUTHORIZATION,
             // The CSRF token of a session (ADR 0009 section 3.7).
             HeaderName::from_static("x-wardenlens-csrf"),
+            // The token of a fresh check (ADR 0020 section 5).
+            crate::sessions::FRESH_HEADER,
         ]))
         .layer(trace::layer())
         // The session cookie a login sets (ADR 0009 section 3.7). A response passes outward, so

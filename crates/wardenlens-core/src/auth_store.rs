@@ -269,6 +269,15 @@ pub trait SessionStore {
         seen: &[SessionUse],
     ) -> impl Future<Output = Result<(), AuthStoreError>> + Send;
 
+    /// How many sessions have not ended at `now`, for each user who has any.
+    ///
+    /// # Errors
+    /// [`AuthStoreError`] when the store fails or a row is corrupt.
+    fn count_active(
+        &self,
+        now: UnixMs,
+    ) -> impl Future<Output = Result<Vec<(UserId, u32)>, AuthStoreError>> + Send;
+
     /// Deletes every session that has ended at `now`; returns how many.
     ///
     /// # Errors

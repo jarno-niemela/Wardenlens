@@ -99,6 +99,8 @@ pub struct World {
     requests: RequestLog,
     /// Paths the server answers `401` whatever the session (a test-only switch, [`World::answer_401_on`]).
     denied: Arc<Mutex<Vec<String>>>,
+    /// Paths whose next request the server answers `401`, once each ([`World::answer_401_once_on`]).
+    denied_once: Arc<Mutex<Vec<String>>>,
     /// Paths the server answers `503` whatever the session ([`World::answer_503_on`]).
     unavailable: Arc<Mutex<Vec<String>>>,
     /// Paths whose next request the server answers `403 csrf_failed`, once each ([`World::answer_csrf_failed_once_on`]).
@@ -151,6 +153,7 @@ impl World {
             events: FakeEvents::new(),
             requests: RequestLog::default(),
             denied: Arc::default(),
+            denied_once: Arc::default(),
             unavailable: Arc::default(),
             csrf_failed: Arc::default(),
             revalidation_fails: Arc::default(),
@@ -571,9 +574,28 @@ impl World {
         lock_list(&self.denied).push(path.to_owned());
     }
 
-    /// Whether [`World::answer_401_on`] was set for `path`.
+    /// The next request for exactly `path` is answered `401`, whatever the session, and the one after it as usual: what a
+    /// request gets that was sent with the cookie of an older session, just before a login in another tab (#879).
+    pub fn answer_401_once_on(&self, path: &str) {
+        lock_list(&self.denied_once).push(path.to_owned());
+    }
+
+    /// Whether the request for `path` is answered `401` ([`World::answer_401_on`], or [`World::answer_401_once_on`],
+    /// which this uses up).
     pub(crate) fn answers_401(&self, path: &str) -> bool {
+        let mut once = lock_list(&self.denied_once);
+        if let Some(at) = once.iter().position(|p| p == path) {
+            once.remove(at);
+            return true;
+        }
         lock_list(&self.denied).iter().any(|p| p == path)
+    }
+
+    /// Marks a user: the password was generated and must be changed (ADR 0020 section 4). `false`: no such user.
+    pub fn must_change_password(&self, name: &str) -> bool {
+        let mut db = lock(&self.db);
+        let user = db.users.iter_mut().find(|u| u.name.as_str() == name);
+        user.map(|u| u.must_change_password = true).is_some()
     }
 
     /// From now on the server answers `503` to every request for exactly `path` (no query, no prefix), as a server whose
@@ -870,6 +892,12 @@ impl SessionStore for World {
         Ok(())
     }
 
+    async fn count_active(
+        &self,
+        _: UnixMs,
+    ) -> Result<Vec<(wardenlens_core::user::UserId, u32)>, AuthStoreError> {
+        Ok(Vec::new())
+    }
     async fn prune_expired(&self, _now: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }

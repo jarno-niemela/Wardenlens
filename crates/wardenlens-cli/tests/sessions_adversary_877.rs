@@ -270,6 +270,9 @@ impl SessionStore for Store {
         }
         self.index.flush_last_seen(seen).await
     }
+    async fn count_active(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, AuthStoreError> {
+        self.index.count_active(now).await
+    }
     async fn prune_expired(&self, now: UnixMs) -> Result<u64, AuthStoreError> {
         self.index.prune_expired(now).await
     }
@@ -452,7 +455,7 @@ async fn a_use_that_meets_any_end_of_the_session_leaves_it_ended() {
                 a.set(later);
                 let r = a.get(SESSION, 1).await;
                 assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{end:?} {path}");
-                assert!(set_cookies(&r).iter().all(|c| c.ends_with("Max-Age=0")));
+                assert!(set_cookies(&r).is_empty(), "{end:?} {path}");
             }
             if matches!(end, End::EightLogins) {
                 for n in 2..=9 {

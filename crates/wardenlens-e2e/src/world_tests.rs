@@ -433,6 +433,23 @@ fn the_401_switch_matches_the_exact_path_only_and_only_once_set() {
 }
 
 #[test]
+fn a_401_once_is_used_up_by_its_exact_path() {
+    let w = World::new();
+    w.answer_401_once_on("/api/v1/cameras");
+    assert!(!w.answers_401("/api/v1/cameras/x"));
+    assert!(w.clone().answers_401("/api/v1/cameras"));
+    assert!(!w.answers_401("/api/v1/cameras"));
+}
+
+#[test]
+fn only_a_seeded_user_can_be_marked() {
+    let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    assert!(!w.must_change_password("nobody"));
+    assert!(w.must_change_password("viewer-1"));
+    assert!(lock(&w.db).users[0].must_change_password);
+}
+
+#[test]
 fn the_csrf_failed_switch_answers_one_request_per_arming_and_only_on_the_exact_path() {
     let w = World::new();
     assert!(!w.take_csrf_failed("/api/v1/cameras"), "off by default");

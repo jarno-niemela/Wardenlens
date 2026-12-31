@@ -685,6 +685,9 @@ mod auth_revalidator {
         ) -> Result<(), Refusal> {
             panic!("re-validation never checks a cookie");
         }
+        fn check_fresh(&self, _: &HeaderMap, _: &Authed) -> Result<(), Refusal> {
+            panic!("re-validation never needs a fresh check");
+        }
         fn check_origin(&self, _headers: &HeaderMap) -> Result<(), Refusal> {
             panic!("re-validation never checks an origin");
         }

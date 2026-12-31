@@ -228,6 +228,23 @@ impl Index {
         }))
     }
 
+    /// How many sessions have not ended at `now`, for each user who has any (at most
+    /// [`MAX_USERS`](wardenlens_core::user::MAX_USERS) rows).
+    ///
+    /// # Errors
+    /// [`IndexError::CorruptAuthRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
+    pub fn count_active_sessions(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, IndexError> {
+        const OP: &str = "count sessions";
+        let mut stmt =
+            sql::prepare(&self.conn, sql::COUNT_ACTIVE_SESSIONS).map_err(read_err(OP))?;
+        let mut rows = stmt.query([now.as_i64()]).map_err(read_err(OP))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(read_err(OP))? {
+            out.push((user_id_col(row, 0, OP)?, row.get(1).map_err(read_err(OP))?));
+        }
+        Ok(out)
+    }
+
     /// The login's session insert (ADR 0009 section 5.2), in one transaction: the insert while
     /// the user still has the verified `password_changed_at` and is not disabled; and, only when
     /// a row was inserted, `prune_expired(now)`, the revoke of the presented session and the
@@ -493,6 +510,16 @@ impl SessionStore for TokenIndex {
     ) -> impl Future<Output = Result<(), AuthStoreError>> + Send {
         std::future::ready(
             self.with(|i| i.flush_sessions_last_seen(seen))
+                .map_err(|e| store_error(&e)),
+        )
+    }
+
+    fn count_active(
+        &self,
+        now: UnixMs,
+    ) -> impl Future<Output = Result<Vec<(UserId, u32)>, AuthStoreError>> + Send {
+        std::future::ready(
+            self.with(|i| i.count_active_sessions(now))
                 .map_err(|e| store_error(&e)),
         )
     }

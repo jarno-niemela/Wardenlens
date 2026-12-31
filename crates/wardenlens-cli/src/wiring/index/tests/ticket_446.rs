@@ -234,20 +234,24 @@ async fn every_auth_port_method_gives_up_on_a_held_lock_at_two_seconds_with_busy
                 .map(drop),
         ),
         (
+            "count_active",
+            SessionStore::count_active(ix, at(T0)).await.map(drop),
+        ),
+        (
             "prune_expired",
             SessionStore::prune_expired(ix, at(T0)).await.map(drop),
         ),
     ];
     assert_eq!(
         rows.len(),
-        16,
+        17,
         "every method of UserStore, UserAdmin and SessionStore"
     );
     for (label, got) in rows {
         assert_eq!(got, busy, "{label}");
     }
-    // Each gave up after exactly 2 s of lock wait: 16 x 2 s on the fake clock.
-    assert_eq!(total(&sleeper.steps()), 16 * Duration::from_secs(2));
+    // Each gave up after exactly 2 s of lock wait: 17 x 2 s on the fake clock.
+    assert_eq!(total(&sleeper.steps()), 17 * Duration::from_secs(2));
     drop(held);
     assert_eq!(fx.outstanding(), 0);
     assert_eq!(fx.free_permits(), ADR_PERMITS);

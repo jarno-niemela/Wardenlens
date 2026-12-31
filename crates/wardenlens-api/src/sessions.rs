@@ -14,11 +14,15 @@
 //! Still deferred: the stale-snapshot `503` (#293).
 
 mod admission;
+mod confirm;
+mod fresh;
 mod job;
 mod login;
 mod prefs;
 mod session;
+mod users;
 
+pub(crate) use fresh::FRESH_HEADER;
 pub(crate) use session::Authed;
 
 use std::fmt::Write as _;
@@ -50,6 +54,8 @@ use crate::session_codec::{CsrfKey, clearing_cookie, cookie_name, csrf_token, se
 
 /// Largest accepted login body, bytes (ADR 0009 section 5.1).
 pub(crate) const MAX_LOGIN_BODY: usize = 4096;
+/// Largest body of a change to a user or to the own password, bytes (ADR 0020 section 4).
+const MAX_CHANGE_BODY: usize = 1024;
 /// Time allowed for the login body after the head.
 pub(crate) const BODY_DEADLINE: Duration = Duration::from_secs(2);
 /// Units of the hash semaphore: 2 x 64 MiB (ADR 0009 section 2.4).
@@ -78,8 +84,7 @@ const LOG_EVERY: u64 = 64;
 const LAST_SEEN_WRITE_MS: i64 = 60_000;
 
 /// What the session routes need from the user port: reading users and preferences
-/// ([`UserStore`]) and the rehash-only write of [`UserAdmin::rehash_password`]. Implemented for
-/// every type that has both; the API calls no other [`UserAdmin`] method.
+/// ([`UserStore`]) and changing them ([`UserAdmin`]). Implemented for every type that has both.
 pub trait SessionUsers: UserStore + UserAdmin {}
 
 impl<T: UserStore + UserAdmin> SessionUsers for T {}
@@ -113,6 +118,8 @@ pub(crate) struct SessionService<U, S> {
     pub(crate) codec: Arc<PasswordCodec>,
     throttle: Mutex<Throttle>,
     admissions: admission::Admissions,
+    /// The tokens of the fresh checks, in memory only.
+    fresh: fresh::FreshTokens,
     units: Arc<Semaphore>,
     waiting: AtomicUsize,
     log_key: hmac::Key,
@@ -164,6 +171,7 @@ impl<U, S> SessionService<U, S> {
             codec,
             throttle: Mutex::new(Throttle::new()),
             admissions: admission::Admissions::default(),
+            fresh: fresh::FreshTokens::default(),
             units: Arc::new(Semaphore::new(HASH_UNITS)),
             waiting: AtomicUsize::new(0),
             log_key: hmac::Key::new(hmac::HMAC_SHA256, &key),
@@ -237,7 +245,8 @@ pub(crate) struct BootstrapUser {
     role: &'static str,
 }
 
-/// The body of `POST` and `GET /api/v1/session` (ADR 0009 section 6.4).
+/// The body of `POST` and `GET /api/v1/session` and of `POST /api/v1/me/password` (ADR 0009 section
+/// 6.4).
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct Bootstrap {
     user: BootstrapUser,
@@ -252,6 +261,13 @@ pub(crate) struct Bootstrap {
     /// When the session ends whatever happens, Unix milliseconds. Without an absolute limit it
     /// repeats `idle_expires_at_ms`.
     absolute_expires_at_ms: i64,
+    /// The password was generated for the user: until they change it (`POST /api/v1/me/password`),
+    /// nearly every other route answers `403 password_change_required`.
+    must_change_password: bool,
+    /// A login and an own password change count as a fresh check. `GET /api/v1/session` never has
+    /// this field: a copied cookie must not be enough.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh: Option<fresh::FreshCheck>,
 }
 
 impl<U, S> SessionService<U, S> {
@@ -279,6 +295,8 @@ impl<U, S> SessionService<U, S> {
                 .limits
                 .absolute_end_ms(record.created_at)
                 .unwrap_or(ends_at),
+            must_change_password: user.must_change_password,
+            fresh: None,
         }
     }
 
@@ -328,6 +346,13 @@ pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     essence.eq_ignore_ascii_case("application/json")
 }
 
+/// A request body that is a JSON object of the shape of `T`. serde would also read an array as a
+/// struct.
+fn parse_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    object.then(|| serde_json::from_slice(bytes).ok()).flatten()
+}
+
 /// The status of a failed bounded body read: `413` only when the length limit was the cause
 /// (a `LengthLimitError` somewhere in the error's chain), `400` for any other read failure (a
 /// reset or a broken stream is not "too large").
@@ -359,14 +384,11 @@ pub(crate) fn no_store(resp: &mut Response) {
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
-/// A `401`, with the clearing cookie when the credential was a genuine but ended session.
-pub(crate) fn unauthorized(clear: Option<String>) -> Response {
+/// A `401`. It never clears the cookie (ADR 0020 section 2).
+pub(crate) fn unauthorized() -> Response {
     let mut resp = error_response(StatusCode::UNAUTHORIZED);
     resp.headers_mut()
         .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    if let Some(c) = clear.and_then(|c| HeaderValue::from_str(&c).ok()) {
-        resp.headers_mut().append(SET_COOKIE, c);
-    }
     no_store(&mut resp);
     resp
 }
@@ -478,6 +500,14 @@ where
     let routes = OpenApiRouter::<Arc<SessionService<U, S>>>::new()
         .routes(routes!(login::login, session::get_session, session::logout))
         .routes(routes!(prefs::get_preferences, prefs::put_preferences))
+        .routes(routes!(confirm::verify_session))
+        .routes(routes!(confirm::change_own_password))
+        .routes(routes!(users::my_keys))
+        .routes(routes!(users::my_passkeys))
+        .routes(routes!(users::list_users, users::add_user))
+        .routes(routes!(users::change_user, users::delete_user))
+        .routes(routes!(users::user_access))
+        .routes(routes!(users::reset_password))
         .with_state(service);
     (routes, auth)
 }

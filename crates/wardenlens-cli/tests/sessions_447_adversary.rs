@@ -526,7 +526,7 @@ fn hostile_login_requests_never_set_a_cookie_and_never_take_the_service_down() {
         assert!(r.status == 401 || r.status == 400, "{cookie:?}: {}", r.head);
         assert!(r.headers("set-cookie").is_empty(), "{cookie:?}");
     }
-    // A well-formed id that names no session is a 401 (with the clearing cookie of section 3.6).
+    // A well-formed id that names no session is a 401.
     let unknown = format!("wl_session={}", "A".repeat(43));
     let r = request(
         svc.addr,

@@ -288,6 +288,12 @@ impl SessionStore for Fake {
         });
         Ok(())
     }
+    async fn count_active(
+        &self,
+        _: UnixMs,
+    ) -> Result<Vec<(wardenlens_core::user::UserId, u32)>, AuthStoreError> {
+        Ok(Vec::new())
+    }
     async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
@@ -637,12 +643,12 @@ async fn steady_use_keeps_a_session_alive_until_exactly_the_absolute_limit() {
     a.advance(299_999);
     assert_eq!(bootstrap(&a, &s).await, (StatusCode::OK, false));
     a.advance(1);
-    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, true));
+    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, false));
 }
 
 /// Idle is measured from the last accepted request; `now >= limit` is expired.
 #[tokio::test]
-async fn idle_expiry_is_exact_to_the_millisecond_and_clears_the_cookie() {
+async fn idle_expiry_is_exact_to_the_millisecond_and_keeps_the_cookie() {
     let fake = Fake::default();
     fake.add(1, "alice", &current(PW), false);
     let a = app_with(fake, SessionLimits::new(600, 3600).unwrap());
@@ -652,7 +658,7 @@ async fn idle_expiry_is_exact_to_the_millisecond_and_clears_the_cookie() {
     a.advance(599_999);
     assert_eq!(bootstrap(&a, &s).await, (StatusCode::OK, false));
     a.advance(600_000);
-    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, true));
+    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, false));
 }
 
 /// Requests refused by the Origin, `Sec-Fetch-Site` or CSRF checks never keep a session alive
@@ -693,17 +699,17 @@ async fn refused_requests_never_extend_a_session() {
     }
     assert_eq!(a.fake.flushes(), 0, "a refused request wrote last_seen");
     a.advance(100_000);
-    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, true));
+    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, false));
 }
 
-/// A session whose user is disabled after login ends at the next request, with the clearing
-/// cookie, on every session route.
+/// A session whose user is disabled after login ends at the next request on every
+/// session route; the cookie stays (ADR 0020 section 2).
 #[tokio::test]
 async fn disabling_a_user_ends_their_session_on_every_route() {
     let a = app();
     let s = log_in(&a).await;
     a.fake.disable("alice");
-    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, true));
+    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, false));
     let r = req(Method::PUT, "/api/v1/me/preferences")
         .raw(br#"{"grid_max":4}"#)
         .h("cookie", cookie(&s))
@@ -728,7 +734,7 @@ async fn a_logged_out_cookie_and_its_csrf_token_open_nothing() {
         .h("x-wardenlens-csrf", s.csrf.clone());
     assert_eq!(send(&a, out).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(a.fake.sessions(), 0);
-    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, true));
+    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, false));
     let again = req(Method::DELETE, "/api/v1/session")
         .h("cookie", cookie(&s))
         .h("origin", ORIGIN_OK)
@@ -806,7 +812,7 @@ async fn a_tossed_duplicate_cookie_revokes_nothing_and_a_single_one_is_revoked()
         .h("cookie", format!("theme=dark; {}", cookie(&s)))
         .peer("203.0.113.61:1");
     assert_eq!(send(&a, r).await.status(), StatusCode::OK);
-    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, true));
+    assert_eq!(bootstrap(&a, &s).await, (StatusCode::UNAUTHORIZED, false));
     assert_eq!(a.fake.sessions(), 2);
 }
 

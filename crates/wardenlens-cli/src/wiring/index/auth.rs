@@ -181,6 +181,10 @@ impl SessionStore for SharedIndex {
             .await
     }
 
+    async fn count_active(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, AuthStoreError> {
+        self.auth_read(move |i| i.count_active_sessions(now)).await
+    }
+
     async fn prune_expired(&self, now: UnixMs) -> Result<u64, AuthStoreError> {
         self.auth_write(move |i| i.prune_expired_sessions(now))
             .await

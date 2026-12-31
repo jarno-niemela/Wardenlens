@@ -1,6 +1,49 @@
 {
   "components": {
     "schemas": {
+      "AccessItem": {
+        "description": "A passkey or an API key: something besides the password that lets a user in.",
+        "properties": {
+          "created_at_ms": {
+            "description": "Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_used_at_ms": {
+            "description": "Unix milliseconds; `null` when it was never used.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "created_at_ms"
+        ],
+        "type": "object"
+      },
+      "AddedUser": {
+        "description": "The added user and their password. It has no `Debug`.",
+        "properties": {
+          "password": {
+            "description": "As in [`GeneratedPassword`]; it is shown this once.",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserDto"
+          }
+        },
+        "required": [
+          "user",
+          "password"
+        ],
+        "type": "object"
+      },
       "ArchiveDto": {
         "allOf": [
           {
@@ -42,7 +85,7 @@
         "type": "string"
       },
       "Bootstrap": {
-        "description": "The body of `POST` and `GET /api/v1/session` (ADR 0009 section 6.4).",
+        "description": "The body of `POST` and `GET /api/v1/session` and of `POST /api/v1/me/password` (ADR 0009 section\n6.4).",
         "properties": {
           "absolute_expires_at_ms": {
             "description": "When the session ends whatever happens, Unix milliseconds. Without an absolute limit it\nrepeats `idle_expires_at_ms`.",
@@ -57,10 +100,25 @@
             "description": "`production` or `staging`.",
             "type": "string"
           },
+          "fresh": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FreshCheck",
+                "description": "A login and an own password change count as a fresh check. `GET /api/v1/session` never has\nthis field: a copied cookie must not be enough."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "idle_expires_at_ms": {
             "description": "When the session ends unless it is used before, Unix milliseconds.",
             "format": "int64",
             "type": "integer"
+          },
+          "must_change_password": {
+            "description": "The password was generated for the user: until they change it (`POST /api/v1/me/password`),\nnearly every other route answers `403 password_change_required`.",
+            "type": "boolean"
           },
           "ui_bundle": {
             "description": "The 16-hex UI bundle id, or `null`.",
@@ -78,7 +136,8 @@
           "csrf_token",
           "environment",
           "idle_expires_at_ms",
-          "absolute_expires_at_ms"
+          "absolute_expires_at_ms",
+          "must_change_password"
         ],
         "type": "object"
       },
@@ -389,6 +448,39 @@
         ],
         "type": "string"
       },
+      "FreshCheck": {
+        "description": "A fresh check that was just made. `Debug` hides the token.",
+        "properties": {
+          "fresh_token": {
+            "description": "43 characters; send it as `X-Wardenlens-Fresh`, and keep it in memory only.",
+            "type": "string"
+          },
+          "valid_secs": {
+            "description": "How long it counts, seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fresh_token",
+          "valid_secs"
+        ],
+        "type": "object"
+      },
+      "GeneratedPassword": {
+        "description": "A generated password. It is shown this once. It has no `Debug`.",
+        "properties": {
+          "password": {
+            "description": "Four groups of five characters; the hyphens belong to it. The user must change it at the\nnext login.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "type": "object"
+      },
       "Health": {
         "description": "Response body of the health endpoint.",
         "properties": {
@@ -404,6 +496,21 @@
         "required": [
           "status",
           "remote"
+        ],
+        "type": "object"
+      },
+      "KeyList": {
+        "description": "The caller's API keys.",
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/AccessItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "keys"
         ],
         "type": "object"
       },
@@ -609,6 +716,68 @@
         ],
         "type": "object"
       },
+      "NewUserRequest": {
+        "additionalProperties": false,
+        "description": "A user to add.",
+        "properties": {
+          "name": {
+            "description": "1 to 32 of `a-z 0-9 . _ -`, the first a letter or a digit. Spaces around it are ignored, as\nat the login; an uppercase letter is refused, so that nobody is surprised by the name.",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RoleDto"
+          }
+        },
+        "required": [
+          "name",
+          "role"
+        ],
+        "type": "object"
+      },
+      "OwnPasswordRequest": {
+        "additionalProperties": false,
+        "description": "The body of an own password change. Every field is required.",
+        "properties": {
+          "current": {
+            "description": "The current password; never logged.",
+            "type": "string"
+          },
+          "new": {
+            "description": "The new one: 12 to 256 bytes, not the name of the user and not the current one.",
+            "type": "string"
+          },
+          "remove_passkeys": {
+            "description": "Whether the user's passkeys go too. There are none yet.",
+            "type": "boolean"
+          },
+          "revoke_keys": {
+            "description": "Whether the user's API keys are revoked too. There are none yet.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "current",
+          "new",
+          "remove_passkeys",
+          "revoke_keys"
+        ],
+        "type": "object"
+      },
+      "PasskeyList": {
+        "description": "The caller's passkeys.",
+        "properties": {
+          "passkeys": {
+            "items": {
+              "$ref": "#/components/schemas/AccessItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "passkeys"
+        ],
+        "type": "object"
+      },
       "Preferences": {
         "description": "A user's UI preferences. Every field is optional on `PUT` (a missing one is its default) and\nout-of-range values are refused with `422`.",
         "properties": {
@@ -660,6 +829,33 @@
           "login_required",
           "down",
           "unknown"
+        ],
+        "type": "string"
+      },
+      "ResetRequest": {
+        "additionalProperties": false,
+        "description": "What goes with the old password. Both fields are required, so that nothing is silent.",
+        "properties": {
+          "remove_passkeys": {
+            "description": "Whether the user's passkeys go too. There are none yet.",
+            "type": "boolean"
+          },
+          "revoke_keys": {
+            "description": "Whether the user's API keys are revoked too. There are none yet.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "remove_passkeys",
+          "revoke_keys"
+        ],
+        "type": "object"
+      },
+      "RoleDto": {
+        "description": "What a user may do.",
+        "enum": [
+          "viewer",
+          "admin"
         ],
         "type": "string"
       },
@@ -917,6 +1113,152 @@
           "other"
         ],
         "type": "string"
+      },
+      "UserAccess": {
+        "description": "What besides the password lets a user in.",
+        "properties": {
+          "keys": {
+            "description": "The active API keys.",
+            "items": {
+              "$ref": "#/components/schemas/AccessItem"
+            },
+            "type": "array"
+          },
+          "passkeys": {
+            "items": {
+              "$ref": "#/components/schemas/AccessItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "passkeys",
+          "keys"
+        ],
+        "type": "object"
+      },
+      "UserChangeRequest": {
+        "description": "Exactly one change of a user.",
+        "oneOf": [
+          {
+            "description": "Another role.",
+            "properties": {
+              "role": {
+                "$ref": "#/components/schemas/RoleDto",
+                "description": "Another role."
+              }
+            },
+            "required": [
+              "role"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`true`: the user cannot log in any more; `false`: they can again.",
+            "properties": {
+              "disabled": {
+                "description": "`true`: the user cannot log in any more; `false`: they can again.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "disabled"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "UserDto": {
+        "description": "One user, as an admin sees them.",
+        "properties": {
+          "active_keys": {
+            "description": "How many API keys of the user are active. Always 0 until users have any.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "active_logins": {
+            "description": "How many logins of the user have not ended.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "description": "Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "disabled": {
+            "description": "A disabled user cannot log in.",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "must_change_password": {
+            "description": "The password was generated and the user has not changed it yet.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "passkeys": {
+            "description": "How many passkeys the user has. Always 0 until there are any.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "password_enabled": {
+            "description": "Whether the user can log in with a password. Always `true` until there are passkeys.",
+            "type": "boolean"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RoleDto"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role",
+          "disabled",
+          "created_at_ms",
+          "must_change_password",
+          "password_enabled",
+          "passkeys",
+          "active_keys",
+          "active_logins"
+        ],
+        "type": "object"
+      },
+      "UserList": {
+        "description": "Every user, oldest first.",
+        "properties": {
+          "users": {
+            "items": {
+              "$ref": "#/components/schemas/UserDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "users"
+        ],
+        "type": "object"
+      },
+      "VerifyRequest": {
+        "additionalProperties": false,
+        "description": "The body of the fresh check.",
+        "properties": {
+          "password": {
+            "description": "The password of the session's user; never logged.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -1866,6 +2208,235 @@
         "summary": "What this connection may use for live video, and what the server advises."
       }
     },
+    "/api/v1/me/keys": {
+      "get": {
+        "operationId": "my_keys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyList"
+                }
+              }
+            },
+            "description": "The API keys"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`csrf_failed`, `origin_not_allowed`, or `forbidden` (an API token)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "The caller's own API keys."
+      }
+    },
+    "/api/v1/me/passkeys": {
+      "get": {
+        "operationId": "my_passkeys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyList"
+                }
+              }
+            },
+            "description": "The passkeys"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`csrf_failed`, `origin_not_allowed`, or `forbidden` (an API token)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "The caller's own passkeys."
+      }
+    },
+    "/api/v1/me/password": {
+      "post": {
+        "operationId": "change_own_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnPasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bootstrap"
+                }
+              }
+            },
+            "description": "Changed; `Set-Cookie` carries the new session, and every other login of the user has ended"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Malformed body, unknown or missing key, or a missing or non-numeric `Content-Length`"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session, or the user was changed at the same moment; nothing was written"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`verification_failed` (a wrong current password), `csrf_failed`, `origin_not_allowed`, `insecure_transport`, or `forbidden` (an API token)"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body was not complete within 2 s of the head"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Body over 1 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_password`: the new password is not 12 to 256 bytes, holds a NUL, or is the name of the user or the current password"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Throttled together with the logins of this name; `Retry-After`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Sets the caller's own password, ends all their logins and starts a new one for this page."
+      }
+    },
     "/api/v1/me/preferences": {
       "get": {
         "operationId": "get_preferences",
@@ -2345,7 +2916,7 @@
                 }
               }
             },
-            "description": "No valid session; an ended session also clears the cookie"
+            "description": "No valid session; the cookie stays"
           },
           "403": {
             "content": {
@@ -2485,6 +3056,119 @@
         "summary": "Logs in with a username and password and starts a session."
       }
     },
+    "/api/v1/session/verify": {
+      "post": {
+        "operationId": "verify_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreshCheck"
+                }
+              }
+            },
+            "description": "The password is right; the token of an earlier check of this session is over"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Malformed body, unknown or missing key, or a missing or non-numeric `Content-Length`"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`verification_failed` (a wrong password), `csrf_failed`, `origin_not_allowed`, `insecure_transport`, or `forbidden` (an API token)"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body was not complete within 2 s of the head"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Body over 8 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Throttled together with the logins of this name; `Retry-After`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Asks the password again and gives the page a token for the changes that need a fresh check."
+      }
+    },
     "/api/v1/storage": {
       "get": {
         "operationId": "get_storage",
@@ -2531,6 +3215,609 @@
           }
         },
         "summary": "Per-tier usage against the floor, segment counts and the latest storage tick."
+      }
+    },
+    "/api/v1/users": {
+      "get": {
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserList"
+                }
+              }
+            },
+            "description": "The users, oldest first"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`password_change_required`, `csrf_failed`, `origin_not_allowed`, or `forbidden` (not an admin, or an API token)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Every user."
+      },
+      "post": {
+        "operationId": "add_user",
+        "parameters": [
+          {
+            "description": "The token of a fresh check, not older than 600 s",
+            "in": "header",
+            "name": "X-Wardenlens-Fresh",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddedUser"
+                }
+              }
+            },
+            "description": "Added; the password is shown this once"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not JSON of the right shape (unknown, duplicate or missing key, wrong type)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session, or it ended or lost its rights at the same moment; nothing was written"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`fresh_check_required`, `password_change_required`, `csrf_failed`, `origin_not_allowed`, or `forbidden` (not an admin, or an API token)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`name_taken`, or `user_limit` (64 users)"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Body over 1 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_name`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Adds a user with a generated password, which they must change at the first login."
+      }
+    },
+    "/api/v1/users/{id}": {
+      "delete": {
+        "operationId": "delete_user",
+        "parameters": [
+          {
+            "description": "The id of the user",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The token of a fresh check, not older than 600 s",
+            "in": "header",
+            "name": "X-Wardenlens-Fresh",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session, or it ended or lost its rights at the same moment; nothing was written"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`fresh_check_required`, `password_change_required`, `csrf_failed`, `origin_not_allowed`, or `forbidden` (not an admin, or an API token)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such user"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`own_account`, or `last_admin` (no active admin would be left)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Deletes a user and ends their logins."
+      },
+      "patch": {
+        "operationId": "change_user",
+        "parameters": [
+          {
+            "description": "The id of the user",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The token of a fresh check, not older than 600 s",
+            "in": "header",
+            "name": "X-Wardenlens-Fresh",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserChangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserDto"
+                }
+              }
+            },
+            "description": "The user as they are now"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not JSON of the right shape (unknown, duplicate or missing key, wrong type)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session, or it ended or lost its rights at the same moment; nothing was written"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`fresh_check_required`, `password_change_required`, `csrf_failed`, `origin_not_allowed`, or `forbidden` (not an admin, or an API token)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such user"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`own_account`, or `last_admin` (no active admin would be left)"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Body over 1 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Gives a user another role, or disables or enables them. All but enabling and the same again end\ntheir logins."
+      }
+    },
+    "/api/v1/users/{id}/access": {
+      "get": {
+        "operationId": "user_access",
+        "parameters": [
+          {
+            "description": "The id of the user",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserAccess"
+                }
+              }
+            },
+            "description": "What besides the password lets the user in"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`password_change_required`, `csrf_failed`, `origin_not_allowed`, or `forbidden` (not an admin, or an API token)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such user"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "A user's passkeys and active API keys, for the question at a new password."
+      }
+    },
+    "/api/v1/users/{id}/password": {
+      "post": {
+        "operationId": "reset_password",
+        "parameters": [
+          {
+            "description": "The id of the user",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The token of a fresh check, not older than 600 s",
+            "in": "header",
+            "name": "X-Wardenlens-Fresh",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeneratedPassword"
+                }
+              }
+            },
+            "description": "Set; the password is shown this once"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not JSON of the right shape (unknown, duplicate or missing key, wrong type)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session, or it ended or lost its rights at the same moment; nothing was written"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`fresh_check_required`, `password_change_required`, `csrf_failed`, `origin_not_allowed`, or `forbidden` (not an admin, or an API token)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such user"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`own_account`"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Body over 1 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Gives a user a generated password, which they must change at the next login, and ends their\nlogins."
       }
     }
   },

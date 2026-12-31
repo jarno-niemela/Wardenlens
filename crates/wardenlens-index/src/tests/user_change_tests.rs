@@ -763,3 +763,24 @@ fn the_port_names_each_refusal_and_passes_every_argument_on() {
     let busy = crate::user_change_error(&IndexError::Busy { op: "x" });
     assert_eq!(busy, UserChangeError::Store(AuthStoreError::Busy));
 }
+
+// ---- the count of logins (#879) ----
+
+#[test]
+fn the_count_of_logins_has_each_user_with_a_session_that_has_not_ended() {
+    let mut w = world();
+    let first = w.idx.count_active_sessions(at(T0)).unwrap();
+    let all: u32 = first.iter().map(|(_, n)| n).sum();
+    assert_eq!(usize::try_from(all).unwrap(), sessions(&w.idx).len());
+    sign_in(&mut w.idx, w.vic, 77);
+    let of_vic = |list: &[(UserId, u32)]| list.iter().find(|(id, _)| *id == w.vic).map(|(_, n)| *n);
+    let second = w.idx.count_active_sessions(at(T0)).unwrap();
+    assert_eq!(
+        of_vic(&second),
+        Some(of_vic(&first).unwrap_or(0).saturating_add(1))
+    );
+    // The end itself is over, as everywhere.
+    let end = T0 + 600_000;
+    assert_eq!(w.idx.count_active_sessions(at(end - 1)).unwrap(), second);
+    assert_eq!(w.idx.count_active_sessions(at(end)).unwrap(), []);
+}

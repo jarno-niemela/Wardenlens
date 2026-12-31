@@ -323,6 +323,11 @@ pub(crate) const DELETE_USER: &str = "DELETE FROM users WHERE id = ?1";
 /// ?1 user id. Explicit, so it does not depend on `foreign_keys` (ADR 0009 section 2.6).
 pub(crate) const DELETE_SESSIONS_OF_USER: &str = "DELETE FROM sessions WHERE user_id = ?1";
 
+/// ?1 now. The users who have a session that has not ended, with how many.
+pub(crate) const COUNT_ACTIVE_SESSIONS: ReadSql = ReadSql(
+    "SELECT user_id, count(*) FROM sessions WHERE expires_at_ms > ?1 GROUP BY user_id ORDER BY user_id",
+);
+
 /// ?1 digest.
 pub(crate) const FIND_SESSION: ReadSql = ReadSql(
     "SELECT user_id, created_at_ms, last_seen_ms, expires_at_ms FROM sessions WHERE digest = ?1",

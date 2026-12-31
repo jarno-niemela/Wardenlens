@@ -272,6 +272,12 @@ impl SessionStore for Fake {
         });
         Ok(())
     }
+    async fn count_active(
+        &self,
+        _: UnixMs,
+    ) -> Result<Vec<(wardenlens_core::user::UserId, u32)>, AuthStoreError> {
+        Ok(Vec::new())
+    }
     async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
@@ -823,7 +829,7 @@ async fn a_session_id_and_a_token_are_never_each_other() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{label}");
         assert!(set_cookies(resp.headers()).is_empty(), "{label}");
     }
-    // The CSRF token has the shape of a session id: an unknown id, so `401` (clearing, as any
+    // The CSRF token has the shape of a session id: an unknown id, so `401` (as any
     // well-formed id with no live session does), never the session it belongs to.
     let resp = send(
         &a,
@@ -864,7 +870,7 @@ async fn the_idle_limit_ends_a_session_at_the_exact_millisecond() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "at the limit");
-    assert!(clears(resp.headers()));
+    assert!(!clears(resp.headers()));
     let resp = send(
         &a,
         req(Method::GET, "/api/v1/storage").h("cookie", cookie(&early)),

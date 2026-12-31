@@ -109,7 +109,8 @@ changes by the web and by the command line. An early look that fails is not a fa
 The re-validation of a key also checks its end date, its permission and its camera.
 
 **A `401` no longer clears the cookie (#879).** Another tab may still have a request with the old id on its way when the new cookie is set; clearing would delete the new one. Only the logout clears.
-Before a page shows the login after a `401`, it asks `GET /api/v1/session` once and goes on if that works.
+Before a page shows the login after a `401`, it asks `GET /api/v1/session` once and goes on if that finds another session than the refused one. (With the same one the server
+contradicts itself; the login then shows, so the page cannot go round for ever.) After a confirmed logout it does not ask.
 
 ## 3. My devices (#878)
 
@@ -176,7 +177,7 @@ New errors: `409 last_admin`, `409 own_account`, `409 name_taken`, `409 user_lim
 | **a second secret, only in the page's memory** | chosen: the cookie alone is never enough; a reload asks again |
 | ask for each action | rejected: tiring, and it teaches people to type the password anywhere |
 
-- `POST /api/v1/session/verify` with `{"password"}` or a passkey answer (challenge from `/session/verify/options`) returns `{"fresh_token","valid_secs":600}`. A login and an own password change return one too; the bootstrap never does.
+- `POST /api/v1/session/verify` with `{"password"}` or a passkey answer (challenge from `/session/verify/options`) returns `{"fresh_token","valid_secs":600}`. A login and an own password change return one too, as the field `fresh` of their body; the bootstrap never does.
   Both routes: any session, CSRF `Always`, `no-store`, body at most 8 KiB, no unknown keys. Errors of the check: `403 verification_failed`, `429 too_many_attempts`, `503`; of the options: section 7.
 - The token is 32 random bytes. The server keeps its SHA-256 **in memory** with the session digest, the method and a monotonic start time. One per session (a newer one replaces it), so at most
   512. It ends at 600 s exactly, with its session, and at a restart. A clock change does nothing to it.
