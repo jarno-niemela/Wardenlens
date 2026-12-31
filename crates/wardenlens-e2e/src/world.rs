@@ -397,6 +397,16 @@ impl World {
         self.events.judge(id, verdict)
     }
 
+    /// From now on a "Not a false alarm" of a user is stored and answered, but no socket hears of it.
+    pub fn silence_corrections(&self) {
+        self.events.silence_corrections();
+    }
+
+    /// Lets every "Not a false alarm" of a user wait before it is stored, or lets those that wait go on.
+    pub fn hold_corrections(&self, hold: bool) {
+        self.events.hold_corrections(hold);
+    }
+
     /// Takes an event out of the store without a message, as the retention of the filtered events does.
     pub fn delete_event(&self, id: u64) {
         self.events.delete(id);

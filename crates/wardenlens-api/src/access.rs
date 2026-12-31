@@ -23,13 +23,6 @@ pub(crate) enum Access {
     /// Any authenticated principal, a session or a token; an admin can do everything a viewer can.
     Viewer,
     /// Role `admin`, by session or by token.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the camera and vendor-account routes of ADR 0012 add the first admin rows"
-        )
-    )]
     Admin,
     /// A session of any role; a bearer token gets `403` (the caller's own preferences, logout).
     SessionViewer,
@@ -190,6 +183,13 @@ pub(crate) const ROUTES: &[Row] = &[
     ),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
     row(Method::GET, "/api/v1/events", Access::Viewer, Csrf::Never),
+    // A user's word on an event (ADR 0017 section 8).
+    row(
+        Method::POST,
+        "/api/v1/events/{id}/verdict",
+        Access::Admin,
+        Csrf::Always,
+    ),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
     // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller
     // may omit it.

@@ -173,7 +173,11 @@ async fn a_client_hears_of_an_event_at_once_while_the_store_and_the_judge_hang()
         std::fs::set_permissions(dir.path(), private).unwrap();
         let index = wardenlens_index::Index::open(&dir.path().join("index.db")).unwrap();
         let (index, _background) = crate::wiring::index::handles(index);
-        let server = rig_of_events(Ports::new(index, Arc::clone(&r.hub)));
+        let server = rig_of_events(Ports::new(
+            index,
+            Arc::clone(&r.hub),
+            r.service.judges().clone(),
+        ));
         let mut client = Client::open(&server, &server.bearers[0]).await;
         while client.message().await["type"] != "snapshot" {}
         let _judge = r.hung_judge("cam-a").await;

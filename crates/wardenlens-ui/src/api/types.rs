@@ -561,6 +561,30 @@ api_type! {
     }
 }
 
+api_enum! {
+    /// The verdicts that a user can give.
+    UserVerdict {
+        /// It is no false alarm.
+        Real = "real",
+    }
+}
+
+api_type! {
+    /// What a user says about an event.
+    VerdictRequest = "VerdictRequest" {
+        /// The verdict.
+        verdict: UserVerdict,
+    }
+}
+
+api_type! {
+    /// The answer to it.
+    VerdictResponse = "VerdictResponse" {
+        /// The event as it is stored now.
+        event: EventDto,
+    }
+}
+
 api_type! {
     /// The login request body.
     LoginRequest = "LoginRequest" {
@@ -706,6 +730,8 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<SegmentList>(),
     TypeInfo::of::<EventDto>(),
     TypeInfo::of::<EventList>(),
+    TypeInfo::of::<VerdictRequest>(),
+    TypeInfo::of::<VerdictResponse>(),
     TypeInfo::of::<LoginRequest>(),
     TypeInfo::of::<BootstrapUser>(),
     TypeInfo::of::<Bootstrap>(),
@@ -726,6 +752,10 @@ pub struct EnumInfo {
 /// Every declared enum, checked against the specification by name (a response enum must accept every value the
 /// specification lists).
 pub const ENUMS: &[EnumInfo] = &[
+    EnumInfo {
+        schema: "UserVerdictDto",
+        values: UserVerdict::VALUES,
+    },
     EnumInfo {
         schema: "ArchiveStateDto",
         values: ArchiveState::VALUES,

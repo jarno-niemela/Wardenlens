@@ -116,6 +116,11 @@ impl WriteQueue {
             .chain(self.in_flight.iter().copied())
     }
 
+    /// Whether a write of the event waits or is under way.
+    pub(crate) fn holds(&self, id: EventId) -> bool {
+        self.entries.contains_key(&id) || self.in_flight.contains(&id)
+    }
+
     pub(crate) fn counters(&self) -> QueueCounters {
         self.counters
     }

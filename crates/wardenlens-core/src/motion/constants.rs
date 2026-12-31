@@ -35,6 +35,19 @@ pub(super) const SETTLING_RATE: f32 = 0.2;
 /// The same afterwards. Section 3, "`r`".
 pub(super) const STEADY_RATE: f32 = 0.03;
 
+/// The census compares a pixel with its 8 neighbours at this distance. So this many
+/// pixels at the border of the picture never move. ADR 0019 section 2, "Census".
+pub(super) const CENSUS_REACH: usize = 3;
+/// A neighbour is brighter or darker than a black pixel if it differs by more grey
+/// levels than this. ADR 0019 section 2, "Census", `e`.
+pub(super) const CENSUS_BAND: f32 = 6.0;
+/// By how much that band grows with each grey level of the pixel. ADR 0019 section
+/// 2, "Census", `e`.
+pub(super) const CENSUS_BAND_GROWTH: f32 = 0.04;
+/// Neighbours that must have changed for a pixel to move. ADR 0019 section 2,
+/// "Census".
+pub(super) const CENSUS_NEIGHBOURS: u8 = 2;
+
 /// A background level below this counts as black. Not from the ADR and without
 /// effect on a result: it only keeps a fade to black from reaching subnormal
 /// numbers, which are slow to compute with.
