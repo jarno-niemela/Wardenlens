@@ -196,6 +196,13 @@ pub(crate) const ROUTES: &[Row] = &[
     ),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
     row(Method::GET, "/api/v1/events", Access::Viewer, Csrf::Never),
+    // A user's word on an event (ADR 0017 section 8).
+    row(
+        Method::POST,
+        "/api/v1/events/{id}/verdict",
+        Access::Admin,
+        Csrf::Always,
+    ),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
     // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller
     // may omit it.

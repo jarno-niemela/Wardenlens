@@ -60,6 +60,14 @@ impl Word {
     }
 }
 
+impl Kept {
+    /// Whether the event is still kept at `now`. A pending one stays until its own deadline, which is
+    /// never later, has made it `None`.
+    fn is_kept(&self, now: u64) -> bool {
+        now < self.until || self.ev.verdict == Verdict::Pending
+    }
+}
+
 /// What asking for a verdict did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Turn {
@@ -170,11 +178,15 @@ impl KeyState {
     }
 
     /// Drops the kept events whose time is over at `now`, with the verdict they have. Not a timer:
-    /// nothing is emitted, so it is enough to do it before the kept events are used. A pending one
-    /// stays until its own deadline, which is never later, has made it `None`.
+    /// nothing is emitted, so it is enough to do it before the kept events are used.
     pub(super) fn forget_kept(&mut self, now: u64) {
-        self.kept
-            .retain(|k| now < k.until || k.ev.verdict == Verdict::Pending);
+        self.kept.retain(|k| k.is_kept(now));
+    }
+
+    /// Whether the key holds event `id` at `now`, open or kept after its close.
+    pub(super) fn holds(&self, id: EventId, now: u64) -> bool {
+        self.ev.as_ref().is_some_and(|e| e.id == id)
+            || self.kept.iter().any(|k| k.ev.id == id && k.is_kept(now))
     }
 
     /// The analysis saw a valid frame that arrived at `frame`; the newest one counts. The video goes on,

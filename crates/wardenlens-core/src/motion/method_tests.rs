@@ -296,4 +296,5 @@ macro_rules! every_method {
 every_method! {
     average: crate::motion::Average,
     difference: crate::motion::Difference,
+    census: crate::motion::Census,
 }

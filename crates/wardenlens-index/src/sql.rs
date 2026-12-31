@@ -378,6 +378,11 @@ pub(crate) const LATE_VERDICT: &str = "UPDATE events SET verdict = ?2, filter_re
     WHERE id = ?1 AND ended_at_ms IS NOT NULL AND ((verdict = 1 AND ?2 <> 1) \
     OR (verdict = 0 AND ?2 = 2) OR (verdict = 3 AND ?2 IN (0, 2)))";
 
+/// A user says that an event is no false alarm. ?1 id. Every verdict may become 2 (`real`), of an open and
+/// of a closed row; only `motion` (kind 1) has one.
+pub(crate) const MAKE_EVENT_REAL: &str = "UPDATE events SET verdict = 2, filter_reason = NULL \
+    WHERE id = ?1 AND kind = 1 AND verdict <> 2";
+
 /// ?1 id, ?2 the instant. Only an open row changes and `updated_at_ms` never goes down.
 pub(crate) const TOUCH_EVENT: &str = "UPDATE events SET updated_at_ms = MAX(updated_at_ms, ?2) \
     WHERE id = ?1 AND ended_at_ms IS NULL";

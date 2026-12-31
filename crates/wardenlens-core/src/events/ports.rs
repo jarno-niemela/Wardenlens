@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::time::UnixMs;
+use crate::user::PrincipalKey;
 
 use super::filter::{EventCursor, EventFilter, EventLimit, EventPage};
 use super::model::{Event, EventId, Transition};
@@ -225,6 +226,48 @@ pub trait EventLister {
         &self,
         id: EventId,
     ) -> impl Future<Output = Result<Option<Event>, EventListError>> + Send;
+}
+
+/// Why a user's word on an event was not taken. Carries no row data (SEC-6).
+///
+/// ADR 0017 section 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReviewError {
+    /// No event has the id (any more).
+    #[error("unknown event")]
+    UnknownEvent,
+    /// The event is of a kind that is never judged.
+    #[error("events of this kind are not judged")]
+    WrongKind,
+    /// The service could not take it in time, or the store refused it: nothing has changed. The same call
+    /// can succeed later.
+    #[error("the event could not be changed for now")]
+    Unavailable,
+    /// The change has begun and has no result in time: it may still come, and every subscriber hears of it
+    /// then.
+    #[error("it is not known yet whether the event was changed")]
+    NotKnownYet,
+    /// The stored event cannot be changed.
+    #[error("the event could not be changed")]
+    Failed,
+}
+
+/// What a user says about an event (ADR 0017 sections 7 and 8).
+pub trait EventReview {
+    /// The event is no false alarm: [`Verdict::Real`](super::Verdict::Real), for good. When this returns
+    /// `Ok`, this is stored: no later verdict, late write, retention rule for false alarms or restart hides
+    /// the event again, and every subscriber has been told or will be. The event as it is stored now.
+    /// Saying it twice is no error. `by` says so: whoever changes the store logs it with the event, also
+    /// when this future is dropped or has returned [`ReviewError::NotKnownYet`].
+    ///
+    /// # Errors
+    /// [`ReviewError`]. After [`ReviewError::NotKnownYet`] the event may have been changed all the same.
+    fn make_real(
+        &self,
+        id: EventId,
+        by: PrincipalKey,
+    ) -> impl Future<Output = Result<Event, ReviewError>> + Send;
 }
 
 /// Why a feed ended or skipped (ADR 0007 section 2).

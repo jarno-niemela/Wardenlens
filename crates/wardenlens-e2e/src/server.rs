@@ -318,7 +318,10 @@ fn build_keyed_router(
         Some(events) => {
             let stop = events.stop_signal();
             with_event_socket(
-                with_events(router, EventSettings::new(events)),
+                with_events(
+                    router,
+                    EventSettings::new(events.clone()).with_review(events),
+                ),
                 EventSocketSettings::new(
                     EVENT_SOCKETS,
                     EVENT_SOCKETS_PER_USER,

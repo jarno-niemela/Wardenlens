@@ -40,7 +40,7 @@ use wardenlens_index::{Index, IndexError};
 use wardenlens_storage::{LookupError, SegmentLookup};
 
 use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};
-pub(crate) use self::events::EventStoreError;
+pub(crate) use self::events::{EventStoreError, MadeReal};
 
 mod auth;
 mod cell;

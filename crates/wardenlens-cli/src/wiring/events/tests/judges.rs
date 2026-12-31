@@ -21,7 +21,7 @@ use wardenlens_core::events::VerdictCounts;
 const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
 
 /// What a judge finds when it says this.
-fn finding(verdict: Verdict) -> Finding {
+pub(super) fn finding(verdict: Verdict) -> Finding {
     match verdict {
         Verdict::Real => Finding::MovedOutside,
         Verdict::Filtered(_) => Finding::UsualMotion,
@@ -29,7 +29,7 @@ fn finding(verdict: Verdict) -> Finding {
     }
 }
 
-fn judged(id: u64, finding: Finding) -> FromJudge {
+pub(super) fn judged(id: u64, finding: Finding) -> FromJudge {
     FromJudge::Judged {
         camera: cam("cam-a"),
         judgement: Judgement {
