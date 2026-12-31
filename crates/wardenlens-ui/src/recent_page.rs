@@ -56,8 +56,7 @@ use crate::session::{
 use crate::tiles::Load;
 use crate::verdict::{Verdict, mark_text};
 use crate::web::{
-    ViewObserver, after_frames, focus_in_place, focus_on_page, has_focus, near_viewport, now_ms,
-    sleep_ms,
+    ViewObserver, after_frames, focus_in_place, has_focus, near_viewport, now_ms, sleep_ms,
 };
 
 /// The Recent page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its first
@@ -915,7 +914,6 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
     Effect::new(move |_| {
         if !offered.get()
             && had_focus.get_value()
-            && focus_on_page()
             && let Some(link) = link.get_untracked()
         {
             focus_in_place(&link);

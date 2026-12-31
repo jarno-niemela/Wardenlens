@@ -632,6 +632,7 @@ async fn a_repeat_is_not_told_again() {
 /// above it does not touch the store.
 #[tokio::test(start_paused = true)]
 async fn the_corrections_that_wait_for_the_engine_are_limited() {
+    assert_eq!(MAX_AT_ONCE, 16, "ADR 0017 section 8");
     let store = FakeStore::with(|s| {
         s.recover_failures = u32::MAX;
         s.rows.insert(eid(7), old(7));
