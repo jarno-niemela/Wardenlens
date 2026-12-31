@@ -5,6 +5,7 @@
 //! login and back, the login errors, the logout outcome) by the pure `session` module, which the native tests
 //! cover; the router supplies only the current path, the query and the links (task #297).
 
+use leptos::attr::custom::custom_attribute;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
@@ -25,7 +26,8 @@ use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
-    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, authed_client, guard, hooks,
+    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, authed_client, guard,
+    has_edge_space, hooks,
 };
 use crate::settings_page::{SettingsReady, settings_page};
 use crate::theme::Theme;
@@ -268,36 +270,70 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
     });
 }
 
-/// The login form. The password lives in a signal only until the request is sent and is cleared whatever the
-/// outcome; nothing is written to browser storage.
+/// Shows or hides the password of the login form. The browser may drop the selection when the type changes, so it is put
+/// back; only while the field has the focus, because Safari moves the focus to a field whose selection is set.
+fn reveal_password(field: &web_sys::HtmlInputElement, shown: RwSignal<bool>, show: bool) {
+    let caret = (
+        field.selection_start().ok().flatten(),
+        field.selection_end().ok().flatten(),
+    );
+    field.set_type(if show { "text" } else { "password" });
+    shown.set(show);
+    let element: &web_sys::Element = field;
+    let focused = document().active_element().as_ref() == Some(element);
+    if let (true, (Some(start), Some(end))) = (focused, caret) {
+        // A refused selection only leaves the caret where the browser put it.
+        let _ = field.set_selection_range(start, end);
+    }
+}
+
+/// The login form. The fields are read when the form is sent, never on `input`: a password manager can fill them in
+/// without that event (#919). The password field is cleared whatever the outcome; nothing is written to browser storage.
 #[component]
 fn LoginPage(state: RwSignal<SessionState>) -> impl IntoView {
-    let username = RwSignal::new(String::new());
-    let password = RwSignal::new(String::new());
+    let username = NodeRef::<leptos::html::Input>::new();
+    let password = NodeRef::<leptos::html::Input>::new();
+    let shown = RwSignal::new(false);
     let failure = RwSignal::new(None::<LoginFailure>);
     let busy = RwSignal::new(false);
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        let (Some(username), Some(field)) = (username.get_untracked(), password.get_untracked())
+        else {
+            return;
+        };
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
         failure.set(None);
+        reveal_password(&field, shown, false);
+        let password = field.value();
+        let edge_space = has_edge_space(&password);
         let body = LoginRequest {
-            username: username.get_untracked(),
-            password: Secret::new(password.get_untracked()),
+            username: username.value().trim().to_owned(),
+            password: Secret::new(password),
         };
         spawn_local(async move {
             let result = Client::new(FetchTransport)
-                .call::<Bootstrap, _>(&LOGIN, &[], &[], Some(&body))
+                .call_detailed::<Bootstrap, _>(&LOGIN, &[], &[], Some(&body))
                 .await;
-            password.set(String::new());
+            field.set_value("");
             busy.set(false);
             match result {
                 Ok(boot) => state.set(SessionState::from_bootstrap(Ok(boot))),
-                Err(error) => failure.set(Some(LoginFailure::from_error(&error))),
+                Err(error) => {
+                    let why = LoginFailure::from_address_code(&error)
+                        .unwrap_or_else(|| LoginFailure::from_error(&error.error));
+                    failure.set(Some(why.with_edge_space(edge_space)));
+                }
             }
         });
+    };
+    let on_reveal = move |_| {
+        if let Some(field) = password.get_untracked() {
+            reveal_password(&field, shown, !shown.get_untracked());
+        }
     };
     view! {
         <main class="login">
@@ -310,21 +346,37 @@ fn LoginPage(state: RwSignal<SessionState>) -> impl IntoView {
                     type="text"
                     autocomplete="username"
                     autocapitalize="none"
+                    {..custom_attribute("autocorrect", "off")}
                     spellcheck="false"
                     required
-                    prop:value=move || username.get()
-                    on:input=move |ev| username.set(event_target_value(&ev))
+                    node_ref=username
                 />
                 <label for=hooks::LOGIN_PASSWORD>"Password"</label>
+                // Shown, it is a text field: without these a phone would correct the password and a browser could send it to a
+                // spelling service.
                 <input
                     id=hooks::LOGIN_PASSWORD
                     name="password"
                     type="password"
                     autocomplete="current-password"
+                    autocapitalize="none"
+                    {..custom_attribute("autocorrect", "off")}
+                    spellcheck="false"
                     required
-                    prop:value=move || password.get()
-                    on:input=move |ev| password.set(event_target_value(&ev))
+                    node_ref=password
                 />
+                // `mousedown` (also sent for a tap) would take the focus, and with it a phone's keyboard, from the field.
+                <button
+                    id=hooks::LOGIN_REVEAL
+                    class="reveal"
+                    type="button"
+                    aria-controls=hooks::LOGIN_PASSWORD
+                    aria-pressed=move || shown.get().to_string()
+                    on:mousedown=|ev| ev.prevent_default()
+                    on:click=on_reveal
+                >
+                    "Show password"
+                </button>
                 <button id=hooks::LOGIN_SUBMIT type="submit" prop:disabled=move || busy.get()>
                     "Sign in"
                 </button>
