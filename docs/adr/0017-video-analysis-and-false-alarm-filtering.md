@@ -276,6 +276,8 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
     **time alone never raises a size.**
   - **The next hit is not averaged with the old size.** It starts from nothing, as the first one did, or from the largest smaller hit if there was one: a leaf must not undo what cloth gave two blocks before. Such a value hides no more than
     the size of a cell that was never hit, until a hit of at least half of it makes it a new size.
+    The largest smaller hit, at most 11 cells, is remembered for at most 127 blocks after the last renewal; then it is dropped, and the next hit starts from nothing. Until then small cloth can renew it: 11 cells and up to 125 blocks later 6 give a new size of 10.5,
+    so up to 21 cells are hidden for 90 blocks where the 6 alone would hide 12. It can never be more than 22.
   - A **learned** cell keeps its size as before for as long as it is learned: until 90 blocks without an *hour* with motion.
 
   | added cells, all hit in one slot by somebody of 24 cells | largest person hidden for 90 blocks | afterwards |
@@ -761,7 +763,7 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
    whole event, is not larger than R2 allows and moves less than 4 cells. In an added area R2 allows as many cells as were added until something was hit there in this mode, then `max(2z, z + 6)` cells for a measured size of `z` (section 4). **Somebody who worked in an added area for one slot leaves his size there, at most 24 cells, so a later person of up to 48
    cells who stays inside is filtered:** until something smaller has moved there often, or until 90 blocks (30 days of video) without a hit of at least half that size. Smaller hits, say of a leaf, do not prolong this; somebody else of at least 12 cells who works there does. After that `z` is at most the default (half the cells of the area, at least 3), so an area of 4 cells
-   still hides up to 9 cells and one of 16 up to 16. An area of more than 48 cells keeps such a size, because its default allows more.
+   still hides up to 9 cells and one of 16 up to 16. A smaller hit of those blocks, at most 11 cells, can be renewed until 127 blocks after the last hit that renewed the old size, and then hides up to 22 cells for 90 blocks more. An area of more than 48 cells keeps such a size, because its default allows more.
    The way out is to save the area as removed and add it again (above 48 cells: as smaller areas that do not touch), or to lock it. A part cut off from an area without a hit of its own has the default again. Locking the area prevents all of this. **Somebody whose brightness is within 10 levels of the ground behind him is not
    seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.
 3. **A place where people move without passing can be learned**: somebody working on one spot, or **a stretch between two hidden places on which the centre moves less than 4

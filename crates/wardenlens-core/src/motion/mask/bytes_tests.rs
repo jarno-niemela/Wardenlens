@@ -316,7 +316,11 @@ fn an_impossible_last_hit_is_refused() {
         ("a smaller hit this hour", &[(40, 0x12), (41, 1)], true),
         ("one after 3 blocks", &[(40, 0x10), (41, 4)], true),
         ("91 blocks before it", &[(40, 0x10), (41, 91)], true),
-        ("92 blocks before it", &[(40, 0x10), (41, 92)], false),
+        ("127 blocks before it", &[(40, 0x10), (41, 127)], true),
+        ("91 blocks, and it ended", &[(40, 0), (41, 91)], true),
+        ("90 blocks, and it ended", &[(40, 0), (41, 90)], false),
+        ("92 blocks, and it ended", &[(40, 0), (41, 92)], false),
+        ("91 blocks, it ended, a hit", &[(41, 91)], false),
         ("one of 11 cells", &[(40, 0x32), (41, 0x80)], true),
         ("one of 12 cells", &[(40, 0x42), (41, 0x80)], false),
     ]);

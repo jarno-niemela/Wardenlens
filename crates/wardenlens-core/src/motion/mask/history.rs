@@ -26,7 +26,7 @@ pub(super) struct CellHistory {
     /// Slots of the running hour that hit the cell.
     pub(super) slots: u8,
     /// Blocks since the last hit that renewed the size: of at least half of it. At most
-    /// [`Self::LONG_AGO`].
+    /// [`Self::LONG_AGO`], or [`Self::SMALLER_ENDS`] while there is a smaller hit.
     pub(super) since_hit: u8,
     /// The largest hit since then, in whole cells; 0 if there was none. It did not renew
     /// the size, so it is less than half of it and at most [`Self::LARGEST_SMALLER`].
@@ -36,6 +36,10 @@ pub(super) struct CellHistory {
 impl CellHistory {
     /// More blocks than a cell stays learned, and also "never".
     pub(super) const LONG_AGO: u8 = FORGET_BLOCKS.saturating_add(1);
+
+    /// Blocks since the last renewal at which the smaller hit is dropped. It is the largest
+    /// number that is stored, so a smaller hit is remembered for 37 to 127 blocks.
+    pub(super) const SMALLER_ENDS: u8 = 127;
 
     pub(super) const LARGEST_SMALLER: u8 = (LARGEST_USUAL_BLOB - 1) / 2;
 
@@ -93,13 +97,19 @@ impl CellHistory {
     /// learned.
     ///
     /// A size that is too old is replaced by what the smaller hits since then give. If there
-    /// were none it stays, for [`Measured::LongAgo`].
+    /// were none it stays, for [`Measured::LongAgo`]. Later the smaller hit is dropped as well,
+    /// and the next hit starts from nothing.
     fn next_block(&mut self, is_added: bool, is_learned: bool) {
         self.hours.rotate_right(1);
         let [running, ..] = &mut self.hours;
         *running = 0;
         self.idle = self.idle.saturating_add(1);
-        self.since_hit = self.since_hit.saturating_add(1).min(Self::LONG_AGO);
+        let most = if self.smaller > 0 {
+            Self::SMALLER_ENDS
+        } else {
+            Self::LONG_AGO
+        };
+        self.since_hit = self.since_hit.saturating_add(1).min(most);
         if self.idle > FORGET_BLOCKS {
             let before = *self;
             *self = Self::EMPTY;
@@ -112,6 +122,9 @@ impl CellHistory {
         if self.since_hit > FORGET_BLOCKS && self.smaller > 0 && !is_learned {
             let smaller = u16::from(self.smaller).saturating_mul(SIZE_PARTS);
             self.size = self.size.min(smaller);
+            if self.since_hit == Self::SMALLER_ENDS {
+                (self.since_hit, self.smaller) = (Self::LONG_AGO, 0);
+            }
         }
     }
 }

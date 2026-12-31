@@ -184,13 +184,16 @@ fn every_forged_age_is_refused_or_goes_on_in_an_added_area() {
             let sum = check_sum(&stored[..12], &stored[16..]).to_le_bytes();
             stored[12..16].copy_from_slice(&sum);
             let read = MotionMask::from_bytes(&stored);
-            let is_possible = idle <= 91 && age <= idle && idle != 0;
+            // An age of 91 is also that of a cell whose smaller hits have ended. 254 and 255 are
+            // 126 and 127 blocks with a smaller hit of 8 cells.
+            let is_possible =
+                idle <= 91 && (age <= idle || matches!(age, 91 | 254 | 255)) && idle != 0;
             // Idle 0 is the running block, whose hour is not over: impossible at hour 0.
             assert_eq!(read.is_ok(), is_possible, "{idle} {age}");
             let Ok(mut mask) = read else { continue };
             good += 1;
             mask.edit_areas(&edit(&[(Added, place)]));
-            for blocks in 0..=92 - u32::from(age) {
+            for blocks in 0..=92_u32.saturating_sub(age.into()) {
                 let is_late = u32::from(age) + blocks <= 90;
                 let expected = if is_late { 24.0 } else { 3.0 };
                 let found = size(&mask, Mode::Day, (0, 0));

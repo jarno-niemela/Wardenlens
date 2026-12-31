@@ -325,6 +325,61 @@ fn a_learned_cell_counts_for_its_area_also_when_its_size_was_not_renewed() {
     assert_eq!((small, never), (3.0, learned));
 }
 
+/// The largest smaller hit is remembered until 127 blocks after the last renewal, and what
+/// is stored then is read again at each age, learned or not.
+#[test]
+fn every_age_of_a_size_is_read_back_and_a_smaller_hit_ends_at_127_blocks() {
+    let area = block(4, 4, 4, 4);
+    let mut ages = std::collections::BTreeSet::new();
+    for seed in 0..6 {
+        let mut dice = Dice::new(9173 + seed);
+        let mut mask = if seed % 3 == 0 {
+            mask_from(&[hit(&area, 24)], &SEVEN_HOURS, 3)
+        } else {
+            MotionMask::new()
+        };
+        mask.edit_areas(&edit(&[(Added, area)]));
+        for step in 0..40 {
+            let mut pick = |of: &[u32]| {
+                let at = dice.roll(u32::try_from(of.len()).unwrap());
+                of[usize::try_from(at).unwrap()]
+            };
+            // First a leaf keeps the cells learned, until the age of their size is the last one.
+            let (peak, slots, ages_reached) = if step < 4 {
+                (1, 3, 0)
+            } else {
+                let peak = u8::try_from(pick(&[24, 24, 11, 6, 2, 1])).unwrap();
+                // 3 slots are an hour with motion, so the two ages of a cell differ.
+                (peak, pick(&[0, 1, 3]), pick(&[0, 1, 2, 2, 5]))
+            };
+            for _ in 0..slots {
+                slot(&mut mask, Mode::Day, &area, peak);
+            }
+            pass_blocks(&mut mask, if step < 4 { 43 } else { 0 });
+            // On to some of the ages, or none, and then the next hits.
+            let ages_reached = usize::try_from(ages_reached).unwrap();
+            for age in [0, 90, 91, 126, 127, 128]
+                .into_iter()
+                .take(ages_reached + 1)
+            {
+                let now = u32::from(mask.history.day.cells[4 * 32 + 4].since_hit);
+                pass_blocks(&mut mask, if age == 128 { 1 } else { age - now.min(age) });
+                let read = restarted(&mask);
+                assert_eq!(read.history, mask.history, "{seed} {step}");
+                let cell = mask.history.day.cells[4 * 32 + 4];
+                let is_learned = !mask.learned(Mode::Day).is_empty();
+                assert!(cell.since_hit < 127 || is_learned, "{seed} {step}");
+                ages.insert((cell.since_hit, cell.smaller > 0, is_learned));
+            }
+        }
+    }
+    for age in [90, 91, 126] {
+        assert!(ages.contains(&(age, true, false)), "{age}: {ages:?}");
+    }
+    assert!(ages.contains(&(127, true, true)), "{ages:?}");
+    assert!(ages.contains(&(91, false, false)), "{ages:?}");
+}
+
 /// Any hits at any time against the rule as it is written, for an area hit as a whole.
 #[test]
 fn any_order_of_hits_gives_the_size_of_the_rule() {
@@ -341,6 +396,7 @@ fn any_order_of_hits_gives_the_size_of_the_rule() {
             slot(&mut mask, Mode::Day, &area, u8::try_from(peak).unwrap());
             if since.first().is_none_or(|(_, renewed)| now - renewed > 90) {
                 let small = since.iter().skip(1).map(|(peak, _)| *peak).max();
+                let small = small.filter(|_| now - since[0].1 < 127);
                 size_now = size_now.min(256 * small.unwrap_or(0));
             }
             if 512 * peak >= size_now {
@@ -348,7 +404,7 @@ fn any_order_of_hits_gives_the_size_of_the_rule() {
             }
             since.push((peak, now));
             size_now = (256 * peak).max((9 * size_now + 256 * peak) / 10);
-            let blocks = [0, 1, 30, 45, 60, 91][usize::try_from(dice.roll(6)).unwrap()];
+            let blocks = [0, 1, 36, 45, 60, 91][usize::try_from(dice.roll(6)).unwrap()];
             pass_blocks(&mut mask, blocks);
             now += blocks;
             let own = f32::from(u16::try_from(size_now).unwrap()) / 256.0;

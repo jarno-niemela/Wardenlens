@@ -181,10 +181,11 @@ fn is_possible(history: &CellHistory, is_learned: bool, hour: u8, slot: u8) -> b
     history.hours.iter().all(|&hours| hours <= BLOCK_HOURS)
         && history.size <= u16::from(LARGEST_USUAL_BLOB).saturating_mul(SIZE_PARTS)
         && history.idle <= CellHistory::LONG_AGO
-        && history.since_hit <= CellHistory::LONG_AGO
         && history.smaller <= CellHistory::LARGEST_SMALLER
-        // Without a smaller hit, the last one renewed the size.
-        && (history.smaller > 0 || history.since_hit <= history.idle)
+        // Without a smaller hit, the last one renewed the size, or the smaller ones ended.
+        && (history.smaller > 0
+            || history.since_hit <= history.idle
+            || history.since_hit == CellHistory::LONG_AGO)
         && (history.smaller > 0 || history.slots == 0 || history.since_hit == 0)
         && history.slots <= slot
         && whole_hours <= hour
