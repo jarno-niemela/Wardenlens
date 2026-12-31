@@ -80,7 +80,7 @@ impl Side {
         }
     }
 
-    /// Call it before a frame arrives and at the end of each step of time: `is_stale` is about the newest
+    /// Call it before a frame arrives, before a word and at the end of each step of time: `is_stale` is about the newest
     /// frame at the closes since the last call.
     fn note_stale_closes(&mut self, is_stale: bool) {
         for id in std::mem::take(&mut self.closed) {
@@ -138,7 +138,8 @@ fn compare(hold: u64, ops: &[(u64, Op)]) -> (usize, usize) {
     let end = ops.last().unwrap().0 + 130_000;
     let mut ops = ops.iter().peekable();
     let (mut dark_until, mut last) = (0, BTreeMap::new());
-    let mut newest_frame = 0;
+    // The events that closed without a fresh frame before the word came.
+    let (mut newest_frame, mut too_late) = (0, BTreeSet::new());
     let mut hidden = 0;
     for now in (0..end).step_by(100) {
         on.step(EngineInput::Tick(at(now)));
@@ -180,6 +181,10 @@ fn compare(hold: u64, ops: &[(u64, Op)]) -> (usize, usize) {
                     let is_too_late = before.is_some() && word == Word::SecondLook;
                     if !is_said && !is_too_late {
                         last.insert(id, word);
+                        on.note_stale_closes(now - newest_frame > FRESH_MS);
+                        if word == Word::Switch && on.stale.contains(&id) {
+                            too_late.insert(id);
+                        }
                         on.judge(id, word, now);
                         off.judge(id, word, now);
                     }
@@ -197,9 +202,7 @@ fn compare(hold: u64, ops: &[(u64, Op)]) -> (usize, usize) {
             hidden += usize::from(is_hidden);
             // Closed without a fresh frame, a pending event can no longer be hidden, so the engine waits for
             // its deadline; the switch shows it at once. Both end as shown.
-            let is_too_late = *verdict == Verdict::Pending
-                && last.get(id) == Some(&Word::Switch)
-                && on.stale.contains(id);
+            let is_too_late = *verdict == Verdict::Pending && too_late.contains(id);
             let expected = if is_hidden || is_too_late {
                 Verdict::None
             } else {
