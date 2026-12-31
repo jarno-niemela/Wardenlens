@@ -1,6 +1,7 @@
 //! What is learned over days: the hours with motion of each cell, and the cells
 //! that are learned from them (ADR 0017 section 4).
 
+use super::super::areas::Measured;
 use super::super::constants::{COLUMNS, ROWS};
 use super::super::grid::{Cell, CellSet};
 use super::super::picture::Mode;
@@ -23,6 +24,9 @@ pub(super) struct CellHistory {
     pub(super) idle: u8,
     /// Slots of the running hour that hit the cell.
     pub(super) slots: u8,
+    /// Blocks since the last slot that hit the cell, at most [`Self::LONG_AGO`]. One slot
+    /// is no hour with motion, so this is never more than `idle`.
+    pub(super) since_hit: u8,
 }
 
 impl CellHistory {
@@ -34,6 +38,7 @@ impl CellHistory {
         size: 0,
         idle: Self::LONG_AGO,
         slots: 0,
+        since_hit: Self::LONG_AGO,
     };
 
     /// Counts a slot that hit the cell with a blob of `peak` cells. Returns
@@ -45,6 +50,7 @@ impl CellHistory {
             .saturating_add(u32::from(peak));
         self.size = u16::try_from(usual / 10).unwrap_or(u16::MAX).max(peak);
 
+        self.since_hit = 0;
         self.slots = self.slots.saturating_add(1);
         if self.slots != MOTION_SLOTS {
             return false;
@@ -61,18 +67,20 @@ impl CellHistory {
     }
 
     /// Begins another block. A cell that was idle for too long starts anew. If a user
-    /// added it, the usual size stays: it is used although the cell is not learned.
+    /// added it, the usual size and its age stay: it is used although the cell is not
+    /// learned.
     fn next_block(&mut self, is_added: bool) {
         self.hours.rotate_right(1);
         let [running, ..] = &mut self.hours;
         *running = 0;
         self.idle = self.idle.saturating_add(1);
+        self.since_hit = self.since_hit.saturating_add(1).min(Self::LONG_AGO);
         if self.idle > FORGET_BLOCKS {
-            let size = if is_added { self.size } else { 0 };
-            *self = Self {
-                size,
-                ..Self::EMPTY
-            };
+            let before = *self;
+            *self = Self::EMPTY;
+            if is_added {
+                (self.size, self.since_hit) = (before.size, before.since_hit);
+            }
         }
     }
 }
@@ -105,15 +113,21 @@ impl ModeHistory {
         learned
     }
 
-    /// The usual size of what moves on a cell, 0 if nothing did.
-    pub(super) fn size(&self, cell: Cell) -> f32 {
+    /// The usual size of what moves on a cell, and whether that is long ago.
+    pub(super) fn measured(&self, cell: Cell) -> Measured {
         let before = usize::from(cell.row()).saturating_mul(COLUMNS);
         let history = self
             .cells
             .get(before.saturating_add(usize::from(cell.column())));
-        history.map_or(0.0, |history| {
-            f32::from(history.size) / f32::from(SIZE_PARTS)
-        })
+        let Some(history) = history.filter(|history| history.size > 0) else {
+            return Measured::Never;
+        };
+        let size = f32::from(history.size) / f32::from(SIZE_PARTS);
+        if history.since_hit > FORGET_BLOCKS {
+            Measured::LongAgo(size)
+        } else {
+            Measured::Lately(size)
+        }
     }
 
     fn next_block(&mut self, added: &CellSet) {
@@ -190,7 +204,7 @@ impl History {
     }
 
     /// Passes the time of one slot, for both modes. Returns whether an hour
-    /// ended. The usual size of `added` cells is not forgotten.
+    /// ended. The usual size of `added` cells is kept with its age.
     pub(super) fn next_slot(&mut self, added: &CellSet) -> bool {
         self.slot = self.slot.saturating_add(1);
         if self.slot < HOUR_SLOTS {

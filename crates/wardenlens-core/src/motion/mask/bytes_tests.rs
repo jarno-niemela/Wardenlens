@@ -70,20 +70,21 @@ fn the_layout_is_the_documented_one() {
         size: 0x0403,
         idle: 1,
         slots: 2,
+        since_hit: 0,
     };
     history.infrared.learned = Cell::new(31, 23).into_iter().collect();
     let stored = bytes::to_bytes(&history);
 
     assert_eq!(stored.len(), MASK_BYTES);
-    assert_eq!(MASK_BYTES, 16 + 2 * 768 * 25);
-    assert_eq!(stored[..12], *b"WMM\x01\x04\x03\x02\x01\x07\x0b\0\0");
-    let mut empty = [0; 25];
-    empty[23] = 91;
-    assert_eq!(stored[16..41], empty);
-    let mut cell = [0; 25];
+    assert_eq!(MASK_BYTES, 16 + 2 * 768 * 26);
+    assert_eq!(stored[..12], *b"WMM\x02\x04\x03\x02\x01\x07\x0b\0\0");
+    let mut empty = [0; 26];
+    (empty[23], empty[25]) = (91, 91);
+    assert_eq!(stored[16..42], empty);
+    let mut cell = [0; 26];
     (cell[0], cell[1], cell[20]) = (0x80, 0x01, 0x60);
     (cell[21], cell[22], cell[23], cell[24]) = (0x03, 0x04, 1, 0x82);
-    assert_eq!(stored[MASK_BYTES - 25..], cell);
+    assert_eq!(stored[MASK_BYTES - 26..], cell);
     let mut sealed = stored.clone();
     seal(&mut sealed);
     assert_eq!(sealed, stored);
@@ -95,6 +96,48 @@ fn a_long_life_survives_storing() {
     let history = lived(7, 5 * 288);
     assert!(history.day.learned.len() > 300);
     assert_eq!(read(&bytes::to_bytes(&history)), Ok(history));
+}
+
+/// The same life as version 1 stored it: 25 bytes per cell, without the last hit.
+fn version_1(history: &History) -> Vec<u8> {
+    let stored = bytes::to_bytes(history);
+    let mut old = stored[..16].to_vec();
+    old[3] = 1;
+    old.extend(stored[16..].chunks(26).flat_map(|cell| &cell[..25]));
+    seal(&mut old);
+    old
+}
+
+#[test]
+fn version_1_is_read_with_the_last_hit_that_it_proves() {
+    let mut history = lived(7, 5 * 288 + 5);
+    let old = version_1(&history);
+    assert_eq!(old.len(), 38_416);
+    let read_back = read(&old).unwrap();
+    let mut kinds = [0; 3];
+    for cell in history
+        .day
+        .cells
+        .iter_mut()
+        .chain(&mut history.infrared.cells)
+    {
+        let proven = if cell.slots > 0 { 0 } else { cell.idle };
+        kinds[usize::from(cell.slots > 0)] += 1;
+        kinds[2] += u32::from(cell.since_hit < proven);
+        cell.since_hit = proven;
+    }
+    assert!(kinds.iter().all(|count| *count > 10), "{kinds:?}");
+    assert_eq!(read_back, history);
+    assert_eq!(read(&bytes::to_bytes(&history)), Ok(history));
+
+    for length in [4, 38_415, 38_417, MASK_BYTES] {
+        let mut other = old.clone();
+        other.resize(length, 0);
+        assert_eq!(read(&other), Err(MaskBytesError::WrongLength(length)));
+    }
+    let mut damaged = old;
+    damaged[38_415] ^= 1;
+    assert_eq!(read(&damaged), Err(MaskBytesError::WrongCheckSum));
 }
 
 #[test]
@@ -110,7 +153,7 @@ fn each_kind_of_damage_has_its_error() {
     for at in 0..3 {
         assert_eq!(read(&with(at, b'X')), Err(MaskBytesError::NotAMask));
     }
-    for version in [0, 2, 255] {
+    for version in [0, 3, 255] {
         assert_eq!(
             read(&with(3, version)),
             Err(MaskBytesError::UnknownVersion(version))
@@ -127,7 +170,7 @@ fn each_kind_of_damage_has_its_error() {
             Err(MaskBytesError::WrongLength(length))
         );
     }
-    for more in [1, 25, 10_000_000] {
+    for more in [1, 26, 10_000_000] {
         let mut long = good.clone();
         long.resize(MASK_BYTES + more, 0);
         assert_eq!(
@@ -146,23 +189,50 @@ fn each_kind_of_damage_has_its_error() {
 /// Which byte gets which value.
 type Changes = &'static [(usize, u8)];
 
+/// A mask whose first cell by day was hit in 2 slots of this hour and has 8 hours 3 blocks ago.
+fn one_cell() -> Vec<u8> {
+    let mut history = History::new();
+    history.slot = 5;
+    let mut hours = [0; 42];
+    hours[3] = 8;
+    history.day.cells[0] = CellHistory {
+        hours,
+        size: 24 * 256,
+        idle: 3,
+        slots: 2,
+        since_hit: 0,
+    };
+    bytes::to_bytes(&history)
+}
+
+/// Makes the changes in that cell and in the same one in infrared.
+fn check(cases: &[(&str, Changes, bool)]) {
+    let base = one_cell();
+    assert!(read(&base).is_ok());
+    for &(name, changes, is_good) in cases {
+        let mut bytes = base.clone();
+        for &(at, value) in changes {
+            bytes[at] = value;
+        }
+        seal(&mut bytes);
+        let expected = if is_good {
+            Ok(())
+        } else {
+            Err(MaskBytesError::ImpossibleValue)
+        };
+        assert_eq!(read(&bytes).map(|_| ()), expected, "{name}");
+        // The same cell in infrared.
+        let mut other = bytes.clone();
+        other[16..42].copy_from_slice(&base[16 + 768 * 26..42 + 768 * 26]);
+        other[16 + 768 * 26..42 + 768 * 26].copy_from_slice(&bytes[16..42]);
+        seal(&mut other);
+        assert_eq!(read(&other).map(|_| ()), expected, "{name}, infrared");
+    }
+}
+
 /// Bytes with a good check sum can still hold values that no mask reaches.
 #[test]
 fn impossible_values_are_refused_at_their_limits() {
-    let base = {
-        let mut history = History::new();
-        history.slot = 5;
-        let mut hours = [0; 42];
-        hours[3] = 8;
-        history.day.cells[0] = CellHistory {
-            hours,
-            size: 24 * 256,
-            idle: 3,
-            slots: 2,
-        };
-        bytes::to_bytes(&history)
-    };
-    assert!(read(&base).is_ok());
     let cases: [(&str, Changes, bool); 22] = [
         (
             "8 hours in hour 7, its third slot hit",
@@ -203,25 +273,30 @@ fn impossible_values_are_refused_at_their_limits() {
         ("idle for 92 blocks", &[(17, 0), (39, 92)], false),
         ("an unknown flag", &[(40, 0x42)], false),
     ];
-    for (name, changes, is_good) in cases {
-        let mut bytes = base.clone();
-        for &(at, value) in changes {
-            bytes[at] = value;
-        }
-        seal(&mut bytes);
-        let expected = if is_good {
-            Ok(())
-        } else {
-            Err(MaskBytesError::ImpossibleValue)
-        };
-        assert_eq!(read(&bytes).map(|_| ()), expected, "{name}");
-        // The same cell in infrared.
-        let mut other = bytes.clone();
-        other[16..41].copy_from_slice(&base[16 + 768 * 25..41 + 768 * 25]);
-        other[16 + 768 * 25..41 + 768 * 25].copy_from_slice(&bytes[16..41]);
-        seal(&mut other);
-        assert_eq!(read(&other).map(|_| ()), expected, "{name}, infrared");
-    }
+    check(&cases);
+}
+
+#[test]
+fn an_impossible_last_hit_is_refused() {
+    check(&[
+        ("hit this hour and not", &[(41, 1)], false),
+        ("hit 3 blocks ago", &[(40, 0), (41, 3)], true),
+        (
+            "last hit before its hour with motion",
+            &[(40, 0), (41, 4)],
+            false,
+        ),
+        (
+            "hit 91 blocks ago",
+            &[(17, 0), (39, 91), (40, 0), (41, 91)],
+            true,
+        ),
+        (
+            "hit 92 blocks ago",
+            &[(17, 0), (39, 91), (40, 0), (41, 92)],
+            false,
+        ),
+    ]);
 }
 
 #[test]
@@ -234,7 +309,7 @@ fn errors_name_what_was_found() {
         ),
         (
             MaskBytesError::WrongLength(7),
-            "stored motion mask has 7 bytes instead of 38416",
+            "stored motion mask has 7 bytes, which is not the length of its version",
         ),
         (
             MaskBytesError::WrongCheckSum,
@@ -280,7 +355,7 @@ proptest! {
     /// stored as the same bytes and can go on.
     #[test]
     fn forged_cells_are_refused_or_harmless(
-        cells in proptest::collection::vec((0..1536_usize, 0..25_usize, any::<u8>()), 1..4),
+        cells in proptest::collection::vec((0..1536_usize, 0..26_usize, any::<u8>()), 1..4),
         hour in 0_u8..8,
         slot in 0_u8..12,
         block in any::<u32>(),
@@ -289,7 +364,7 @@ proptest! {
         stored[4..8].copy_from_slice(&block.to_le_bytes());
         (stored[8], stored[9]) = (hour, slot);
         for (cell, at, value) in cells {
-            stored[16 + cell * 25 + at] = value;
+            stored[16 + cell * 26 + at] = value;
         }
         seal(&mut stored);
         match read(&stored) {

@@ -3,21 +3,27 @@
 //! | bytes | content |
 //! |---|---|
 //! | 0..3 | `WMM` |
-//! | 3 | version, 1 |
+//! | 3 | version, 2 |
 //! | 4..8 | blocks since the start |
 //! | 8, 9 | hour of the block, slot of the hour |
 //! | 10..12 | zero |
 //! | 12..16 | FNV-1a check sum of all other bytes |
-//! | 16.. | 25 bytes per cell in reading order, by day and then in infrared |
+//! | 16.. | 26 bytes per cell in reading order, by day and then in infrared |
 //!
 //! A cell: 42 hour counts of 4 bits, the newest first and in the low half of
 //! its byte; the usual size in 1/256 cells (2 bytes); the blocks since the last
-//! motion; the slots of the running hour in the low 4 bits, and bit 7 when the
-//! cell is learned. All numbers are little endian.
+//! hour with motion; the slots of the running hour in the low 4 bits, and bit 7
+//! when the cell is learned; the blocks since the last slot that hit the cell. All
+//! numbers are little endian.
+//!
+//! Version 1 had the first 25 bytes of each cell. It is still read. The last hit is then
+//! the last one those bytes prove: in the running hour, or in the last hour with motion.
+//! A size in an added area that rests on less counts as measured long ago.
 
 use thiserror::Error;
 
 use super::super::check_sum::check_sum;
+use super::super::constants::{COLUMNS, ROWS};
 use super::super::grid::{Cell, CellSet};
 use super::constants::{
     BLOCK_HOURS, FORGET_BLOCKS, HOUR_SLOTS, KEPT_BLOCKS, LARGEST_USUAL_BLOB, MOTION_SLOTS,
@@ -25,12 +31,15 @@ use super::constants::{
 use super::history::{CellHistory, History, ModeHistory, SIZE_PARTS};
 
 /// The length of the stored form in bytes.
-pub const MASK_BYTES: usize = 38_416;
+pub const MASK_BYTES: usize = 39_952;
 
 const NAME: [u8; 3] = *b"WMM";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HEADER_BYTES: usize = 16;
-const CELL_BYTES: usize = 25;
+const CELL_BYTES: usize = 26;
+const CELL_BYTES_1: usize = 25;
+/// The cells of both modes.
+const CELLS: usize = 2 * COLUMNS * ROWS;
 const LEARNED: u8 = 0x80;
 
 /// Why bytes are not a stored mask.
@@ -43,8 +52,8 @@ pub enum MaskBytesError {
     /// The mask was stored by another version of the program.
     #[error("stored motion mask has unknown version {0}")]
     UnknownVersion(u8),
-    /// The length is not [`MASK_BYTES`].
-    #[error("stored motion mask has {0} bytes instead of {MASK_BYTES}")]
+    /// The length is not that of its version, [`MASK_BYTES`] for the present one.
+    #[error("stored motion mask has {0} bytes, which is not the length of its version")]
     WrongLength(usize),
     /// The check sum does not match.
     #[error("stored motion mask is damaged: wrong check sum")]
@@ -73,6 +82,7 @@ pub(super) fn to_bytes(history: &History) -> Vec<u8> {
                 0
             };
             cells.push(history.slots | learned);
+            cells.push(history.since_hit);
         }
     }
     bytes.extend(check_sum(&bytes, &cells).to_le_bytes());
@@ -87,11 +97,17 @@ pub(super) fn from_bytes(bytes: &[u8]) -> Result<History, MaskBytesError> {
     if [a, b, c] != NAME {
         return Err(MaskBytesError::NotAMask);
     }
-    if version != VERSION {
-        return Err(MaskBytesError::UnknownVersion(version));
+    match version {
+        1 => read::<CELL_BYTES_1>(bytes),
+        VERSION => read::<CELL_BYTES>(bytes),
+        _ => Err(MaskBytesError::UnknownVersion(version)),
     }
+}
+
+/// Reads a version with `N` bytes per cell. All have the same header.
+fn read<const N: usize>(bytes: &[u8]) -> Result<History, MaskBytesError> {
     let wrong_length = MaskBytesError::WrongLength(bytes.len());
-    if bytes.len() != MASK_BYTES {
+    if bytes.len() != CELLS.saturating_mul(N).saturating_add(HEADER_BYTES) {
         return Err(wrong_length);
     }
     let (head, rest) = bytes.split_first_chunk::<12>().ok_or(wrong_length)?;
@@ -104,7 +120,7 @@ pub(super) fn from_bytes(bytes: &[u8]) -> Result<History, MaskBytesError> {
     if hour >= BLOCK_HOURS || slot >= HOUR_SLOTS || zeros != [0; 2] {
         return Err(MaskBytesError::ImpossibleValue);
     }
-    let (cells, _) = cells.as_chunks();
+    let (cells, _) = cells.as_chunks::<N>();
     let (day, infrared) = cells.split_at(cells.len() / 2);
     Ok(History {
         day: read_mode(day, hour, slot)?,
@@ -115,15 +131,18 @@ pub(super) fn from_bytes(bytes: &[u8]) -> Result<History, MaskBytesError> {
     })
 }
 
-fn read_mode(
-    cells: &[[u8; CELL_BYTES]],
+fn read_mode<const N: usize>(
+    cells: &[[u8; N]],
     hour: u8,
     slot: u8,
 ) -> Result<ModeHistory, MaskBytesError> {
     let mut mode = ModeHistory::new();
     let mut learned = CellSet::EMPTY;
     for ((history, bytes), cell) in mode.cells.iter_mut().zip(cells).zip(Cell::all()) {
-        let [hours @ .., size0, size1, idle, last] = *bytes;
+        let Some((known, rest)) = bytes.split_first_chunk::<CELL_BYTES_1>() else {
+            return Err(MaskBytesError::ImpossibleValue);
+        };
+        let [hours @ .., size0, size1, idle, last] = *known;
         let (pairs, _) = history.hours.as_chunks_mut::<2>();
         for ([newer, older], byte) in pairs.iter_mut().zip(hours) {
             (*newer, *older) = (byte & 0x0f, byte >> 4);
@@ -131,6 +150,8 @@ fn read_mode(
         history.size = u16::from_le_bytes([size0, size1]);
         history.idle = idle;
         history.slots = last & !LEARNED;
+        let proven = if history.slots > 0 { 0 } else { idle };
+        history.since_hit = rest.first().copied().unwrap_or(proven);
         let is_learned = last & LEARNED != 0;
         if !is_possible(history, is_learned, hour, slot) {
             return Err(MaskBytesError::ImpossibleValue);
@@ -153,6 +174,8 @@ fn is_possible(history: &CellHistory, is_learned: bool, hour: u8, slot: u8) -> b
     history.hours.iter().all(|&hours| hours <= BLOCK_HOURS)
         && history.size <= u16::from(LARGEST_USUAL_BLOB).saturating_mul(SIZE_PARTS)
         && history.idle <= CellHistory::LONG_AGO
+        && history.since_hit <= history.idle
+        && (history.slots == 0 || history.since_hit == 0)
         && history.slots <= slot
         && whole_hours <= hour
         && (history.slots < MOTION_SLOTS || running > 0)

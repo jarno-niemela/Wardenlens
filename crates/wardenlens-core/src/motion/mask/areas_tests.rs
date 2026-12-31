@@ -22,7 +22,7 @@ use super::*;
 
 const MODES: [Mode; 2] = [Mode::Day, Mode::Infrared];
 
-fn hit(cells: &CellSet, size: u8) -> Hits {
+pub(super) fn hit(cells: &CellSet, size: u8) -> Hits {
     let mut hits = all_hit(0);
     for (cell, peak) in Cell::all().zip(hits.as_flattened_mut()) {
         *peak = if cells.contains(cell) { size } else { 0 };
@@ -30,7 +30,7 @@ fn hit(cells: &CellSet, size: u8) -> Hits {
     hits
 }
 
-fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
+pub(super) fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
     let all = marks.iter().flat_map(|(mark, cells)| {
         let places: Vec<_> = cells.iter().collect();
         places
@@ -401,13 +401,14 @@ fn edited_areas_are_those_of_the_mask_after_the_edit() {
     assert_eq!(mask.areas().revision(), stored.revision());
 }
 
-fn restarted(mask: &MotionMask) -> MotionMask {
+pub(super) fn restarted(mask: &MotionMask) -> MotionMask {
     let mut back = MotionMask::from_bytes(&mask.to_bytes()).unwrap();
     let areas = UserAreas::from_bytes(&mask.areas().to_bytes()).unwrap();
     assert!(!back.restore_areas(areas), "nothing changed");
     back
 }
 
+/// It is less than the default of 10, so it also stays after 90 blocks without a hit.
 #[test]
 fn a_measured_size_in_an_added_area_stays_until_the_area_is_removed() {
     let place = block(5, 10, 5, 4);
@@ -507,10 +508,12 @@ fn cells_that_are_not_added_age_as_before() {
             expected.hours.rotate_right(1);
             (expected.hours[0], expected.slots) = (0, 0);
             expected.idle += 1;
+            expected.since_hit = 91.min(expected.since_hit + 1);
+            let since_hit = expected.since_hit;
             if expected.idle > 90 {
                 expected = CellHistory::EMPTY;
                 if added.contains(cell) {
-                    expected.size = was.size;
+                    (expected.size, expected.since_hit) = (was.size, since_hit);
                     kept += u32::from(was.size > 0);
                 } else {
                     cleared += u32::from(was.size > 0);
