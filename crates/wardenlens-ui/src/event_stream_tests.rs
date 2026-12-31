@@ -508,6 +508,8 @@ fn a_4401_ends_the_session_and_the_guard_sends_it_to_login() {
         idle_expires_at_ms: 1,
         absolute_expires_at_ms: 2,
         ui_bundle: None,
+        must_change_password: None,
+        fresh: None,
     }));
     assert_eq!(guard(&active, "/recent", None), None);
     assert_eq!(close_action(4401), CloseAction::SignedOut);

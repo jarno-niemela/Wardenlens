@@ -597,6 +597,62 @@ api_type! {
         absolute_expires_at_ms: i64,
         /// The UI bundle id, when the server has one.
         ui_bundle: Option<String>,
+        /// The password was generated for the user, who has to choose their own first (ADR 0020 section 4).
+        must_change_password: Option<bool>,
+        /// A login and an own password change count as a fresh check; the session bootstrap never has one.
+        fresh: Option<FreshCheck>,
+    }
+}
+
+api_type! {
+    /// A fresh check (ADR 0020 section 5): the password was asked a moment ago.
+    FreshCheck = "FreshCheck" {
+        /// Sent as `X-Wardenlens-Fresh`; it lives only in the memory of the page.
+        fresh_token: Secret,
+        /// How long it counts, seconds.
+        valid_secs: u64,
+    }
+}
+
+api_type! {
+    /// The body of an own password change.
+    OwnPasswordRequest = "OwnPasswordRequest" {
+        /// The current password.
+        current: Secret,
+        /// The new one.
+        new: Secret,
+        /// Whether the own passkeys go too.
+        remove_passkeys: bool,
+        /// Whether the own API keys go too.
+        revoke_keys: bool,
+    }
+}
+
+api_type! {
+    /// A passkey or an API key. Two may have the same name.
+    AccessItem = "AccessItem" {
+        /// The name its user gave it.
+        name: String,
+        /// Unix milliseconds.
+        created_at_ms: i64,
+        /// Unix milliseconds; missing when it was never used.
+        last_used_at_ms: Option<i64>,
+    }
+}
+
+api_type! {
+    /// The caller's API keys.
+    KeyList = "KeyList" {
+        /// The active ones.
+        keys: Vec<AccessItem>,
+    }
+}
+
+api_type! {
+    /// The caller's passkeys.
+    PasskeyList = "PasskeyList" {
+        /// All of them.
+        passkeys: Vec<AccessItem>,
     }
 }
 
@@ -709,6 +765,11 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<LoginRequest>(),
     TypeInfo::of::<BootstrapUser>(),
     TypeInfo::of::<Bootstrap>(),
+    TypeInfo::of::<FreshCheck>(),
+    TypeInfo::of::<OwnPasswordRequest>(),
+    TypeInfo::of::<AccessItem>(),
+    TypeInfo::of::<KeyList>(),
+    TypeInfo::of::<PasskeyList>(),
     TypeInfo::of::<Preferences>(),
     TypeInfo::of::<LiveCapabilityLimits>(),
     TypeInfo::of::<LiveCapabilities>(),

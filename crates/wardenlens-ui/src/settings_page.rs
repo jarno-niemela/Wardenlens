@@ -6,12 +6,14 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos_router::components::A;
 use serde::de::DeserializeOwned;
 
 use crate::api::ops::{GET_STORAGE, HEALTH, Op};
 use crate::api::types::{Health, StorageDto};
 use crate::preferences::{Field, Form};
 use crate::preferences_owner::PreferencesOwner;
+use crate::routes::SettingsView;
 use crate::session::{SessionState, authed_client};
 use crate::settings::{
     Fact, Group, Part, bundle_fact, hooks, input_id, page_load, service_facts, state_attribute,
@@ -123,6 +125,7 @@ fn SettingsPage(session: RwSignal<SessionState>, preferences: PreferencesOwner) 
                 </ul>
             </nav>
             <div class="settings-parts">
+                {own_account(session)}
                 {read_part(
                     Part::LiveView,
                     live_view,
@@ -191,6 +194,26 @@ fn read_part(
                 }
             }}
             {footer}
+        </section>
+    }
+}
+
+/// Who is signed in, and the link to the page for the own password.
+fn own_account(session: RwSignal<SessionState>) -> impl IntoView {
+    let part = Part::OwnAccount;
+    let user = session.with_untracked(|s| match s {
+        SessionState::Active(info) => info.user.clone(),
+        _ => String::new(),
+    });
+    view! {
+        <section class="settings-part" id=part.id() aria-label=part.title() data-state="ready">
+            <h2>{part.title()}</h2>
+            <p>"You are signed in as " <strong>{user}</strong> "."</p>
+            <p class="settings-links">
+                <A href=SettingsView::OwnPassword.path() attr:id=hooks::OWN_PASSWORD>
+                    "Change password"
+                </A>
+            </p>
         </section>
     }
 }

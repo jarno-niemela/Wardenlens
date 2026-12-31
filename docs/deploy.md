@@ -412,7 +412,7 @@ runs (`docker compose exec wardenlens wardenlens user ...`), and without any adm
 | what happened | command |
 |---|---|
 | a password is forgotten | `user passwd <name>`: asks for the new one and ends the logins of that user. A name that is locked after too many failed logins stays locked with the new password too: wait 15 minutes, or restart the service |
-| a user must change a generated password | an admin gave it over the API; until the page has a form for it (#880), `user passwd <name>` on the host sets a password that counts at once |
+| a user must change a generated password | nothing: after the login the page asks for a new password and shows nothing else until it is set. `user passwd <name>` on the host sets a password that counts at once |
 | an admin is disabled | `user enable <name>`: the old password works again; use `user passwd <name>` too if it may be known to others |
 | no admin is left | `user list`, then `user role <name> admin` for a user that exists, or `user add <name> --role admin`. If the list shows the user as disabled, also `user enable <name>`: a role alone lets nobody in |
 | somebody has to go at once | `user disable <name>`, or `user delete <name>` |

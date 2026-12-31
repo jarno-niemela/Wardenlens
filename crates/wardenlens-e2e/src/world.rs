@@ -2,15 +2,14 @@
 //! test through a builder, and a fake clock that moves only when the test says so. Nothing here is shared
 //! between tests: every [`World`] is its own. Users and cameras are synthetic.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use wardenlens_core::auth_store::{
-    AddUserError, AuthStoreError, ChangeOutcome, NewUser, SessionStore, UserAdmin, UserStore,
-};
+use wardenlens_core::auth_store::{AuthStoreError, ChangeOutcome, SessionStore, UserStore};
 use wardenlens_core::camera::{
     Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, DisplayName, Host, LinkStatus,
     ModelRef, RtspPath, StreamSet,
@@ -34,6 +33,8 @@ use crate::error::Error;
 use crate::events::{EventQuery, EventSeed, FakeEvents};
 use crate::layers::IcePorts;
 use crate::recordings::{ClipRequest, Recordings, RequestLog, Run, SharedFiles};
+
+mod users;
 
 /// The fake clock's start: **2026-01-15T12:00:00Z** (ADR 0011 section 4), as Unix milliseconds.
 pub const START_UNIX_MS: i64 = 1_768_478_400_000;
@@ -598,6 +599,24 @@ impl World {
         user.map(|u| u.must_change_password = true).is_some()
     }
 
+    /// The users as the store has them: name, role, whether disabled, whether the password must be changed (#880).
+    #[must_use]
+    pub fn users(&self) -> Vec<(String, Role, bool, bool)> {
+        let db = lock(&self.db);
+        let user = |u: &UserRecord| {
+            let name = u.name.as_str().to_owned();
+            (name, u.role, u.disabled, u.must_change_password)
+        };
+        db.users.iter().map(user).collect()
+    }
+
+    /// Disables a user or takes that back, as the command line does. `false`: no such user.
+    pub fn set_disabled(&self, name: &str, disabled: bool) -> bool {
+        let mut db = lock(&self.db);
+        let user = db.users.iter_mut().find(|u| u.name.as_str() == name);
+        user.map(|u| u.disabled = disabled).is_some()
+    }
+
     /// From now on the server answers `503` to every request for exactly `path` (no query, no prefix), as a server whose
     /// settings for that route are missing does, so a test can make one call of a page fail and leave the others alone
     /// (#570: the live capabilities, whose failure the player answers by detecting). The session stays valid.
@@ -776,62 +795,6 @@ impl UserStore for World {
     clippy::unused_async_trait_impl,
     reason = "an in-memory fake of an async port"
 )]
-impl UserAdmin for World {
-    /// Users are seeded through [`World::with_user`]; the routes never add one.
-    async fn add(
-        &self,
-        _: &wardenlens_core::user_change::Actor,
-        _user: &NewUser,
-    ) -> Result<UserId, AddUserError> {
-        Err(AddUserError::Full)
-    }
-
-    async fn change(
-        &self,
-        _: &wardenlens_core::user_change::Actor,
-        _: &wardenlens_core::user_change::UserRef,
-        _: &wardenlens_core::user_change::UserChange,
-        _: UnixMs,
-    ) -> Result<
-        wardenlens_core::user_change::UserChangeOutcome,
-        wardenlens_core::user_change::UserChangeError,
-    > {
-        Ok(wardenlens_core::user_change::UserChangeOutcome::NotFound)
-    }
-    async fn change_own_password(
-        &self,
-        _: &SessionDigest,
-        _: &wardenlens_core::user_change::OwnPassword,
-        _: UnixMs,
-    ) -> Result<InsertOutcome, AuthStoreError> {
-        Ok(InsertOutcome::UserChanged)
-    }
-    /// The only write the session routes make: replace the hash while it is still `old`.
-    async fn rehash_password(
-        &self,
-        name: &Username,
-        old: &PasswordHash,
-        new: &PasswordHash,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        let mut db = lock(&self.db);
-        Ok(
-            match db.users.iter_mut().find(|u| {
-                u.name.as_str() == name.as_str() && u.password_hash.expose() == old.expose()
-            }) {
-                Some(u) => {
-                    u.password_hash = new.clone();
-                    ChangeOutcome::Changed
-                }
-                None => ChangeOutcome::NotFound,
-            },
-        )
-    }
-}
-
-#[expect(
-    clippy::unused_async_trait_impl,
-    reason = "an in-memory fake of an async port"
-)]
 impl SessionStore for World {
     async fn find(&self, digest: &SessionDigest) -> Result<Option<SessionRecord>, AuthStoreError> {
         Ok(lock(&self.db)
@@ -892,12 +855,15 @@ impl SessionStore for World {
         Ok(())
     }
 
-    async fn count_active(
-        &self,
-        _: UnixMs,
-    ) -> Result<Vec<(wardenlens_core::user::UserId, u32)>, AuthStoreError> {
-        Ok(Vec::new())
+    async fn count_active(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, AuthStoreError> {
+        let mut counts = BTreeMap::<UserId, u32>::new();
+        for s in lock(&self.db).sessions.iter().filter(|s| !s.has_ended(now)) {
+            let n = counts.entry(s.user_id).or_default();
+            *n = n.saturating_add(1);
+        }
+        Ok(counts.into_iter().collect())
     }
+
     async fn prune_expired(&self, _now: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }

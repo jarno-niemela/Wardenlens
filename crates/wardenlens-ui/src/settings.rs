@@ -23,11 +23,15 @@ pub mod hooks {
     pub const SAVE_STATUS: &str = "settings-save-status";
     /// `data-hook` of the retry button of a section, present only while its `data-state` is `error`.
     pub const HOOK_RETRY: &str = "settings-retry";
+    /// The link to the page for the own password.
+    pub const OWN_PASSWORD: &str = "settings-own-password";
 }
 
 /// A section of the page, in the order shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
+    /// Who is signed in, and the way to another password (#881).
+    OwnAccount,
     /// The user's preferences.
     LiveView,
     /// The storage status, read-only.
@@ -42,7 +46,8 @@ pub enum Part {
 
 impl Part {
     /// Every section, in the order shown.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::OwnAccount,
         Self::LiveView,
         Self::Storage,
         Self::System,
@@ -54,6 +59,7 @@ impl Part {
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
+            Self::OwnAccount => "settings-own-account",
             Self::LiveView => "settings-live-view",
             Self::Storage => "settings-storage",
             Self::System => "settings-system",
@@ -66,6 +72,7 @@ impl Part {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
+            Self::OwnAccount => "Your account",
             Self::LiveView => "Live view",
             Self::Storage => "Recording and storage",
             Self::System => "System",
@@ -78,7 +85,7 @@ impl Part {
     #[must_use]
     pub const fn not_available(self) -> Option<&'static str> {
         match self {
-            Self::LiveView | Self::Storage | Self::System => None,
+            Self::OwnAccount | Self::LiveView | Self::Storage | Self::System => None,
             Self::Cameras => Some(
                 "Not available yet. Cameras cannot be changed here; the Cameras page lists them.",
             ),
@@ -93,7 +100,7 @@ impl Part {
             Self::LiveView => "Could not read your preferences.",
             Self::Storage => "Could not read the storage status.",
             Self::System => "Could not read the service status.",
-            Self::Cameras | Self::Accounts => "",
+            Self::OwnAccount | Self::Cameras | Self::Accounts => "",
         }
     }
 }

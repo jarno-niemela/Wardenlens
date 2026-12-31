@@ -252,7 +252,7 @@ async fn a_logout_shows_the_login_without_a_question() {
     .expect("the test hung");
 }
 
-/// The present page has no form for it yet (#880): the user is signed in, sees no camera and can sign out.
+/// The form for the own password is all there is (#881, `own_password_881.rs`): at every address, and the user can sign out.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_user_who_must_change_the_password_is_signed_in_and_sees_no_camera() {
@@ -260,17 +260,21 @@ async fn a_user_who_must_change_the_password_is_signed_in_and_sees_no_camera() {
         let f = start().await;
         f.run(async |f| {
             assert!(f.world().must_change_password("viewer-1"));
-            at_settings(f).await;
-            go_to_cameras(f).await;
-            // The error of the page, with its "Try again".
-            f.wait_for(
-                "location.pathname === '/cameras' && !!document.getElementById('cameras-retry')",
-            )
-            .await
-            .unwrap();
+            f.open("/login").await.unwrap();
+            f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+            log_in_elsewhere(f).await;
+            f.open("/cameras").await.unwrap();
+            f.wait_for(&format!("{READY} === 'own-password'"))
+                .await
+                .unwrap();
+            assert_eq!(location(f).await, "/cameras");
             let page = f.page();
             let seen = page.evaluate("document.body.textContent.includes('Garage')");
             assert_eq!(seen.await.unwrap(), json!(false));
+            // The form is taller than the window.
+            page.evaluate("document.getElementById('logout-button').scrollIntoView()")
+                .await
+                .unwrap();
             click(&f.page(), f.browser().layers(), "#logout-button").await;
             f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
             assert_eq!(f.world().session_count(), 0);

@@ -155,6 +155,33 @@ pub fn archive_path(id: &str) -> Option<String> {
     is_valid_segment(id).then(|| format!("{}/{id}", Section::Archive.path()))
 }
 
+/// A page of the Settings section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsView {
+    /// The settings themselves.
+    Index,
+    /// The own password (task #881).
+    OwnPassword,
+}
+
+impl SettingsView {
+    /// The view of a path of the section. A path that names no page of it shows the settings.
+    pub fn of(path: &str) -> Self {
+        match path {
+            p if p == Self::OwnPassword.path() => Self::OwnPassword,
+            _ => Self::Index,
+        }
+    }
+
+    /// The path of the view.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Index => "/settings",
+            Self::OwnPassword => "/settings/password",
+        }
+    }
+}
+
 /// The query key that carries the recorded playback time of the full-screen view (task #309).
 pub const PLAYBACK_KEY: &str = "t";
 
@@ -513,6 +540,24 @@ mod tests {
         }
         for id in ["", "..", "a/b", "a b", "%2e"] {
             assert_eq!(fullscreen_path(id), None, "{id:?}");
+        }
+    }
+
+    /// Every page under Settings is a route of the section, and an address that names none shows the settings.
+    #[test]
+    fn a_settings_path_names_its_view() {
+        for view in [SettingsView::Index, SettingsView::OwnPassword] {
+            assert_eq!(SettingsView::of(view.path()), view);
+            assert_eq!(resolve(view.path()), Route::Section(Section::Settings));
+        }
+        for path in [
+            "/settings/other",
+            "/settings/password/x",
+            "/settings/Password",
+            "/live/password",
+            "/",
+        ] {
+            assert_eq!(SettingsView::of(path), SettingsView::Index, "{path}");
         }
     }
 }

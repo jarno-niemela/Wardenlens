@@ -326,6 +326,7 @@ fn ids_are_unique_and_only_the_sections_that_wait_say_not_available() {
             hooks::FORM,
             hooks::SAVE,
             hooks::SAVE_STATUS,
+            hooks::OWN_PASSWORD,
         ]
         .map(str::to_owned),
     );
@@ -335,8 +336,10 @@ fn ids_are_unique_and_only_the_sections_that_wait_say_not_available() {
     assert_eq!(ids.len(), total);
     for part in Part::ALL {
         let waits = matches!(part, Part::Cameras | Part::Accounts);
+        // Known from the session, so nothing is read that could fail.
+        let known = matches!(part, Part::OwnAccount);
         assert_eq!(part.not_available().is_some(), waits, "{part:?}");
-        assert_eq!(part.failed().is_empty(), waits, "{part:?}");
+        assert_eq!(part.failed().is_empty(), waits || known, "{part:?}");
         if let Some(text) = part.not_available() {
             assert!(text.starts_with("Not available yet."), "{text}");
         }

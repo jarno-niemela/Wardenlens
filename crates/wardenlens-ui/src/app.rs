@@ -21,10 +21,11 @@ use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::cameras_page::{CamerasReady, cameras_page};
 use crate::live::{LiveReady, live_page};
+use crate::own_password_page::{first_password, own_password_page};
 use crate::preferences_owner::PreferencesOwner;
 use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
-use crate::routes::{Route, Section, resolve};
+use crate::routes::{Route, Section, SettingsView, resolve};
 use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, after_question,
     ask_before_login, authed_client, guard, has_edge_space, hooks,
@@ -69,6 +70,14 @@ fn fetch_session(state: RwSignal<SessionState>, question: Option<Question>) {
     spawn_local(async move {
         // A transient 503 is retried once after its Retry-After; the permanent stand-in is not (api::resilience).
         let result = fetch_bootstrap(&FetchTransport, &BrowserSleeper).await;
+        // Signed in meanwhile: by the answer to an own password change that was under way. That session is the newer one. (A
+        // second late `401` leaves the page signed out, and there the answer counts.)
+        if state.try_with_untracked(|s| matches!(s, SessionState::Active(_))) == Some(true) {
+            if let Some(q) = question {
+                q.asking.set(false);
+            }
+            return;
+        }
         let found = SessionState::from_bootstrap(result);
         match question {
             None => state.set(found),
@@ -241,9 +250,11 @@ fn Root() -> impl IntoView {
                         ().into_any()
                     }
                 }
-                ViewKey::Active { user, environment, .. } => {
+                ViewKey::Active { user, environment, must_change_password, .. } => {
                     if on_login.get() {
                         ().into_any()
+                    } else if must_change_password {
+                        first_password(state, logout_failed).into_any()
                     } else {
                         view! { <Shell state user environment logout_failed /> }.into_any()
                     }
@@ -309,9 +320,13 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
     });
 }
 
-/// Shows or hides the password of the login form. The browser may drop the selection when the type changes, so it is put
+/// Shows or hides a password field. The browser may drop the selection when the type changes, so it is put
 /// back; only while the field has the focus, because Safari moves the focus to a field whose selection is set.
-fn reveal_password(field: &web_sys::HtmlInputElement, shown: RwSignal<bool>, show: bool) {
+pub(crate) fn reveal_password(
+    field: &web_sys::HtmlInputElement,
+    shown: RwSignal<bool>,
+    show: bool,
+) {
     let caret = (
         field.selection_start().ok().flatten(),
         field.selection_end().ok().flatten(),
@@ -466,6 +481,7 @@ fn Shell(
 ) -> impl IntoView {
     let location = use_location();
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
+    let settings_view = Memo::new(move |_| SettingsView::of(&location.pathname.get()));
     let memory = use_context::<ArchiveMemory>();
     // Made here, so that it outlives the pages and ends with the signed-in user (another identity rebuilds the shell).
     let preferences = PreferencesOwner::new(state);
@@ -509,7 +525,10 @@ fn Shell(
                     Route::Section(Section::Archive) => archive_page(state).into_any(),
                     Route::Section(Section::Cameras) => cameras_page(state).into_any(),
                     Route::Section(Section::Settings) => {
-                        settings_page(state, preferences).into_any()
+                        match settings_view.get() {
+                            SettingsView::Index => settings_page(state, preferences).into_any(),
+                            SettingsView::OwnPassword => own_password_page(state).into_any(),
+                        }
                     }
                     Route::NotFound => view! { <NotFound /> }.into_any(),
                     // The guard leaves the login page for the return route; nothing to show meanwhile.
@@ -520,16 +539,30 @@ fn Shell(
     }
 }
 
-#[component]
-fn TopBar(
+/// Ends the session on the server and then in the page.
+#[derive(Clone, Copy)]
+pub(crate) struct SignOut {
     state: RwSignal<SessionState>,
-    user: String,
-    environment: Environment,
-    logout_failed: RwSignal<bool>,
-) -> impl IntoView {
-    let theme = RwSignal::new(Theme::default());
-    let signed_out = use_context::<SignedOut>();
-    let on_logout = move |_| {
+    failed: RwSignal<bool>,
+    confirmed: Option<SignedOut>,
+}
+
+impl SignOut {
+    /// `failed` is set when the server did not confirm it. Made inside the application (it reads its context).
+    pub(crate) fn new(state: RwSignal<SessionState>, failed: RwSignal<bool>) -> Self {
+        Self {
+            state,
+            failed,
+            confirmed: use_context::<SignedOut>(),
+        }
+    }
+
+    pub(crate) fn run(self) {
+        let Self {
+            state,
+            failed: logout_failed,
+            confirmed: signed_out,
+        } = self;
         // Without a session there is nothing to end (and no CSRF token to send).
         if state.get_untracked().csrf_token().is_none() {
             return;
@@ -553,7 +586,18 @@ fn TopBar(
                 LogoutOutcome::Failed => logout_failed.set(true),
             }
         });
-    };
+    }
+}
+
+#[component]
+fn TopBar(
+    state: RwSignal<SessionState>,
+    user: String,
+    environment: Environment,
+    logout_failed: RwSignal<bool>,
+) -> impl IntoView {
+    let theme = RwSignal::new(Theme::default());
+    let sign_out = SignOut::new(state, logout_failed);
     let user_title = user.clone();
     view! {
         <header class="topbar">
@@ -587,7 +631,7 @@ fn TopBar(
                 {move || theme.get().name()}
             </button>
             <span class="slot user" id=hooks::SESSION_USER title=user_title>{user}</span>
-            <button class="logout" id=hooks::LOGOUT_BUTTON type="button" on:click=on_logout>
+            <button class="logout" id=hooks::LOGOUT_BUTTON type="button" on:click=move |_| sign_out.run()>
                 "Sign out"
             </button>
             {move || {

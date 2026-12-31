@@ -354,6 +354,41 @@ impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
         refreshed.result
     }
 
+    /// Calls an operation that changes something, with the token of a fresh check when there is one (ADR 0020 section 5). It
+    /// is never sent twice. After `403 csrf_failed` the session is read again as in [`SessionClient::call`], so the next try
+    /// works; the failure is returned.
+    ///
+    /// # Errors
+    ///
+    /// The [`CallFailure`] of the one request, with the code and the `Retry-After` of the answer; a `401` has ended the
+    /// session before it is returned.
+    pub async fn change<R: DeserializeOwned, B: Serialize>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        body: Option<&B>,
+        fresh: Option<Secret>,
+    ) -> Result<R, CallFailure> {
+        let captured = self.link.csrf_token();
+        let hook = self.end_hook();
+        let mut client = client_with(
+            self.transport.clone(),
+            captured.as_deref(),
+            Some(&hook),
+            vec![captured.clone()],
+        );
+        if let Some(token) = fresh {
+            client = client.with_fresh(token);
+        }
+        let answer = client.call_detailed(op, path_params, &[], body).await;
+        if let (Err(failure), OpKind::Http(method)) = (&answer, op.kind)
+            && csrf_next(method, failure) != CsrfNext::No
+        {
+            self.recover_csrf(captured.as_deref()).await;
+        }
+        answer
+    }
+
     /// The `csrf_failed` recovery of a request this client did not make: a raw media fetch (`clip`, `recap`, live HTTP)
     /// that the server refused `403 csrf_failed` ([`media_csrf_stale`]) while it carried the token `captured`. Fetches
     /// the bootstrap **once**, carrying `captured`, and hands it to the session exactly as [`SessionClient::call`] does

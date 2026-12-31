@@ -113,6 +113,8 @@ pub struct SessionInfo {
     /// The id of the UI bundle the server serves, when it says one. After an update of the server it can be newer than the
     /// bundle this page runs, until the page is reloaded.
     pub ui_bundle: Option<String>,
+    /// An admin generated the password: the user chooses their own before anything else.
+    pub must_change_password: bool,
     /// The CSRF token; redacted from `Debug`.
     csrf: Secret,
 }
@@ -125,6 +127,7 @@ impl SessionInfo {
             user: body.user.name,
             role: body.user.role,
             ui_bundle: body.ui_bundle,
+            must_change_password: body.must_change_password.unwrap_or(false),
             csrf: body.csrf_token,
         }
     }
@@ -156,6 +159,8 @@ pub enum ViewKey {
         role: String,
         /// The deployment.
         environment: Environment,
+        /// The user sees only the form for their own password.
+        must_change_password: bool,
     },
 }
 
@@ -213,7 +218,7 @@ impl SessionState {
     }
 
     /// The key of the view this state builds: equal keys mean "keep the view", different keys mean "rebuild it". A
-    /// signed-in state's key is its user, role and environment, so a new token for the same identity keeps the view
+    /// signed-in state's key is its user, role, environment and whether the password must be changed, so a new token for the same identity keeps the view
     /// and another identity rebuilds it.
     pub fn view_key(&self) -> ViewKey {
         match self {
@@ -225,6 +230,7 @@ impl SessionState {
                 user: info.user.clone(),
                 role: info.role.clone(),
                 environment: info.environment,
+                must_change_password: info.must_change_password,
             },
         }
     }
@@ -556,6 +562,8 @@ mod tests {
             idle_expires_at_ms: 1,
             absolute_expires_at_ms: 2,
             ui_bundle: None,
+            must_change_password: None,
+            fresh: None,
         }
     }
 
@@ -726,6 +734,12 @@ mod tests {
         assert_ne!(key(&base), key(&role));
         let env = body("staging");
         assert_ne!(key(&base), key(&env));
+        // The form for a generated password, and the application after it.
+        let mut must_change = base.clone();
+        must_change.must_change_password = Some(true);
+        assert_ne!(key(&base), key(&must_change));
+        must_change.must_change_password = Some(false);
+        assert_eq!(key(&base), key(&must_change), "a missing field is a no");
         // Every state has its own key, and none equals a signed-in one.
         let keys = [
             SessionState::Loading.view_key(),

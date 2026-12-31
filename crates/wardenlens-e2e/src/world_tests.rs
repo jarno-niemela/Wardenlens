@@ -2,6 +2,7 @@
 
 use secrecy::SecretString;
 use wardenlens_api::verify_stored;
+use wardenlens_core::auth_store::UserAdmin;
 use wardenlens_core::session::SessionLimits;
 
 use super::*;

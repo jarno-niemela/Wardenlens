@@ -235,6 +235,39 @@ pub const PUT_PREFERENCES: Op = Op {
     response: Some("Preferences"),
 };
 
+/// `POST /api/v1/me/password`: another password for the caller, and a new session in place of all their logins.
+pub const CHANGE_OWN_PASSWORD: Op = Op {
+    id: "change_own_password",
+    kind: OpKind::Http(Method::Post),
+    path: OpPath::new("/api/v1/me/password"),
+    path_params: &[],
+    query: &[],
+    request: Some("OwnPasswordRequest"),
+    response: Some("Bootstrap"),
+};
+
+/// `GET /api/v1/me/passkeys`: the caller's passkeys.
+pub const GET_MY_PASSKEYS: Op = Op {
+    id: "my_passkeys",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/me/passkeys"),
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("PasskeyList"),
+};
+
+/// `GET /api/v1/me/keys`: the caller's API keys.
+pub const GET_MY_KEYS: Op = Op {
+    id: "my_keys",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/me/keys"),
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("KeyList"),
+};
+
 /// `GET /api/v1/storage`: the storage tiers, their use and the latest check. It names no path.
 pub const GET_STORAGE: Op = Op {
     id: "get_storage",
@@ -430,6 +463,9 @@ pub const OPS: &[Op] = &[
     LOGOUT,
     GET_PREFERENCES,
     PUT_PREFERENCES,
+    CHANGE_OWN_PASSWORD,
+    GET_MY_PASSKEYS,
+    GET_MY_KEYS,
     GET_STORAGE,
     GET_LIVE_CAPABILITIES,
     LIVE_STREAM,

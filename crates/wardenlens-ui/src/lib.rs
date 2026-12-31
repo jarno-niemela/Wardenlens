@@ -12,6 +12,7 @@ pub mod event_share;
 pub mod event_stream;
 pub mod layout;
 pub mod motion;
+pub mod own_password;
 pub mod preferences;
 pub mod ready;
 pub mod recent;
@@ -26,6 +27,8 @@ pub mod timeline;
 pub mod verdict;
 
 #[cfg(target_arch = "wasm32")]
+mod access_view;
+#[cfg(target_arch = "wasm32")]
 mod app;
 #[cfg(target_arch = "wasm32")]
 mod archive_view;
@@ -35,6 +38,8 @@ mod cameras_page;
 mod event_link;
 #[cfg(target_arch = "wasm32")]
 mod live;
+#[cfg(target_arch = "wasm32")]
+mod own_password_page;
 #[cfg(target_arch = "wasm32")]
 mod player;
 #[cfg(target_arch = "wasm32")]
