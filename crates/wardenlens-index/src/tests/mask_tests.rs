@@ -126,6 +126,18 @@ fn a_build_of_an_older_version_refuses_a_version_9_index_and_leaves_it_alone() {
     }
 }
 
+/// Every user and login, without the mark "must change the password".
+fn people_of(c: &rusqlite::Connection) -> String {
+    c.query_row(
+        "SELECT u.id || u.name || u.role || u.password_hash || u.disabled || u.created_at_ms || \
+         u.password_changed_at_ms || u.preferences || hex(s.digest) || s.created_at_ms || \
+         s.last_seen_ms || s.expires_at_ms FROM users u JOIN sessions s ON s.user_id = u.id",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
 /// Going back without a snapshot, to a build of version 9, 8, 7 or 6 (for a system that got several in
 /// one update). Lost are the mark "must change the password", before 9 also the motion settings,
 /// before 8 also the masks and before 7 also the verdicts; the rest stays.
@@ -155,6 +167,16 @@ fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
                 [BASE],
             )
             .unwrap();
+        idx.conn
+            .execute_batch(
+                "INSERT INTO users (id, name, role, password_hash, created_at_ms, \
+                 password_changed_at_ms, must_change_password) VALUES (7, 'ann', 2, '$x', 1700000000001, \
+                 1700000000002, 1); \
+                 INSERT INTO sessions VALUES (zeroblob(32), 7, 1700000000003, 1700000000004, \
+                 1700000000005);",
+            )
+            .unwrap();
+        let people = people_of(&idx.conn);
         drop(idx);
         raw(&f.path)
             .execute_batch(&format!(
@@ -169,9 +191,14 @@ fn the_rollback_statements_give_an_index_that_the_older_build_opens() {
                 .unwrap();
             assert_eq!(n, 1, "{table} at {version}");
         }
-        // And forward again.
+        assert_eq!(people_of(&raw(&f.path)), people, "at {version}");
+        // And forward again; only the mark of the user is gone.
         let mask = (version >= 8).then(|| b"x".to_vec());
-        assert_eq!(learned(&Index::open(&f.path).unwrap(), "cam1"), mask);
+        let idx = Index::open(&f.path).unwrap();
+        assert_eq!(learned(&idx, "cam1"), mask);
+        assert_eq!(people_of(&idx.conn), people);
+        assert_eq!(idx.list_users().unwrap().len(), 1);
+        assert!(!idx.list_users().unwrap()[0].must_change_password);
     }
 }
 

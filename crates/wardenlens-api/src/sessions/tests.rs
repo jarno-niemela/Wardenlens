@@ -146,9 +146,7 @@ impl UserStore for Fake {
         now: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         // The store's own rule: the live session of this user.
-        let is_own = |s: &SessionRecord| {
-            s.digest.ct_eq(by) && s.user_id == id && !s.has_ended(now) && s.created_at <= now
-        };
+        let is_own = |s: &SessionRecord| s.digest.ct_eq(by) && s.user_id == id && !s.has_ended(now);
         if !self.with(|d| d.sessions.iter().any(is_own)) {
             return Ok(ChangeOutcome::NotFound);
         }

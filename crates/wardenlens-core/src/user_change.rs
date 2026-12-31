@@ -129,7 +129,8 @@ pub struct OwnPassword {
     /// The `password_changed_at` read **before** the current password was checked. If it has moved
     /// (an admin set a new password meanwhile), nothing is written.
     pub expected_password_changed_at: UnixMs,
-    /// The new session; its user is the one whose password changes.
+    /// The new session; its user is the one whose password changes. Its id must be fresh: the store
+    /// refuses the digest of the old one, because a copied cookie would live on.
     pub session: SessionRecord,
 }
 

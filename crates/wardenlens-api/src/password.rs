@@ -426,6 +426,8 @@ const GENERATED_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const GENERATED_CHARS: usize = 20;
 /// Characters between two hyphens.
 const GENERATED_GROUP: usize = 5;
+/// Bytes of the whole text, hyphens included.
+const GENERATED_LEN: usize = GENERATED_CHARS + (GENERATED_CHARS - 1) / GENERATED_GROUP;
 
 /// A password for somebody else, from the operating system's random source: 100 random bits as
 /// four groups of five characters. The hyphens belong to it (ADR 0020 section 4). It is shown once
@@ -444,8 +446,13 @@ fn generate_from(
 ) -> Result<SecretString, PasswordError> {
     let mut random = Zeroizing::new([0u8; GENERATED_CHARS]);
     fill(&mut *random)?;
-    // Room for the hyphens too, so that no copy is left behind by growing.
-    let mut text = String::with_capacity(GENERATED_CHARS.saturating_mul(2));
+    Ok(SecretString::from(generated_text(&random)))
+}
+
+/// The buffer has exactly the size of the text: neither growing nor the conversion to a
+/// [`SecretString`], which drops spare room, may move it and leave a copy behind.
+fn generated_text(random: &[u8; GENERATED_CHARS]) -> String {
+    let mut text = String::with_capacity(GENERATED_LEN);
     for (i, byte) in random.iter().enumerate() {
         if i > 0 && i.is_multiple_of(GENERATED_GROUP) {
             text.push('-');
@@ -453,7 +460,7 @@ fn generate_from(
         let at = usize::from(byte % 32);
         text.extend(GENERATED_ALPHABET.get(at).copied().map(char::from));
     }
-    Ok(SecretString::from(text))
+    text
 }
 
 /// True if `password` is the password `stored` was made from, decided by the production codec

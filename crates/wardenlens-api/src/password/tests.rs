@@ -540,6 +540,12 @@ fn every_generated_password_is_new_and_passes_the_rules_for_one() {
 }
 
 #[test]
+fn the_text_of_a_generated_password_fills_its_buffer() {
+    let text = generated_text(&[0; 20]);
+    assert_eq!((text.len(), text.capacity()), (23, 23));
+}
+
+#[test]
 fn without_a_random_source_there_is_no_password() {
     let made = generate_from(|_| Err(PasswordError::Random));
     assert_eq!(made.err(), Some(PasswordError::Random));

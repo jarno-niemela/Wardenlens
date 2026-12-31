@@ -580,6 +580,21 @@ fn an_own_password_that_cannot_be_stored_leaves_the_old_logins() {
     assert_eq!(state(&w.idx), before);
 }
 
+/// A copied cookie must not live on, so the id of the page's old session cannot be used again.
+#[test]
+fn an_own_password_needs_a_session_with_a_fresh_id() {
+    let mut w = world();
+    let before = state(&w.idx);
+    let mut again = own(w.vic, T0);
+    again.session.digest = dg(3);
+    let done = w.idx.change_own_password(&dg(3), &again, at(T0));
+    assert!(
+        matches!(done, Err(IndexError::Constraint { .. })),
+        "{done:?}"
+    );
+    assert_eq!(state(&w.idx), before);
+}
+
 // ---- the own preferences ----
 
 #[test]
