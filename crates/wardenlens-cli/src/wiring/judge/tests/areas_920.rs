@@ -4,6 +4,7 @@ use wardenlens_core::motion::{
     AreaMark, AreasEdit, EditableAreas, FilterSwitch, MaskEdit, MaskEffect, MaskError, MaskState,
     MaskView, MotionMasks as _, NotAnalysed,
 };
+use wardenlens_core::user::{PrincipalKey, UserId};
 use wardenlens_index::{AreasRevision, IndexError};
 
 use super::super::store::{Answer, StoreError, Stored};
@@ -401,8 +402,8 @@ struct Loses {
     is_lost: std::sync::atomic::AtomicBool,
     /// The first answer never comes, instead of a failure.
     hangs: bool,
-    /// Only so many reads get an answer.
-    reads: Semaphore,
+    /// Only so many reads get an answer; the others wait for more.
+    reads: Arc<Semaphore>,
 }
 
 impl Loses {
@@ -412,18 +413,18 @@ impl Loses {
             is_stored,
             is_lost: false.into(),
             hangs: false,
-            reads: Semaphore::new(1_000),
+            reads: Arc::new(Semaphore::new(1_000)),
         }
     }
 }
 
 impl MaskStore for Loses {
     fn load(&self, of: &Registration) -> Answer<Stored> {
-        let Ok(turn) = self.reads.try_acquire() else {
-            return Box::pin(std::future::pending());
-        };
-        turn.forget();
-        self.table.load(of)
+        let (load, reads) = (self.table.load(of), Arc::clone(&self.reads));
+        Box::pin(async move {
+            reads.acquire().await.unwrap().forget();
+            load.await
+        })
     }
 
     fn save(&self, of: &Registration, learned: Vec<u8>) -> Answer<()> {
@@ -515,7 +516,7 @@ async fn what_the_old_mask_has_hidden_is_shown_once_nobody_knows_what_is_stored(
             base.save(&of, &learned()).await;
             let store = Loses {
                 hangs,
-                reads: Semaphore::new(1),
+                reads: Arc::new(Semaphore::new(1)),
                 ..Loses::new(&base, true)
             };
             let cameras = vec![("cam-a", MotionMask::new(), Some(of))];
@@ -552,6 +553,88 @@ async fn what_the_old_mask_has_hidden_is_shown_once_nobody_knows_what_is_stored(
             assert!(world.told().await.iter().all(|t| t.2 != USUAL));
             world.stop().await;
         }
+    }
+}
+
+/// A user says that an event is no false alarm (#841) before nobody knows the mask any more, while that is so, or when it is known
+/// again. That is final: neither the doubt nor the areas that are read again nor lost video say anything else, and the event does not
+/// open again.
+#[tokio::test(start_paused = true)]
+async fn what_a_user_calls_real_stays_so_whatever_becomes_of_the_mask() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum When {
+        BeforeTheDoubt,
+        InDoubt,
+        KnownAgain,
+    }
+    for source in [EventSource::Onvif, EventSource::Analysis] {
+        for (when, is_closed) in [
+            (When::BeforeTheDoubt, false),
+            (When::InDoubt, false),
+            (When::KnownAgain, false),
+            (When::BeforeTheDoubt, true),
+            (When::InDoubt, true),
+        ] {
+            let at = format!("{source:?} {when:?} {is_closed}");
+            let base = Base::new();
+            let of = base.registration("cam-a").await;
+            base.save(&of, &learned()).await;
+            let reads = Arc::new(Semaphore::new(1));
+            let store = Loses {
+                reads: Arc::clone(&reads),
+                ..Loses::new(&base, false)
+            };
+            let cameras = vec![("cam-a", MotionMask::new(), Some(of))];
+            let policy = EnginePolicy::default();
+            let mut world = World::on(base, cameras, policy, Some(Arc::new(store))).await;
+            world.play(&quiet(20)).await;
+            world.moves(&[source]);
+            world.play(&plant(20)).await;
+            if is_closed {
+                world.signal_of(source, "cam-a", EventKind::Motion, SignalState::Inactive);
+                world.play(&plant(5)).await;
+            }
+            assert_eq!(world.told().await.pop().unwrap().2, USUAL, "{at}");
+            if when == When::BeforeTheDoubt {
+                world.calls_real(1).await;
+            }
+            assert_eq!(world.change(&[], On).await, Err(MaskError::NotKnownYet));
+            assert_eq!(world.look().await.unwrap().state, MaskState::Loading);
+            if when == When::InDoubt {
+                world.calls_real(1).await;
+            }
+            world.play(&plant(5)).await;
+            reads.add_permits(9);
+            world.play(&plant(5)).await;
+            assert_eq!(effect(&world.look().await.unwrap()), MaskEffect::Active);
+            if when == When::KnownAgain {
+                world.calls_real(1).await;
+            }
+            let told = world.told().await;
+            assert_eq!(told.last().unwrap().2, "real", "{at}: {told:?}");
+            // The plant goes on, the mask would hide it, and then video is lost.
+            world.play(&plant(30)).await;
+            world.nothing(20_000).await;
+            let told = [told, world.told().await].concat();
+            let after = told.iter().skip_while(|t| t.2 != "real");
+            assert!(after.clone().all(|t| t.2 == "real"), "{at}: {told:?}");
+            assert!(
+                told.iter().all(|t| t.1 == 1 && t.0 != "opened"),
+                "{at}: {told:?}"
+            );
+            assert_eq!(world.stored_verdict(1).await, "real", "{at}");
+            world.stop().await;
+        }
+    }
+}
+
+impl World {
+    /// As the button "Not a false alarm" does it.
+    async fn calls_real(&self, id: u64) {
+        use wardenlens_core::events::EventReview as _;
+        let by = PrincipalKey::User(UserId::new(7).unwrap());
+        let event = self.ports.make_real(EventId::new(id).unwrap(), by).await;
+        assert_eq!(event.unwrap().verdict().as_str(), "real");
     }
 }
 

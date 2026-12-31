@@ -220,6 +220,43 @@ async fn a_stop_after_a_change_without_an_answer_tells_what_is_lost() {
     assert_eq!(log.matching(LOST).len(), 0);
 }
 
+/// The store hangs until the stop has no time left. The change may still be stored after that, and this line is all there is.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_gives_up_a_change_says_what_it_was() {
+    for is_late in [false, true] {
+        let log = ThreadLog::start();
+        let store = slow_areas();
+        let mut desk = Desk::ready(&store).await;
+        let marks = [
+            (AreaMark::Added, area(0, 0, 3, 1)),
+            (AreaMark::Removed, area(5, 5, 2, 1)),
+            (LOCKED, area(9, 9, 1, 1)),
+        ];
+        let (asked, _caller) = desk.asks(&marks, FilterSwitch::Off);
+        desk.kept.begin(asked);
+        if is_late {
+            desk.wait(LIMIT + FRAME).await;
+        }
+        desk.kept.finish(soon()).await;
+        let line = [
+            "WARN",
+            "no answer of the store",
+            "camera=cam-a ",
+            "by=\"user 7\"",
+            "added=3 ",
+            "removed=2 ",
+            "locked=1 ",
+            "filter=false",
+        ];
+        assert_eq!(log.matching(&line).len(), 1, "{is_late}: {}", log.text());
+        assert_eq!(
+            log.matching(&["a change of the areas did not end"]).len(),
+            1
+        );
+        assert_eq!(log.matching(CHANGED).len(), 0);
+    }
+}
+
 /// If the change is stored after all and nobody can say so any more, this line is all there is.
 #[tokio::test(start_paused = true)]
 async fn the_warning_of_a_change_without_an_answer_says_what_it_was() {
