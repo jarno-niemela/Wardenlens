@@ -119,6 +119,7 @@ mod cameras;
 mod clips;
 mod connection;
 mod error;
+mod event_verdict;
 mod events;
 mod events_ws;
 mod headers;
@@ -440,6 +441,7 @@ where
         .merge(storage)
         .merge(events)
         .routes(routes!(events::list_events))
+        .routes(routes!(event_verdict::set_event_verdict))
         .merge(motion_mask::routes())
         .routes(routes!(live::capabilities::live_capabilities))
         .merge(recordings)

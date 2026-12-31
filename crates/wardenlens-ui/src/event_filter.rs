@@ -58,6 +58,9 @@ pub const POLL_MS: i32 = 3_000;
 /// How long the page waits for an answer. The server answers a change after 5 s at the latest, also if it has no result.
 pub const ANSWER_TIMEOUT_MS: i32 = 15_000;
 
+/// So long the server may take to find out what is saved before the page says what to do.
+const LONG_LOADING_MS: i64 = 180_000;
+
 /// After an unanswered change, so many reads must show the old state before the page says that it had no effect. Together they
 /// take longer than the 5 s in which the server begins a change or drops it.
 const OLD_LOOKS: u8 = 3;
@@ -175,6 +178,12 @@ pub struct Page {
     /// The switch as it was last known.
     is_on: Option<bool>,
     latest: u64,
+    /// The first read of those in a row that said [`MaskState::Loading`].
+    loading_since: Option<i64>,
+    /// The user has asked to read again and waits.
+    is_retrying: bool,
+    /// The wait that ended while the page was hidden.
+    held: Option<Ticket>,
 }
 
 impl Page {
@@ -229,22 +238,48 @@ impl Page {
         Some(self.ticket())
     }
 
+    /// The user asks to read again. The read itself is begun like any other.
+    pub const fn retry(&mut self) {
+        self.is_retrying = !matches!(self.change, Change::Saving(_));
+    }
+
+    /// The pause that began with `ticket` is over. Whether to read now: not if something newer has begun, and not while nobody
+    /// sees the page. Then [`Page::shown`] makes up for it.
+    #[must_use]
+    pub fn wait_ended(&mut self, ticket: Ticket, is_visible: bool) -> bool {
+        if !self.is_latest(ticket) {
+            return false;
+        }
+        self.held = (!is_visible).then_some(ticket);
+        is_visible
+    }
+
+    /// The page is seen again. Whether to read now, which is so once if a pause ended meanwhile.
+    #[must_use]
+    pub fn shown(&mut self) -> bool {
+        self.held
+            .take()
+            .is_some_and(|ticket| self.is_latest(ticket))
+    }
+
     /// Whether nothing newer has begun since `ticket`.
     #[must_use]
     pub fn is_latest(&self, ticket: Ticket) -> bool {
         ticket == Ticket(self.latest)
     }
 
-    /// The read of `ticket` has ended, at the time `now_ms`.
+    /// The read of `ticket` has ended, at the time `now_ms`. Returns whether it counted. **If not, nothing may follow from it**:
+    /// what has overtaken it goes on. Else two reads could overtake each other for ever.
     pub fn read_ended(
         &mut self,
         ticket: Ticket,
         result: Result<MotionMaskDto, ReadFailure>,
         now_ms: i64,
-    ) {
+    ) -> bool {
         if !self.is_latest(ticket) {
-            return;
+            return false;
         }
+        self.is_retrying = false;
         match result {
             Ok(mask) => {
                 self.change = std::mem::take(&mut self.change).after_read(&mask, self.is_on);
@@ -252,11 +287,14 @@ impl Page {
             }
             Err(failure) => self.fail(failure),
         }
+        true
     }
 
     fn show(&mut self, mask: MotionMaskDto, now_ms: i64) {
         self.failure = None;
         self.is_on = mask.filter.or(self.is_on);
+        self.loading_since =
+            (mask.state == MaskState::Loading).then(|| self.loading_since.unwrap_or(now_ms));
         self.mask = Some(mask);
         self.read_at = now_ms;
     }
@@ -289,6 +327,7 @@ impl Page {
     pub fn press(&mut self) -> Option<MotionMaskRequest> {
         let request = self.request()?;
         let _ = self.ticket(); // a read on its way does not count any more
+        self.is_retrying = false;
         self.change = Change::Saving(request.filter);
         Some(request)
     }
@@ -384,6 +423,31 @@ impl Page {
             }
             Change::Refused(why) => why,
         }
+    }
+
+    /// Why the page shows nothing or something old, or that it reads; empty when there is nothing to say.
+    #[must_use]
+    pub const fn notice(&self) -> &'static str {
+        match self.failure {
+            Some(failure) if !self.is_retrying => failure.text(),
+            None if !self.is_loading() => "",
+            _ => "Loading\u{2026}",
+        }
+    }
+
+    /// Whether the notice is about a failure.
+    #[must_use]
+    pub const fn is_failure_told(&self) -> bool {
+        self.failure.is_some() && !self.is_retrying
+    }
+
+    /// What to do when the server does not find out what is saved.
+    #[must_use]
+    pub fn long_loading(&self) -> Option<&'static str> {
+        let since = self.loading_since?;
+        (self.read_at.saturating_sub(since) >= LONG_LOADING_MS).then_some(
+            "This has gone on for some minutes. Look at the log of the service: the disk may be full or very slow. If it stays, restart the service.",
+        )
     }
 
     /// When what is shown was read.

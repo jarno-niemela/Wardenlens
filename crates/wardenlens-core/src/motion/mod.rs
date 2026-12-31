@@ -9,8 +9,8 @@
 //!
 //! It is a [`Detector`] with the [running average](Average). How the active
 //! cells are found is up to a [`Method`], as the [`Difference`] to the two
-//! frames before; the rest is the same for all of them and is in the
-//! [`Analyser`] (ADR 0019 section 1).
+//! frames before or the [`Census`] of the texture; the rest is the same for all of
+//! them and is in the [`Analyser`] (ADR 0019 section 1).
 //!
 //! A report is an [`Activity`]: a frame of the warm-up carries no cells, so it
 //! cannot be mistaken for a frame in which nothing moved.
@@ -59,6 +59,7 @@ mod analyser;
 mod areas;
 mod average;
 mod background;
+mod census;
 mod check_sum;
 mod constants;
 mod difference;
@@ -80,9 +81,13 @@ mod verdict;
 #[cfg(test)]
 mod analyser_tests;
 #[cfg(test)]
+mod census_tests;
+#[cfg(test)]
 mod detector_tests;
 #[cfg(test)]
 mod difference_tests;
+#[cfg(test)]
+mod eyes;
 #[cfg(test)]
 mod method_tests;
 #[cfg(test)]
@@ -102,6 +107,7 @@ pub use areas::{
     AREAS_BYTES, AreaMark, AreasBytesError, AreasEdit, AreasEditError, FilterSwitch, UserAreas,
 };
 pub use average::Average;
+pub use census::Census;
 pub use constants::{CELLS, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 pub use difference::Difference;
 pub use frame::{Frame, FrameSizeError, FrameTime};

@@ -46,6 +46,15 @@ impl Picture {
         picture
     }
 
+    /// What `level` gives for each place, from its column and row.
+    pub(super) fn painted(level: impl Fn(usize, usize) -> usize) -> Self {
+        let mut picture = Self::flat(0);
+        for (at, value) in picture.0[..PIXELS].iter_mut().enumerate() {
+            *value = u8::try_from(level(at % FRAME_WIDTH, at / FRAME_WIDTH)).unwrap();
+        }
+        picture
+    }
+
     /// Fills the part of a rectangle that is inside the picture.
     pub(super) fn fill(&mut self, x: usize, y: usize, width: usize, height: usize, level: u8) {
         let (lines, _) = self.0[..PIXELS].as_chunks_mut::<FRAME_WIDTH>();

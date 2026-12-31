@@ -36,13 +36,13 @@ pub const fn state_text(mask: &MotionMaskDto) -> StateText {
         MaskState::AreasUnreadable => (
             "areas_unreadable",
             "Not working",
-            "The server cannot read what is saved for the filter of this camera. Every event is shown and the filter cannot be switched. The log of the service says what to do.",
+            "The server cannot read what is saved for the filter of this camera. Every event is shown and the filter cannot be switched. The log of the service says why, and what to do.",
         ),
         MaskState::NotAnalysed => return cause_text(mask.cause),
         MaskState::Off => (
             "off",
             "Off",
-            "The filter is switched off, so every event of this camera is shown. It goes on learning.",
+            "The filter is switched off, so every new event of this camera is shown. What was hidden before stays hidden on the Recent page. The filter goes on learning.",
         ),
         MaskState::TooLarge => (
             "too_large",
@@ -52,12 +52,12 @@ pub const fn state_text(mask: &MotionMaskDto) -> StateText {
         MaskState::Learning => (
             "learning",
             "Learning",
-            "The filter learns where movement is usual, such as a tree in the wind. It has no such place yet, so no event is hidden as usual movement.",
+            "The filter learns where movement is usual, such as a tree in the wind. No such place is in use at the moment, so no event is hidden as usual movement. Normal and infrared pictures are learned separately.",
         ),
         MaskState::Active => (
             "active",
             "Active",
-            "Events with nothing but usual movement, such as a tree in the wind, are hidden. \"Show filtered\" on the Recent page lists them.",
+            "Events with nothing but usual movement, such as a tree in the wind, are hidden. \"Show filtered\" on the Recent page lists the latest. In rare cases a person who stays in such a place can be hidden too.",
         ),
     };
     StateText { name, title, text }
@@ -79,7 +79,7 @@ const fn cause_text(cause: Option<NotAnalysed>) -> StateText {
         ),
         Some(NotAnalysed::CodecUnsupported) => (
             "codec_unsupported",
-            "The filter can only read H.264 video, and the second, smaller stream of this camera sends something else. So every event is shown. You may be able to change it in the settings of the camera.",
+            "The filter can only read H.264 video without B-frames. The second, smaller stream of this camera is of another kind or has B-frames. So every event is shown. You may be able to change it in the settings of the camera.",
         ),
         Some(NotAnalysed::SourceDown) => (
             "source_down",
@@ -95,7 +95,7 @@ const fn cause_text(cause: Option<NotAnalysed>) -> StateText {
         ),
         Some(NotAnalysed::DecoderFailed) => (
             "decoder_failed",
-            "The program that reads the video for the filter has failed. The server starts it again by itself. Every event is shown until then.",
+            "The program that reads the video for the filter has failed, so every event is shown. The server usually starts it again by itself. If this stays, look at the log of the service and restart the service.",
         ),
         Some(NotAnalysed::WarmingUp) => {
             return StateText {

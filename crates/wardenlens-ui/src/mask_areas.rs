@@ -359,7 +359,7 @@ pub const fn use_text(state: MaskState) -> &'static str {
         MaskState::TooLarge => {
             "Not used now, because the ignored areas cover more than a quarter of the picture."
         }
-        MaskState::Learning => "Nothing is ignored yet.",
+        MaskState::Learning => "Nothing is ignored at the moment.",
         MaskState::Active => {
             "Used now: usual movement that stays inside the ignored areas is hidden."
         }
@@ -381,7 +381,7 @@ fn share(count: u32) -> String {
         .saturating_add(all / 2)
         .checked_div(all)
         .unwrap_or_default();
-    if false {
+    if percent == 0 {
         "less than 1 %".to_owned()
     } else {
         format!("about {percent} %")

@@ -180,7 +180,7 @@ impl Change {
     }
 
     /// It may be stored all the same, and the service may stop before it knows. So this line says all that the other would.
-    fn has_no_answer(&self, error: &StoreError) {
+    pub(super) fn has_no_answer(&self, error: &StoreError) {
         let [added, removed, locked] = self.cells();
         tracing::warn!(
             camera = %self.camera,
@@ -194,7 +194,7 @@ impl Change {
         );
     }
 
-    /// One of the two lines above follows.
+    /// One of the two lines above follows, also when the service stops before the store has answered.
     pub(super) fn is_late(&self) {
         tracing::warn!(
             camera = %self.camera,

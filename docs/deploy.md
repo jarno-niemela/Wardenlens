@@ -103,7 +103,7 @@ the learning since the last save**: up to 5 minutes of something new, and up to 
 | `reading what is known of this camera has failed` | a bug in the service, please report it. Nothing is filtered or saved for the camera until the next start: restart the service |
 | `the areas drawn by hand cannot be read` | they are damaged or of a later version. Some may be locked, so nothing is hidden for the camera. Use the version that wrote them, or `camera learn-again` (below) |
 | `no answer of the store says that a change of the motion mask is stored` | the line names who wanted it, what the areas and the `filter` would be after it (as below), and why it failed. If the reason leaves it open, the areas are read again at once, and `the motion mask was changed` follows if the change is stored. If the service stops before that, this line is the only one; after the start `GET /api/v1/cameras/{id}/motion-mask` shows what is stored |
-| `the store has not answered a change of the motion mask for 5 s` | look for a full or very slow disk. Nothing is hidden for the camera until there is an answer. Then `the motion mask was changed` follows, or the warning above |
+| `the store has not answered a change of the motion mask for 5 s` | look for a full or very slow disk. Nothing is hidden for the camera until there is an answer. Then `the motion mask was changed` follows, or the warning above; the warning also if the service stops before there is one |
 | `what was learned since the last save is lost` | nothing; `reason` says why: the stop had no time left for it, or it was not known which areas are stored. The learning goes on from the last save |
 
 **Who changed the mask** is in the log: one line `the motion mask was changed` for each change that is stored, with the camera, `by` (the user or the API key), the
@@ -138,15 +138,26 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
 | `--sensitivity` | `low`, `medium`, `high` | `medium` | how large something must be to count; `high` finds the smallest |
 | `--device` | `auto`, `cpu`, `gpu` | `auto` | where it is computed; `auto` is the CPU for now |
 
-* So far the methods `difference` and `average` exist, and only the CPU. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
+* So far the methods `difference`, `average` and `census` exist, and only the CPU. Another choice is stored and shown with a remark, and `average` or the CPU is used until an update brings it.
 * `difference` compares each picture only with the two before it. It forgets a changed light or a parked car at once, but **it misses slow movement**, and no sensitivity
   removes that. `average` does not have these weaknesses to that degree. At the 5 pictures per second that are analysed:
   * **Across the picture:** a person who stands out moderately is missed if crossing the whole picture would take more than about 90 s at best, and about a minute in a soft picture. One who hardly
     stands out is missed already from about 20 s on.
   * **Towards the camera:** the outline moves slowly even at a normal pace, so the person is noticed much later than with `average`, at sensitivity `low` only a few metres away. In a
-    calculated scene (a camera 2.5 m up that sees 90 degrees, walking up from 12 m) that was at 3.3 m instead of 9.2 m at `low`, and at 7.0 m instead of 10.3 m at `medium` and `high`.
+    calculated scene (a camera 2.5 m up that sees 90 degrees; a person 45 levels from the wall walks up from 12 m at 1.4 m/s) that was at 3.3 m instead of 9.2 m at `low`, and at 7.0 m instead of 10.3 m at `medium` and `high`.
   * **Away from the camera:** somebody who walks away and is already some metres off may not be noticed at all. In the same scene, starting at 8 m, no event started at any sensitivity; with `average` one did.
   * **A camera that sends 2 pictures per second or fewer:** `difference` starts no event, however fast somebody moves.
+* `census` compares the texture of the picture and not its brightness. So light that changes evenly, or on one side and fading out across the picture, is no movement for it. For the second kind,
+  as from a cloud, `average` starts an event. Whoever stops stays marked for about 1 s to some seconds: less than with `average` if they stand out clearly, but it can be more if they do not. What speaks against it:
+  * **Noise in a dark picture counts as movement**, so expect false events at night. With strong noise the method never gets ready, and the camera is not watched. `average` stands about twice as much noise.
+    This was calculated with raw noise; the compression in the camera takes some of it away.
+  * **It misses somebody who hardly stands out from an even wall**, and no sensitivity removes that. With a sharp outline that is up to 8 levels (of 255) from a dark wall, 12 from a brighter
+    one and 14 from a white one; `average` sees them from 11 levels on. A soft outline, as from a cheap lens, strong compression or something close to the camera, needs more: on the brighter wall
+    a person is missed up to about 16 levels if the outline is 4 pixels wide, and up to about 28 if it is 8 pixels wide.
+  * **Far away** such a person is seen later or not at all. In the calculated scene above, but 15 levels from the wall, that was at 2.8 m instead of 8.1 m at `low`, and at 7.8 m instead of 8.9 m
+    at `medium` and `high`. At half the pace, in a soft picture or walking away from 6 m on, no event started; with `average` one did. These figures were measured once and have no test.
+  * **Light with a visible edge** counts as movement, as a shadow, a window or a beam. So does light that takes the texture away: at half the brightness that does not happen yet, but brighter light does it as
+    soon as something becomes white.
 * For `auto` the command also looks whether the vault has a password for the camera. If the vault cannot be read, showing and changing still work, and the output says that the catalogue
   lists motion events and that the password was not checked. ONVIF is asked without a password too, so there a missing one is shown but is not taken for a fault.
 * An unknown value is refused with the list of the valid ones (exit code 1), and nothing is changed.

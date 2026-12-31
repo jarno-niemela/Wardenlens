@@ -222,7 +222,7 @@ fn every_state_says_whether_the_areas_are_used() {
     for state in states {
         let starts = match state {
             S::Active => "Used now",
-            S::Learning => "Nothing is ignored yet",
+            S::Learning => "Nothing is ignored at the moment",
             _ => "Not used now",
         };
         assert!(use_text(state).starts_with(starts), "{state:?}");

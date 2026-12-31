@@ -229,7 +229,7 @@ async fn every_state_has_its_text_and_the_grid_needs_no_picture() {
             "There are no areas yet",
             true,
         ),
-        ("learning", |_| {}, "Nothing is ignored yet", true),
+        ("learning", |_| {}, "Nothing is ignored at the moment", true),
         (
             "infrared",
             |m| (m.learned_in_infrared, m.mode) = (cells(3..6, 3..6), Some(Mode::Infrared)),

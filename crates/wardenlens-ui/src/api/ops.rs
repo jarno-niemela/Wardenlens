@@ -427,6 +427,17 @@ pub const LIST_EVENTS: Op = Op {
     response: Some("EventList"),
 };
 
+/// `POST /api/v1/events/{id}/verdict`: an admin says that an event is no false alarm (#841). It answers once that is stored.
+pub const SET_EVENT_VERDICT: Op = Op {
+    id: "set_event_verdict",
+    kind: OpKind::Http(Method::Post),
+    path: OpPath::new("/api/v1/events/{id}/verdict"),
+    path_params: &["id"],
+    query: &[],
+    request: Some("VerdictRequest"),
+    response: Some("VerdictResponse"),
+};
+
 /// `GET /api/v1/events/ws`: the event socket (ADR 0007 section 9; `events-ws.schema.json`). The upgrade is a `GET` with no
 /// query; the table row is `OpKind::Http` for the reason of [`LIVE_STREAM_WS`] (the contract test fails closed on
 /// `OpKind::Ws`). The page builds the URL with `build_url` and turns the scheme into `ws` or `wss`
@@ -462,6 +473,7 @@ pub const OPS: &[Op] = &[
     GET_CLIP,
     GET_RECAP,
     LIST_EVENTS,
+    SET_EVENT_VERDICT,
     EVENTS_WS,
 ];
 

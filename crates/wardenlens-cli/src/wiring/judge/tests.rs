@@ -34,6 +34,7 @@ use crate::test_support::ThreadLog;
 mod adversary_824;
 mod adversary_858;
 mod adversary_920;
+mod adversary_920_r2;
 mod areas_920;
 mod faults;
 pub(in crate::wiring) mod kept;

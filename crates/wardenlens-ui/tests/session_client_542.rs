@@ -26,7 +26,7 @@ use wardenlens_ui::api::client::{
 use wardenlens_ui::api::ops::{
     GET_CAMERA, GET_MOTION_MASK, GET_PREFERENCES, GET_SESSION, GET_STORAGE, HEALTH, LIST_CAMERAS,
     LIST_EVENTS, LIST_RECORDINGS, LOGOUT, Method, OPS, Op, OpKind, PUT_MOTION_MASK,
-    PUT_PREFERENCES,
+    PUT_PREFERENCES, SET_EVENT_VERDICT,
 };
 use wardenlens_ui::api::resilience::{SessionClient, SessionLink};
 use wardenlens_ui::api::types::Bootstrap;
@@ -168,6 +168,7 @@ fn page_operations() -> Vec<Row> {
         ("settings: health", &HEALTH, vec![]),
         ("recent: events", &LIST_EVENTS, vec![("kind", "motion")]),
         ("recent: cameras", &LIST_CAMERAS, vec![]),
+        ("recent: not a false alarm", &SET_EVENT_VERDICT, vec![]),
         ("archive: cameras", &LIST_CAMERAS, vec![]),
         (
             "playback / archive: recordings",
@@ -182,13 +183,9 @@ fn page_operations() -> Vec<Row> {
     ]
 }
 
-/// The camera of an operation whose path names one.
-fn params(op: &Op) -> &'static [(&'static str, &'static str)] {
-    if op.path_params.is_empty() {
-        &[]
-    } else {
-        &[("id", "c1")]
-    }
+/// A value for each parameter of the operation's path.
+fn path_of(op: &Op) -> Vec<(&'static str, &'static str)> {
+    op.path_params.iter().map(|name| (*name, "1")).collect()
 }
 
 /// A 500 answers: one request, no recovery, so the first request is the one under test.
@@ -198,7 +195,7 @@ fn every_page_operation_carries_the_csrf_header_exactly_once() {
         let script = Script::new(vec![reply(500, "{}")]);
         let session = cell("TOKEN-1");
         let client = SessionClient::new(&script, session);
-        let _ = block_on(client.call::<serde_json::Value, ()>(op, params(op), &query, None));
+        let _ = block_on(client.call::<serde_json::Value, ()>(op, &path_of(op), &query, None));
         assert_eq!(script.count(), 1, "{page}");
         assert_eq!(script.headers_of(0), vec!["TOKEN-1".to_owned()], "{page}");
     }
@@ -238,7 +235,7 @@ fn a_get_that_fails_csrf_recovers_with_one_refetch_and_one_repeat() {
         let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, CAMERAS)]);
         let session = cell("OLD");
         let client = SessionClient::new(&script, session.clone());
-        let result = block_on(client.get::<serde_json::Value>(op, params(op), &query));
+        let result = block_on(client.get::<serde_json::Value>(op, &path_of(op), &query));
         // A body that does not decode as the operation's type is still a recovered call: the replay was answered 200.
         assert!(
             matches!(result, Ok(_) | Err(ApiError::Decode)),

@@ -203,6 +203,9 @@ async fn the_button_shows_and_hides_the_password_and_sending_hides_it() {
                 .await
                 .unwrap();
 
+            // The browser holds a tapped button down for a moment longer. If it lets go between the two events of a key, that key
+            // makes no click.
+            f.wait_for("!document.getElementById('login-reveal').matches(':active')").await.unwrap();
             press(page, "Tab", 9, false).await;
             for pressed in [false, true] {
                 page.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": " ", "code": "Space", "text": " ", "windowsVirtualKeyCode": 32 }))
