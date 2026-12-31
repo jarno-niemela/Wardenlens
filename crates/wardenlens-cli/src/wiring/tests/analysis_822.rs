@@ -1,7 +1,8 @@
 //! #822: the analysis of a camera from its sub stream to the reports, with fake cameras and fake decoders.
 //!
-//! Tests without a child run on paused time. A child needs the real clock, because paused time would run its
-//! deadlines out while it works; those tests wait for what happens and for no time but the restart delay of 1 s.
+//! Tests without a child run on paused time. A child needs real time, and paused time would run its deadlines out while it
+//! works. There are two ways: most of those tests run on the real clock, and wait for what happens and for no time but the
+//! restart delay of 1 s; where the time itself matters, paused time stands still while the child works ([`StandStill`]).
 #![expect(
     clippy::print_stderr,
     reason = "tests: which decoder ran, or that there was none, must be seen"
@@ -26,13 +27,16 @@ use super::live_302::{
     Counters, GUARD, Script, Src, base, camera_with_sub, open_viewer, read_head,
 };
 use super::*;
-use crate::test_support::{ThreadLog, guarded};
+use crate::test_support::{ThreadLog, guarded, guarded_for};
 
 const RUNS: ConnectionState = ConnectionState::Streaming {
     since: MonoMs::from_millis(0),
     prior: None,
 };
 const DOWN: ConnectionState = ConnectionState::INITIAL;
+
+/// The hang guard of the tests that need seconds of real time. The slowest run took 12 s, on a host with a load of 14 to 16.
+const WHOLE_RUN: Duration = Duration::from_mins(5);
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -41,6 +45,37 @@ fn secs(n: u64) -> Duration {
 /// Lets everything run that can. On paused time this ends only when no blocking task runs either.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// While this lives, paused time moves only when the test moves it. Without it tokio moves the time on as soon as nothing
+/// can run, also when a child process still works; so a child has as long as a busy host needs, and no time passes (#908).
+struct StandStill {
+    _until_dropped: std::sync::mpsc::Sender<()>,
+    holds: tokio::task::JoinHandle<()>,
+}
+
+impl StandStill {
+    fn new() -> Self {
+        Self::at_most(Duration::MAX)
+    }
+
+    /// `limit` is real time: a hang guard for a wait that must say what it waited for.
+    fn at_most(limit: Duration) -> Self {
+        let (sender, dropped) = std::sync::mpsc::channel::<()>();
+        // Tokio does not move paused time while a blocking task runs.
+        let holds = tokio::task::spawn_blocking(move || {
+            let _ = dropped.recv_timeout(limit);
+        });
+        Self {
+            _until_dropped: sender,
+            holds,
+        }
+    }
+
+    /// Ends when the limit is over.
+    async fn is_over(&mut self) {
+        (&mut self.holds).await.unwrap();
+    }
 }
 
 // ---- a decoder ----
@@ -296,27 +331,25 @@ async fn an_hour_with_both_streams_makes_the_next_rest_short_whatever_the_decode
     }
 }
 
-/// A camera whose video always makes the decoder complain never gets a result, and an operator has to know.
-#[tokio::test]
-async fn a_warm_up_that_does_not_end_is_logged_after_a_minute() {
-    let log = ThreadLog::start();
-    let body = LOCKSTEP.replace("then head", "then echo damaged >&2; head");
-    let decoder = FakeDecoder::new(&body);
-    let mut camera = Lockstep::new(&decoder);
-    let logged = || {
-        log.matching(&["WARN", "\"warming_up\"", "damage in the video"])
-            .len()
-    };
-    // Each step is shorter than any wait for a silent camera.
-    for step in 0..14 {
-        assert_eq!(camera.second().await, [false; 5]);
-        assert!(step > 11 || logged() == 0, "too early: step {step}");
-        tokio::time::pause();
-        tokio::time::advance(secs(5)).await;
-        tokio::time::resume();
-    }
-    eventually("the line", || async { logged() == 1 }).await;
-    camera.bench.stop().await;
+/// A camera whose video always makes the decoder complain never gets a result, and an operator has to know. The time stands
+/// still while the decoder works, so the minute is one of the video alone.
+#[test]
+fn a_warm_up_that_does_not_end_is_logged_after_a_minute() {
+    guarded_for(WHOLE_RUN, true, || async {
+        let _still = StandStill::new();
+        let log = ThreadLog::start();
+        let body = LOCKSTEP.replace("then head", "then echo damaged >&2; head");
+        let decoder = FakeDecoder::new(&body);
+        let mut camera = Lockstep::new(&decoder);
+        // Each step is shorter than any wait for a silent camera.
+        for step in 0..14 {
+            assert_eq!(camera.second().await, [false; 5]);
+            let lines = log.matching(&["WARN", "\"warming_up\"", "damage in the video"]);
+            assert_eq!(lines.len(), usize::from(step >= 12), "after {} s", step * 5);
+            tokio::time::advance(secs(5)).await;
+        }
+        camera.bench.stop().await;
+    });
 }
 
 /// What the camera answers decides how soon it is asked again; one session is one connection attempt.
@@ -1098,6 +1131,7 @@ async fn a_real_decoder_shows_what_moves() {
 }
 
 mod adversary;
+mod adversary_908;
 mod adversary_r2;
 mod adversary_r3;
 mod lost_video_858;

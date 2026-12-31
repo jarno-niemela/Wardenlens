@@ -145,6 +145,53 @@ async fn a_refused_targets_requests_are_not_counted() {
     r.done();
 }
 
+/// Chrome never says how a request ended whose document was replaced (#908). The top frame is `F`, `G` is one inside it.
+#[tokio::test]
+async fn a_new_document_takes_the_requests_of_the_one_before_it_and_only_those() {
+    let sent = |session: &str, id: &str, frame: &str, loader: &str| {
+        event(
+            "Network.requestWillBeSent",
+            session,
+            &json!({"requestId": id, "type": "Fetch", "frameId": frame, "loaderId": loader,
+                    "request": {"url": format!("http://h/{id}")}}),
+        )
+    };
+    let navigated = |session: &str, frame: &Value| {
+        event("Page.frameNavigated", session, &json!({"frame": frame}))
+    };
+    let top = json!({"id": "F", "loaderId": "new"});
+    let inside = json!({"id": "G", "parentId": "F", "loaderId": "new"});
+    for (frame, left) in [
+        // Of the top frame: what the old documents sent goes, their frames inside included, and a worker's request.
+        (&top, ["F-new", "F2", "G-new", "other"].as_slice()),
+        // Of a frame inside: only its own.
+        (
+            &inside,
+            &["F-new", "F-old", "F2", "G-new", "G2", "worker", "other"],
+        ),
+    ] {
+        let r = rig();
+        for (id, frame, loader) in [
+            ("F-old", "F", "old"),
+            ("F-new", "F", "new"),
+            // The request for the document that comes after this one.
+            ("F2", "F", "F2"),
+            ("G-old", "G", "old"),
+            ("G-new", "G", "new"),
+            ("G2", "G", "G2"),
+            ("worker", "", ""),
+        ] {
+            r.peer.push(&sent("S1", id, frame, loader));
+        }
+        r.peer.push(&sent("S2", "other", "F", "old"));
+        r.peer.push(&navigated("S1", frame));
+        fence(&r.cdp).await;
+        let urls: Vec<String> = left.iter().map(|id| format!("http://h/{id}")).collect();
+        assert_eq!(r.layers.requests_in_flight(), urls, "{frame}");
+        r.done();
+    }
+}
+
 /// A target that detaches takes its requests with it: nothing else would ever end them.
 #[tokio::test]
 async fn a_detached_target_takes_its_requests_and_only_its_own() {

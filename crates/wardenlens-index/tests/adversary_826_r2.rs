@@ -133,7 +133,12 @@ fn child_service() {
                 return;
             }
             match idx.save_learned_mask(&of, view.as_bytes()) {
-                Ok(()) => saved += 1,
+                Ok(()) => {
+                    saved += 1;
+                    if saved == 1 {
+                        println!("SAVED");
+                    }
+                }
                 Err(IndexError::CameraNotRegistered) => {
                     refused += 1;
                     break;
@@ -145,19 +150,41 @@ fn child_service() {
     }
 }
 
+/// The other process. It ends with its test, also when that fails.
+struct Service(std::process::Child);
+
+impl Service {
+    /// Its output is over, so it ends.
+    fn ended(&mut self, before: &str) -> ! {
+        panic!(
+            "the service ended before {before}: {}",
+            self.0.wait().unwrap()
+        );
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn a_running_service_never_gives_the_mask_of_one_view_to_another() {
     use std::io::BufRead as _;
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
     add(&mut idx, "cam1", T);
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_service", "--nocapture"])
         .env(CHILD, &f.path)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut service = Service(child);
+    let out = std::io::BufReader::new(service.0.stdout.take().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in out.lines().map_while(Result::ok) {
@@ -166,17 +193,15 @@ fn a_running_service_never_gives_the_mask_of_one_view_to_another() {
     });
     // A hang guard only.
     let guard = std::time::Duration::from_mins(2);
-    let wait = |child: &mut std::process::Child, what: &str| loop {
+    let wait = |service: &mut Service, what: &str| loop {
         match rx.recv_timeout(guard) {
             Ok(line) if line.contains(what) => return line,
             Ok(_) => {}
-            Err(e) => {
-                let _ = child.kill();
-                panic!("no {what}: {e:?}");
-            }
+            Err(RecvTimeoutError::Timeout) => panic!("no {what} in {guard:?}"),
+            Err(RecvTimeoutError::Disconnected) => service.ended(what),
         }
     };
-    wait(&mut child, "READY");
+    wait(&mut service, "READY");
     let retry = |idx: &mut Index, f: &dyn Fn(&mut Index) -> Result<(), IndexError>| loop {
         match f(idx) {
             Ok(()) => return,
@@ -186,7 +211,24 @@ fn a_running_service_never_gives_the_mask_of_one_view_to_another() {
     };
     let mut previous = registration(&idx, "cam1");
     let mut masks = 0_u32;
-    for n in 1..=300_usize {
+    // The rounds alone give the service no turn on a busy host (#908): they go on until it has saved.
+    let begin = std::time::Instant::now();
+    let mut has_saved = false;
+    for n in 1_usize.. {
+        loop {
+            match rx.try_recv() {
+                Ok(line) => has_saved |= line.contains("SAVED"),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => service.ended("its view was gone"),
+            }
+        }
+        if n > 300 && has_saved {
+            break;
+        }
+        assert!(
+            has_saved || begin.elapsed() < guard,
+            "the service saved nothing in {n} rounds"
+        );
         let view = VIEWS[n % 3];
         // Every way to another view: a path, the caller's word, and remove and add.
         match n % 4 {
@@ -224,8 +266,8 @@ fn a_running_service_never_gives_the_mask_of_one_view_to_another() {
     retry(&mut idx, &|i| {
         i.upsert_camera(&record("cam1", END), &[], ms(T)).map(drop)
     });
-    let counts = wait(&mut child, "COUNTS");
-    assert!(child.wait().unwrap().success());
+    let counts = wait(&mut service, "COUNTS");
+    assert!(service.0.wait().unwrap().success());
     let n: Vec<u32> = counts.split(' ').filter_map(|w| w.parse().ok()).collect();
     assert!(n[0] > 0, "the service saved: {counts}, {masks} seen");
 }

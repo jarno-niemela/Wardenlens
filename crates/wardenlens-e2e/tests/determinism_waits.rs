@@ -289,6 +289,29 @@ async fn the_pages_own_requests_are_counted_and_none_is_left_once_it_has_settled
     .unwrap();
 }
 
+/// A request that is open when its document is replaced has no end that Chrome tells (#908). Here its answer has come, and
+/// the page never reads the body. The next document does not wait for it.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_request_that_the_last_document_left_open_does_not_hold_up_the_next_one() {
+    tokio::time::timeout(GUARD, async {
+        let f = fixture(BODY, &shell_like("later")).await;
+        f.open("/").await.unwrap();
+        f.set_view(800, Theme::Light).await.unwrap();
+        let answered = "fetch('/api/v1/session?left-open').then((r) => { window.__left = r; return r.status; })";
+        assert_eq!(evaluate_promise(&f.page(), answered).await, json!(401));
+        let layers = f.browser().layers();
+        let open = layers.requests_in_flight();
+        assert!(open.len() == 1 && open[0].ends_with("?left-open"), "{open:?}");
+        f.open("/").await.unwrap();
+        f.set_view(900, Theme::Light).await.unwrap();
+        assert_eq!(layers.requests_in_flight(), [""; 0]);
+        f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// The whole sequence of a shot (`Fixture::shot`): the view, the wait, the freeze and the two shots 12 frames
 /// apart. The same view of the same page is the same bytes; the other theme is not.
 #[tokio::test]
