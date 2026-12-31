@@ -130,6 +130,11 @@ fn version_1_is_read_with_the_last_hit_that_it_proves() {
     assert_eq!(read_back, history);
     assert_eq!(read(&bytes::to_bytes(&history)), Ok(history));
 
+    // Hit in 2 slots of the running hour, which is no hour with motion yet.
+    let history = read(&one_cell()).unwrap();
+    assert_eq!(history.day.cells[0].idle, 3);
+    assert_eq!(read(&version_1(&history)), Ok(history));
+
     for length in [4, 38_415, 38_417, MASK_BYTES] {
         let mut other = old.clone();
         other.resize(length, 0);
