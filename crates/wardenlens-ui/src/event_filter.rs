@@ -108,7 +108,7 @@ impl ReadFailure {
                 "There is no camera at this address. The Cameras page lists them all."
             }
             Self::NeedsRestart => {
-                "This camera was added or changed while Wardenlens was running. Restart the service on the server to see its filter."
+                "This camera was added, changed or removed while Wardenlens was running. Restart the service on the server; if the camera still exists, its filter is shown then."
             }
             Self::NoConnection => {
                 "No connection to the server. Check the network of this device and try again."
@@ -257,9 +257,15 @@ impl Page {
     /// The page is seen again. Whether to read now, which is so once if a pause ended meanwhile.
     #[must_use]
     pub fn shown(&mut self) -> bool {
-        self.held
+        let reads = self
+            .held
             .take()
-            .is_some_and(|ticket| self.is_latest(ticket))
+            .is_some_and(|ticket| self.is_latest(ticket));
+        if reads {
+            // Nobody looked in between, so a server that is loading now need not have been loading all the time.
+            self.loading_since = None;
+        }
+        reads
     }
 
     /// Whether nothing newer has begun since `ticket`.
@@ -301,6 +307,7 @@ impl Page {
 
     fn fail(&mut self, failure: ReadFailure) {
         self.failure = Some(failure);
+        self.loading_since = None; // nobody knows what the server did meanwhile
         if !failure.can_retry() {
             (self.mask, self.is_on, self.change) = (None, None, Change::None);
         }

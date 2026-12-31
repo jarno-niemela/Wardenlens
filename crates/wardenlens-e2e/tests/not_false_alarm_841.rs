@@ -187,6 +187,8 @@ async fn an_admin_keeps_an_event_with_the_keyboard() {
         assert_eq!(eval(f, "document.querySelectorAll('.event-mask').length").await, 3, "a link beside each button");
         let described = format!("document.getElementById({}.getAttribute('aria-describedby')).textContent.includes('Garden')", button(3));
         assert_eq!(eval(f, &described).await, true, "which event a screen reader reads");
+        let links = "[...document.querySelectorAll('.event-mask')].map((a) => a.getAttribute('aria-describedby') !== null && a.getAttribute('aria-describedby') === a.closest('.event-card').querySelector('[data-hook=event-real]').getAttribute('aria-describedby'))";
+        assert_eq!(eval(f, links).await, json!([true, true, true]), "the link says the same");
 
         eval(f, &format!("{}.querySelector('a.event-link').focus()", card(3))).await;
         key(f, "Tab", 9, None).await;

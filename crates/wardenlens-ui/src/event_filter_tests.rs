@@ -605,6 +605,32 @@ fn loading_that_lasts_says_what_to_do() {
     assert_eq!(at(loading, NOW), None, "the clock was set back");
 }
 
+/// What was not looked at is not known to have gone on.
+#[test]
+fn the_time_in_which_the_page_was_hidden_or_offline_does_not_count_as_loading() {
+    const LONG: i64 = 180_000;
+    fn look(page: &mut Page, now: i64) -> bool {
+        let ticket = page.read_started().unwrap();
+        page.read_ended(ticket, Ok(unknown(MaskState::Loading)), now);
+        page.long_loading().is_some()
+    }
+    let mut page = Page::default();
+    assert!(!look(&mut page, NOW));
+    let wait = page.read_started().unwrap();
+    assert!(!page.wait_ended(wait, false));
+    assert!(page.shown());
+    assert!(!look(&mut page, NOW + LONG), "the first look since");
+    assert!(!look(&mut page, NOW + 2 * LONG - 1));
+    // Hidden and seen again within one pause: the page has looked all the time.
+    assert!(!page.shown());
+    assert!(look(&mut page, NOW + 2 * LONG));
+    // Nor does the time without a connection.
+    read(&mut page, Err(ReadFailure::NoConnection));
+    assert_eq!(page.long_loading(), None);
+    assert!(!look(&mut page, NOW + 3 * LONG));
+    assert!(look(&mut page, NOW + 4 * LONG));
+}
+
 #[test]
 fn only_an_admin_gets_the_switch() {
     assert!(may_switch("admin"));
