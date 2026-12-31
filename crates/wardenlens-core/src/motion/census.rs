@@ -26,15 +26,15 @@ type Line<T> = [T; FRAME_WIDTH];
 ///
 /// So a change of light is no movement if it is even or fades out across the
 /// picture, as from a cloud or a lamp. The [`Average`](super::Average) marks the
-/// second kind. Whoever stops stays marked for about 1 s to some seconds, less than
-/// with the average.
+/// second kind. Whoever stops stays marked for about 1 s to some seconds. That is
+/// less than with the average if they stand out clearly, and can be more if not.
 ///
 /// # What it takes for movement
 ///
 /// * **Noise in a dark picture.** The band is narrow there. With 8 levels of noise
 ///   a still picture of 30 levels starts events; with 10 levels each frame is a
-///   light step, so the warm-up never ends and nobody is watched. The average is
-///   calm in both. This is raw noise, a codec takes some of it away.
+///   light step, so the warm-up never ends and nobody is watched. The average
+///   stands about twice as much noise. This is raw noise, a codec takes some of it away.
 /// * *The visible edge of a light,* as of a shadow, a window or a beam.
 /// * *Light that takes the texture away:* a place that gets so dark that nothing
 ///   stands out in it any more, or that becomes white. At half the brightness

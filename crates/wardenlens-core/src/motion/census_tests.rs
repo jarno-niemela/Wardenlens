@@ -474,9 +474,10 @@ fn a_faint_person_is_an_event_for_the_average_and_none_for_the_census() {
 
 /// Whoever stops is marked until the background has taken over so much of the
 /// contrast that the rest is in the band. A coat that stands out a lot from a dark
-/// wall is a texture for the background too after a few frames.
+/// wall is a texture for the background too after a few frames. Only if it stands out
+/// clearly is that sooner than with the average.
 #[test]
-fn whoever_stops_is_marked_for_a_shorter_time_than_by_the_average() {
+fn whoever_stops_is_marked_for_a_shorter_time_than_by_the_average_if_they_stand_out() {
     fn marked<M: Method + Default>(wall: u8, coat: u8) -> usize {
         let mut picture = Picture::flat(wall);
         let mut eye = Eye::<M>::new();
@@ -485,9 +486,15 @@ fn whoever_stops_is_marked_for_a_shorter_time_than_by_the_average() {
         let is_marked = |_: &usize| !eye.see(&picture, Order::Steady).is_empty();
         (0..30).take_while(is_marked).count()
     }
-    for (wall, coat, frames) in [(20, 250, 4), (160, 20, 10)] {
-        assert_eq!(marked::<Census>(wall, coat), frames, "{wall} {coat}");
-        assert_eq!(marked::<Average>(wall, coat), 30, "{wall} {coat}");
+    for (wall, coat, census, average) in [
+        (20, 250, 4, 30),
+        (160, 20, 10, 30),
+        // Hardly any contrast.
+        (20, 32, 17, 6),
+        (60, 75, 17, 14),
+    ] {
+        assert_eq!(marked::<Census>(wall, coat), census, "{wall} {coat}");
+        assert_eq!(marked::<Average>(wall, coat), average, "{wall} {coat}");
     }
 }
 

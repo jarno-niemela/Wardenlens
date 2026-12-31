@@ -173,7 +173,8 @@ fn both_methods_follow_their_rule_through_every_disturbance() {
     for number in 0..43 {
         time += 200;
         // Each disturbance has its frame, so that none depends on the dice: a light
-        // step and a mode change once the picture is steady, then the rest.
+        // step once the picture is steady, a mode change while it still settles
+        // after that, then the rest.
         match number {
             34 => time += 801,
             36 => analyser.restart(),
@@ -286,15 +287,16 @@ fn harsh_pictures_with_any_first_order_are_safe() {
 const WARM: usize = 26;
 const SENSITIVITIES: [Sensitivity; 3] = [Sensitivity::Low, Sensitivity::Medium, Sensitivity::High];
 
-/// The frame in which an event starts at each sensitivity. It stops when each has
-/// one.
+/// The frame in which an event starts at each sensitivity, and the light steps: one
+/// has no cells and starts no event, although nearly all were active. It stops when
+/// each sensitivity has an event.
 fn starts<M: Method + Default>(
     frames: usize,
     paint: impl Fn(usize) -> Vec<u8>,
-) -> [Option<usize>; 3] {
+) -> ([Option<usize>; 3], Vec<usize>) {
     let mut detector = Detector::<M>::new();
     let mut rules = SENSITIVITIES.map(|_| MotionRules::new(DurationMs::from_secs(5)));
-    let mut starts = [None; 3];
+    let (mut starts, mut steps) = ([None; 3], Vec::new());
     let first = paint(0);
     for n in 0..frames + WARM {
         let bytes = n.checked_sub(WARM).map_or_else(|| first.clone(), &paint);
@@ -311,12 +313,18 @@ fn starts<M: Method + Default>(
                 *start = n.checked_sub(WARM);
             }
         }
+        if matches!(report.activity, Activity::LightStep(_)) {
+            steps.extend(n.checked_sub(WARM));
+        }
         if starts.iter().all(Option::is_some) {
             break;
         }
     }
-    starts
+    (starts, steps)
 }
+
+/// Neither an event nor a light step.
+const CALM: ([Option<usize>; 3], Vec<usize>) = ([None; 3], Vec::new());
 
 fn real(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap())
@@ -436,13 +444,28 @@ fn noise_in_a_dark_picture_is_an_event_for_the_census_and_none_for_the_average()
     assert_eq!(census.events, [true; 3], "{census:?}");
 }
 
-/// With a little more noise every frame of the warm-up is a light step,
-/// so it never ends and nobody is watched.
+/// With a little more noise every frame is as good as a light step, which starts the
+/// warm-up again. So it never ends and nobody is watched.
 #[test]
 fn noise_in_a_dark_picture_can_keep_the_census_in_its_warm_up() {
     let pictures = noisy_yard(30.0, 10.0);
     assert_eq!(night::<Average>(&pictures), STILL);
-    assert_eq!(night::<Census>(&pictures).valid, 0);
+    let (mut analyser, mut census) = (Analyser::new(), Census::default());
+    for (n, bytes) in pictures.iter().enumerate() {
+        let pending = analyser.begin(frame(bytes), at(200 * u64::try_from(n).unwrap()));
+        let cells = census.step(pending.picture(), pending.order());
+        assert!(n == 0 || cells.len() > 384, "{n} {}", cells.len());
+        assert_eq!(pending.finish(cells).activity, Activity::WarmingUp, "{n}");
+    }
+}
+
+/// In the dark the average stands twice as much noise as the census, but not any
+/// amount.
+#[test]
+fn the_average_stands_twice_the_noise_and_then_never_gets_ready_either() {
+    assert_eq!(night::<Census>(&noisy_yard(30.0, 6.0)), STILL);
+    assert_eq!(night::<Average>(&noisy_yard(30.0, 12.0)), STILL);
+    assert_eq!(night::<Average>(&noisy_yard(30.0, 20.0)).valid, 0);
 }
 
 /// The shadow of a roof or a cloud, or the edge of a beam: 30 % less light on
@@ -456,15 +479,21 @@ fn shade(n: usize, soft: f64) -> Vec<u8> {
 
 #[test]
 fn a_shadow_over_one_side_is_no_movement_if_its_edge_is_wide() {
-    assert_eq!(starts::<Census>(8, |n| shade(n, 32.0)), [None; 3]);
+    assert_eq!(starts::<Census>(8, |n| shade(n, 32.0)), CALM);
 }
 
 /// A known weakness: the edge of the light is texture. The average takes the same
 /// shadow for a light step.
 #[test]
 fn a_shadow_with_a_visible_edge_is_an_event_for_the_census_and_none_for_the_average() {
-    assert_eq!(starts::<Census>(8, |n| shade(n, 8.0)), [Some(3); 3]);
-    assert_eq!(starts::<Average>(8, |n| shade(n, 8.0)), [None; 3]);
+    assert_eq!(
+        starts::<Census>(8, |n| shade(n, 8.0)),
+        ([Some(3); 3], vec![])
+    );
+    assert_eq!(
+        starts::<Average>(8, |n| shade(n, 8.0)),
+        ([None; 3], vec![1])
+    );
 }
 
 /// Half and twice the brightness keep every digit of any texture that does not
@@ -477,7 +506,7 @@ fn half_and_twice_the_brightness_of_a_strong_texture_is_no_movement() {
     let factors = [1.0, 0.5, 1.0, 2.0, 1.4, 0.7];
     let lit = factors.map(|factor| paint(|x, y| blocks[y / 6 * 60 + x / 6] * factor));
     let seen = starts::<Census>(18, |n| lit[n / 3].clone());
-    assert_eq!(seen, [None; 3]);
+    assert_eq!(seen, CALM);
 }
 
 /// The background takes over a strong contrast fast, but not before the event:
@@ -492,6 +521,10 @@ fn somebody_who_appears_and_stands_still_is_an_event() {
             }
             bytes
         };
-        assert_eq!(starts::<Census>(8, view), [Some(3); 3], "{wall} {coat}");
+        assert_eq!(
+            starts::<Census>(8, view),
+            ([Some(3); 3], vec![]),
+            "{wall} {coat}"
+        );
     }
 }

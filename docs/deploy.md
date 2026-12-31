@@ -141,8 +141,8 @@ docker compose exec wardenlens wardenlens camera motion <camera id> --sensitivit
   * **Away from the camera:** somebody who walks away and is already some metres off may not be noticed at all. In the same scene, starting at 8 m, no event started at any sensitivity; with `average` one did.
   * **A camera that sends 2 pictures per second or fewer:** `difference` starts no event, however fast somebody moves.
 * `census` compares the texture of the picture and not its brightness. So light that changes evenly, or on one side and fading out across the picture, is no movement for it. For the second kind,
-  as from a cloud, `average` starts an event. Whoever stops stays marked for about 1 s to some seconds, less than with `average`. What speaks against it:
-  * **Noise in a dark picture counts as movement**, so expect false events at night. With strong noise the method never gets ready, and the camera is not watched. `average` stays calm in both cases.
+  as from a cloud, `average` starts an event. Whoever stops stays marked for about 1 s to some seconds: less than with `average` if they stand out clearly, but it can be more if they do not. What speaks against it:
+  * **Noise in a dark picture counts as movement**, so expect false events at night. With strong noise the method never gets ready, and the camera is not watched. `average` stands about twice as much noise.
     This was calculated with raw noise; the compression in the camera takes some of it away.
   * **It misses somebody who hardly stands out from an even wall**, and no sensitivity removes that. With a sharp outline that is up to 8 levels (of 255) from a dark wall, 12 from a brighter
     one and 14 from a white one; `average` sees them from 11 levels on. A soft outline, as from a cheap lens, strong compression or something close to the camera, needs more: on the brighter wall
