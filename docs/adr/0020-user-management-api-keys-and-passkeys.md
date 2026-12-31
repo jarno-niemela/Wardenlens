@@ -364,7 +364,7 @@ The library that was not chosen: webauthn-rs, with an MPL-2.0 exception and its 
   - The limits do not apply to `host`. **Residual:** an admin who passes fresh checks can create users and act as each of them. 64 users could write over 50,000 rows a day and so wash out the log within hours. That needs
     the password or passkey of an admin, not only a cookie. A merged row does not name the key or passkey; the service log has every single change with its target and object.
 - **Reading:** `GET /api/v1/auth-log`, admins, last event first, `limit` and `cursor`. No route changes or deletes entries. A person with access to the file can.
-- Until #886, changes are logged as today (ADR 0009 section 9). #879 already gives every index function an "actor" argument, so #886 only adds the write.
+- Until #886, changes are logged as today (ADR 0009 section 9). #923 already gives every index function an "actor" argument, so #886 only adds the write.
 
 ## 10. Threats
 
@@ -394,7 +394,7 @@ makes them again, the update one for `revoked, digest, owner_kind, user_id, perm
 |---|---|
 | #877 | none |
 | #878 | `sessions` + `public_id TEXT CHECK (length(public_id) = 16)` with a unique index, + `device TEXT CHECK (length(device) BETWEEN 1 AND 40)`. Existing rows: `lower(hex(randomblob(8)))`; device `NULL` = unknown |
-| #879 | `users` + `must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (.. IN (0,1))` |
+| #923 (first part of #879) | `users` + `must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (.. IN (0,1))` |
 | #882 | `api_tokens` rebuilt: `role` goes; + `owner_kind INTEGER NOT NULL CHECK (owner_kind IN (1,2))` (1 host, 2 user), `user_id INTEGER REFERENCES users(id) ON DELETE CASCADE`, `CHECK ((owner_kind = 1) = (user_id IS NULL))`, `permissions INTEGER NOT NULL CHECK (permissions BETWEEN 1 AND 31)`, `all_cameras INTEGER NOT NULL CHECK (.. IN (0,1))`, `expires_at_ms INTEGER`. New `api_token_cameras(token_id, camera_id)`, both `ON DELETE CASCADE`, primary key on both. Copied: host, role 1 to 15, role 2 to 31, all cameras |
 | #884 | `users` + `password_login INTEGER NOT NULL DEFAULT 1 CHECK (.. IN (0,1))`, `webauthn_handle BLOB CHECK (length(..) = 64)`; `passkeys(id, user_id, credential_id UNIQUE 1..1023 bytes, public_key 1..1024 bytes, alg IN (-8,-7,-257), sign_count, backup_eligible, rp_id, name, created_at_ms, last_used_at_ms)`; `sessions` + `passkey_id REFERENCES passkeys(id) ON DELETE CASCADE` (`NULL` = password) |
 | #886 | `auth_log(id AUTOINCREMENT, at_ms, actor_kind, actor_id, actor_name, action, target_id, target_name, object, n, last_at_ms)`, indexes on `(actor_id, at_ms)` and `(last_at_ms)` |
@@ -438,7 +438,8 @@ These commands do not exist yet, and no ticket has them (see "Downstream tasks")
 |---|---|---|
 | #877 | 1, 2 (role change), 11 | needs nothing else and no migration. The role change ends logins from here on. `docs/deploy.md`: lifetimes, explicit values, going back and restoring by hand |
 | #878 | 2, 3, 11 | + the 1 s poll, the unlock of a changed name, `user logout`, the admin route (it needs no other `/users` route) |
-| #879 | 2, 4, 5, 11 | + fresh check, `user enable`, `--force`, actor argument, second check in the transaction, `while_must_change`, `must_change_password`, `POST /me/password`, `/users/{id}/access`, `GET /me/keys` and `/me/passkeys` (empty lists), the `401` that keeps the cookie; rescue commands in `docs/deploy.md` |
+| #923 (first part of #879) | 2, 4, 11 | the store and the command line: actor argument, second check in the transaction, last active admin, `must_change_password`, generated password, `user enable`, `--force` (refused without it: exit code 5), rescue commands in `docs/deploy.md`. A token as the actor is always refused; the store refuses every change of an admin's session to its own user (`own_account`) |
+| #879 | 2, 4, 5, 11 | + fresh check, `while_must_change`, `POST /me/password`, `/users/{id}/access`, `GET /me/keys` and `/me/passkeys` (empty lists), the `401` that keeps the cookie |
 | #881, then #880 | 4, 5 | #881 is the page only. #880 is blocked by it, or new users would have no page to change their password |
 | #882 | 6, 11 | + the command line, `owner_kind`, shared principal, `CameraScope`; `--revoke-keys` and `revoke_keys` start to act; fills the key lists |
 | #883 | 6 | keys of a disabled user come back when the user is enabled |

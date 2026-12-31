@@ -385,6 +385,21 @@ refuses to start with it. Before `docker compose up -d` with the new image:
    in `docs/config.docker.toml` or in `compose.yaml` is not a declared and mounted secret, so the two cannot drift apart again.
 4. The port is now HTTPS: browsers and scripts that used `http://` on the published port need `https://`.
 
+## Users, and the way back in
+
+The first admin is made on the host: `docker compose run --rm wardenlens user add <name> --role admin`. All `user` commands also work while the service
+runs (`docker compose exec wardenlens wardenlens user ...`), and without any admin. Open video of a user whose logins ended stops within about 30 s.
+
+| what happened | command |
+|---|---|
+| a password is forgotten | `user passwd <name>`: asks for the new one and ends the logins of that user |
+| an admin is disabled | `user enable <name>`: the old password works again; use `user passwd <name>` too if it may be known to others |
+| no admin is left | `user list`, then `user role <name> admin` for a user that exists, or `user add <name> --role admin` |
+| somebody has to go at once | `user disable <name>`, or `user delete <name>` |
+
+`user disable`, `user delete` and `user role` refuse to take away the last active admin (exit code 5). Make another admin first. With `--force` they do it anyway; then only the host can manage users.
+Do not run these commands while an old state directory is being put back; check with `user list` afterwards.
+
 ## How long a login lasts
 
 A browser stays logged in while it is used at least once every 400 days, the longest time a browser keeps a cookie (ADR 0020 section 1). Two keys
@@ -417,12 +432,25 @@ Before, a login ended after 12 h without use and after 7 days at the latest.
 
 ### Going back a version
 
-**The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings does (schema version 9). An older version then stops with
-`index schema version 9 is newer than the supported 8` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
+**The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings (schema version 9) and the one with the mark "must change the
+password" (schema version 10) do. An older version then stops with `index schema version 10 is newer than the supported 9` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
 copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is.
 
-Without a copy, version 9 can be turned back into version 8; only the motion settings are lost. **Only on version 9** (`sqlite3 index.db 'PRAGMA user_version'` prints 9), with the service
+Without a copy, the index can be turned back one version at a time. `sqlite3 index.db 'PRAGMA user_version'` prints the version it has; use only the block for that version. Do it with the service
 stopped, as the owner of the file, and **with `-bail`**: without it `sqlite3` goes on after an error and can store the wrong version, and then no version opens the index.
+
+**From 10 to 9.** Users, passwords, roles and logins stay. Only the mark is lost: a user with a generated password no longer has to change it, and who has seen that password can go on using it.
+
+```sh
+sqlite3 -bail index.db <<'SQL'
+BEGIN;
+ALTER TABLE users DROP COLUMN must_change_password;
+PRAGMA user_version = 9;
+COMMIT;
+SQL
+```
+
+**From 9 to 8.** Only the motion settings are lost.
 
 ```sh
 sqlite3 -bail index.db <<'SQL'
@@ -453,6 +481,7 @@ restored service starts**. The service is stopped, so each command runs in a con
 
 1. `docker compose run --rm wardenlens user list` shows every user and role.
 2. For who should not be there: `docker compose run --rm wardenlens user disable <name>`, or `user delete <name>`. For a wrong role: `user role <name> <viewer|admin>`.
+   If this is the last active admin, the command is refused: first give the right person the role `admin`, or `user enable` them.
 3. `docker compose run --rm wardenlens user passwd <name>` for every user that is left. It asks for the new password and ends the logins of that user.
 4. `docker compose run --rm wardenlens token list`, then `token revoke <id>` in the same form for what should not be there.
 5. `docker compose up -d`.
