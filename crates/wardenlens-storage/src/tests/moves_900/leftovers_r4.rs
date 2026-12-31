@@ -1,7 +1,8 @@
 //! Ticket #906, round 4: everything that may refuse, on both disks, has one share of the actions,
 //! also below the emergency reserve.
 
-use super::refusals::other_files;
+use super::super::fault::count;
+use super::refusals::{fail_writes, other_files};
 use super::*;
 
 fn file_name(n: usize) -> String {
@@ -220,4 +221,74 @@ fn a_quarantine_of_the_archive_that_refuses_leaves_half_of_the_actions_to_its_vi
             assert_eq!(w.lost, 0, "{actions} actions");
         }
     }
+}
+
+/// While writes to the archive fail, a deletion comes before each try to move. In a retry it passes
+/// the video that refused once the half of the actions is spent.
+#[test]
+fn the_deletion_before_a_try_to_move_is_not_held_up_by_a_retry() {
+    let env = Env::new();
+    for n in 0..100 {
+        let camera = if n < 40 { "cam-9" } else { "cam-1" };
+        env.add(camera, n, SEG, Tier::Hot);
+    }
+    let start = Start {
+        hot_cap: 400_000,
+        hot_free: 20_500,
+        hot_floor: 5,
+        arch_cap: 400_000,
+        arch_free: 300_000,
+        actions: 8,
+        ..SMALL
+    };
+    let mut w = World::over(env, &start, 100);
+    fail_writes(&w, true);
+    w.state.lock().unwrap().pinned = vec![(Tier::Hot, "cam-9")];
+    let mut retried = 0;
+    for t in 0..80 {
+        w.record(SEG);
+        let low = w.hot_free() < 20_000;
+        let r = w.tick();
+        if t > 14 {
+            assert!(r.delete_failed <= 4, "tick {t}: {r:?}");
+            assert!(!low || r.deleted > 0, "tick {t}: {r:?}");
+            retried += r.delete_failed;
+        }
+    }
+    assert!(retried >= 8, "{retried}");
+    assert_eq!(w.lost, 0);
+}
+
+/// The space of deleted files comes back late, so that every new plan needs as much as the first.
+/// The quarantine is listed before the plan and once for it, and only as much goes.
+#[test]
+fn a_plan_that_goes_on_giving_up_video_takes_the_quarantine_once_a_tick() {
+    let env = Env::new();
+    for n in 0..30 {
+        env.add("cam-1", n, SEG, Tier::Hot);
+    }
+    quarantine(&env.hot, 20);
+    std::fs::remove_file(env.arch.join(crate::ARCHIVE_MARKER)).unwrap();
+    let start = Start {
+        hot_cap: 400_000,
+        hot_free: 5_000,
+        hot_floor: 2,
+        arch_free: 50_000,
+        ..SMALL
+    };
+    let mut w = World::over_with(env, &start, 30, |mut cfg| {
+        cfg.policy.emergency_reserve_bytes = 8_000;
+        cfg
+    });
+    let other = w.env.hot.join("other");
+    w.state.lock().unwrap().after_unlink = Some(Box::new(move |_| {
+        let len = other.metadata().unwrap().len() + 4_096;
+        std::fs::write(&other, vec![0_u8; usize::try_from(len).unwrap()]).unwrap();
+    }));
+    let lists = count(&w.state, Op::List(Tier::Hot));
+    let r = w.tick();
+    // Two walks of three folders.
+    assert_eq!(count(&w.state, Op::List(Tier::Hot)) - lists, 6, "{r:?}");
+    assert!((2..10).contains(&r.quarantine_evicted), "{r:?}");
+    assert!(r.deleted > 0, "{r:?}");
 }

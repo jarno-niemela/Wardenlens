@@ -161,9 +161,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                     ArchiveStatus::Full | ArchiveStatus::BelowFloor
                 );
             if tick.archive_quarantine.is_none() && needs_space {
-                let files = self
-                    .quarantine(Tier::Archive, self.share.tries(), report)
-                    .files;
+                let files = self.quarantine(Tier::Archive, Tries::Retry, report).files;
                 let found = !files.is_empty();
                 tick.archive_quarantine = Some(files.into_iter().map(Some).collect());
                 if found {
@@ -175,11 +173,11 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
                 let done = std::mem::replace(&mut tick.hot_quarantine_done, true);
                 (!done).then_some(HotNeed::GivenUp(given_up))
             } else {
-                // One that was given up waited for this plan, and goes on waiting while a rolling
-                // buffer has nothing to give up: its files go in place of video.
+                // A retry of one that was given up waited for this plan. It goes on waiting while a
+                // rolling buffer has nothing to give up: the files go in place of video.
                 let quarantine = &self.stuck.hot_quarantine;
                 let rolls = needs_hot_alert(planned.hot, planned.archive, false);
-                let due = quarantine.frozen() && quarantine.retrying() && !rolls;
+                let due = quarantine.retrying() && !rolls;
                 due.then(|| HotNeed::Floor(self.hot_video_bytes()))
             };
             if need.is_some_and(|need| self.evict_hot(&need, current, executed, report)) {

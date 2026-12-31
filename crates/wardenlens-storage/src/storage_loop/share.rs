@@ -10,7 +10,7 @@ use crate::stuck::Tries;
 #[derive(Debug, Default)]
 pub(super) struct Share {
     actions: usize,
-    /// Actions that went to a deletion that did not work.
+    /// Actions that went to a deletion that refused.
     spent: usize,
     /// One action has no half: the tick after such a deletion is for the others.
     rests: bool,

@@ -178,7 +178,8 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
         found
     }
 
-    /// As [`held_back`](Self::held_back), but everything while frozen, unless `tries` lets it in.
+    /// As [`held_back`](Self::held_back), but everything while frozen outside a retry, unless it is
+    /// the last resort.
     pub(crate) fn excluded<'a>(
         &mut self,
         all: impl Iterator<Item = &'a K> + Clone,
@@ -188,12 +189,7 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
     where
         K: 'a,
     {
-        let let_in = match tries {
-            Tries::Sure => false,
-            Tries::Retry => self.retrying(),
-            Tries::LastResort => true,
-        };
-        if self.frozen() && !let_in {
+        if self.frozen() && !self.retrying() && tries != Tries::LastResort {
             return all.cloned().collect();
         }
         self.held_back(all, complete, tries)
@@ -218,7 +214,6 @@ impl<K: Eq + Hash + Clone> Stuck<K> {
             self.failing_ticks = 0;
             if self.failures.contains_key(key) {
                 // The cause is gone: try all of them again, but none twice in a tick.
-                self.failures.remove(key);
                 self.failures.retain(|_, f| f.last == self.tick);
             }
         } else {

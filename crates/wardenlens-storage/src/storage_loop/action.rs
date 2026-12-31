@@ -28,7 +28,7 @@ impl<I: SegmentIndex, F: Fs, U: VolumeUsage> StorageLoop<I, F, U> {
             step.kind,
             Kind::DeleteArchived { .. } | Kind::DeleteQuarantined(_)
         );
-        if effect == Effect::Undeletable || (on_archive && effect == Effect::None) {
+        if effect == Effect::Undeletable {
             self.share.spend();
         }
         if on_archive {
