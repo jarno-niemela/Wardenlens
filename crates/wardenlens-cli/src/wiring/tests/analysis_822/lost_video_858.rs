@@ -76,6 +76,9 @@ fn a_loss_is_complete_again_after_a_decoder_that_gave_too_much() {
 /// The frames of the decoder that gives too much: those of its 1 s of video, and those of the second after it.
 const FLOOD: u64 = 11;
 
+/// How long the time may stand still for one picture or for the end of a child: a hang guard in real time.
+const STILL: Duration = Duration::from_secs(60);
+
 /// The plant moves for 14 s in front of a camera, and then the connection breaks. The analysis alone reports it. Returns
 /// the verdict from before the last two pictures, and from 7 s after the loss, when the lease has run out.
 ///
@@ -112,7 +115,7 @@ async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
         if is_damaged && n == 138 {
             frame = damaged(frame);
         }
-        let still = StandStill::new();
+        let mut still = StandStill::at_most(STILL);
         camera.send(frame).unwrap();
         if n == 90 {
             world.moves(&[EventSource::Analysis]);
@@ -120,9 +123,15 @@ async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
         // ffmpeg gives its first frames for picture 22, and from then on one for every second picture. It holds back 6 to
         // 8 pictures; 2 more are allowed here.
         let due = if n < 24 { 0 } else { (n - 10) / 2 };
-        let came = video.wait_for(|v| v.frames >= u64::from(due)).await;
-        assert!(came.is_ok(), "the decoder has ended");
-        drop(came);
+        let failed = tokio::select! {
+            biased;
+            came = video.wait_for(|v| v.frames >= u64::from(due)) => came.err().map(|_| "the analysis has ended"),
+            () = still.is_over() => Some("they did not come"),
+        };
+        if let Some(why) = failed {
+            let seen = video.borrow().frames;
+            panic!("picture {n}: {due} frames are due, {seen} were seen: {why}");
+        }
         drop(still);
         tokio::time::sleep(ms(100)).await;
     }
@@ -146,7 +155,13 @@ async fn verdicts_of(is_damaged: bool) -> Option<(String, String)> {
 async fn ended(pid: &str) {
     let child = Path::new("/proc").join(pid);
     let waits = move || {
+        let begin = std::time::Instant::now();
         while child.exists() {
+            assert!(
+                begin.elapsed() < STILL,
+                "{} is still there",
+                child.display()
+            );
             std::thread::sleep(ms(5));
         }
     };
@@ -159,20 +174,24 @@ fn damaged(mut frame: Frame) -> Frame {
     frame
 }
 
-/// A real decoder, the analysis, the judge and the engine in one piece.
-#[test]
-fn the_last_picture_before_a_loss_decides_whether_the_event_stays_filtered() {
-    guarded(true, || async {
-        let words = |before: &str, after: &str| (before.to_owned(), after.to_owned());
-        for (is_damaged, after) in [(false, "filtered"), (true, "none")] {
-            let Some(verdicts) = verdicts_of(is_damaged).await else {
-                return;
-            };
+/// A real decoder, the analysis, the judge and the engine in one piece: 14 s of video, and what is left of the event.
+fn is_left(is_damaged: bool, expected: &'static str) {
+    guarded_for(WHOLE_RUN, true, move || async move {
+        if let Some((before, after)) = verdicts_of(is_damaged).await {
             assert_eq!(
-                verdicts,
-                words("filtered usual_motion", after),
-                "{is_damaged}"
+                (before.as_str(), after.as_str()),
+                ("filtered usual_motion", expected)
             );
         }
     });
+}
+
+#[test]
+fn an_event_stays_filtered_when_the_last_picture_before_a_loss_is_sound() {
+    is_left(false, "filtered");
+}
+
+#[test]
+fn an_event_is_shown_when_the_last_picture_before_a_loss_is_damaged() {
+    is_left(true, "none");
 }

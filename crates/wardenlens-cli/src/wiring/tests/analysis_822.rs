@@ -1,7 +1,8 @@
 //! #822: the analysis of a camera from its sub stream to the reports, with fake cameras and fake decoders.
 //!
-//! Tests without a child run on paused time. A child needs the real clock, because paused time would run its
-//! deadlines out while it works; those tests wait for what happens and for no time but the restart delay of 1 s.
+//! Tests without a child run on paused time. A child needs real time, and paused time would run its deadlines out while it
+//! works. There are two ways: most of those tests run on the real clock, and wait for what happens and for no time but the
+//! restart delay of 1 s; where the time itself matters, paused time stands still while the child works ([`StandStill`]).
 #![expect(
     clippy::print_stderr,
     reason = "tests: which decoder ran, or that there was none, must be seen"
@@ -26,13 +27,16 @@ use super::live_302::{
     Counters, GUARD, Script, Src, base, camera_with_sub, open_viewer, read_head,
 };
 use super::*;
-use crate::test_support::{ThreadLog, guarded};
+use crate::test_support::{ThreadLog, guarded, guarded_for};
 
 const RUNS: ConnectionState = ConnectionState::Streaming {
     since: MonoMs::from_millis(0),
     prior: None,
 };
 const DOWN: ConnectionState = ConnectionState::INITIAL;
+
+/// The hang guard of the tests that need seconds of real time. The slowest run took 12 s, on a host with a load of 14 to 16.
+const WHOLE_RUN: Duration = Duration::from_mins(5);
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -47,16 +51,30 @@ async fn settle() {
 /// can run, also when a child process still works; so a child has as long as a busy host needs, and no time passes (#908).
 struct StandStill {
     _until_dropped: std::sync::mpsc::Sender<()>,
+    holds: tokio::task::JoinHandle<()>,
 }
 
 impl StandStill {
     fn new() -> Self {
+        Self::at_most(Duration::MAX)
+    }
+
+    /// `limit` is real time: a hang guard for a wait that must say what it waited for.
+    fn at_most(limit: Duration) -> Self {
         let (sender, dropped) = std::sync::mpsc::channel::<()>();
         // Tokio does not move paused time while a blocking task runs.
-        tokio::task::spawn_blocking(move || dropped.recv());
+        let holds = tokio::task::spawn_blocking(move || {
+            let _ = dropped.recv_timeout(limit);
+        });
         Self {
             _until_dropped: sender,
+            holds,
         }
+    }
+
+    /// Ends when the limit is over.
+    async fn is_over(&mut self) {
+        (&mut self.holds).await.unwrap();
     }
 }
 
@@ -317,7 +335,7 @@ async fn an_hour_with_both_streams_makes_the_next_rest_short_whatever_the_decode
 /// still while the decoder works, so the minute is one of the video alone.
 #[test]
 fn a_warm_up_that_does_not_end_is_logged_after_a_minute() {
-    guarded(true, || async {
+    guarded_for(WHOLE_RUN, true, || async {
         let _still = StandStill::new();
         let log = ThreadLog::start();
         let body = LOCKSTEP.replace("then head", "then echo damaged >&2; head");
