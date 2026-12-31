@@ -178,6 +178,11 @@ impl Evidence {
         self.filter_off >= Some(first)
     }
 
+    /// The mask is in doubt at the last frame.
+    pub(super) fn doubt_mask(&mut self) {
+        self.found(Finding::MaskNotKnown);
+    }
+
     /// Whether the camera is just coming back: the last frame is a warm-up, and none is missing.
     pub(super) const fn is_only_warming_up(&self) -> bool {
         self.is_only_warming_up

@@ -394,6 +394,7 @@ fn every_finding_has_its_verdict_and_an_own_name() {
         (Finding::WideChange, NONE),
         (Finding::SeenOutside, NONE),
         (Finding::Travelled, NONE),
+        (Finding::MaskNotKnown, NONE),
         (Finding::MaskTooLarge, NONE),
         (Finding::UsualMotion, USUAL),
         (Finding::NoEvidence, NONE),

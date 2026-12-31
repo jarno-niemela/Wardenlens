@@ -147,6 +147,12 @@ impl UserAreas {
         self.new_mut(mode).add(cells);
     }
 
+    /// Takes over the new cells of `before`.
+    pub(super) fn keep_new_of(&mut self, before: &Self) {
+        self.new_by_day.add(&before.new_by_day);
+        self.new_in_infrared.add(&before.new_in_infrared);
+    }
+
     /// Forgets those new cells that are not learned any more.
     pub(super) fn keep_new(&mut self, mode: Mode, learned: &CellSet) {
         let new = self.new_mut(mode);

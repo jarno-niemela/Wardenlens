@@ -251,7 +251,7 @@ async fn run(input: Input, engine: mpsc::Sender<FromJudge>, mut asked: Requests)
                 None => return judge.kept,
             },
             // Before the reports: what a user was told to be changed holds for the next frame.
-            done = judge.kept.job() => judge.take(done),
+            done = judge.kept.job() => judge.take(done, &mut out),
             read = reports.next() => match read {
                 Some(Read::Report(arrived)) => {
                     judge.video = reports.video();
@@ -325,10 +325,16 @@ impl Judge {
         }
     }
 
-    /// The areas and the switch may be other ones after this.
-    fn take(&mut self, done: Result<Done, JoinError>) {
+    /// The areas and the switch may be other ones after this, or not known any more. Then what was seen with the mask is in
+    /// doubt; to say so again changes nothing.
+    fn take(&mut self, done: Result<Done, JoinError>, out: &mut Vec<FromJudge>) {
         let ended = self.kept.take(done);
         self.events.heed_areas(self.kept.usable().areas());
+        if !self.kept.is_used() {
+            let mut found = Vec::new();
+            self.events.doubt_mask(&mut found);
+            self.tell(&found, out);
+        }
         if let Some(ended) = ended {
             ended.tell(|| self.look());
         }

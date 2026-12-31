@@ -3,7 +3,9 @@
 //! ```text
 //! start: store --> Loading --> Used, or Unused when an area may be locked
 //! slot ends --> due --> one job at a time --> store          stop: wait for the job, save what is still due
-//! edit of a user --> store --> used from the next frame on (or Loading, when nobody knows what became of the write)
+//! edit of a user --> store --> used from the next frame on
+//!                    |-- no answer for 5 s --> Overdue until there is one
+//!                    `-- nobody knows what became of the write --> Loading
 //! ```
 //!
 //! The judge owns this and is never held up: it only starts a job and looks later what became of it.
@@ -22,7 +24,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use tokio::task::{JoinError, JoinSet};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::motion::{
     EditableAreas, FilterSwitch, MaskEdit, MaskEffect, MaskError, MaskState, MaskUse, MaskView,
@@ -41,6 +43,9 @@ const REPEAT: Duration = Duration::from_hours(1);
 /// No save starts later than this before the end of the stop. One takes 2.5 s at most, and then the index has to close.
 pub(super) const LAST_START: Duration = Duration::from_secs(3);
 
+/// Why a stop saves nothing.
+const NOT_KNOWN: &str = "it is not known which areas are stored";
+
 /// The mask that is used while the real one may not be.
 static NOTHING: LazyLock<MotionMask> = LazyLock::new(MotionMask::new);
 
@@ -49,6 +54,8 @@ static NOTHING: LazyLock<MotionMask> = LazyLock::new(MotionMask::new);
 enum Permission {
     /// What is stored is not known yet, or not any more.
     Loading,
+    /// The same, because the store does not answer an edit. Nothing has to be read if it does.
+    Overdue,
     Used,
     /// Not before the next start.
     Unused(Why),
@@ -85,6 +92,8 @@ pub(super) enum Done {
         has_areas: bool,
     },
     Edited(Result<(), StoreError>),
+    /// The edit on its way has no answer yet, and its caller waits no longer.
+    Late,
 }
 
 /// See the module documentation.
@@ -149,8 +158,13 @@ impl Kept {
     pub(super) fn usable(&self) -> &MotionMask {
         match self.permission {
             Permission::Used => &self.mask,
-            Permission::Loading | Permission::Unused(_) => &NOTHING,
+            Permission::Loading | Permission::Overdue | Permission::Unused(_) => &NOTHING,
         }
+    }
+
+    /// Whether [`usable`](Self::usable) is the real mask. When this ends, what was seen with that mask is in doubt.
+    pub(super) fn is_used(&self) -> bool {
+        self.permission == Permission::Used
     }
 
     /// What is learned, whether it is used or not.
@@ -162,7 +176,7 @@ impl Kept {
     pub(super) fn text(&self, mode: Mode) -> &'static str {
         let filter = self.mask.areas().filter();
         match (self.permission, MaskUse::of(&self.mask, mode)) {
-            (Permission::Loading, _) => "loading",
+            (Permission::Loading | Permission::Overdue, _) => "loading",
             (Permission::Unused(_), _) => "not_used",
             (Permission::Used, _) if filter == FilterSwitch::Off => "off",
             (Permission::Used, MaskUse::Active) => "active",
@@ -190,6 +204,7 @@ impl Kept {
     fn save(&mut self) {
         if self.due == Due::AtSlotEnd
             && self.job.is_empty()
+            && self.permission != Permission::Overdue // it would leave its marks out
             && let Some(place) = self.home.clone()
         {
             (self.due, self.is_urgent) = (Due::No, false);
@@ -209,11 +224,14 @@ impl Kept {
         is_due.then(|| self.mask.areas().clone())
     }
 
-    /// The end of a job or an edit on its way; never when there is none. Cancel-safe.
+    /// The end of a job or an edit on its way, or that this takes too long; never when there is none. Cancel-safe.
     pub(super) async fn job(&mut self) -> Result<Done, JoinError> {
+        let until = self.editing.as_ref().map(|editing| editing.until);
+        let until = until.filter(|_| self.is_used());
         tokio::select! {
             biased;
             result = Editing::end(&mut self.editing) => Ok(Done::Edited(result)),
+            () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => Ok(Done::Late),
             Some(done) = self.job.join_next() => done,
         }
     }
@@ -221,7 +239,7 @@ impl Kept {
     /// Returns the edit that has ended with this, if one has.
     pub(super) fn take(&mut self, done: Result<Done, JoinError>) -> Option<Ended> {
         let ended = self.settle(done);
-        if self.permission == Permission::Used
+        if self.is_used()
             && let Some(place) = self.place.clone().filter(Place::is_unsure)
         {
             self.permission = Permission::Loading;
@@ -233,6 +251,12 @@ impl Kept {
     fn settle(&mut self, done: Result<Done, JoinError>) -> Option<Ended> {
         match done {
             Ok(Done::Edited(result)) => return self.edited(result),
+            Ok(Done::Late) => {
+                self.permission = Permission::Overdue;
+                if let Some(editing) = &self.editing {
+                    editing.change.is_late();
+                }
+            }
             Ok(Done::Loaded(Some(stored))) => self.loaded(*stored),
             Ok(Done::Saved { result: Ok(()), .. }) => {
                 if self.is_urgent {
@@ -291,7 +315,9 @@ impl Kept {
         not_analysed: Option<NotAnalysed>,
     ) -> Result<MaskView, MaskError> {
         let state = match self.permission {
-            Permission::Loading | Permission::Unused(Why::NotRead) => MaskState::Loading,
+            Permission::Loading | Permission::Overdue | Permission::Unused(Why::NotRead) => {
+                MaskState::Loading
+            }
             Permission::Unused(Why::AreasUnreadable) => MaskState::AreasUnreadable,
             Permission::Unused(Why::OtherView) => return Err(MaskError::OtherView),
             Permission::Used => {
@@ -330,7 +356,9 @@ impl Kept {
 
     fn check(&self, edit: &MaskEdit) -> Result<Place, MaskError> {
         match self.permission {
-            Permission::Loading | Permission::Unused(Why::NotRead) => Err(MaskError::Loading),
+            Permission::Loading | Permission::Overdue | Permission::Unused(Why::NotRead) => {
+                Err(MaskError::Loading)
+            }
             Permission::Unused(Why::AreasUnreadable) => Err(MaskError::AreasUnreadable),
             Permission::Unused(Why::OtherView) => Err(MaskError::OtherView),
             Permission::Used => {
@@ -347,6 +375,9 @@ impl Kept {
     /// The store has answered: uses the edit if it is stored.
     fn edited(&mut self, result: Result<(), StoreError>) -> Option<Ended> {
         let editing = self.editing.take()?;
+        if self.permission == Permission::Overdue {
+            self.permission = Permission::Used; // unless it has to be read again, which `take` looks for
+        }
         let result = result.map_err(|error| refusal(&error));
         match result {
             Ok(()) => {
@@ -365,7 +396,7 @@ impl Kept {
 
     fn loaded(&mut self, stored: Known) {
         if self.knows_learned {
-            self.restore(stored.areas);
+            self.restore(stored.areas, MotionMask::reread_areas, Due::AtSlotEnd);
             let mask = self.text(Mode::Day);
             tracing::info!(camera = %self.camera, mask, "the areas drawn by hand were read again");
             return;
@@ -386,7 +417,7 @@ impl Kept {
             self.mask = mask;
             self.due = Due::No;
         }
-        self.restore(stored.areas);
+        self.restore(stored.areas, MotionMask::restore_areas, Due::AtStop);
         let cells = |mode| self.mask.area(mode).len();
         tracing::info!(
             camera = %self.camera,
@@ -399,17 +430,22 @@ impl Kept {
         );
     }
 
-    /// Takes the areas as they are stored.
-    fn restore(&mut self, areas: Result<UserAreas, String>) {
+    /// Takes the areas as they are stored, with `put`. If they are not the same after that they are `due`.
+    fn restore(
+        &mut self,
+        areas: Result<UserAreas, String>,
+        put: fn(&mut MotionMask, UserAreas) -> bool,
+        due: Due,
+    ) {
         let unsure = self.unsure.take();
         self.permission = match areas {
             Ok(areas) => {
                 if let Some(change) = unsure.filter(|change| change.areas == areas) {
                     change.log();
                 }
-                if self.mask.restore_areas(areas) {
+                if put(&mut self.mask, areas) {
                     self.are_areas_due = true;
-                    self.due = self.due.max(Due::AtStop);
+                    self.due = self.due.max(due);
                 }
                 Permission::Used
             }
@@ -456,7 +492,12 @@ impl Kept {
             let _ = self.take(Ok(Done::Edited(result))); // nobody listens any more
         }
         if self.permission == Permission::Loading {
-            return; // what is stored is better than what was learned since
+            // What is stored is better than what was learned since. The job is the read, and a save if there is another one.
+            let has_more = self.due > Due::No || self.job.len() > 1;
+            if self.knows_learned && has_more {
+                self.lost(NOT_KNOWN);
+            }
+            return;
         }
         // A save on its way ends first, or it could replace the newer one.
         while !self.job.is_empty() && self.permission != Permission::Loading {
@@ -466,7 +507,7 @@ impl Kept {
             self.take(done);
         }
         if self.permission == Permission::Loading {
-            return self.lost("it is not known which areas are stored");
+            return self.lost(NOT_KNOWN);
         }
         let Some(place) = self.home.take().filter(|_| self.due > Due::No) else {
             return;

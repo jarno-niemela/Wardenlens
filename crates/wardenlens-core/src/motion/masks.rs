@@ -135,6 +135,7 @@ pub struct MaskEdit {
     /// Who it is, for the log: a kind and an id, never a name or a secret. Every stored change leaves
     /// a line with it and the camera, written where the result of the store is known: also when
     /// nobody waits for the answer any more, or it was [`MaskError::NotKnownYet`].
+    /// If the service stops before the result is known, a warning that says as much is all there is.
     pub by: String,
 }
 

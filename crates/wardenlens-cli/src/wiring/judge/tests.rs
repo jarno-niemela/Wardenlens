@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use wardenlens_core::camera::StreamSet;
 use wardenlens_core::events::{
     Arrival, EnginePolicy, Event, EventId, EventKind, EventLister, EventSource, RawSignal,
@@ -33,6 +33,7 @@ use crate::test_support::ThreadLog;
 
 mod adversary_824;
 mod adversary_858;
+mod adversary_920;
 mod areas_920;
 mod faults;
 pub(in crate::wiring) mod kept;

@@ -30,6 +30,9 @@ pub enum Finding {
     /// Doubt: something lately travelled inside the mask, as far as what never teaches the
     /// mask: 4 cells. Cloth and plants stay in their place.
     Travelled,
+    /// Doubt: from this frame on nobody knows whether the mask is what the user wants
+    /// ([`MotionJudge::doubt_mask`](super::MotionJudge::doubt_mask)).
+    MaskNotKnown,
     /// Doubt: the mask covers too much of the picture
     /// ([`MaskUse::TooLarge`](super::MaskUse::TooLarge)).
     MaskTooLarge,
@@ -63,6 +66,7 @@ impl Finding {
             | Self::WideChange
             | Self::SeenOutside
             | Self::Travelled
+            | Self::MaskNotKnown
             | Self::MaskTooLarge
             | Self::FilterOff
             | Self::NoEvidence => Verdict::None,
@@ -91,6 +95,7 @@ impl Finding {
             Self::WideChange => "wide_change",
             Self::SeenOutside => "seen_outside",
             Self::Travelled => "travelled",
+            Self::MaskNotKnown => "mask_not_known",
             Self::MaskTooLarge => "mask_too_large",
             Self::FilterOff => "filter_off",
             Self::UsualMotion => "usual_motion",
@@ -105,7 +110,7 @@ impl Finding {
 /// these frames belongs to the event, so one number per finding answers for
 /// every event, whenever it began.
 #[derive(Debug, Clone)]
-pub(super) struct Findings([(Finding, Option<u64>); 11]);
+pub(super) struct Findings([(Finding, Option<u64>); 12]);
 
 impl Findings {
     /// In the order in which they decide: what is real, then any doubt, then what
@@ -121,6 +126,7 @@ impl Findings {
         (Finding::WideChange, None),
         (Finding::SeenOutside, None),
         (Finding::Travelled, None),
+        (Finding::MaskNotKnown, None),
         (Finding::MaskTooLarge, None),
         (Finding::UsualMotion, None),
     ]);

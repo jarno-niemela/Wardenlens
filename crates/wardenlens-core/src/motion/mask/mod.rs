@@ -299,6 +299,16 @@ impl MotionMask {
         self.areas != stored
     }
 
+    /// The same for a mask that goes on, when it was not known any more what is stored: a cell
+    /// that has become new since the last time is still new.
+    #[must_use = "they may have to be stored"]
+    pub fn reread_areas(&mut self, mut areas: UserAreas) -> bool {
+        let stored = areas.clone();
+        areas.keep_new_of(&self.areas);
+        let _ = self.restore_areas(areas);
+        self.areas != stored
+    }
+
     /// Makes the marks and what is learned agree.
     fn settle_areas(&mut self) {
         self.areas.pass_to(self.history.block);

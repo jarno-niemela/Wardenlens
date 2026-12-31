@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::motion::{
     AreaMark, AreasEdit, FilterSwitch, MaskEdit, MaskError, MaskView, UserAreas,
 };
 
+use super::port::LIMIT;
 use super::store::{Place, StoreError};
 
 /// What a caller gets.
@@ -28,6 +30,8 @@ impl Claim {
 /// An edit that waits to begin.
 pub(super) struct Asked {
     pub(super) edit: MaskEdit,
+    /// The caller waits until then.
+    until: Instant,
     claim: Claim,
     answer: oneshot::Sender<Look>,
 }
@@ -43,6 +47,9 @@ impl Asked {
         let ((sender, answer), claim) = (oneshot::channel(), Claim::default());
         let asked = Self {
             edit,
+            until: Instant::now()
+                .checked_add(LIMIT)
+                .unwrap_or_else(Instant::now),
             claim: claim.clone(),
             answer: sender,
         };
@@ -70,6 +77,7 @@ impl Asked {
             Editing {
                 task: tokio::spawn(store(place, change.clone())),
                 edit: self.edit.areas,
+                until: self.until,
                 change,
                 answer: self.answer,
             }
@@ -98,6 +106,8 @@ impl Drop for Waiter {
 pub(super) struct Editing {
     task: JoinHandle<Result<(), StoreError>>,
     pub(super) edit: AreasEdit,
+    /// Without an answer until then, nobody is told any more what became of it.
+    pub(super) until: Instant,
     pub(super) change: Change,
     pub(super) answer: oneshot::Sender<Look>,
 }
@@ -109,7 +119,8 @@ impl Editing {
             Some(editing) => match (&mut editing.task).await {
                 Ok(result) => result,
                 Err(error) => {
-                    tracing::error!(camera = %editing.change.camera, by = editing.change.by, is_panic = error.is_panic(), "storing a change of the motion mask has failed");
+                    tracing::error!(camera = %editing.change.camera, is_panic = error.is_panic(), "storing a change of the motion mask has failed");
+                    editing.change.has_no_answer(&StoreError::Unfinished);
                     Err(StoreError::Unfinished)
                 }
             },
@@ -123,12 +134,7 @@ async fn store(place: Place, change: Change) -> Result<(), StoreError> {
     let result = place.save_edit(&change.areas).await;
     match &result {
         Ok(()) => change.log(),
-        Err(error) => tracing::warn!(
-            camera = %change.camera,
-            by = change.by,
-            error = %error,
-            "no answer of the store says that a change of the motion mask is stored"
-        ),
+        Err(error) => change.has_no_answer(error),
     }
     result
 }
@@ -161,15 +167,49 @@ pub(super) struct Change {
 impl Change {
     /// A large area can blind a camera, so everybody who draws one is named.
     pub(super) fn log(&self) {
-        let cells = |mark| self.areas.cells(mark).len();
+        let [added, removed, locked] = self.cells();
         tracing::info!(
             camera = %self.camera,
             by = self.by,
-            added = cells(AreaMark::Added),
-            removed = cells(AreaMark::Removed),
-            locked = cells(AreaMark::Locked),
-            filter = self.areas.filter() == FilterSwitch::On,
+            added,
+            removed,
+            locked,
+            filter = self.is_filter_on(),
             "the motion mask was changed"
         );
+    }
+
+    /// It may be stored all the same, and the service may stop before it knows. So this line says all that the other would.
+    fn has_no_answer(&self, error: &StoreError) {
+        let [added, removed, locked] = self.cells();
+        tracing::warn!(
+            camera = %self.camera,
+            by = self.by,
+            added,
+            removed,
+            locked,
+            filter = self.is_filter_on(),
+            error = %error,
+            "no answer of the store says that a change of the motion mask is stored"
+        );
+    }
+
+    /// One of the two lines above follows.
+    pub(super) fn is_late(&self) {
+        tracing::warn!(
+            camera = %self.camera,
+            by = self.by,
+            "the store has not answered a change of the motion mask for 5 s; nothing is filtered for this camera until it does"
+        );
+    }
+
+    /// How many are added, removed and locked.
+    fn cells(&self) -> [u32; 3] {
+        [AreaMark::Added, AreaMark::Removed, AreaMark::Locked]
+            .map(|mark| self.areas.cells(mark).len())
+    }
+
+    fn is_filter_on(&self) -> bool {
+        self.areas.filter() == FilterSwitch::On
     }
 }

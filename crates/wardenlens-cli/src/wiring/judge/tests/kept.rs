@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::Semaphore;
 use wardenlens_core::motion::UserAreas;
 use wardenlens_index::{AreasRevision, IndexError, MaskAreas};
 
@@ -13,6 +12,7 @@ use super::super::store::{Answer, Areas, LONGEST_TURN, Place, StoreError, Stored
 use super::*;
 
 mod adversary_827;
+mod adversary_920;
 mod edits_920;
 
 const SLOT: Duration = Duration::from_mins(5);

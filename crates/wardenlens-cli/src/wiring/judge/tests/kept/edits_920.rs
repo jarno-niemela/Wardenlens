@@ -69,6 +69,192 @@ async fn a_change_that_has_begun_goes_on_without_its_caller() {
     }
 }
 
+/// After 5 s nobody is told any more what the write did, so the state is "loading" until the store has answered: with the new
+/// areas, or with the old ones if it refuses. Nothing is saved without its marks meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_change_without_an_answer_for_5_s_counts_as_loading() {
+    for is_refused in [false, true] {
+        let log = ThreadLog::start();
+        let store = slow_areas();
+        let known = stored_mask(learned().to_bytes());
+        store.loads.lock().unwrap().push_back(Ok(known));
+        if is_refused {
+            store.area_failures.lock().unwrap().push_back(in_use());
+        }
+        let mut desk = Desk::ready(&store).await;
+        let (asked, _caller) = desk.asks(&[(LOCKED, area(3, 8, 8, 7))], FilterSwitch::On);
+        desk.kept.begin(asked);
+        let is_loading =
+            |desk: &Desk| desk.kept.view(None, None).unwrap().state == MaskState::Loading;
+        desk.wait(Duration::from_millis(4_998)).await;
+        assert!(!is_loading(&desk) && !desk.kept.usable().area(Mode::Day).is_empty());
+        assert_eq!(desk.kept.text(Mode::Day), "active");
+        desk.wait(Duration::from_millis(4)).await;
+        assert!(is_loading(&desk) && desk.kept.usable().area(Mode::Day).is_empty());
+        assert_eq!(desk.kept.text(Mode::Day), "loading");
+        assert_eq!(
+            log.matching(&["WARN", "camera=cam-a ", "by=\"user 7\"", "for 5 s"])
+                .len(),
+            1
+        );
+        desk.show(true);
+        desk.wait(FRAME).await;
+        assert_eq!(store.saved().len(), 0);
+        store.areas_gate.add_permits(9);
+        desk.wait(FRAME).await;
+        assert!(!is_loading(&desk) && desk.kept.is_free());
+        assert_eq!(desk.kept.usable().area(Mode::Day).is_empty(), !is_refused);
+        assert_eq!(store.calls.lock().unwrap()[0], Call::Load);
+        assert!(!store.calls.lock().unwrap()[1..].contains(&Call::Load));
+        desk.slot(false).await;
+        assert_eq!(store.saved().len(), 1, "it was only late");
+    }
+}
+
+/// A save that breaks off while a change is late says nothing about the areas.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_fails_while_a_change_is_late_does_not_end_the_filtering() {
+    let store = slow_areas();
+    let mut desk = Desk::ready(&store).await;
+    let (asked, _caller) = desk.asks(&[], FilterSwitch::Off);
+    desk.kept.begin(asked);
+    desk.wait(LIMIT + FRAME).await;
+    let failure = tokio::spawn(async { panic!("synthetic") });
+    let failure: Result<Done, _> = failure.await.map(|()| Done::Loaded(None));
+    desk.kept.take(failure);
+    desk.wait(FRAME).await;
+    assert_eq!(desk.kept.text(Mode::Day), "loading");
+    store.areas_gate.add_permits(1);
+    desk.wait(FRAME).await;
+    assert_eq!(desk.kept.text(Mode::Day), "off");
+}
+
+/// The change is stored, its answer is lost, and it knows nothing of the place that has become new. The place is still new after
+/// the read and is stored again without waiting for the stop, also with the filter off: only the page says nothing then.
+#[tokio::test(start_paused = true)]
+async fn a_new_place_is_kept_over_a_reread_whatever_the_filter_is() {
+    for filter in [FilterSwitch::On, FilterSwitch::Off] {
+        let mut mask = learned();
+        let areas = |mask: &MotionMask, number| {
+            Areas::Some(MaskAreas {
+                bytes: mask.areas().to_bytes(),
+                revision: AreasRevision::new(number),
+            })
+        };
+        let mut first = stored_mask(mask.to_bytes());
+        first.areas = areas(&mask, 1);
+        let new = mask.new_cells(Mode::Day);
+        assert!(!new.is_empty() && mask.see(Mode::Day, &new));
+        mask.edit_areas(&edit_of(&[], filter));
+        let mut second = stored_mask(mask.to_bytes());
+        second.areas = areas(&mask, 2);
+        let store = FakeStore::new(vec![Ok(first), Ok(second)], vec![]);
+        let mut desk = Desk::ready(&store).await;
+        let failure = StoreError::Unfinished;
+        store.area_failures.lock().unwrap().push_back(failure);
+        let (asked, _caller) = desk.asks(&[], filter);
+        desk.kept.begin(asked);
+        desk.wait(FRAME).await;
+        assert_eq!(desk.kept.usable().areas().filter(), filter);
+        assert_eq!(desk.kept.mask().new_cells(Mode::Day), new);
+        let view = desk.kept.view(None, None).unwrap();
+        let is_told = view.learned_by_day.iter().any(|area| area.is_new);
+        assert_eq!(is_told, filter == FilterSwitch::On);
+        desk.slot(false).await;
+        assert_eq!(
+            *store.areas.lock().unwrap(),
+            [desk.kept.mask().areas().clone()]
+        );
+    }
+}
+
+const LOST: &[&str] = &[
+    "WARN",
+    "camera=cam-a ",
+    "what was learned since the last save is lost",
+];
+
+/// A change has no answer and the service stops: something learned is lost only if a slot has ended since the last save.
+#[tokio::test(start_paused = true)]
+async fn a_stop_after_a_change_without_an_answer_tells_what_is_lost() {
+    for (has_learned, is_read_again) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let log = ThreadLog::start();
+        let store = FakeStore::new(vec![Ok(nothing()), Err(in_use())], vec![]);
+        let failure = StoreError::Unfinished;
+        store.area_failures.lock().unwrap().push_back(failure);
+        let mut desk = Desk::ready(&store).await;
+        if has_learned {
+            desk.show(false);
+        }
+        let (asked, _caller) = desk.asks(&[], FilterSwitch::Off);
+        desk.kept.begin(asked);
+        if is_read_again {
+            desk.wait(FRAME).await;
+            assert_eq!(desk.kept.text(Mode::Day), "loading");
+        }
+        desk.kept.finish(soon()).await;
+        assert_eq!(store.saved().len(), 0);
+        let lines = log.matching(LOST).len();
+        assert_eq!(lines, usize::from(has_learned), "{is_read_again}");
+    }
+    // Before the first read is over nothing is known, so nothing is lost.
+    let log = ThreadLog::start();
+    let store = FakeStore::new(vec![Err(in_use())], vec![]);
+    let mut desk = Desk::ready(&store).await;
+    desk.show(true);
+    desk.kept.finish(soon()).await;
+    assert_eq!(log.matching(LOST).len(), 0);
+}
+
+/// If the change is stored after all and nobody can say so any more, this line is all there is.
+#[tokio::test(start_paused = true)]
+async fn the_warning_of_a_change_without_an_answer_says_what_it_was() {
+    let log = ThreadLog::start();
+    let store = FakeStore::new(vec![], vec![]);
+    let failure = StoreError::Unfinished;
+    store.area_failures.lock().unwrap().push_back(failure);
+    let mut desk = Desk::ready(&store).await;
+    let marks = [
+        (AreaMark::Added, area(0, 0, 3, 1)),
+        (AreaMark::Removed, area(5, 5, 2, 1)),
+        (LOCKED, area(9, 9, 1, 1)),
+    ];
+    let (asked, _caller) = desk.asks(&marks, FilterSwitch::Off);
+    desk.kept.begin(asked);
+    desk.wait(FRAME).await;
+    let line = [
+        "WARN",
+        "no answer of the store",
+        "camera=cam-a ",
+        "by=\"user 7\"",
+        "added=3 ",
+        "removed=2 ",
+        "locked=1 ",
+        "filter=false",
+    ];
+    assert_eq!(log.matching(&line).len(), 1, "{}", log.text());
+}
+
+/// A bug in the store: nobody knows what is stored, and the log says what it was.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_breaks_off_is_read_again() {
+    let log = ThreadLog::start();
+    let store = FakeStore::new(vec![], vec![]);
+    store.areas_gate.close(); // its write panics
+    let mut desk = Desk::ready(&store).await;
+    let (asked, caller) = desk.asks(&[(LOCKED, area(9, 9, 1, 1))], FilterSwitch::Off);
+    desk.kept.begin(asked);
+    let answer = tokio::spawn(caller.answer(LIMIT));
+    desk.wait(FRAME).await;
+    assert_eq!(answer.await.unwrap(), Err(MaskError::NotKnownYet));
+    assert_eq!(*store.calls.lock().unwrap(), [Call::Load, Call::Load]);
+    let failed = ["ERROR", "camera=cam-a ", "is_panic=true"];
+    assert_eq!(log.matching(&failed).len(), 1);
+    let change = ["WARN", "by=\"user 7\"", "locked=1 ", "filter=false"];
+    assert_eq!(log.matching(&change).len(), 1, "{}", log.text());
+}
+
 /// The task of the camera is gone, but what the user did is stored and has its line.
 #[tokio::test(start_paused = true)]
 async fn a_change_outlives_the_task_of_the_camera() {
@@ -226,6 +412,7 @@ async fn areas_that_were_not_saved_are_saved_with_the_next_slot() {
 /// The areas have to be read again, and the service stops before that: what is learned is not saved without them.
 #[tokio::test(start_paused = true)]
 async fn a_stop_while_the_areas_are_not_known_saves_nothing() {
+    let log = ThreadLog::start();
     let store = slow_areas();
     let failure = StoreError::Unfinished;
     store.area_failures.lock().unwrap().push_back(failure);
@@ -240,6 +427,7 @@ async fn a_stop_while_the_areas_are_not_known_saves_nothing() {
     store.gate.add_permits(9);
     desk.kept.finish(soon()).await;
     assert_eq!(store.saved().len(), 1);
+    assert_eq!(log.matching(LOST).len(), 1);
 
     // The save on its way is the one that has no answer.
     let store = slow_areas();
@@ -254,6 +442,7 @@ async fn a_stop_while_the_areas_are_not_known_saves_nothing() {
     store.areas_gate.add_permits(9);
     desk.kept.finish(soon()).await;
     assert_eq!(store.saved().len(), 0);
+    assert_eq!(log.matching(LOST).len(), 2);
 }
 
 /// The stored areas name a new place that the camera does not know, because what it learned is lost.

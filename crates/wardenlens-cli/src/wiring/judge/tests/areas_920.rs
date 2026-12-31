@@ -399,10 +399,30 @@ struct Loses {
     table: MaskTable,
     is_stored: bool,
     is_lost: std::sync::atomic::AtomicBool,
+    /// The first answer never comes, instead of a failure.
+    hangs: bool,
+    /// Only so many reads get an answer.
+    reads: Semaphore,
+}
+
+impl Loses {
+    fn new(base: &Base, is_stored: bool) -> Self {
+        Self {
+            table: MaskTable(base.index.clone()),
+            is_stored,
+            is_lost: false.into(),
+            hangs: false,
+            reads: Semaphore::new(1_000),
+        }
+    }
 }
 
 impl MaskStore for Loses {
     fn load(&self, of: &Registration) -> Answer<Stored> {
+        let Ok(turn) = self.reads.try_acquire() else {
+            return Box::pin(std::future::pending());
+        };
+        turn.forget();
         self.table.load(of)
     }
 
@@ -420,10 +440,13 @@ impl MaskStore for Loses {
             return self.table.save_areas(of, expected, areas);
         }
         let write = self.table.save_areas(of, expected, areas);
-        let is_stored = self.is_stored;
+        let (is_stored, hangs) = (self.is_stored, self.hangs);
         Box::pin(async move {
             if is_stored {
                 write.await?;
+            }
+            if hangs {
+                std::future::pending::<()>().await;
             }
             let (op, code) = ("save mask areas", None);
             Err(StoreError::Index(IndexError::CommitFailed { op, code }))
@@ -447,11 +470,7 @@ async fn a_change_without_an_answer_is_read_again_before_anything_is_filtered() 
         let base = Base::new();
         let of = base.registration("cam-a").await;
         base.save(&of, &learned()).await;
-        let store = Loses {
-            table: MaskTable(base.index.clone()),
-            is_stored,
-            is_lost: false.into(),
-        };
+        let store = Loses::new(&base, is_stored);
         let cameras = vec![("cam-a", MotionMask::new(), Some(of))];
         let policy = EnginePolicy::default();
         let mut world = World::on(base, cameras, policy, Some(Arc::new(store))).await;
@@ -469,6 +488,70 @@ async fn a_change_without_an_answer_is_read_again_before_anything_is_filtered() 
         let _ = world.change(&[], Off).await.unwrap();
         assert_eq!(changed().len(), usize::from(is_stored) + 1);
         world.stop().await;
+    }
+}
+
+/// The mask that hid an event, or would hide it, is in doubt from the moment on in which nobody knows any more what is stored.
+/// The event is shown at once, without another frame, and lost video does not call it complete.
+#[tokio::test(start_paused = true)]
+async fn what_the_old_mask_has_hidden_is_shown_once_nobody_knows_what_is_stored() {
+    const OURS: EventSource = EventSource::Analysis;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum When {
+        Hidden,
+        ThenLost,
+        AfterLost,
+        OpensAfter,
+    }
+    for hangs in [false, true] {
+        for when in [
+            When::Hidden,
+            When::ThenLost,
+            When::AfterLost,
+            When::OpensAfter,
+        ] {
+            let base = Base::new();
+            let of = base.registration("cam-a").await;
+            base.save(&of, &learned()).await;
+            let store = Loses {
+                hangs,
+                reads: Semaphore::new(1),
+                ..Loses::new(&base, true)
+            };
+            let cameras = vec![("cam-a", MotionMask::new(), Some(of))];
+            let policy = EnginePolicy::default();
+            let mut world = World::on(base, cameras, policy, Some(Arc::new(store))).await;
+            world.play(&quiet(20)).await;
+            if when != When::OpensAfter {
+                world.moves(&[OURS]);
+            }
+            world.play(&plant(20)).await;
+            if when == When::AfterLost {
+                world.nothing(2_000).await;
+            }
+            let before = world.told().await.pop();
+            let is_hidden = before.is_some_and(|t| t.2 == USUAL);
+            assert_eq!(is_hidden, when != When::OpensAfter, "{hangs} {when:?}");
+            let page = user(&world.look().await.unwrap()).revision.clone();
+            let locked = wanted(&page, &[(AreaMark::Locked, at_the_plant())], On);
+            let port = world.masks.clone();
+            let answer = tokio::spawn(async move { port.edit(&cam("cam-a"), locked).await });
+            if hangs && when != When::AfterLost {
+                world.play(&plant(26)).await; // 5.2 s
+            }
+            assert_eq!(answer.await.unwrap(), Err(MaskError::NotKnownYet));
+            assert_eq!(world.look().await.unwrap().state, MaskState::Loading);
+            match when {
+                When::Hidden | When::AfterLost => {}
+                When::ThenLost => world.nothing(20_000).await,
+                When::OpensAfter => world.moves(&[OURS]),
+            }
+            let last = world.told().await.pop().map(|t| t.2);
+            assert_eq!(last.as_deref(), Some("none"), "{hangs} {when:?}");
+            world.nothing(20_000).await;
+            assert!(world.told().await.iter().all(|t| t.2 != USUAL));
+            world.stop().await;
+        }
     }
 }
 

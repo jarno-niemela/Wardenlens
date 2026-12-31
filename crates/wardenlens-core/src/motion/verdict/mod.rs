@@ -82,6 +82,8 @@ mod filter_tests;
 #[cfg(test)]
 mod naive_tests;
 #[cfg(test)]
+mod not_known_tests;
+#[cfg(test)]
 mod people_tests;
 #[cfg(test)]
 mod rule_tests;
@@ -287,6 +289,19 @@ impl MotionJudge {
     pub fn heed_areas(&mut self, areas: &UserAreas) {
         if areas.filter() == FilterSwitch::Off {
             self.evidence.see_filter_off();
+        }
+    }
+
+    /// Nobody knows any more whether the mask is what the user wants. What was seen with it up
+    /// to now filters no event: one that is filtered is shown at once, which is appended to
+    /// `out`, and one that opens in the next 3 s is not filtered either. Its judging must not be
+    /// over yet.
+    ///
+    /// Give [`observe`](Self::observe) an empty mask until it is known again. An event keeps the doubt.
+    pub fn doubt_mask(&mut self, out: &mut Vec<Judgement>) {
+        self.evidence.doubt_mask();
+        for event in &mut self.events {
+            out.extend(event.recheck(&self.evidence));
         }
     }
 
@@ -564,7 +579,7 @@ impl JudgedEvent {
         self.verdict.may_become(finding.verdict()) || is_other
     }
 
-    /// Whether it is still filtered, or would be, now that its sources have changed.
+    /// Whether it is still filtered, or would be, now that its sources or the evidence have changed.
     fn recheck(&mut self, evidence: &Evidence) -> Option<Judgement> {
         if self.verdict.filter_reason().is_none() && !self.is_only_filter_off {
             return None;
