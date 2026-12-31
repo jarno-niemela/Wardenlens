@@ -583,6 +583,12 @@ a.event-link:hover { background: var(--bg); }
   border: 1px dashed var(--muted);
   border-radius: 0.25rem;
 }
+/* What an admin can do about a false alarm (#841), under the link of the card and not in it. */
+.event-review { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.75rem; padding: 0 0.75rem 0.5rem; }
+.event-review[hidden] { display: none; }
+.event-review-text { margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
+.event-review button[aria-disabled="true"] { opacity: 0.6; cursor: progress; }
+.event-mask { display: inline-flex; align-items: center; min-height: 2.75rem; color: inherit; }
 .recent-sentinel { height: 1px; }
 .recent-tail { display: flex; flex-direction: column; align-items: center; gap: 0.5rem; }
 .recent button {

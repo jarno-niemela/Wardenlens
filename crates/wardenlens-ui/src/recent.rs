@@ -1102,6 +1102,14 @@ impl Feed {
         self.merge(vec![event])
     }
 
+    /// The server has stored what the user said of a card, and `event` is how it is now. A card takes it over, in its place; an
+    /// event that is no card any more is not made one, but no older copy will bring its old verdict back. Returns whether the
+    /// list changed.
+    pub fn corrected(&mut self, event: EventDto) -> bool {
+        self.remember(event.clone());
+        self.cards.iter().any(|c| same_event(c, &event)) && self.merge(vec![event])
+    }
+
     /// Remembers the close of an event that is not listed: its page may have been read before it.
     fn hold_close(&mut self, event: EventDto) {
         if event.ended_at.is_some() {

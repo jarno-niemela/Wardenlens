@@ -167,6 +167,8 @@ fn the_table_has_the_adr_rows() {
     let r = find(Method::GET, "/api/v1/events/ws");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::OriginOnly));
     assert!(r.touches, "an upgrade keeps the session alive");
+    let r = find(Method::POST, "/api/v1/events/{id}/verdict");
+    assert_eq!((r.access, r.csrf), (Access::Admin, Csrf::Always));
     let mask = |m| find(m, "/api/v1/cameras/{id}/motion-mask");
     let r = mask(Method::GET);
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Never));

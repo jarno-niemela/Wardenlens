@@ -52,6 +52,7 @@ mod judges;
 mod maintenance;
 mod pump;
 mod queue;
+mod review;
 mod tally;
 mod vendor;
 mod writer;
@@ -76,6 +77,7 @@ pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};
 pub(crate) use self::judges::{FromJudge, NOTICE_CAPACITY, Notice};
 pub(crate) use self::maintenance::Cadence;
+use self::review::Review;
 pub(crate) use self::vendor::{
     BaichuanEvents, BlockingLookup, DahuaEvents, FingerprintKey, FingerprintKeyUnavailable, Hosts,
     OneAtATime, Parts as VendorParts,
@@ -192,16 +194,22 @@ impl Default for Tuning {
 }
 
 /// The ports of the event routes: the store's lister and the hub's subscription. Cheap to clone;
-/// handed to `with_events` and to the recap.
+/// handed to `with_events` and to the recap. With them comes the way for a user's word on an event.
 #[derive(Clone)]
 pub(crate) struct Ports {
     lister: SharedIndex,
     hub: Arc<Hub>,
+    review: Review,
 }
 
 impl Ports {
-    pub(crate) fn new(lister: SharedIndex, hub: Arc<Hub>) -> Self {
-        Self { lister, hub }
+    pub(crate) fn new(lister: SharedIndex, hub: Arc<Hub>, engine: mpsc::Sender<FromJudge>) -> Self {
+        let review = Review::new(Arc::clone(&hub), engine);
+        Self {
+            lister,
+            hub,
+            review,
+        }
     }
 }
 
@@ -255,8 +263,9 @@ where
     E: EventDriver + Send + 'static,
 {
     let hub = Arc::new(Hub::new());
-    let ports = Ports::new(index.clone(), Arc::clone(&hub));
-    let service = Service::start(Arc::new(index.clone()), hub, sources, storage, tuning);
+    let store = Arc::new(index.clone());
+    let service = Service::start(store, Arc::clone(&hub), sources, storage, tuning);
+    let ports = Ports::new(index.clone(), hub, service.judges().clone());
     (service, ports)
 }
 

@@ -13,6 +13,7 @@ use super::*;
 
 mod adversary_827;
 mod adversary_920;
+mod adversary_920_r2;
 mod edits_920;
 
 const SLOT: Duration = Duration::from_mins(5);

@@ -487,6 +487,9 @@ impl Kept {
         if self.editing.is_some() {
             let end = Editing::end(&mut self.editing);
             let Ok(result) = tokio::time::timeout_at(deadline, end).await else {
+                if let Some(editing) = &self.editing {
+                    editing.change.has_no_answer(&StoreError::Unfinished);
+                }
                 return self.lost("a change of the areas did not end in time");
             };
             let _ = self.take(Ok(Done::Edited(result))); // nobody listens any more

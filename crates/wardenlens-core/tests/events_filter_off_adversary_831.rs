@@ -9,7 +9,7 @@
     reason = "adversarial test code"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use wardenlens_core::camera::CameraId;
@@ -20,6 +20,8 @@ use wardenlens_core::events::{
 use wardenlens_core::time::{DurationMs, MonoMs, UnixMs};
 
 const T0: i64 = 1_700_000_000_000;
+/// The age up to which a frame is fresh (ADR 0017 section 6).
+const FRESH_MS: u64 = 2_000;
 const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
 
 fn cam() -> CameraId {
@@ -59,6 +61,9 @@ struct Side {
     is_on: bool,
     shape: Vec<String>,
     verdicts: BTreeMap<u64, Verdict>,
+    /// The events that closed, and those of them that closed without a fresh frame.
+    closed: BTreeSet<u64>,
+    stale: BTreeSet<u64>,
 }
 
 impl Side {
@@ -70,6 +75,18 @@ impl Side {
             is_on,
             shape: Vec::new(),
             verdicts: BTreeMap::new(),
+            closed: BTreeSet::new(),
+            stale: BTreeSet::new(),
+        }
+    }
+
+    /// Call it before a frame arrives, before a word and at the end of each step of time: `is_stale` is about the newest
+    /// frame at the closes since the last call.
+    fn note_stale_closes(&mut self, is_stale: bool) {
+        for id in std::mem::take(&mut self.closed) {
+            if is_stale {
+                self.stale.insert(id);
+            }
         }
     }
 
@@ -79,6 +96,9 @@ impl Side {
         for t in out {
             let e = &t.event;
             self.verdicts.insert(e.id().get(), e.verdict());
+            if t.change == Change::Closed {
+                self.closed.insert(e.id().get());
+            }
             if t.change != Change::Updated {
                 let end = (e.ended_at(), e.end_reason());
                 let what = (e.id(), t.change, e.started_at(), e.sources(), end);
@@ -118,18 +138,19 @@ fn compare(hold: u64, ops: &[(u64, Op)]) -> (usize, usize) {
     let end = ops.last().unwrap().0 + 130_000;
     let mut ops = ops.iter().peekable();
     let (mut dark_until, mut last) = (0, BTreeMap::new());
+    // The events that closed without a fresh frame before the word came.
+    let (mut newest_frame, mut too_late) = (0, BTreeSet::new());
     let mut hidden = 0;
     for now in (0..end).step_by(100) {
-        let mut both = |input: EngineInput| {
-            on.step(input.clone());
-            off.step(input);
-        };
-        both(EngineInput::Tick(at(now)));
+        on.step(EngineInput::Tick(at(now)));
+        off.step(EngineInput::Tick(at(now)));
+        on.note_stale_closes(now - newest_frame > FRESH_MS); // before the frame of this moment
         if now % 1_000 == 0 && now >= dark_until {
-            both(EngineInput::Analysis {
-                camera: cam(),
-                at: at(now),
-            });
+            newest_frame = now;
+            let (camera, at) = (cam(), at(now));
+            let frame = EngineInput::Analysis { camera, at };
+            on.step(frame.clone());
+            off.step(frame);
         }
         while let Some((_, op)) = ops.next_if(|o| o.0 == now) {
             let (camera, at) = (cam(), at(now));
@@ -160,6 +181,10 @@ fn compare(hold: u64, ops: &[(u64, Op)]) -> (usize, usize) {
                     let is_too_late = before.is_some() && word == Word::SecondLook;
                     if !is_said && !is_too_late {
                         last.insert(id, word);
+                        on.note_stale_closes(now - newest_frame > FRESH_MS);
+                        if word == Word::Switch && on.stale.contains(&id) {
+                            too_late.insert(id);
+                        }
                         on.judge(id, word, now);
                         off.judge(id, word, now);
                     }
@@ -169,12 +194,20 @@ fn compare(hold: u64, ops: &[(u64, Op)]) -> (usize, usize) {
             on.step(input.clone());
             off.step(input);
         }
+        on.note_stale_closes(now - newest_frame > FRESH_MS);
         assert_eq!(on.shape, off.shape, "at {now}");
         assert_eq!(on.latched(), off.latched(), "at {now}");
         for (id, verdict) in &on.verdicts {
             let is_hidden = verdict.filter_reason().is_some();
             hidden += usize::from(is_hidden);
-            let expected = if is_hidden { Verdict::None } else { *verdict };
+            // Closed without a fresh frame, a pending event can no longer be hidden, so the engine waits for
+            // its deadline; the switch shows it at once. Both end as shown.
+            let is_too_late = *verdict == Verdict::Pending && too_late.contains(id);
+            let expected = if is_hidden || is_too_late {
+                Verdict::None
+            } else {
+                *verdict
+            };
             assert_eq!(off.verdicts[id], expected, "event {id} at {now}");
         }
     }
@@ -234,6 +267,21 @@ proptest! {
     #[test]
     fn the_switch_changes_only_what_is_hidden(hold in prop_oneof![Just(0u64), Just(5_000)], ops in arb_ops()) {
         compare(hold, &ops);
+    }
+}
+
+/// Found by the property: the event closes 2.1 s after the last frame and the word comes after that. With
+/// the filter on it stays pending until the lease ends, with it off it is shown at once.
+#[test]
+fn a_word_after_a_close_without_a_fresh_frame_hides_nothing() {
+    for (close, hides) in [(92_000, 1), (92_100, 0)] {
+        let ops = [
+            (90_100, Op::Outage(9_000)),
+            (close, Op::Sig(0, SignalState::Pulse)),
+            (close, Op::Judge(0, Word::Switch)),
+        ];
+        let (hidden, _) = compare(0, &ops);
+        assert_eq!(usize::from(hidden > 0), hides, "{close}");
     }
 }
 

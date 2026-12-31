@@ -11,16 +11,17 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
 use wardenlens_api::{ShutdownSignal, ShutdownTrigger, shutdown_channel};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Change, EndReason, Event, EventCursor, EventEnd, EventFeed, EventFilter, EventId, EventLimit,
-    EventListError, EventLister, EventPage, EventParts, EventSource, EventSources, EventSubscribe,
-    FeedError, Subscription, Transition, Verdict, parse_event_kind,
+    EventListError, EventLister, EventPage, EventParts, EventReview, EventSource, EventSources,
+    EventSubscribe, FeedError, ReviewError, Subscription, Transition, Verdict, parse_event_kind,
 };
 use wardenlens_core::time::UnixMs;
+use wardenlens_core::user::PrincipalKey;
 
 use crate::error::Error;
 use crate::recordings::percent_decode;
@@ -95,6 +96,10 @@ struct Inner {
     /// real signal is sticky).
     stop: ShutdownTrigger,
     stop_signal: ShutdownSignal,
+    /// Whether a correction waits before it is stored.
+    corrections_wait: watch::Sender<bool>,
+    /// Whether the sockets do not hear of a correction.
+    corrections_silent: AtomicBool,
 }
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -117,6 +122,8 @@ impl FakeEvents {
                 tx: broadcast::channel(FEED_CAPACITY).0,
             }),
             enabled: AtomicBool::new(false),
+            corrections_wait: watch::Sender::new(false),
+            corrections_silent: AtomicBool::new(false),
         }))
     }
 
@@ -199,6 +206,16 @@ impl FakeEvents {
         parts.verdict = verdict;
         let judged = Event::new(parts).map_err(|e| invalid("a judged event", e))?;
         Ok(self.publish(Change::Updated, judged))
+    }
+
+    /// From now on no socket hears of a correction.
+    pub(crate) fn silence_corrections(&self) {
+        self.0.corrections_silent.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets the corrections of the users wait, or go on.
+    pub(crate) fn hold_corrections(&self, hold: bool) {
+        self.0.corrections_wait.send_replace(hold);
     }
 
     /// Takes an event out of the store without a message, as the retention of the filtered events does.
@@ -299,6 +316,34 @@ impl EventLister for FakeEvents {
     ) -> impl Future<Output = Result<Option<Event>, EventListError>> + Send {
         let found = lock(&self.0.state).rows.get(&id.get()).cloned();
         std::future::ready(Ok(found))
+    }
+}
+
+/// "Not a false alarm" (#841), as the service does it: stored, then told to every socket if that is a change.
+impl EventReview for FakeEvents {
+    async fn make_real(&self, id: EventId, _by: PrincipalKey) -> Result<Event, ReviewError> {
+        let mut waits = self.0.corrections_wait.subscribe();
+        waits
+            .wait_for(|hold| !hold)
+            .await
+            .map_err(|_| ReviewError::Unavailable)?;
+        let held = lock(&self.0.state).rows.get(&id.get()).cloned();
+        let held = held.ok_or(ReviewError::UnknownEvent)?;
+        if !Verdict::applies_to(held.kind()) {
+            return Err(ReviewError::WrongKind);
+        }
+        if held.verdict() == Verdict::Real {
+            return Ok(held);
+        }
+        let mut parts = held.into_parts();
+        parts.verdict = Verdict::Real;
+        let real = Event::new(parts).map_err(|_| ReviewError::Failed)?;
+        if self.0.corrections_silent.load(Ordering::SeqCst) {
+            lock(&self.0.state).rows.insert(id.get(), real.clone());
+        } else {
+            self.publish(Change::Updated, real.clone());
+        }
+        Ok(real)
     }
 }
 
