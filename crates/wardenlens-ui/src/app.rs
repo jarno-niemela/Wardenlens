@@ -51,28 +51,32 @@ fn App() -> impl IntoView {
     }
 }
 
-/// Reads the session from the server and stores the outcome. Called at start and by the manual retry.
-fn fetch_session(state: RwSignal<SessionState>) {
+/// The question of `session::ask_before_login` while it is under way.
+struct Question {
+    /// The token of the session that a `401` ended.
+    refused: String,
+    /// Keeps the login away until the answer is here, also when a second late `401` arrives meanwhile.
+    asking: RwSignal<bool>,
+}
+
+/// Reads the session from the server and stores the outcome. Called at start, by the manual retry, and once after a `401`
+/// (`question`) before the login shows.
+fn fetch_session(state: RwSignal<SessionState>, question: Option<Question>) {
+    if let Some(q) = &question {
+        q.asking.set(true);
+    }
     state.set(SessionState::Loading);
     spawn_local(async move {
         // A transient 503 is retried once after its Retry-After; the permanent stand-in is not (api::resilience).
         let result = fetch_bootstrap(&FetchTransport, &BrowserSleeper).await;
-        state.set(SessionState::from_bootstrap(result));
-    });
-}
-
-/// Asks the server once whether there is a session, after a `401` ended the one whose token is `refused`. `asking` keeps
-/// the login away until the answer is here, also when a second late `401` arrives meanwhile.
-fn ask_for_session(state: RwSignal<SessionState>, asking: RwSignal<bool>, refused: String) {
-    asking.set(true);
-    state.set(SessionState::Loading);
-    spawn_local(async move {
-        let result = fetch_bootstrap(&FetchTransport, &BrowserSleeper).await;
-        state.set(after_question(
-            &refused,
-            SessionState::from_bootstrap(result),
-        ));
-        asking.set(false);
+        let found = SessionState::from_bootstrap(result);
+        match question {
+            None => state.set(found),
+            Some(q) => {
+                state.set(after_question(&q.refused, found));
+                q.asking.set(false);
+            }
+        }
     });
 }
 
@@ -100,7 +104,7 @@ fn router_full_path(location: &Location) -> Option<String> {
 #[component]
 fn Root() -> impl IntoView {
     let state = RwSignal::new(SessionState::Loading);
-    fetch_session(state);
+    fetch_session(state, None);
 
     let location = use_location();
     let query = use_query_map();
@@ -164,7 +168,7 @@ fn Root() -> impl IntoView {
         if let Some(refused) =
             ask_before_login(last.as_deref(), &current, signed_out.get_untracked())
         {
-            ask_for_session(state, asking, refused);
+            fetch_session(state, Some(Question { refused, asking }));
             return None;
         }
         signed_out.set(false);
@@ -222,7 +226,7 @@ fn Root() -> impl IntoView {
                             <button
                                 id=hooks::SESSION_RETRY
                                 type="button"
-                                on:click=move |_| fetch_session(state)
+                                on:click=move |_| fetch_session(state, None)
                             >
                                 "Try again"
                             </button>
