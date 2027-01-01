@@ -1,6 +1,6 @@
 # ONVIF PTZ and imaging protocol note
 
-Status: draft   Ticket: #946 (epic #945)   Last updated: 2027-01-02
+Status: reviewed   Ticket: #946 (epic #945)   Last updated: 2027-01-02
 
 Covers the PTZ service and the parts of the imaging service for focus and infrared, and what is known of Reolink cameras. Discovery, the SOAP
 envelope, login and events are not covered. Which protocol to use for which feature is in `baichuan.md` 7.21.

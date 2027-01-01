@@ -1,6 +1,6 @@
 # Reolink HTTP API protocol note (cameras that turn)
 
-Status: draft   Ticket: #946 (epic #945)   Last updated: 2027-01-02
+Status: reviewed   Ticket: #946 (epic #945)   Last updated: 2027-01-02
 
 Audience: whoever decides whether a driver for this API is needed. The comparison of the protocols and the
 recommendation are in `baichuan.md` 7.21: **Baichuan for everything it offers; this API only for what it lacks.**

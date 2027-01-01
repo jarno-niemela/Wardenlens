@@ -1,6 +1,6 @@
 # Baichuan protocol note (Reolink "media port", TCP 9000)
 
-Status: draft   Ticket: #316 (epic #17), #946 (epic #945: 7.8 to 7.21)   Written: 2026-12-20, extended 2027-01-01, revised 2027-01-02, from public material only.
+Status: reviewed   Ticket: #316 (epic #17), #946 (epic #945: 7.8 to 7.21)   Written: 2026-12-20, extended 2027-01-01, revised 2027-01-02, from public material only.
 Audience: the implementer of `wardenlens-baichuan`, who writes the codec from this note alone.
 
 ## 0. Provenance and clean-room rules
