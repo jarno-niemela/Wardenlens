@@ -34,7 +34,7 @@ A camera that turns moves on its own: tracking and the return to a home position
 | question | decision | section |
 |---|---|---|
 | Protocol | Baichuan only | 1 |
-| Session | the open event session; no control ever causes a login; without a session the answer is `camera_offline` at once | 2 |
+| Session | the open event session; no control asks for a login; without a session the answer is `camera_offline` at once | 2 |
 | Moves | a lease of 1.5 s that the page renews; 30 s per press at most; the driver stops the camera by itself and checks that it stands | 3 |
 | Crash | an open move is written to the index before it is sent, so the next start stops the camera | 3 |
 | Rights | one new right, `control_cameras`, for a user and for an API key | 4 |
@@ -97,8 +97,9 @@ A camera that turns moves on its own: tracking and the return to a home position
 - A request per channel carries the extension with `channelId`. Binary payloads are sent in message 202 only, and received ones are still never read.
 - **Never repeated by the driver:** 18 (except `stop` and `stopPatrol`), 19, 295, 331 with `toGrd` or `needSetPos` 1, 263. Writes of settings are not repeated either; they are read back (section 5).
 
-**Siren.** Mode 0 with `playTimes` 1 to 3, so it ends after about 15 s, whatever happens to the connection. There is **no "off"**: on the firmware that is known "off" alone does nothing, and the way round it starts an endless siren for a moment
-(note 7.16, Q23). The page says before the press that the sounds cannot be cut short. One use per camera in 30 s (S) over all users; the next one is `429` with `Retry-After`.
+**Siren.** Message 263 with `channelId`, `playMode` 0, `playDuration` 10, `onOff` 1 (the two sources differ, these are the values of reolink_aio) and `playTimes` 1 to 3. We assume that it then ends by itself after about 15 s, also without a connection (assumption, Q23).
+There is **no "off"**: on the firmware that is known "off" alone does nothing, and the way round it starts an endless siren for a moment (note 7.16). The page says before the press that the sounds cannot be cut short, and that Wardenlens cannot silence a siren that another
+app started. One use per camera in 30 s (S) over all users; the next one is `429` with `Retry-After`.
 
 **White light for a while.** The driver does not rely on `duration` (Q31): it keeps its own deadline, sends "off" then, at most 3 times, and looks at 291. If the session was lost meanwhile, "off" goes out after the next login, behind a stop. It is not remembered over a crash
 (risk 6). The page shows the reported state, not the one that was pressed.
@@ -118,11 +119,12 @@ A camera that turns moves on its own: tracking and the return to a home position
 | order of writing | 1. stop; 2. "off" of the light; 3. keep-alive; 4. the position read of a stop or of an event; 5. the rest in order of arrival |
 | a stop waits for | the one write under way, never for an answer |
 | one write | 10 s as today; **1 s while a move is open** (S), then the connection ends |
+| limits | **momentary actions** (moves, positions, home, patrol, light, zoom, start of a talk): 20 in 10 s per login, all together. **Direct changes** (section 5): 10 a minute per camera, over all users. Then `429` (S) |
 | other requests under way per camera | 8 (S); the next one is refused with `camera_busy`. Stops and the reads of the driver itself do not count |
 | answer | matched by message id, channel byte and number; 10 s, then `no_answer`. A late answer is counted and dropped |
 | any other status than 200, no answer, an unreadable answer | a typed error for that request. **The event session goes on**; only the failures of today end it, and the one of section 3 |
 
-**No control causes a login,** shortens a backoff, or resets a login count. The limits of ADR 0012 5.1 and 5.4 stay as they are, also while a camera may still be turning.
+**No control asks for a login,** shortens a backoff, or resets a login count. A control can end the session in two cases, silence after a stop (section 3) and a write over 1 s; then the normal reconnect follows. The limits of ADR 0012 5.1 and 5.4 stay as they are, also while a camera may still be turning.
 
 | session | a control gets |
 |---|---|
@@ -135,7 +137,7 @@ A camera that turns moves on its own: tracking and the return to a home position
 A stop that meets `camera_offline` needs no queue either: if a move of ours is open, section 3 stops it after the next login by itself.
 
 **The auxiliary slot of ADR 0012 3.4** is not used by any control, and its lock is not taken. It stays for changes of network services, which need their own login. At most two sessions per camera, as before. Such a change may restart the services of a camera, so the two exclude
-each other: no move starts while a change of that camera is `applying` or `reverting` (`camera_busy`), and such a change does not start while a move is open.
+each other: no move starts while a change of that camera is `applying` or `reverting` (`camera_busy`), and such a change does not start while a press is open or its stop is being checked. An old record alone does not block it.
 
 **Recording** uses its own RTSP session and is not touched. The worst that a control can do is to end the event session, which then reconnects.
 
@@ -149,8 +151,8 @@ each other: no move starts while a change of that camera is `applying` or `rever
 | lease | 1.5 s after the service **received** the last renewal (S) | two renewals may be lost. A renewal that was held up inside the service does not count as newer than it is |
 | longest press | 30 s (S) | then let go and press again. Renewals do not extend it |
 | stop without an answer | again after 1 s, 3 in all (S) | |
-| between two position reads | at least 2 s | the note, 7.10 |
-| new moves | 20 in 10 s per login (S), then `429` | renewals and stops do not count |
+| one position read for a stop | 2 s for its answer (S) | |
+| between two position reads | the second is asked for at least 2 s after the first was **answered** | the note, 7.10; else a late answer makes two reads look equal |
 
 All times are monotonic.
 
@@ -163,42 +165,50 @@ All times are monotonic.
 
 **Starting a move**
 
-1. Check right, staging (section 5), session, who steers, limits.
-2. **Write the record.** One row in the index, `open_moves`, committed before the move is sent. If that takes over 500 ms (S): `503 unavailable`, and no byte is sent. If a row exists already, it is kept and nothing is written.
-3. Check again that the press still lives and the session is the same. The user may have let go meanwhile.
-4. Send the move, once. As soon as step 1 is passed the view counts as turning (section 6).
+1. Check right, staging (section 5), session, who steers, limits. From here on the view counts as turning (section 6).
+2. **Write the record** and wait until it is committed, 500 ms at most (S); else `503 unavailable` and the move is not sent.
+3. The move waits for its turn to be written. **Directly before its first byte** the task checks that the press still lives and the session is the same. A stop removes the waiting move of its press, so no move can follow its own stop.
+4. Send it, once.
 
 Whatever the camera answers, a refusal or nothing included: **every move of which a byte was written gets a stop.** A refusal ends the press at once; silence does not, because the camera may be turning.
 
-**A press that has ended never comes back.** The service remembers ended ids for 60 s, 64 per camera (S), also of a stop that arrived **before** its move. A renewal of an ended or unknown press is `409 press_ended`, also after a restart of the service. A first
+**The record** is one row per camera in the index: `open_moves(camera_id PRIMARY KEY, move, checks, started_at_ms)`, `ON DELETE CASCADE`. `synchronous = FULL`, so it survives a power cut. (A file beside the index was turned down: a second store with its own locking and rollback.)
+
+- **Every move has its own number,** one more than the last one of the row or of this run. Step 2 writes it, also over an existing row.
+- **A new number voids** the running check, every proof and every waiting delete of an earlier number. A delete names its number and does nothing if the row has another one. A late push or read of an old stop therefore neither ends a new move nor removes its record.
+- **The task of the connection is the only one that writes and deletes the row, one step at a time.** While the result of a write is not known, no other move starts (`503`).
+- **If the move is not sent** (let go, no session, commit too late), the same task cleans up as soon as the write is settled: it deletes the row; but if an earlier move had no proof yet, the row stays and its check starts again under the new number.
+
+**A press that has ended never comes back.** The service remembers the ended ids of a login for 10 s, 64 per login (S), also of a stop that arrived **before** its move. A renewal of an ended or unknown press is `409 press_ended`, also after a restart of the service. A first
 request that is delayed for longer than that could still start a move; nobody renews it, so it lasts 1.5 s.
 
 **Who steers**
 
-- While a press is open, a move of another login is refused with `409 in_use`. So are going to a position, going home and starting a patrol.
-- A new press of the **same** login replaces the old one: stop, its answer or the proof, then the new move; with neither after 3 s it is not sent (`no_answer`). The same login is one session or one API key, so two phones with one account are two.
-- **A stop is accepted from everybody who may control the camera.** It is never refused because somebody else steers, nor with `429`. Several stops at the same time become one. The other page then says that somebody stopped the camera.
+- **One press at a time.** From its first request until its stop is answered, or the check of that stop has ended, every other move is refused with `409 in_use`, also one of the same login. So are going to a position, going home and starting a patrol.
+- **Two quick taps work:** the page waits for the answer to its own stop, a few milliseconds normally, and then sends the newest tap with the length it had. Older waiting taps are dropped.
+- **A stop is accepted from everybody who may control the camera.** It is never refused because somebody else steers, nor with `429`. A stop while another one is being checked joins it. The other page then says that somebody stopped the camera.
 - A stop that nobody's move needs (tracking or another app turns the camera) is sent as well: a person asked for it. What it does to a patrol or to tracking is not known (Q26). **The driver by itself** sends `stop` only for an open move of ours.
-- Going to a position and going home end by themselves: no lease, no record. A stop is accepted meanwhile; that it ends such a move is an assumption, Q12 covers only moves. If a new move comes first, a stop goes before it.
-- **A patrol runs until somebody stops it.** That is its purpose, so neither a closed page nor a stop of the service ends it. While a patrol is known to run, a move is refused with `409 patrol_running`, and the page offers to stop it with `stopPatrol`.
+- Going to a position and going home end by themselves: no lease, no record. A stop is accepted meanwhile; that it ends such a move is an assumption (no question of the note covers it). Before a new move the driver then sends a stop and waits for its answer.
+- **A patrol runs until somebody stops it.** That is its purpose, so neither a closed page nor a stop of the service ends it. Message 64 tells whether one runs: it is read after each login, after a start or stop of ours and when a panel opens, every 5 s at most (S). If it says so, a move reads
+  it once more, and only then is refused with `409 patrol_running`; the page offers `stopPatrol`. If 64 says nothing (Q29), the move is sent.
 
 ### Confirming the stop
 
-A status 200 does not prove that the camera stands (note 7.10).
+A status 200 does not prove that the camera stands (note 7.10). Each check belongs to one number and ends with a new one.
 
 | step | |
 |---|---|
-| no answer | again after 1 s, 3 stops in all. If **no whole frame at all** has come since the first, the connection counts as dead 1 s after the third, and ends. If frames come, the camera lives and only keeps quiet about stops: go on with the reads |
-| answer, or 3 stops without one | wait for the proof. **Proof is** 542 with `ptzRunning` 0 that arrived **after the answer**, or two reads of 433 with the same position, at least 2 s apart, both asked for after the answer. Without an answer only the two reads count, both asked for at least 1 s after the last stop |
-| it still moves: 542 says 1, or the reads differ | stop again, 3 answered stops in all, 2 s apart; then the result is **not confirmed**. Without this limit a patrol, tracking or another app would keep us sending |
-| one read has no answer | read again. That is not "cannot be read". After 10 s without a proof the result is not confirmed (S) |
-| the camera refuses 433 with a status **and** has never pushed a 542 (kept in the index beside `turns`, section 6) | it cannot tell. Not confirmed; the record stays until the first stop after the next login. If that one is answered with 200 and there is still no push or read, the record goes, and the log says that the stop was never confirmed. This is the only case in which a 200 is enough |
-| it refuses 433 but is known to push 542 | only the push counts. If none comes, for example because the camera already stood at the login, the record stays until the push at the end of a later move |
+| no answer | again after 1 s and after 2 s. **With the second stop goes a read,** 433, or 93 if the camera refuses 433. If no whole frame has come 3 s after it was written (S), the connection is dead and ends. Any frame shows that it lives: the camera only keeps quiet about stops, the session stays, and the reads go on |
+| the proof | 542 with `ptzRunning` 0 that arrived **after the answer** to the stop, or two reads of 433 with the same position, the first one asked for after the answer. Without an answer only the two reads count, the first one asked for at least 1 s after the last stop |
+| it still moves: 542 says 1, or the reads differ | stop again, 3 answered stops in all, 2 s apart; then **not confirmed**. Without this limit a patrol, tracking or another app would keep us sending |
+| a read without an answer | read again; after 3 in a row, or 15 s for the whole check (S), not confirmed |
+| the camera refuses 433 with a status, and no 542 brings the proof | it cannot tell: not confirmed |
 
-- With proof the record is deleted. A failed delete is tried again; a row too many costs one harmless stop.
-- **After "not confirmed" no more stops are sent** until a person presses Stop, or after the next login. The reads of section 6 go on. As soon as they show that the camera stands, the record and the notice go.
-- A zoom would be checked with 294, not 433. We start none that needs a stop (section 1).
-- A new move may start once the last stop was answered or the camera is proved to stand; it need not wait for the proof. The one record covers both.
+- **With proof** the row is deleted. A failed delete is tried again, for its own number only.
+- **After "not confirmed"** no more stops are sent until a person presses Stop or the next login. The reads of section 6 go on. As soon as they show that the camera stands, the row and the notice go.
+- **After a login** with a row: `stop` is the first message, **the subscription follows at once and waits for nothing**, and the check runs beside it. So a camera that never answers a stop keeps its event session.
+- **Not for ever.** `checks` counts the logins after which the stop was written for this row; the count is stored afterwards and delays nothing. If the fifth (S) brings no proof either, the row goes, and the log says that the stop was never confirmed. For a camera that cannot tell, the first one is enough if the stop was answered with 200.
+- We start no zoom that needs a stop (section 1); it would be checked with 294.
 
 ### What stops the camera
 
@@ -211,22 +221,22 @@ A status 200 does not prove that the camera stands (note 7.10).
 | browser offline | the lease. Renewals that arrive late do not start it again | 2.5 s after the last renewal |
 | button held too long, or a page that renews for ever | the longest press | 30 s + 1 s |
 | somebody else presses Stop | the stop | at once + 1 s |
-| the right, the login or the key is taken away | no renewal is accepted, so the lease | 2.5 s after the last accepted one |
-| the index hangs, so nobody can be checked | renewals fail too, so the lease | 2.5 s |
+| the right, the login or the key is taken away | no renewal is accepted, so the lease | 2.5 s after the last accepted one; by the command line up to about 2 s later |
+| **the index hangs** | the longest press. Renewals may still be accepted: by ADR 0009 section 7 the copy of the logins in memory stays valid for 300 s. No new move starts, because its record cannot be written | 31 s |
 | another request waits for its answer | the stop; it does not wait for answers | at once + 1 s |
 | the intake of events is full | the stop; the task writes although it does not read | at once + 1 s |
-| the camera gives no answer, the connection seems to be up | 3 stops; after 3 s in silence the connection ends, then as the next row | 3 s + the next row |
+| the camera gives no answer, the connection seems to be up | 3 stops and a read; 3 s after that read the connection ends, then as the next row | 4 s + 1 s + the next row |
 | **session lost** | **nothing of ours can.** The camera turns on until its limit (assumption, Q14). `stop` is the first message after the next accepted login, before the subscription | the next login. The first try comes after about 2 s, later ones after up to 30 s; 15 minutes or more when the login limits hold it back; **no limit** while the camera cannot be reached |
 | clean stop of the service | the task, first of all, for all cameras at once. No new move is accepted. It waits 2 s for the answer (S), then logs out. Without proof the record stays | 1 s. `close` takes at most 5 s then, 2 s without an open move; the deadline is 10 s |
 | **crash, kill, power cut of the host** | nobody until the next start. Then the record: `stop` is the first message after the login | start + the next login. If the service is not started again: the limit of the camera |
 | restart | the two rows before; a press never goes on over a restart | |
 | the login is refused meanwhile | nothing of ours; the record stays | until the credential is right again |
+| the camera is removed, or its address is changed | the running service keeps its connection until it is restarted, so all rows above hold. After a crash: nobody if it was removed (the record is gone); a new address gets the stop of the old camera, which does nothing there | as above |
 | the camera itself restarts | the restart (assumption: no source says so); then `stop` after the login all the same | |
 
 - **A camera that can turn in a full circle has no limit on that axis.** If the connection is lost, it may turn until the next login. This is risk 1. It is the reason for the longest press, the record and Q14.
 - A move is **never** sent again after a lost session. The press has ended, and its next renewal gets `camera_offline` or `press_ended`.
-- **The record:** `open_moves(camera_id PRIMARY KEY, started_at_ms)`, `ON DELETE CASCADE` with the camera. The index is written with `synchronous = FULL`, so the row survives a power cut. A file beside the index was turned down: a second store with its own locking and
-  rollback. A record that comes back with an old snapshot costs one stop.
+- A record that comes back with an old snapshot costs one stop.
 - In staging a record of a camera that is not lent is left alone: no stop is sent.
 
 ### What a user sees
@@ -259,16 +269,19 @@ A status 200 does not prove that the camera stands (note 7.10).
 | network services | admin, ADR 0012 section 9 | `manage_cameras` |
 | give or take the right | admin's session with a fresh check | never |
 
+**An API key that is limited to some cameras controls only these:** every route with a camera has `cameras: Path` (ADR 0020 section 6), and another camera is `404`. "All cameras" in O2 is about the right of a user.
+
 **Route table (amends ADR 0009 6.2).** One more value of `access`: **`Control`** = role `admin`, or a user with the right, now. CSRF is `Always` on every write; the socket for talk needs `Origin`. Until #978 the routes of the second and third row are `Admin`. The session answer
 (ADR 0009 6.4) gets `user.control_cameras`, the effective right, so the page knows what to show. The page only hides; the API refuses.
 
 **Users (amends ADR 0020 sections 4 and 11).** `users` + `control_cameras INTEGER NOT NULL DEFAULT 0 CHECK (control_cameras IN (0,1))`. Nobody gets it by the update. `PATCH /users/{id}` takes exactly one of `role`, `disabled`, `control_cameras`. Giving and taking both need the fresh
 check, and are checked again in their own transaction. It ends no login. An admin who is demoted keeps only what the column says. Command line: `user control <name> on|off`, and `user list` shows it.
 
-**How fast it is gone:** the next request is refused, so a press ends with its lease. An open talk ends within about 2 s by the wake-up of ADR 0020 section 2, at the latest with the check every 30 s.
+**How fast it is gone:** after a change over the API the next request is refused, after one by the command line within about 2 s; a press ends with its lease. An open talk ends within about 2 s by the wake-up of ADR 0020 section 2, at the latest with the check every 30 s. While the index
+hangs it can take 300 s (risk 11). An old snapshot brings the right back to who had lost it, so it joins the list that `state diff` shows (ADR 0020 section 11).
 
 **API keys (amends ADR 0020 sections 6 and 11).** Permission `control_cameras`, **bit 32**, so `permissions BETWEEN 1 AND 63`. Everybody who has the right can choose it for a key. `manage_cameras` does not include it, and existing keys do not get it. `token create --role` keeps its two
-sets, so no key of the host can move a camera. As for every key, the right of the owner counts at each request. If #882 is merged first, #977 adds the bit.
+sets, so no key of the host can press a button of section 3. With `manage_cameras` it can still switch on tracking or the return to home, which move the camera (risk 9). As for every key, the right of the owner counts at each request. If #882 is merged first, #977 adds the bit.
 
 **Log of changes (amends ADR 0020 section 9).** "Right given" is an action that gives access; "right taken" is one of the others, merged per target. So each target has 5 merged rows instead of 4: 100 + 100 + 6 + 5 x 163 = **1021** rows per user and day, with ADR 0021 **1043**. A full log
 still lasts over 9 days.
@@ -282,17 +295,18 @@ still lasts over 9 days.
 | **direct:** one press by an admin (ruling O1) | tracking and its method; home position (save here, return on or off, time); infrared; light mode; saved positions (save, overwrite) |
 | **ADR 0012 section 9:** propose, approve, apply, revert | network services, and every other lasting setting until an ADR says otherwise |
 
-The direct list is fixed in core. A test puts every request that can be built into exactly one of: read, momentary, direct, section 9. `cameras.allow_changes` guards section 9 only; for the direct list the press is enough, as the owner ruled. There is no revert: the old value is in the log and can be
+The direct list is fixed in core. A test puts every request that can be built into exactly one of: session (login, subscribe, keep-alive, logout), read, momentary, direct, talk, section 9. `cameras.allow_changes` guards section 9 only; for the direct list the press is enough, as the owner ruled. There is no revert: the old value is in the log and can be
 set again. **A position that was overwritten cannot be brought back**, so the page asks first.
 
 **A direct change**
 
 1. One at a time per camera; the next one is `camera_busy`.
 2. Read. If the value is already the wanted one, answer with success and write nothing.
-3. Change one element, keep all others, add none that the camera did not send, and write once. Message 331 is built anew with the values just read; only "save home here" has `needSetPos` 1.
-4. Read back, whatever the answer was, up to 3 times 2 s apart (S). The wanted value: done. Another value: `camera_refused`. No readable answer: `no_answer`. The page then shows "not known", never the value that was clicked.
+3. **Saving a position or the home position needs a camera that stands,** proved by two reads as in section 3; else `409 turning` or `409 position_unknown`.
+4. Change one element, keep all others, add none that the camera did not send, and write once. Message 331 is built anew with the values just read; only "save home here" has `needSetPos` 1.
+5. Read back, whatever the answer was, up to 3 times 2 s apart (S). The wanted value: done. Another value: `camera_refused`. No readable answer: `no_answer`. The page then shows "not known", never the value that was clicked.
 
-- **What else can change:** a setting that somebody changes in the Reolink app between step 2 and 3 is overwritten if it is in the same document. That is the time of one answer (risk 7).
+- **What else can change:** a setting that somebody changes in the Reolink app between step 2 and 4 is overwritten if it is in the same document. That is the time of one answer (risk 7).
 - "Go home" may also write the settings that are sent with it (Q25), so it sends those just read.
 - **Return time:** the page offers 60 s and the value that the camera holds now, until Q17 is settled.
 - **A new saved position** takes the first listed place without a name, else the smallest free number from 1 to 64, from a list read just before (assumption, Q16). To overwrite, the number must be named. Names have 1 to 31 bytes without control characters, and are escaped.
@@ -304,7 +318,8 @@ set again. **A position that was overwritten cannot be brought back**, so the pa
 | event | line |
 |---|---|
 | each accepted press, position, home, patrol, light, siren | user or key id, camera id, kind, direction or number, result |
-| a stop that the page did not ask for | camera id and the cause: lease, longest press, other user, right gone, session lost, service stops, found at the start |
+| a stop by somebody else than who pressed, or without a move of ours | user or key id, camera id; one line per check |
+| a stop that nobody asked for | camera id and the cause: lease, longest press, right gone, session lost, service stops, found at the start |
 | a stop that is not confirmed | warning: camera id, cause |
 | a direct change | user or key id, camera id, setting, **old and new value**, result. For a position: its number and the new pan and tilt; the old direction only if it is known |
 | the normal view set | user or key id, camera id, whether the mask was deleted |
@@ -325,8 +340,14 @@ Never logged: renewals, press ids, names of positions, any text of the camera, a
 | move the mask with the picture | no: needs a calibrated position and a model of the lens |
 | find the turn from the picture alone | no: a slow turn looks like a cloud, and it says nothing about where the camera stands |
 
-**Which cameras.** A camera turns if its catalogue entry says so (#949) **or** it has ever reported pan, tilt or a zoom by message 199; the report is kept in the index, so it also counts before the first login after a start. If the two disagree, it turns. All others behave as before.
-A camera that turns but has no entry and no Baichuan session is not recognised: its filter must be switched off by hand (`docs/deploy.md`).
+**Which cameras.** The catalogue entry says "turns", "does not turn" or nothing (#949). Message 199 says it too, and its last result is kept in the index.
+
+| | the camera |
+|---|---|
+| entry or 199 says that it turns (pan, tilt or a zoom) | turns, also if the other one disagrees |
+| else: the entry says "does not turn", or 199 said that it does not | is fixed: as before |
+| else: it has a Baichuan session, so **199 was never read** | **`view_unknown`**: nothing is hidden or learned until the first answer |
+| else: nobody says anything, and there is no Baichuan session | is fixed: as before. If it turns all the same, nobody recognises it, and its filter must be switched off by hand (`docs/deploy.md`) |
 
 ### Where the camera points
 
@@ -335,14 +356,14 @@ A camera that turns but has no entry and no Baichuan session is not recognised: 
 | **turning** | a move, a position, a home, a patrol or a zoom of ours was accepted and the camera is not yet proved to stand; 542 says 1; the last two reads differ |
 | **normal view** | the last read is within the tolerance of the stored view, and nothing of the other rows holds |
 | **elsewhere** | it stands, and the read is outside the tolerance |
-| **unknown** | everything else: no read on this connection yet; session lost; a read failed or cannot be understood; 433 is not offered; a push 542 or 723 was dropped or unreadable; tracking can change the picture without turning (below); **no normal view set** |
+| **unknown** | everything else: no read on this connection yet; session lost; a read failed or cannot be understood; 433 is not offered; a push 542 or 723 was dropped or unreadable; tracking is on (below); **no normal view set** |
 
 - **Reading.** 433, and 294 if the camera has a zoom: after each login, after each move, on 723 and on 542 with 0. In between every 5 s, and **every second from the opening of a `motion` event until its judging is over, the first at once** (S). So a camera that pushes nothing is covered too (Q27).
 - "Turning" ends after 60 s without another sign of movement (S) and becomes unknown, also when nothing can prove that the camera stands. So a lost 542, or a camera that cannot tell, does not switch our own detection off for ever.
-- **Tolerance:** exactly equal until #956 has measured how much the position differs after returning home ten times (Q15). Then the largest difference seen, if the picture shifts by at most half a cell (5 of 320 pixels) at it. If it shifts more, the normal view cannot be used on that camera and it stays
-  unknown. Where the numbers of a full circle wrap round, the camera reads as elsewhere: more events are shown.
-- **Digital tracking** can enlarge the picture without moving a motor (note 7.15). Position and push say "normal" then, and the picture is another one. So while tracking is on and its method is anything but pan and tilt only (1), or cannot be read, the view is **unknown** (assumption; the note has no question for it
-  yet, #956 should add one). Tracking is read after each login, each change of ours, each 60 s and with the first read of an event (S).
+- **Tolerance:** exactly equal until it is known how much the position differs when the camera comes back to the same place (Q15). Then the largest difference seen, if the picture shifts by at most half a cell (5 of 320 pixels) at it; if it shifts more, that camera stays unknown. Where the numbers of a
+  full circle wrap round, the camera reads as elsewhere: more events are shown.
+- **Tracking** can enlarge the picture without moving a motor (note 7.15), and then position and push say "normal" although the picture is another one. Method 1 is only "probably" without this. So **while tracking is on, or cannot be read, the view is unknown**, whatever the method, until it is measured
+  (assumption; the note has no question for it yet). Tracking is read after each login, each change of ours, each 60 s and with the first read of an event (S). A camera without tracking by 199 is not asked.
 
 ### Pictures come later than positions
 
@@ -352,8 +373,9 @@ A picture shows a moment before it arrived: camera, network and decoder take tim
 2. a read that was asked for **after** it arrived says normal;
 3. between the two there was no sign of movement, no command of ours that turns, no lost session and no failed or dropped message.
 
-- The lease of the judge and `pending` go on as in ADR 0017 section 6; both are shown anyway. **Only `filtered` and the learning wait for the proof.** With a read at the opening the verdict comes one answer of the camera later than today.
-- An event can close as `filtered` while its last second still waits for the proof. If the proof fails, the event becomes `none`; the engine keeps it for 30 s after the close, which is long enough.
+- The lease of the judge and `pending` go on as in ADR 0017 section 6; both are shown anyway.
+- **An event becomes `filtered`, and a slot trains, only on pictures that are proved.** With a read at the opening the verdict comes one answer of the camera later than today. Pictures that come after the verdict wait for their own proof, about 1 s and never over 8 s; if it fails, the event becomes
+  `none` and is shown again, also after its close, since the engine keeps it for 30 s.
 - A picture without proof after 8 s counts as not normal (S; the ring of the analysis holds 10 s).
 
 ### What changes
@@ -379,7 +401,7 @@ A picture shows a moment before it arrived: camera, network and decoder take tim
 | open, and motion goes on during the turn and after it | one event; it can never be hidden again |
 | it opens while turning, elsewhere or unknown | `none` |
 
-Events of a camera on which tracking or the return to home moves the picture often are mostly shown. The page says so and names tracking as the cause.
+Events of a camera on which tracking or the return to home moves the picture often are mostly shown, and all of them while tracking is on. The page says so and names the cause.
 
 ### Setting the normal view
 
@@ -387,7 +409,7 @@ Events of a camera on which tracking or the return to home moves the picture oft
 - **Another view deletes what was learned and the areas,** and gives a new `registration`, in one transaction, as "start over" with deleted areas (ADR 0017 section 12); the switches stay. An open page is `outdated`. The page asks first. The first view does the same: nobody knows for which view an older mask
   was learned.
 - **The same view,** within the tolerance, keeps everything and does not move the stored position, so small steps do not add up.
-- Stored beside the mask: `camera_views(camera_id, registration, turns, pushes_moves, pan, tilt, zoom, set_at_ms)`; position null = not set. `learn-again`, another host or path, and removing the camera delete the position too. An error when reading it means "not set".
+- Stored beside the mask: `camera_views(camera_id, registration, turns, pan, tilt, zoom, set_at_ms)`; position null = not set. `learn-again`, another host or path, and removing the camera delete the position too; `turns` is null until 199 was read. An error when reading it means "not set".
 - The page recommends the home position. "Save home here" does not change the normal view; if the camera then rests elsewhere, the page says that the normal view is not the home position.
 
 **A mirrored or flipped picture** keeps its position, but the mask no longer fits. When Wardenlens changes it (#981), the same transaction deletes view and mask. When the Reolink app does, Wardenlens does not notice; that is risk 4, for fixed cameras too.
@@ -418,7 +440,7 @@ somebody in the home network could read it there; that network is trusted (owner
 | 199 does not have it, or the element is missing | `camera_lacks_it` |
 | 151 was read, and the ability that the note names for it is missing or read-only | `account_may_not` |
 | section 1 says so | `not_supported`, with the reason |
-| 199 could not be read | `not_known`: not offered |
+| 199 could not be read | `not_known`: not offered; for the mask see section 6 |
 
 - The note names abilities for 18, 19, 190, 208, 209, 294 and 295 only. For the others nobody knows which right is needed (Q13): they are offered, and a refusal is shown as `camera_refused`.
 - The meaning of every bit in 199 comes from one source. A wrong bit costs a button that does nothing, or one that is missing.
@@ -463,16 +485,16 @@ Blocked until Q19 (is the sound encrypted, is each message answered) and Q22 (th
 | Q12 spelling | small first letter works for moves and stop | the other spelling for all commands. If a camera takes a move and no stop, no moves on it | #956 |
 | Q13 rights of the account | unknown ones are offered, a refusal is shown | `account_may_not` for more features | #956, reading part |
 | Q14 connection lost | the camera turns on to its limit | it stops: risks 1 and 2 shrink, the rules stay. If #956 confirms that it turns on, the owner decides about ONVIF (owner action 2) | #956 for moves. The siren half stays open, so the siren keeps its count |
-| Q15 position | equal numbers mean the same direction; unit unknown | tolerance; or no normal view on that camera | #956 |
-| Q16 numbers of positions | section 5 | another rule for a new one | #956 |
+| Q15 position | equal numbers mean the same direction; unit unknown | tolerance; or no normal view on that camera | #956, reading while the camera comes back by itself. A return that we start: **owner to be asked** |
+| Q16 numbers of positions | section 5 | another rule for a new one | reading before and after the owner saves one in the app |
 | Q17 return time | only 60 s and the present value | more values | reading what the app sets |
-| Q18 tracking and a move by hand | not known. The page says "Tracking is on, so the camera may turn again by itself" | the sentence | #956 |
+| Q18 tracking and a move by hand | not known. The page says "Tracking is on, so the camera may turn again by itself" | the sentence | #956, reading while the owner steers in the app |
 | Q19, Q22 talk | nothing | section 9 | #985 |
 | Q20 light mode | 289, and 438 if it is refused | one of them | #956 |
-| Q23, Q25, Q26, Q31 | the careful way, as written above | siren "off"; less reading; the driver's stop after a login could become narrower; simpler light | needs a permission that O4 does not give |
+| Q23, Q25, Q26, Q31; does `stop` end a move to a position | the careful way, as written above. The siren ends after its count | siren "off", or no siren; less reading; a narrower stop after a login; simpler light | **owner to be asked**: O4 does not allow it |
 | Q24 lamp | offered with a remark | `camera_lacks_it` | reading other cameras |
 | Q27, Q30 pushes | they may be missing or unreadable, so we read as well | fewer reads | #956 |
-| no question yet | digital tracking changes the picture of the sub stream, and a restarted camera stands | filter works during such tracking | #956; the researcher adds them to the note |
+| no question yet | tracking changes the picture of the sub stream without a turn, method 1 included; a restarted camera stands | the filter works during tracking, for the methods that do not | #956, reading only; the researcher adds them to the note |
 
 ## Residual risks
 
@@ -482,12 +504,14 @@ Blocked until Q19 (is the sound encrypted, is each message answered) and Q22 (th
 3. A stop after a login can also end a patrol or tracking that somebody started meanwhile in the app (Q26).
 4. **A picture that changes at the same position** is not noticed: mirrored or flipped in the app, the camera moved by hand, or a position that drifts after a power cut. Then the old mask can hide an event in another view. The way out is a start-over. Tracking that is switched on in the app is noticed within
    60 s, or with the next event.
-5. A camera that leaves and returns between two reads, 1 s apart during an event, without a push: its pictures in between would count. The whole picture moves then, which is a wide change and so doubt in ADR 0017.
+5. A camera that pushes no 542, leaves and comes back between two reads is not noticed: 1 s during an event, **5 s otherwise, which covers the look-back and the learning**. The whole picture moves then, which is mostly a wide change, and that is doubt and never trains (ADR 0017); a short, slow swing may not be one.
 6. After a crash the white light may stay on, if the camera does not honour `duration` (Q31). The page shows it and can switch it off.
 7. A setting changed in the app at the same moment can be overwritten.
 8. After a crash during a talk the camera may say `busy` until it ends the old talk by itself.
-9. Whoever has the right, or a cookie of such a user, can turn a camera away, sound the siren every 30 s and speak. Every use is logged with the user id; the right can be taken away at once. Recording goes on, but shows where the camera points.
-10. On a camera that tracks often, little is learned and little is hidden.
+9. Whoever has the right, or a cookie of such a user, can turn a camera away, sound the siren every 30 s and speak. Every use is logged with the user id; the right can be taken away at once. Recording goes on, but shows where the camera points. A key with `manage_cameras`, tokens of the host that exist today included, can now change the direct settings without an approval.
+10. On a camera that turns often, little is learned and little is hidden; while tracking is on, nothing.
+11. **While the index hangs,** a right that was taken away can still be used for up to 300 s (ADR 0009 section 7) to go to a position, for light, siren and talk, and a press that is open lasts up to 31 s. Refusing controls earlier would change the rules of that section, so it was not done.
+12. On a bad connection, presses can end the event session again and again, within the limit of 4 logins in 60 s. Each time leaves a gap in the events of the camera, not in the recording.
 
 ## Consequences
 
@@ -499,31 +523,32 @@ Blocked until Q19 (is the sound encrypted, is each message answered) and Q22 (th
 
 1. **Does one press of an admin also cover the status light, the brightness of the white light and the autofocus?** Ruling O1 does not name them. Until the answer they are shown and not changed. Recommended: yes. Nothing waits for it.
 2. Only if #956 shows that a camera turns on after a lost connection: accept risk 1, or allow ONVIF on that camera as a second way to stop. ONVIF is one more login surface.
+3. **Tests beyond O4**, each to be asked for on its own: a return home and a move to a position that we start, saving a position, a `stop` during a patrol or tracking (Q26), one use of the siren (Q23), the light (Q31), "go home" with other settings (Q25). Nothing in this ADR waits for them.
 
 ## Downstream tasks
 
 | ticket | sections | change to the ticket |
 |---|---|---|
-| #949 | 6 | none |
+| #949 | 6 | three values: turns, does not turn, not said. Absent is **not** "does not turn". The entries of fixed models get "does not turn" in the same PR, else they lose their filter with #951 |
 | #950 | 6 | one state is enough at first; the four names of section 6 come with #967. R1 and R2 may still say `real` |
-| #951, #952 | 6 | the state is `view_unknown` |
+| #951, #952 | 6 | the state is `view_unknown`, also for a camera with a Baichuan session whose entry says nothing. Until #957 reads 199, so for every such camera |
 | #953, #954 | 1, 7 | a list of all ids that can be built. The note has a message to delete a position (one source); we do not send it |
-| #955 | 3 | `renew` in the input; ended and unknown presses; same login replaces; the limited repeats; `patrol_running` comes with #969 |
-| #956 | Assumptions | + digital tracking and the sub stream; + delay between position and picture; + time from `stop` to rest; + does `stop` end a move to a position |
-| #957 | 2, 7 | the task that owns the connection is built here; 8 requests under way |
-| #958 | 2, 3 | + the record `open_moves` (a step in the index), and **confirming** the stop. `stop` goes out after the login and **before** the subscription, not after it. Three stops without an answer end the connection only if no frame came |
-| #959, #960 | 3, 4, 5 | + `renew`, `press_ended`, `camera_busy`, `changes_disabled`; `GET .../controls` has the state of the stop |
-| #961 | 3 | the four sentences of "What a user sees" |
-| #962 to #964 | 1, 3, 5 | the app is needed to delete a position because we do not send the message, not because there is none |
-| #965 | 6 | the cadence of the reads; tracking method; pushes that were dropped |
-| #966, #967, #968 | 6 | `camera_views` with `turns` and `pushes_moves` (#958 reads the second); tolerance 0 until measured; the proof before and after a picture |
+| #955 | 3 | `renew` in the input; ended and unknown presses; a number per move that voids older checks; one press at a time, also for the same login; the limited repeats. Test: late proof and late delete of move 1 during move 2. `patrol_running` comes with #969 |
+| #956 | Assumptions | the conditions of Q12 and Q14 in the note **replace** its criteria for moving: a slow turn with a real stop, and one cut. Q18 by reading only. No `stop` on a camera that stands, no ten returns home, nothing written. + by reading: tracking and the sub stream, the position when the camera comes back by itself; from the one turn: delay between position and picture, time from `stop` to rest |
+| #957 | 2, 6, 7 | the task that owns the connection is built here; 8 requests under way; "turns" from 199 is stored in the index |
+| #958 | 2, 3 | + the record `open_moves` with its number (a step in the index), and **confirming** the stop. `stop` goes out after the login and **before** the subscription, which waits for nothing. Silence ends the connection only if a read sent with the second stop brings no frame. Tests: the same as #955, a camera that never answers `stop`, a late commit, a stop that overtakes its move |
+| #959, #960 | 3, 4, 5 | + `renew`, `press_ended`, `camera_busy`, `changes_disabled`; `cameras: Path`; one limit for all momentary actions, so most of 100 quick presses get `429`; `GET .../controls` has the state of the stop |
+| #961 | 3 | the four sentences of "What a user sees"; the page waits for the answer to its stop before the next tap |
+| #962 to #964 | 1, 3, 5 | the app is needed to delete a position because we do not send the message, not because there is none. Saving needs a camera that stands; 10 direct changes a minute |
+| #965 | 6 | the cadence of the reads; unknown while tracking is on; pushes that were dropped |
+| #966, #967, #968 | 6 | `camera_views` with `turns` (#957 writes it, so that part of the table comes with #957); tolerance 0 until measured; the proof before and after a picture |
 | #969 to #971 | 1, 3, 5 | `patrol_running` |
-| #972 to #974 | 1 | **no siren "off"**: no sequence, no route, no stop button. Status light and brightness wait for owner action 1 |
+| #972 to #974 | 1 | **no siren "off"**: fixed values, no sequence, no route, no stop button. Status light and brightness wait for owner action 1 |
 | #975, #976 | 8 | none |
 | #977 to #979 | 4 | the log of changes and its bound; `user control` |
 | #980 | 6 | no `complete` for a turn |
 | #981 | 1 | amends the table of section 1 |
 | #982 to #984 | 1, 7 | autofocus waits for owner action 1 |
 | #985 to #988 | 9 | **HTTPS also on the same machine**; API keys cannot talk |
-| #989 | all | |
-| #882, #886 | 4 | bit 32 and the CHECK up to 63; two more actions |
+| #989 | all | the check on the live system leaves out the siren and what owner action 3 names, until the owner allows it |
+| #882, #886 | 4 | bit 32 and the CHECK up to 63; two more actions. `state diff` lists the right |

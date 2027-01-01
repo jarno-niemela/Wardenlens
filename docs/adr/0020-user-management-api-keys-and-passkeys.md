@@ -395,7 +395,7 @@ route, the two passkey login routes, health and the pages.
 
 ## 11. Index changes
 
-> Amended by ADR 0022 (#948): a column `users.control_cameras`; permission bit 32, so the CHECK goes up to 63 (ADR 0022 section 4).
+> Amended by ADR 0022 (#948): a column `users.control_cameras`; permission bit 32, so the CHECK goes up to 63; `state diff` also lists who gets the right back from a snapshot (ADR 0022 section 4).
 
 ADR 0005's scheme; numbers are given at merge. Each ticket brings its own step. All new tables are `STRICT`.
 Triggers on `auth_generation`: insert and delete of `passkeys`, but no update of it, or each passkey login (counter, last use) would wake all streams; none on `auth_log`. The rebuild of `api_tokens` drops its three triggers and
