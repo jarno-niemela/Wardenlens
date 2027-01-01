@@ -1,6 +1,6 @@
 # ONVIF PTZ and imaging protocol note
 
-Status: draft   Ticket: #946 (epic #945)   Last updated: 2027-01-01
+Status: draft   Ticket: #946 (epic #945)   Last updated: 2027-01-02
 
 Covers the PTZ service and the parts of the imaging service for focus and infrared, and what is known of Reolink cameras. Discovery, the SOAP
 envelope, login and events are not covered. Which protocol to use for which feature is in `baichuan.md` 7.21.
@@ -15,7 +15,7 @@ envelope, login and events are not covered. Which protocol to use for which feat
 
 | label | meaning |
 |---|---|
-| **2S** | two sources agree. Used once below, for two user-side reports of independent lineage |
+| **2S** | two sources agree. Used once below, for two separate user-side reports. Whether the client libraries behind them share a lineage was not checked, so no independence is claimed |
 | **1S** | one source, named. A fact with [PTZ], [IMG] or [CORE] is what the specification **requires**. That a given camera does it is a different matter |
 | **INF** | inferred; from what is said |
 
@@ -33,7 +33,9 @@ Namespace of the service: `http://www.onvif.org/ver20/ptz/wsdl` (1S [PTZ] 4, tab
 | `GetServiceCapabilities` | `MoveStatus`, `StatusPosition`, `MoveAndTrack`, `EFlip`, `Reverse` | 1S [PTZ] 5.10 |
 
 A kind of movement is offered if the node lists a space for it: absolute position, relative translation, continuous velocity; each for pan and tilt and for
-zoom. Every move needs a **media profile token** whose profile contains a PTZ configuration; otherwise the fault is `NoPTZProfile` (1S [PTZ] 5.3).
+zoom (1S [PTZ] 4, 5.1.1). **Do not take the velocity space for pan and tilt as proof that a camera turns:** 5.7.3.1 wants it in every node, while section 4 asks for a
+space only if the node supports that movement. For a camera with zoom only the two do not agree, so it may report the space all the same. Check `ptzType` of message
+199 (`baichuan.md` 7.9) as well (INF). Every move needs a **media profile token** whose profile contains a PTZ configuration; otherwise the fault is `NoPTZProfile` (1S [PTZ] 5.3).
 
 ### 2.2 Spaces
 
@@ -44,7 +46,8 @@ All under `http://www.onvif.org/ver10/tptz/` (1S [PTZ] 5.7, Annex A).
 | `PanTiltSpaces/PositionGenericSpace` | -1 to 1 each | absolute; the whole range of the camera |
 | `PanTiltSpaces/TranslationGenericSpace` | -1 to 1 each | relative; positive is right and up |
 | `PanTiltSpaces/TranslationSpaceFov` | device specific | relative to the picture: what "click to centre" needs |
-| `PanTiltSpaces/VelocityGenericSpace` | -1 to 1 each | continuous; positive is right and up. **Every** PTZ node must have it |
+| `PanTiltSpaces/VelocityGenericSpace` | -1 to 1 each | continuous; positive is right and up. 5.7.3.1: **every** PTZ node shall have it; see 2.1 |
+| `ZoomSpaces/PositionGenericSpace` | **0 to 1** | absolute; 0 is wide, 1 is tele. In every node with absolute zoom (5.7.1.3) |
 | `ZoomSpaces/TranslationGenericSpace`, `ZoomSpaces/VelocityGenericSpace` | -1 to 1 | positive is towards tele |
 | `PanTiltSpaces/GenericSpeedSpace`, `ZoomSpaces/ZoomGenericSpeedSpace` | 0 to 1 | speed for absolute and relative moves |
 
@@ -125,13 +128,14 @@ Requests take a video source token, not a profile token.
 - Q1: Does a Reolink camera honour `Timeout`, and what are `DefaultPTZTimeout` and the accepted range? Read only for the second part: `GetConfigurations` and
   `GetConfigurationOptions`. The first needs a move.
 - Q2: Which spaces, presets, home, tours and auxiliary commands does it report? Read only: `GetNodes`, `GetServiceCapabilities`; for imaging `GetOptions`, `GetMoveOptions`.
-- Q3: May a Reolink account of level "user" send `ACTUATE` requests? Read only: `GetUsers` as administrator shows the level it maps to.
+- Q3: May a Reolink account of level "user" send `ACTUATE` requests? Read only: `GetUsers` as administrator shows the level it maps to, but **not
+  whether the camera enforces it**. That needs an `ACTUATE` request from such an account: a `Stop` while the camera stands still moves nothing.
 - Q4: Are the preset tokens the numbers of Baichuan message 190? Read only: `GetPresets` and 190, compare.
 - Q5: Does `GetStatus` give a position and a move state? Read only: `GetStatus` while the owner turns the camera with the app.
 
 ## Sources
 
-Read on 2027-01-01 in a scratch directory outside the repository; nothing was executed.
+Read on 2027-01-01, parts again on 2027-01-02, in a scratch directory outside the repository; nothing was executed.
 
 | key | source | licence | how used |
 |---|---|---|---|
