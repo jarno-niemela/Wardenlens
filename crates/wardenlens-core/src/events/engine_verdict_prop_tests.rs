@@ -883,3 +883,126 @@ fn the_lost_video_reaches_every_way_of_complete_evidence() {
     assert_eq!(seen.len(), 4);
     assert!(seen.values().all(|n| *n > 30), "{seen:?}");
 }
+
+/// Events of the analysis on camera `a`, each with complete evidence and then lost, and doubt that comes within
+/// 3 ms of 30 s after the close of one of them (#937).
+fn arb_near_the_limit() -> impl Strategy<Value = Case> {
+    let round = (1_500u64..6_000, 2_000u64..25_000, any::<bool>(), 0u8..8);
+    let doubt = (0usize..6, 0u64..7, 0u8..8, any::<u8>());
+    (
+        prop::sample::select(vec![0u64, 1_000, 5_000]),
+        prop::collection::vec(round, 2..6),
+        prop::collection::vec(doubt, 1..5),
+    )
+        .prop_map(|(hold, rounds, doubts)| {
+            let judge = |back, complete| usual(back, complete);
+            let ours = |op| Op2::Base(sig('a', MOTION, ANALYSIS, op));
+            let (mut t, mut evs, mut closes) = (0, Vec::new(), Vec::new());
+            for (run, gap, stops, word) in rounds {
+                let last = t + run;
+                evs.extend([
+                    (t, FRAME),
+                    (t + 100, ours(Op::Active)),
+                    (t + 500, judge(0, false)),
+                    (last, FRAME),
+                    (last + 1_500, judge(0, word != 0)),
+                ]);
+                let close = if stops {
+                    evs.push((last, ours(Op::Inactive)));
+                    last + hold
+                } else {
+                    let loss = In::Lost {
+                        cam: 'a',
+                        src: ANALYSIS,
+                    };
+                    evs.push((last + 2_000, Op2::Base(loss)));
+                    last + 2_000
+                };
+                if close < last + 1_500 {
+                    evs.push((last + 1_600, judge(0, true)));
+                }
+                closes.push(close);
+                t = close.max(last + 1_600) + gap;
+            }
+            for (which, off, what, more) in doubts {
+                let near = closes[which % closes.len()] + 30_000 + off - 3;
+                let op = match what {
+                    0 | 1 => (near, NO_JUDGE),
+                    2 => (near, usual(usize::from(more) % 3, false)),
+                    3 | 4 => (near - 10_000, VIDEO),
+                    5 => (near - 5_000, FRAME),
+                    6 => (near, FRAME),
+                    _ if more < 64 => (near, Op2::Base(In::Shutdown)),
+                    _ => (near, Op2::Base(In::Tick)),
+                };
+                evs.push(op);
+            }
+            evs.sort_by_key(|e| e.0);
+            let end = evs.last().unwrap().0 + 200_000;
+            Case {
+                burst: 10,
+                hold,
+                max: 60_000,
+                evs,
+                end,
+                step: (0, 0),
+            }
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Doubt around 30 s after a close: the engine equals the oracle, and the time of a tick decides nothing.
+    #[test]
+    fn doubt_around_30_s_after_a_close_equals_the_oracle_with_every_tick_schedule(
+        c in arb_near_the_limit(),
+    ) {
+        for period in [None, Some(250u64), Some(997)] {
+            let evs = with_ticks(&c, period);
+            let (out, counters) = run_checked(&c, &evs);
+            let (want, ignored) = run_oracle(&c, &evs);
+            prop_assert_eq!(recs(&out), per_key(want), "period {:?}", period);
+            prop_assert_eq!(
+                [counters.verdicts_unknown_event, counters.verdicts_wrong_kind, counters.verdicts_refused],
+                ignored
+            );
+        }
+    }
+}
+
+/// P7: the generator reaches both sides of the limit.
+#[test]
+fn doubt_around_30_s_after_a_close_reaches_both_sides_of_the_limit() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let strat = arb_near_the_limit();
+    // shown again, shown in the last 10 ms, hidden for good
+    let mut seen = [0_u32; 3];
+    for _ in 0..200 {
+        let c = strat.new_tree(&mut runner).unwrap().current();
+        let evs = with_ticks(&c, None);
+        let mut e = engine(policy(c.hold, c.max, c.burst));
+        let (mut out, mut closed) = (Vec::new(), BTreeMap::new());
+        for (mono, op) in &evs {
+            let from = out.len();
+            let input = to_input(&c, *op, *mono, &out);
+            e.step(input, &mut out);
+            for t in &out[from..] {
+                let is_hidden = matches!(t.event.verdict(), Verdict::Filtered(_));
+                if t.event.sources() != ANALYSIS_ONLY || t.event.is_open() {
+                    continue;
+                }
+                if t.change == Change::Closed && is_hidden {
+                    closed.insert(t.event.id(), *mono);
+                } else if let Some(at) = closed.remove(&t.event.id()) {
+                    seen[0] += 1;
+                    seen[1] += u32::from(mono - at >= 29_990);
+                }
+            }
+        }
+        seen[2] += u32::try_from(closed.len()).unwrap();
+    }
+    assert!(seen.iter().all(|n| *n > 20), "{seen:?}");
+}
