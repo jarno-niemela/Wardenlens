@@ -295,7 +295,7 @@ fn secs(n: u32) -> Duration {
     ),
     responses(
         (status = 200, description = "`video/mp4; codecs=\"...\"` with no `Content-Length`: the init segment, then one fragment per body frame, then a final `wlnd` box (9 bytes: size 9, type `wlnd`, one byte end-reason code: 1 restarted, 2 lagged, 3 source_lost, 4 auth, 5 shutdown) and a clean end. An end without `wlnd` counts as `source_lost`. Headers `Wardenlens-Live-Stream` and `Wardenlens-Live-Mode` name what was served.", content_type = "video/mp4", body = Vec<u8>),
-        (status = 403, description = "A `remote` client may not use HTTP live (`transport_not_allowed`): it uses the WebSocket", body = ErrorBody),
+        (status = 403, description = "A `remote` client may not use HTTP live (`transport_not_allowed`): it uses the WebSocket; or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 400, description = "A malformed camera id, or an unknown or duplicate query key, an unknown value or a query over 256 bytes", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
         (status = 404, description = "No such camera, or an explicit `stream=sub` for a camera without a sub stream", body = ErrorBody),

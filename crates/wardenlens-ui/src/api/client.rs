@@ -8,10 +8,14 @@ use std::future::Future;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::ops::{Method, Op, OpKind, QueryKind};
+use super::types::Secret;
 use crate::routes::is_valid_segment;
 
 /// Name of the CSRF header (ADR 0009 section 4.3). It is attached to every request, `GET` included.
 pub const CSRF_HEADER: &str = "X-Wardenlens-Csrf";
+
+/// Name of the header of a fresh check (ADR 0020 section 5), sent only with a change that needs one.
+pub const FRESH_HEADER: &str = "X-Wardenlens-Fresh";
 
 /// The largest response body accepted, in bytes. A larger body is an error, never a truncation.
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -324,6 +328,8 @@ type UnauthenticatedHook = std::rc::Rc<dyn Fn()>;
 pub struct Client<T> {
     transport: T,
     csrf: Option<String>,
+    /// The token of a fresh check.
+    fresh: Option<Secret>,
     /// Run on every `401` answer, before the error is returned: the one place a page's session ends (#640).
     on_unauthenticated: Option<UnauthenticatedHook>,
 }
@@ -343,6 +349,7 @@ impl<T: Transport> Client<T> {
         Self {
             transport,
             csrf: None,
+            fresh: None,
             on_unauthenticated: None,
         }
     }
@@ -361,6 +368,13 @@ impl<T: Transport> Client<T> {
     #[must_use]
     pub fn with_csrf(mut self, token: String) -> Self {
         self.csrf = Some(token);
+        self
+    }
+
+    /// Sends the token of a fresh check with every call of this client.
+    #[must_use]
+    pub fn with_fresh(mut self, token: Secret) -> Self {
+        self.fresh = Some(token);
         self
     }
 
@@ -416,6 +430,9 @@ impl<T: Transport> Client<T> {
         let mut headers = vec![("Accept", "application/json".to_owned())];
         if let Some(token) = &self.csrf {
             headers.push((CSRF_HEADER, token.clone()));
+        }
+        if let Some(token) = &self.fresh {
+            headers.push((FRESH_HEADER, token.expose().to_owned()));
         }
         let body = match body {
             Some(b) => {

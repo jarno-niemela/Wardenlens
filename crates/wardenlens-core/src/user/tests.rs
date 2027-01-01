@@ -114,6 +114,16 @@ fn role_codes_round_trip_and_unknown_is_an_error() {
 }
 
 #[test]
+fn a_role_is_parsed_from_its_exact_name_only() {
+    assert_eq!(Role::parse("viewer"), Ok(Role::Viewer));
+    assert_eq!(Role::parse("admin"), Ok(Role::Admin));
+    for bad in ["", "Admin", "admin ", " viewer", "root", "2", "admin\0"] {
+        assert_eq!(Role::parse(bad), Err(InvalidRole), "{bad:?}");
+    }
+    assert!(InvalidRole.to_string().contains("viewer or admin"));
+}
+
+#[test]
 fn admin_allows_everything_viewer_allows_and_not_the_reverse() {
     assert!(Role::Admin.allows(Role::Viewer));
     assert!(Role::Admin.allows(Role::Admin));
@@ -173,6 +183,7 @@ fn password_hash_never_shows_its_content() {
         disabled: false,
         created_at: ms(1_700_000_000_000),
         password_changed_at: ms(1_700_000_000_000),
+        must_change_password: false,
         preferences: UiPreferences::default(),
     };
     for shown in [format!("{rec:?}"), format!("{rec:#?}")] {

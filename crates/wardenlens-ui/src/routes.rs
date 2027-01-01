@@ -155,6 +155,37 @@ pub fn archive_path(id: &str) -> Option<String> {
     is_valid_segment(id).then(|| format!("{}/{id}", Section::Archive.path()))
 }
 
+/// A page of the Settings section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsView {
+    /// The settings themselves.
+    Index,
+    /// The own password (task #881).
+    OwnPassword,
+    /// The users, for admins (task #880).
+    Users,
+}
+
+impl SettingsView {
+    /// The view of a path of the section. A path that names no page of it shows the settings.
+    pub fn of(path: &str) -> Self {
+        match path {
+            p if p == Self::OwnPassword.path() => Self::OwnPassword,
+            p if p == Self::Users.path() => Self::Users,
+            _ => Self::Index,
+        }
+    }
+
+    /// The path of the view.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Index => "/settings",
+            Self::OwnPassword => "/settings/password",
+            Self::Users => "/settings/users",
+        }
+    }
+}
+
 /// The last segment of [`filter_path`].
 const FILTER_SEGMENT: &str = "filter";
 
@@ -563,6 +594,29 @@ mod tests {
         }
         for id in ["", "..", "a/b", "a b", "%2e"] {
             assert_eq!(fullscreen_path(id), None, "{id:?}");
+        }
+    }
+
+    /// Every page under Settings is a route of the section, and an address that names none shows the settings.
+    #[test]
+    fn a_settings_path_names_its_view() {
+        for view in [
+            SettingsView::Index,
+            SettingsView::OwnPassword,
+            SettingsView::Users,
+        ] {
+            assert_eq!(SettingsView::of(view.path()), view);
+            assert_eq!(resolve(view.path()), Route::Section(Section::Settings));
+        }
+        for path in [
+            "/settings/other",
+            "/settings/password/x",
+            "/settings/users/1",
+            "/settings/Password",
+            "/live/password",
+            "/",
+        ] {
+            assert_eq!(SettingsView::of(path), SettingsView::Index, "{path}");
         }
     }
 }

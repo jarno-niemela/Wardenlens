@@ -15,6 +15,7 @@ pub mod layout;
 pub mod mask_areas;
 pub mod mask_picture;
 pub mod motion;
+pub mod own_password;
 pub mod preferences;
 pub mod ready;
 pub mod recent;
@@ -27,8 +28,11 @@ pub mod stream;
 pub mod theme;
 pub mod tiles;
 pub mod timeline;
+pub mod users;
 pub mod verdict;
 
+#[cfg(target_arch = "wasm32")]
+mod access_view;
 #[cfg(target_arch = "wasm32")]
 mod app;
 #[cfg(target_arch = "wasm32")]
@@ -44,6 +48,8 @@ mod live;
 #[cfg(target_arch = "wasm32")]
 mod mask_overlay;
 #[cfg(target_arch = "wasm32")]
+mod own_password_page;
+#[cfg(target_arch = "wasm32")]
 mod player;
 #[cfg(target_arch = "wasm32")]
 mod preferences_owner;
@@ -57,6 +63,8 @@ mod recorded;
 mod settings_page;
 #[cfg(target_arch = "wasm32")]
 mod shared_socket;
+#[cfg(target_arch = "wasm32")]
+mod users_page;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 

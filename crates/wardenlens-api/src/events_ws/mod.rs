@@ -145,7 +145,7 @@ fn refusal(status: StatusCode) -> Response {
         (status = 101, description = "Switching protocols: the event WebSocket. Server push only: JSON text frames, each `{\"v\":1,\"type\":...}`; the client sends nothing (a data frame closes `1008`, a frame over 125 bytes `1009`). The frames are described by `crates/wardenlens-api/events-ws.schema.json`, not by this document."),
         (status = 400, description = "Not a valid WebSocket upgrade request", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
-        (status = 403, description = "A cookie upgrade without an allowed `Origin`, or a foreign `Origin`", body = ErrorBody),
+        (status = 403, description = "A cookie upgrade without an allowed `Origin`, or a foreign `Origin`; or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 429, description = "The principal already holds its share of event sockets; `Retry-After: 5`", body = ErrorBody),
         (status = 503, description = "Every event socket the service allows is open, or the credential lookup did not answer in time; `Retry-After: 5`", body = ErrorBody),
         (status = 500, description = "The service could not name an epoch for the socket", body = ErrorBody)

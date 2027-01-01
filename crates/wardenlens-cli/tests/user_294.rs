@@ -19,7 +19,11 @@ use tempfile::TempDir;
 use wardenlens_core::session::{LoginInsert, SessionDigest, SessionLimits, SessionRecord};
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{Role, UserRecord, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
 use wardenlens_index::Index;
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 const PW: &str = "correct horse battery";
 const PW2: &str = "another long password";
@@ -218,6 +222,7 @@ fn an_unknown_user_is_exit_1_for_every_command_that_names_one() {
     for (args, stdin) in [
         (vec!["user", "passwd", "ghost"], format!("{PW}\n")),
         (vec!["user", "disable", "ghost"], String::new()),
+        (vec!["user", "enable", "ghost"], String::new()),
         (vec!["user", "delete", "ghost"], String::new()),
         (vec!["user", "role", "ghost", "admin"], String::new()),
     ] {
@@ -237,6 +242,7 @@ fn an_invalid_name_is_exit_4_for_every_command_that_names_one() {
             vec!["user", "add", bad, "--role", "viewer"],
             vec!["user", "passwd", bad],
             vec!["user", "disable", bad],
+            vec!["user", "enable", bad],
             vec!["user", "delete", bad],
             vec!["user", "role", bad, "admin"],
         ] {
@@ -396,7 +402,7 @@ fn disable_removes_the_users_sessions_and_only_theirs() {
     let a1 = sign_in(&site, "alice", 1);
     let a2 = sign_in(&site, "alice", 2);
     let b1 = sign_in(&site, "bob", 3);
-    let out = site.run(&["user", "disable", "alice"]);
+    let out = site.run(&["user", "disable", "alice", "--force"]);
     assert_eq!(code(&out), 0, "{}", text(&out.stderr));
     assert!(!has_session(&site, &a1) && !has_session(&site, &a2));
     assert!(has_session(&site, &b1), "another user's session stays");
@@ -467,13 +473,139 @@ fn delete_removes_the_user_and_sessions_and_role_changes_the_role() {
     assert_eq!(code(&out), 0);
     assert!(text(&out.stderr).contains("alice already is admin; nothing changed"));
     assert!(has_session(&site, &a));
-    assert_eq!(code(&site.run(&["user", "delete", "alice"])), 0);
+    assert_eq!(code(&site.run(&["user", "delete", "alice", "--force"])), 0);
     assert!(site.user("alice").is_none());
     assert!(site.user("bob").is_some());
     assert!(!has_session(&site, &a));
     // The name is free again.
     assert_eq!(code(&site.add("alice", "viewer", PW)), 0);
     assert_eq!(code(&site.run(&["user", "role", "alice", "owner"])), 2);
+}
+
+/// Exit code 5 and a text that says what to do; `--force` does it (ADR 0020 section 4).
+#[test]
+fn taking_away_the_last_active_admin_needs_force() {
+    let commands: [&[&str]; 3] = [
+        &["user", "disable", "alice"],
+        &["user", "delete", "alice"],
+        &["user", "role", "alice", "viewer"],
+    ];
+    for args in commands {
+        let site = Site::new();
+        assert_eq!(code(&site.add("alice", "admin", PW)), 0);
+        let alice = sign_in(&site, "alice", 1);
+        let out = site.run(args);
+        assert_eq!(code(&out), 5, "{args:?}: {}", text(&out.stderr));
+        let said = text(&out.stderr);
+        assert!(said.contains("alice is the last active admin"), "{said}");
+        assert!(said.contains("--force"), "{said}");
+        let kept = site.user("alice").unwrap();
+        assert!(kept.role == Role::Admin && !kept.disabled);
+        assert!(has_session(&site, &alice));
+        let out = site.run(&[args, &["--force"]].concat());
+        assert_eq!(code(&out), 0, "{args:?}: {}", text(&out.stderr));
+        let left = site.user("alice");
+        assert!(left.is_none_or(|u| u.disabled || u.role == Role::Viewer));
+        assert!(!has_session(&site, &alice));
+        // The way back in needs no admin and no force.
+        assert_eq!(code(&site.add("bob", "viewer", PW)), 0);
+        assert_eq!(code(&site.run(&["user", "role", "bob", "admin"])), 0);
+    }
+}
+
+/// Two commands at once, each allowed on its own, never both.
+#[test]
+fn two_commands_at_once_leave_one_active_admin() {
+    let site = Site::new();
+    fill(&site, &[("alice", Role::Admin), ("bob", Role::Admin)]);
+    for _ in 0..5 {
+        let children: Vec<_> = ["alice", "bob"]
+            .iter()
+            .map(|name| {
+                site.command(&["user", "disable", name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut codes: Vec<i32> = children
+            .into_iter()
+            .map(|mut c| c.wait().unwrap().code().unwrap())
+            .collect();
+        codes.sort_unstable();
+        assert_eq!(codes, [0, 5]);
+        assert_eq!(site.users().iter().filter(|u| !u.disabled).count(), 1);
+        for name in ["alice", "bob"] {
+            assert_eq!(code(&site.run(&["user", "enable", name])), 0);
+        }
+    }
+}
+
+#[test]
+fn enable_lets_the_user_in_again_and_says_when_there_was_nothing_to_do() {
+    let site = Site::new();
+    fill(&site, &[("alice", Role::Admin), ("bob", Role::Viewer)]);
+    let before = site.user("bob").unwrap();
+    assert_eq!(code(&site.run(&["user", "disable", "bob"])), 0);
+    let out = site.run(&["user", "enable", "bob"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("enabled bob"));
+    let after = site.user("bob").unwrap();
+    assert!(!after.disabled);
+    assert_eq!(after.password_hash.expose(), before.password_hash.expose());
+    let bob = sign_in(&site, "bob", 1);
+    assert!(has_session(&site, &bob));
+    let out = site.run(&["user", "enable", "bob"]);
+    assert_eq!(code(&out), 0);
+    assert!(text(&out.stderr).contains("bob is not disabled; nothing changed"));
+    assert!(has_session(&site, &bob));
+    // It takes nobody's rights away, so it has no `--force`.
+    assert_eq!(code(&site.run(&["user", "enable", "bob", "--force"])), 2);
+}
+
+/// A password that a person typed on the host stays: `add` sets no mark and `passwd` clears it.
+#[test]
+fn a_typed_password_need_not_be_changed() {
+    let site = Site::new();
+    assert_eq!(code(&site.add("bob", "viewer", PW)), 0);
+    assert!(!site.user("bob").unwrap().must_change_password);
+    let hash = site.user("bob").unwrap().password_hash;
+    Index::open(&site.db())
+        .unwrap()
+        .change_user(
+            &HOST,
+            &UserRef::Name(Username::parse("bob").unwrap()),
+            &UserChange::Password {
+                hash,
+                origin: PasswordOrigin::Generated,
+            },
+            UnixMs::new(now_ms()).unwrap(),
+        )
+        .unwrap();
+    assert!(site.user("bob").unwrap().must_change_password);
+    let out = site.run_with(&["user", "passwd", "bob"], format!("{PW2}\n").as_bytes());
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(!site.user("bob").unwrap().must_change_password);
+}
+
+/// Adds users through the library, with a hash that nobody can log in with.
+fn fill(site: &Site, users: &[(&str, Role)]) {
+    let mut index = Index::open(&site.db()).unwrap();
+    for (name, role) in users {
+        index
+            .add_user(
+                &HOST,
+                &wardenlens_core::auth_store::NewUser {
+                    name: Username::parse(name).unwrap(),
+                    role: *role,
+                    password_hash: wardenlens_core::user::PasswordHash::new("$x").unwrap(),
+                    password_origin: PasswordOrigin::Chosen,
+                    now: UnixMs::new(now_ms()).unwrap(),
+                },
+            )
+            .unwrap();
+    }
 }
 
 #[test]
@@ -485,12 +617,16 @@ fn the_user_limit_is_exit_2() {
         let hash = wardenlens_core::user::PasswordHash::new("$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g").unwrap();
         for i in 0..wardenlens_core::user::MAX_USERS {
             index
-                .add_user(&wardenlens_core::auth_store::NewUser {
-                    name: Username::parse(&format!("u{i}")).unwrap(),
-                    role: Role::Viewer,
-                    password_hash: hash.clone(),
-                    now: UnixMs::new(now_ms()).unwrap(),
-                })
+                .add_user(
+                    &HOST,
+                    &wardenlens_core::auth_store::NewUser {
+                        name: Username::parse(&format!("u{i}")).unwrap(),
+                        role: Role::Viewer,
+                        password_hash: hash.clone(),
+                        now: UnixMs::new(now_ms()).unwrap(),
+                        password_origin: PasswordOrigin::Chosen,
+                    },
+                )
                 .unwrap();
         }
     }

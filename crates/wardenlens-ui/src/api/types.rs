@@ -284,6 +284,16 @@ api_enum! {
     }
 }
 
+api_enum! {
+    /// What a user may do.
+    RoleDto {
+        /// Sees everything and changes only what is their own.
+        Viewer = "viewer",
+        /// Changes everything.
+        Admin = "admin",
+    }
+}
+
 api_type! {
     /// The vendor and model of a camera.
     ModelDto = "ModelDto" {
@@ -632,6 +642,162 @@ api_type! {
         absolute_expires_at_ms: i64,
         /// The UI bundle id, when the server has one.
         ui_bundle: Option<String>,
+        /// The password was generated for the user, who has to choose their own first (ADR 0020 section 4).
+        must_change_password: Option<bool>,
+        /// A login and an own password change count as a fresh check; the session bootstrap never has one.
+        fresh: Option<FreshCheck>,
+    }
+}
+
+api_type! {
+    /// A fresh check (ADR 0020 section 5): the password was asked a moment ago.
+    FreshCheck = "FreshCheck" {
+        /// Sent as `X-Wardenlens-Fresh`; it lives only in the memory of the page.
+        fresh_token: Secret,
+        /// How long it counts, seconds.
+        valid_secs: u64,
+    }
+}
+
+api_type! {
+    /// The body of an own password change.
+    OwnPasswordRequest = "OwnPasswordRequest" {
+        /// The current password.
+        current: Secret,
+        /// The new one.
+        new: Secret,
+        /// Whether the own passkeys go too.
+        remove_passkeys: bool,
+        /// Whether the own API keys go too.
+        revoke_keys: bool,
+    }
+}
+
+api_type! {
+    /// A passkey or an API key. Two may have the same name.
+    AccessItem = "AccessItem" {
+        /// The name its user gave it.
+        name: String,
+        /// Unix milliseconds.
+        created_at_ms: i64,
+        /// Unix milliseconds; missing when it was never used.
+        last_used_at_ms: Option<i64>,
+    }
+}
+
+api_type! {
+    /// The body of a fresh check.
+    VerifyRequest = "VerifyRequest" {
+        /// The password of the signed-in user.
+        password: Secret,
+    }
+}
+
+api_type! {
+    /// One user, as an admin sees them.
+    UserDto = "UserDto" {
+        /// The id.
+        id: i64,
+        /// The name for the login.
+        name: String,
+        /// The role.
+        role: RoleDto,
+        /// Cannot log in.
+        disabled: bool,
+        /// Unix milliseconds.
+        created_at_ms: i64,
+        /// The password was generated and not changed yet.
+        must_change_password: bool,
+        /// Whether the user can log in with a password.
+        password_enabled: bool,
+        /// How many passkeys the user has.
+        passkeys: u32,
+        /// How many API keys of the user are active.
+        active_keys: u32,
+        /// How many logins of the user have not ended.
+        active_logins: u32,
+    }
+}
+
+api_type! {
+    /// Every user, oldest first.
+    UserList = "UserList" {
+        /// The users.
+        users: Vec<UserDto>,
+    }
+}
+
+api_type! {
+    /// A user to add.
+    NewUserRequest = "NewUserRequest" {
+        /// The name.
+        name: String,
+        /// The role.
+        role: RoleDto,
+    }
+}
+
+api_type! {
+    /// The added user and their password, which is shown once.
+    AddedUser = "AddedUser" {
+        /// The user.
+        user: UserDto,
+        /// The generated password.
+        password: Secret,
+    }
+}
+
+api_type! {
+    /// A change of a user: exactly one of the fields (`users::Action::request`).
+    UserChangeRequest = "UserChangeRequest" {
+        /// Another role.
+        role: Option<RoleDto>,
+        /// Whether the user cannot log in.
+        disabled: Option<bool>,
+    }
+}
+
+api_type! {
+    /// What goes with the old password when a new one is generated.
+    ResetRequest = "ResetRequest" {
+        /// Whether the user's passkeys go too.
+        remove_passkeys: bool,
+        /// Whether the user's API keys go too.
+        revoke_keys: bool,
+    }
+}
+
+api_type! {
+    /// A generated password, which is shown once.
+    GeneratedPassword = "GeneratedPassword" {
+        /// The password.
+        password: Secret,
+    }
+}
+
+api_type! {
+    /// What besides the password lets a user in.
+    UserAccess = "UserAccess" {
+        /// The passkeys.
+        passkeys: Vec<AccessItem>,
+        /// The active API keys.
+        keys: Vec<AccessItem>,
+    }
+}
+
+api_type! {
+    /// The caller's API keys.
+    KeyList = "KeyList" {
+        /// The active ones.
+        keys: Vec<AccessItem>,
+    }
+}
+
+api_type! {
+    /// The caller's passkeys.
+    PasskeyList = "PasskeyList" {
+        /// All of them.
+        passkeys: Vec<AccessItem>,
     }
 }
 
@@ -924,6 +1090,20 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<LoginRequest>(),
     TypeInfo::of::<BootstrapUser>(),
     TypeInfo::of::<Bootstrap>(),
+    TypeInfo::of::<FreshCheck>(),
+    TypeInfo::of::<OwnPasswordRequest>(),
+    TypeInfo::of::<AccessItem>(),
+    TypeInfo::of::<KeyList>(),
+    TypeInfo::of::<VerifyRequest>(),
+    TypeInfo::of::<UserDto>(),
+    TypeInfo::of::<UserList>(),
+    TypeInfo::of::<NewUserRequest>(),
+    TypeInfo::of::<AddedUser>(),
+    TypeInfo::of::<UserChangeRequest>(),
+    TypeInfo::of::<ResetRequest>(),
+    TypeInfo::of::<GeneratedPassword>(),
+    TypeInfo::of::<UserAccess>(),
+    TypeInfo::of::<PasskeyList>(),
     TypeInfo::of::<Preferences>(),
     TypeInfo::of::<LiveCapabilityLimits>(),
     TypeInfo::of::<LiveCapabilities>(),
@@ -949,6 +1129,10 @@ pub struct EnumInfo {
 /// Every declared enum, checked against the specification by name (a response enum must accept every value the
 /// specification lists).
 pub const ENUMS: &[EnumInfo] = &[
+    EnumInfo {
+        schema: "RoleDto",
+        values: RoleDto::VALUES,
+    },
     EnumInfo {
         schema: "UserVerdictDto",
         values: UserVerdict::VALUES,

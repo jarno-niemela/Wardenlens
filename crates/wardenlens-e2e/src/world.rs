@@ -2,15 +2,14 @@
 //! test through a builder, and a fake clock that moves only when the test says so. Nothing here is shared
 //! between tests: every [`World`] is its own. Users and cameras are synthetic.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use wardenlens_core::auth_store::{
-    AddUserError, AuthStoreError, ChangeOutcome, NewUser, SessionStore, UserAdmin, UserStore,
-};
+use wardenlens_core::auth_store::{AuthStoreError, ChangeOutcome, SessionStore, UserStore};
 use wardenlens_core::camera::{
     Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, DisplayName, Host, LinkStatus,
     ModelRef, RtspPath, StreamSet,
@@ -35,6 +34,8 @@ use crate::events::{EventQuery, EventSeed, FakeEvents};
 use crate::layers::IcePorts;
 use crate::masks::{FakeMasks, SeededMask};
 use crate::recordings::{ClipRequest, Recordings, RequestLog, Run, SharedFiles};
+
+mod users;
 
 /// The fake clock's start: **2026-01-15T12:00:00Z** (ADR 0011 section 4), as Unix milliseconds.
 pub const START_UNIX_MS: i64 = 1_768_478_400_000;
@@ -101,6 +102,8 @@ pub struct World {
     requests: RequestLog,
     /// Paths the server answers `401` whatever the session (a test-only switch, [`World::answer_401_on`]).
     denied: Arc<Mutex<Vec<String>>>,
+    /// Paths whose next request the server answers `401`, once each ([`World::answer_401_once_on`]).
+    denied_once: Arc<Mutex<Vec<String>>>,
     /// Paths the server answers `503` whatever the session ([`World::answer_503_on`]).
     unavailable: Arc<Mutex<Vec<String>>>,
     /// Paths whose next request the server answers `403 csrf_failed`, once each ([`World::answer_csrf_failed_once_on`]).
@@ -154,6 +157,7 @@ impl World {
             masks: FakeMasks::new(Timestamp::from_unix_millis(START_UNIX_MS)),
             requests: RequestLog::default(),
             denied: Arc::default(),
+            denied_once: Arc::default(),
             unavailable: Arc::default(),
             csrf_failed: Arc::default(),
             revalidation_fails: Arc::default(),
@@ -194,6 +198,7 @@ impl World {
                 disabled: false,
                 created_at: now,
                 password_changed_at: now,
+                must_change_password: false,
                 preferences: UiPreferences::default(),
             });
         }
@@ -619,9 +624,46 @@ impl World {
         lock_list(&self.denied).push(path.to_owned());
     }
 
-    /// Whether [`World::answer_401_on`] was set for `path`.
+    /// The next request for exactly `path` is answered `401`, whatever the session, and the one after it as usual: what a
+    /// request gets that was sent with the cookie of an older session, just before a login in another tab (#879).
+    pub fn answer_401_once_on(&self, path: &str) {
+        lock_list(&self.denied_once).push(path.to_owned());
+    }
+
+    /// Whether the request for `path` is answered `401` ([`World::answer_401_on`], or [`World::answer_401_once_on`],
+    /// which this uses up).
     pub(crate) fn answers_401(&self, path: &str) -> bool {
+        let mut once = lock_list(&self.denied_once);
+        if let Some(at) = once.iter().position(|p| p == path) {
+            once.remove(at);
+            return true;
+        }
         lock_list(&self.denied).iter().any(|p| p == path)
+    }
+
+    /// Marks a user: the password was generated and must be changed (ADR 0020 section 4). `false`: no such user.
+    pub fn must_change_password(&self, name: &str) -> bool {
+        let mut db = lock(&self.db);
+        let user = db.users.iter_mut().find(|u| u.name.as_str() == name);
+        user.map(|u| u.must_change_password = true).is_some()
+    }
+
+    /// The users as the store has them: name, role, whether disabled, whether the password must be changed (#880).
+    #[must_use]
+    pub fn users(&self) -> Vec<(String, Role, bool, bool)> {
+        let db = lock(&self.db);
+        let user = |u: &UserRecord| {
+            let name = u.name.as_str().to_owned();
+            (name, u.role, u.disabled, u.must_change_password)
+        };
+        db.users.iter().map(user).collect()
+    }
+
+    /// Disables a user or takes that back, as the command line does. `false`: no such user.
+    pub fn set_disabled(&self, name: &str, disabled: bool) -> bool {
+        let mut db = lock(&self.db);
+        let user = db.users.iter_mut().find(|u| u.name.as_str() == name);
+        user.map(|u| u.disabled = disabled).is_some()
     }
 
     /// From now on the server answers `503` to every request for exactly `path` (no query, no prefix), as a server whose
@@ -782,8 +824,10 @@ impl UserStore for World {
 
     async fn set_preferences(
         &self,
+        _: &SessionDigest,
         id: UserId,
         preferences: &UiPreferences,
+        _: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         let mut db = lock(&self.db);
         Ok(match db.users.iter_mut().find(|u| u.id == id) {
@@ -793,63 +837,6 @@ impl UserStore for World {
             }
             None => ChangeOutcome::NotFound,
         })
-    }
-}
-
-#[expect(
-    clippy::unused_async_trait_impl,
-    reason = "an in-memory fake of an async port"
-)]
-impl UserAdmin for World {
-    /// Users are seeded through [`World::with_user`]; the routes never add one.
-    async fn add(&self, _user: &NewUser) -> Result<UserId, AddUserError> {
-        Err(AddUserError::Full)
-    }
-
-    async fn set_password(
-        &self,
-        _name: &Username,
-        _hash: &PasswordHash,
-        _now: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-
-    /// The only write the session routes make: replace the hash while it is still `old`.
-    async fn rehash_password(
-        &self,
-        name: &Username,
-        old: &PasswordHash,
-        new: &PasswordHash,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        let mut db = lock(&self.db);
-        Ok(
-            match db.users.iter_mut().find(|u| {
-                u.name.as_str() == name.as_str() && u.password_hash.expose() == old.expose()
-            }) {
-                Some(u) => {
-                    u.password_hash = new.clone();
-                    ChangeOutcome::Changed
-                }
-                None => ChangeOutcome::NotFound,
-            },
-        )
-    }
-
-    async fn set_role(
-        &self,
-        _name: &Username,
-        _role: Role,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-
-    async fn disable(&self, _name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-
-    async fn delete(&self, _name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
     }
 }
 
@@ -915,6 +902,15 @@ impl SessionStore for World {
             }
         }
         Ok(())
+    }
+
+    async fn count_active(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, AuthStoreError> {
+        let mut counts = BTreeMap::<UserId, u32>::new();
+        for s in lock(&self.db).sessions.iter().filter(|s| !s.has_ended(now)) {
+            let n = counts.entry(s.user_id).or_default();
+            *n = n.saturating_add(1);
+        }
+        Ok(counts.into_iter().collect())
     }
 
     async fn prune_expired(&self, _now: UnixMs) -> Result<u64, AuthStoreError> {

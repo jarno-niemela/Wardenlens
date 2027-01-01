@@ -6,12 +6,14 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos_router::components::A;
 use serde::de::DeserializeOwned;
 
 use crate::api::ops::{GET_STORAGE, HEALTH, Op};
 use crate::api::types::{Health, StorageDto};
 use crate::preferences::{Field, Form};
 use crate::preferences_owner::PreferencesOwner;
+use crate::routes::SettingsView;
 use crate::session::{SessionState, authed_client};
 use crate::settings::{
     Fact, Group, Part, bundle_fact, hooks, input_id, page_load, service_facts, state_attribute,
@@ -95,6 +97,9 @@ fn SettingsPage(session: RwSignal<SessionState>, preferences: PreferencesOwner) 
             let _ = shown.try_set(Load::Loading);
         });
     }
+    // Another role rebuilds the page.
+    let admin =
+        session.with_untracked(|s| matches!(s, SessionState::Active(info) if info.is_admin()));
     let bundle = Memo::new(move |_| {
         session.with(|s| match s {
             SessionState::Active(info) => info.ui_bundle.clone(),
@@ -110,6 +115,8 @@ fn SettingsPage(session: RwSignal<SessionState>, preferences: PreferencesOwner) 
             <nav class="settings-index" id=hooks::INDEX aria-label="Settings sections">
                 <ul>
                     {Part::ALL
+                        .into_iter()
+                        .filter(|part| part.is_for(admin))
                         .map(|part| {
                             view! {
                                 <li>
@@ -123,6 +130,8 @@ fn SettingsPage(session: RwSignal<SessionState>, preferences: PreferencesOwner) 
                 </ul>
             </nav>
             <div class="settings-parts">
+                {own_account(session)}
+                {admin.then(users)}
                 {read_part(
                     Part::LiveView,
                     live_view,
@@ -191,6 +200,42 @@ fn read_part(
                 }
             }}
             {footer}
+        </section>
+    }
+}
+
+/// Who is signed in, and the link to the page for the own password.
+fn own_account(session: RwSignal<SessionState>) -> impl IntoView {
+    let part = Part::OwnAccount;
+    let user = session.with_untracked(|s| match s {
+        SessionState::Active(info) => info.user.clone(),
+        _ => String::new(),
+    });
+    view! {
+        <section class="settings-part" id=part.id() aria-label=part.title() data-state="ready">
+            <h2>{part.title()}</h2>
+            <p>"You are signed in as " <strong>{user}</strong> "."</p>
+            <p class="settings-links">
+                <A href=SettingsView::OwnPassword.path() attr:id=hooks::OWN_PASSWORD>
+                    "Change password"
+                </A>
+            </p>
+        </section>
+    }
+}
+
+/// The link to the Users page, for admins.
+fn users() -> impl IntoView {
+    let part = Part::Users;
+    view! {
+        <section class="settings-part" id=part.id() aria-label=part.title() data-state="ready">
+            <h2>{part.title()}</h2>
+            <p>"Add somebody, give a new password, or take access away."</p>
+            <p class="settings-links">
+                <A href=SettingsView::Users.path() attr:id=hooks::MANAGE_USERS>
+                    "Manage users"
+                </A>
+            </p>
         </section>
     }
 }

@@ -540,6 +540,7 @@ fn secrets_never_appear_in_debug_or_display() {
         disabled: false,
         created_at: ums(T0),
         password_changed_at: ums(T0),
+        must_change_password: false,
         preferences: UiPreferences::default(),
     };
     let digest_bytes = [0xab; 32];

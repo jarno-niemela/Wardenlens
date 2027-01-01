@@ -2,6 +2,7 @@
 
 use secrecy::SecretString;
 use wardenlens_api::verify_stored;
+use wardenlens_core::auth_store::UserAdmin;
 use wardenlens_core::session::SessionLimits;
 
 use super::*;
@@ -176,12 +177,13 @@ async fn preferences_and_rehash_write_to_the_one_user_and_a_stale_old_hash_chang
     let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
     let id = UserId::new(1).unwrap();
     let prefs = UiPreferences::default();
+    let (by, now) = (digest(1), UnixMs::new(START_UNIX_MS).unwrap());
     assert_eq!(
-        w.set_preferences(id, &prefs).await.unwrap(),
+        w.set_preferences(&by, id, &prefs, now).await.unwrap(),
         ChangeOutcome::Changed
     );
     assert_eq!(
-        w.set_preferences(UserId::new(9).unwrap(), &prefs)
+        w.set_preferences(&by, UserId::new(9).unwrap(), &prefs, now)
             .await
             .unwrap(),
         ChangeOutcome::NotFound
@@ -429,6 +431,23 @@ fn the_401_switch_matches_the_exact_path_only_and_only_once_set() {
     }
     // Every clone is the same world.
     assert!(w.clone().answers_401("/api/v1/me/preferences"));
+}
+
+#[test]
+fn a_401_once_is_used_up_by_its_exact_path() {
+    let w = World::new();
+    w.answer_401_once_on("/api/v1/cameras");
+    assert!(!w.answers_401("/api/v1/cameras/x"));
+    assert!(w.clone().answers_401("/api/v1/cameras"));
+    assert!(!w.answers_401("/api/v1/cameras"));
+}
+
+#[test]
+fn only_a_seeded_user_can_be_marked() {
+    let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    assert!(!w.must_change_password("nobody"));
+    assert!(w.must_change_password("viewer-1"));
+    assert!(lock(&w.db).users[0].must_change_password);
 }
 
 #[test]

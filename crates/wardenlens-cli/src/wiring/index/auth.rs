@@ -24,8 +24,11 @@ use wardenlens_core::session::{
     InsertOutcome, LoginInsert, SessionDigest, SessionRecord, SessionUse,
 };
 use wardenlens_core::time::UnixMs;
-use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
-use wardenlens_index::{Index, IndexError, store_error};
+use wardenlens_core::user::{PasswordHash, UserId, UserRecord, Username};
+use wardenlens_core::user_change::{
+    Actor, OwnPassword, UserChange, UserChangeError, UserChangeOutcome, UserRef,
+};
+use wardenlens_index::{Index, IndexError, add_user_error, store_error, user_change_error};
 
 use super::{RequestError, SharedIndex};
 
@@ -77,42 +80,58 @@ impl UserStore for SharedIndex {
         self.auth_read_preauth(Index::list_users).await
     }
 
+    async fn list_authenticated(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
+        self.auth_read(Index::list_users).await
+    }
+
     async fn find(&self, id: UserId) -> Result<Option<UserRecord>, AuthStoreError> {
         self.auth_read(move |i| i.find_user(id)).await
     }
 
     async fn set_preferences(
         &self,
+        session: &SessionDigest,
         id: UserId,
         preferences: &UiPreferences,
+        now: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
-        let preferences = *preferences;
-        self.auth_write(move |i| i.set_user_preferences(id, &preferences))
+        let (session, preferences) = (session.clone(), *preferences);
+        self.auth_write(move |i| i.set_user_preferences(&session, id, &preferences, now))
             .await
     }
 }
 
 impl UserAdmin for SharedIndex {
-    async fn add(&self, user: &NewUser) -> Result<UserId, AddUserError> {
-        let user = user.clone();
-        self.write(move |i| i.add_user(&user))
+    async fn add(&self, actor: &Actor, user: &NewUser) -> Result<UserId, AddUserError> {
+        let (actor, user) = (actor.clone(), user.clone());
+        self.write(move |i| i.add_user(&actor, &user))
             .await
             .map_err(|e| AddUserError::Store(request_error(e)))?
-            .map_err(|e| match e {
-                IndexError::UserNameTaken => AddUserError::NameTaken,
-                IndexError::TooManyUsers { .. } => AddUserError::Full,
-                other => AddUserError::Store(store_error(&other)),
-            })
+            .map_err(|e| add_user_error(&e))
     }
 
-    async fn set_password(
+    async fn change(
         &self,
-        name: &Username,
-        hash: &PasswordHash,
+        actor: &Actor,
+        user: &UserRef,
+        change: &UserChange,
         now: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        let (name, hash) = (name.clone(), hash.clone());
-        self.auth_write(move |i| i.set_user_password(&name, &hash, now))
+    ) -> Result<UserChangeOutcome, UserChangeError> {
+        let (actor, user, change) = (actor.clone(), user.clone(), change.clone());
+        self.write(move |i| i.change_user(&actor, &user, &change, now))
+            .await
+            .map_err(|e| UserChangeError::Store(request_error(e)))?
+            .map_err(|e| user_change_error(&e))
+    }
+
+    async fn change_own_password(
+        &self,
+        session: &SessionDigest,
+        new: &OwnPassword,
+        now: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        let (session, new) = (session.clone(), new.clone());
+        self.auth_write(move |i| i.change_own_password(&session, &new, now))
             .await
     }
 
@@ -125,22 +144,6 @@ impl UserAdmin for SharedIndex {
         let (name, old, new) = (name.clone(), old.clone(), new.clone());
         self.auth_write(move |i| i.rehash_user_password(&name, &old, &new))
             .await
-    }
-
-    async fn set_role(&self, name: &Username, role: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        let name = name.clone();
-        self.auth_write(move |i| i.set_user_role(&name, role).map(ChangeOutcome::from))
-            .await
-    }
-
-    async fn disable(&self, name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        let name = name.clone();
-        self.auth_write(move |i| i.disable_user(&name)).await
-    }
-
-    async fn delete(&self, name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        let name = name.clone();
-        self.auth_write(move |i| i.delete_user(&name)).await
     }
 }
 
@@ -180,6 +183,10 @@ impl SessionStore for SharedIndex {
         let seen = seen.to_vec();
         self.auth_write(move |i| i.flush_sessions_last_seen(&seen))
             .await
+    }
+
+    async fn count_active(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, AuthStoreError> {
+        self.auth_read(move |i| i.count_active_sessions(now)).await
     }
 
     async fn prune_expired(&self, now: UnixMs) -> Result<u64, AuthStoreError> {

@@ -4,9 +4,8 @@
 //! The password hash is a PHC string the caller made; a session is stored by the digest the
 //! caller computed. No column holds a plaintext session id or password (a schema test checks it).
 //!
-//! Every change that ends a user's access (`set_password`, `disable`, `delete`) or what they may
-//! do (`set_role`) deletes that user's sessions in the same transaction, explicitly, so it does not depend on the foreign-key
-//! cascade (which also exists, and has its own test).
+//! What changes a user is in [`user_changes`](crate::user_changes); here are the reads, the rehash
+//! and the sessions.
 //!
 //! [`TokenIndex`] makes an [`Index`] the core [`UserStore`], [`UserAdmin`] and [`SessionStore`]
 //! as well as the token ports. Its futures are already complete when returned (see `tokens`).
@@ -25,6 +24,9 @@ use wardenlens_core::session::{
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{MAX_USERS, PasswordHash, Role, UserId, UserRecord, Username};
+use wardenlens_core::user_change::{
+    Actor, OwnPassword, UserChange, UserChangeError, UserChangeOutcome, UserRef,
+};
 
 use crate::error::IndexError;
 use crate::tokens::TokenIndex;
@@ -71,12 +73,15 @@ fn user_id_col(
     UserId::new(int_col(row, idx, op)?).ok_or_else(|| corrupt(CorruptRow::InvalidField))
 }
 
+fn bool_col(row: &rusqlite::Row<'_>, idx: usize, op: &'static str) -> Result<bool, IndexError> {
+    match int_col(row, idx, op)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(corrupt(CorruptRow::InvalidField)),
+    }
+}
+
 fn decode_user(row: &rusqlite::Row<'_>, op: &'static str) -> Result<UserRecord, IndexError> {
-    let disabled = match int_col(row, 4, op)? {
-        0 => false,
-        1 => true,
-        _ => return Err(corrupt(CorruptRow::InvalidField)),
-    };
     Ok(UserRecord {
         id: user_id_col(row, 0, op)?,
         name: Username::parse(text_col(row, 1, op, CorruptRow::InvalidUsername)?)
@@ -85,41 +90,13 @@ fn decode_user(row: &rusqlite::Row<'_>, op: &'static str) -> Result<UserRecord, 
             .map_err(|e| corrupt(CorruptRow::UnknownRole(e.0)))?,
         password_hash: PasswordHash::new(text_col(row, 3, op, CorruptRow::InvalidPasswordHash)?)
             .map_err(|_| corrupt(CorruptRow::InvalidPasswordHash))?,
-        disabled,
+        disabled: bool_col(row, 4, op)?,
         created_at: time_col(row, 5, op)?,
         password_changed_at: time_col(row, 6, op)?,
         preferences: serde_json::from_str(text_col(row, 7, op, CorruptRow::InvalidPreferences)?)
             .map_err(|_| corrupt(CorruptRow::InvalidPreferences))?,
+        must_change_password: bool_col(row, 8, op)?,
     })
-}
-
-fn count(db: &sql::Db, stmt: sql::ReadSql, arg: Option<&str>) -> Result<i64, IndexError> {
-    let r = match arg {
-        Some(a) => sql::query_row(db, stmt, [a], |r| r.get(0)),
-        None => sql::query_row(db, stmt, [], |r| r.get(0)),
-    };
-    r.map_err(IndexError::sqlite("count users"))
-}
-
-/// What [`Index::set_user_role`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoleChange {
-    /// The user has the new role, and their sessions are deleted.
-    Changed,
-    /// The user already had this role; nothing changed and the sessions stay.
-    Same,
-    /// No such user; nothing changed.
-    NotFound,
-}
-
-impl From<RoleChange> for ChangeOutcome {
-    /// For the port, whose callers ask only whether the user has the role now.
-    fn from(c: RoleChange) -> Self {
-        match c {
-            RoleChange::Changed | RoleChange::Same => Self::Changed,
-            RoleChange::NotFound => Self::NotFound,
-        }
-    }
 }
 
 fn outcome(changed: usize) -> ChangeOutcome {
@@ -128,6 +105,29 @@ fn outcome(changed: usize) -> ChangeOutcome {
     } else {
         ChangeOutcome::NotFound
     }
+}
+
+/// Stores a session; the number of rows. None when its user is gone or disabled, or when their
+/// `password_changed_at` is not the `expected` one (`None`: the caller has checked it).
+pub(crate) fn insert_session(
+    w: &sql::WriteTx<'_>,
+    op: &'static str,
+    s: &SessionRecord,
+    expected: Option<UnixMs>,
+) -> Result<usize, IndexError> {
+    let args = rusqlite::params![
+        s.digest.as_bytes().as_slice(),
+        s.user_id.get(),
+        s.created_at.as_i64(),
+        s.last_seen.as_i64(),
+        s.expires_at.as_i64(),
+        expected.map(UnixMs::as_i64)
+    ];
+    w.write(sql::INSERT_SESSION_FOR_LOGIN, args)
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::ConstraintViolation) => IndexError::Constraint { op },
+            _ => IndexError::sqlite(op)(e),
+        })
 }
 
 pub(crate) fn delete_ended(
@@ -177,119 +177,6 @@ impl Index {
         }
     }
 
-    /// Replaces the user's preferences and nothing else.
-    ///
-    /// # Errors
-    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn set_user_preferences(
-        &mut self,
-        id: UserId,
-        preferences: &UiPreferences,
-    ) -> Result<ChangeOutcome, IndexError> {
-        const OP: &str = "set preferences";
-        // Built by hand from the five validated numbers, so it cannot fail (a serialiser has an
-        // error path that no input reaches); the read side parses it through core's validation.
-        let fields = [
-            ("grid_max", u16::from(preferences.grid_max())),
-            ("tile_min_width", preferences.tile_min_width()),
-            ("tile_min_height", preferences.tile_min_height()),
-            ("recent_motion_minutes", preferences.recent_motion_minutes()),
-            ("recap_speed", u16::from(preferences.recap_speed())),
-        ];
-        let members: Vec<String> = fields
-            .iter()
-            .map(|(k, v)| ["\"", k, "\":", &v.to_string()].concat())
-            .collect();
-        let doc = ["{", &members.join(","), "}"].concat();
-        let mut out = ChangeOutcome::NotFound;
-        sql::write_tx_opt(&mut self.conn, OP, |w| {
-            let n = w
-                .write(sql::SET_PREFERENCES, rusqlite::params![id.get(), doc])
-                .map_err(IndexError::sqlite(OP))?;
-            out = outcome(n);
-            Ok((n > 0).then_some(()))
-        })?;
-        Ok(out)
-    }
-
-    /// Creates a user.
-    ///
-    /// # Errors
-    /// [`IndexError::UserNameTaken`], [`IndexError::TooManyUsers`], [`IndexError::Constraint`],
-    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn add_user(&mut self, user: &NewUser) -> Result<UserId, IndexError> {
-        const OP: &str = "add user";
-        sql::write_tx(&mut self.conn, OP, |w| {
-            if count(
-                w.read_conn(),
-                sql::USER_NAME_EXISTS,
-                Some(user.name.as_str()),
-            )? > 0
-            {
-                return Err(IndexError::UserNameTaken);
-            }
-            if usize::try_from(count(w.read_conn(), sql::USER_COUNT, None)?)
-                .map_or(true, |n| n >= MAX_USERS)
-            {
-                return Err(IndexError::TooManyUsers { max: MAX_USERS });
-            }
-            w.write(
-                sql::INSERT_USER,
-                rusqlite::params![
-                    user.name.as_str(),
-                    user.role.code(),
-                    user.password_hash.expose(),
-                    user.now.as_i64()
-                ],
-            )
-            .map_err(|e| match e.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::ConstraintViolation) => IndexError::Constraint { op: OP },
-                _ => IndexError::sqlite(OP)(e),
-            })?;
-            UserId::new(w.read_conn().last_insert_rowid())
-                .ok_or_else(|| corrupt(CorruptRow::InvalidField))
-        })
-    }
-
-    /// Replaces the hash, sets `password_changed_at = max(now, old + 1)` and deletes the user's
-    /// sessions, in one transaction.
-    ///
-    /// # Errors
-    /// [`IndexError::PasswordTimeExhausted`] (nothing written), [`IndexError::Busy`],
-    /// [`IndexError::Sqlite`].
-    pub fn set_user_password(
-        &mut self,
-        name: &Username,
-        hash: &PasswordHash,
-        now: UnixMs,
-    ) -> Result<ChangeOutcome, IndexError> {
-        const OP: &str = "set password";
-        let mut out = ChangeOutcome::NotFound;
-        sql::write_tx_opt(&mut self.conn, OP, |w| {
-            // Sessions first: the lookup by name needs the row, and a missing user deletes none.
-            w.write(sql::DELETE_SESSIONS_OF_USER, [name.as_str()])
-                .map_err(IndexError::sqlite(OP))?;
-            let n = w
-                .write(
-                    sql::SET_PASSWORD,
-                    rusqlite::params![
-                        name.as_str(),
-                        hash.expose(),
-                        now.as_i64(),
-                        UnixMs::MAX.as_i64()
-                    ],
-                )
-                .map_err(IndexError::sqlite(OP))?;
-            if n == 0 && count(w.read_conn(), sql::USER_NAME_EXISTS, Some(name.as_str()))? > 0 {
-                // The user exists, so the guard refused: roll back (the sessions stay too).
-                return Err(IndexError::PasswordTimeExhausted);
-            }
-            out = outcome(n);
-            Ok((n > 0).then_some(()))
-        })?;
-        Ok(out)
-    }
-
     /// Rewrites the hash of `name` while it is still `old`; no timestamp change, no session
     /// delete (a rehash, ADR 0009 section 5.2). A stale `old` or an unknown name is `NotFound`.
     ///
@@ -309,75 +196,6 @@ impl Index {
                     sql::REHASH_PASSWORD,
                     rusqlite::params![name.as_str(), new.expose(), old.expose()],
                 )
-                .map_err(IndexError::sqlite(OP))?;
-            out = outcome(n);
-            Ok((n > 0).then_some(()))
-        })?;
-        Ok(out)
-    }
-
-    /// Changes the role. A change to another role also deletes the user's sessions, in the same
-    /// transaction (ADR 0020 section 2); the same role again keeps them.
-    ///
-    /// # Errors
-    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn set_user_role(&mut self, name: &Username, role: Role) -> Result<RoleChange, IndexError> {
-        const OP: &str = "set role";
-        let mut out = RoleChange::Changed;
-        sql::write_tx_opt(&mut self.conn, OP, |w| {
-            // Sessions first: afterwards the old role is gone and nothing says it was another one.
-            w.write(
-                sql::DELETE_SESSIONS_FOR_NEW_ROLE,
-                rusqlite::params![name.as_str(), role.code()],
-            )
-            .map_err(IndexError::sqlite(OP))?;
-            let n = w
-                .write(sql::SET_ROLE, rusqlite::params![name.as_str(), role.code()])
-                .map_err(IndexError::sqlite(OP))?;
-            if n == 0 {
-                let known = count(w.read_conn(), sql::USER_NAME_EXISTS, Some(name.as_str()))? > 0;
-                out = if known {
-                    RoleChange::Same
-                } else {
-                    RoleChange::NotFound
-                };
-            }
-            Ok((n > 0).then_some(()))
-        })?;
-        Ok(out)
-    }
-
-    /// Disables the user and deletes their sessions, in one transaction.
-    ///
-    /// # Errors
-    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn disable_user(&mut self, name: &Username) -> Result<ChangeOutcome, IndexError> {
-        const OP: &str = "disable user";
-        let mut out = ChangeOutcome::NotFound;
-        sql::write_tx_opt(&mut self.conn, OP, |w| {
-            w.write(sql::DELETE_SESSIONS_OF_USER, [name.as_str()])
-                .map_err(IndexError::sqlite(OP))?;
-            let n = w
-                .write(sql::DISABLE_USER, [name.as_str()])
-                .map_err(IndexError::sqlite(OP))?;
-            out = outcome(n);
-            Ok((n > 0).then_some(()))
-        })?;
-        Ok(out)
-    }
-
-    /// Deletes the user and their sessions, in one transaction.
-    ///
-    /// # Errors
-    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
-    pub fn delete_user(&mut self, name: &Username) -> Result<ChangeOutcome, IndexError> {
-        const OP: &str = "delete user";
-        let mut out = ChangeOutcome::NotFound;
-        sql::write_tx_opt(&mut self.conn, OP, |w| {
-            w.write(sql::DELETE_SESSIONS_OF_USER, [name.as_str()])
-                .map_err(IndexError::sqlite(OP))?;
-            let n = w
-                .write(sql::DELETE_USER, [name.as_str()])
                 .map_err(IndexError::sqlite(OP))?;
             out = outcome(n);
             Ok((n > 0).then_some(()))
@@ -410,6 +228,23 @@ impl Index {
         }))
     }
 
+    /// How many sessions have not ended at `now`, for each user who has any (at most
+    /// [`MAX_USERS`] rows).
+    ///
+    /// # Errors
+    /// [`IndexError::CorruptAuthRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
+    pub fn count_active_sessions(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, IndexError> {
+        const OP: &str = "count sessions";
+        let mut stmt =
+            sql::prepare(&self.conn, sql::COUNT_ACTIVE_SESSIONS).map_err(read_err(OP))?;
+        let mut rows = stmt.query([now.as_i64()]).map_err(read_err(OP))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(read_err(OP))? {
+            out.push((user_id_col(row, 0, OP)?, row.get(1).map_err(read_err(OP))?));
+        }
+        Ok(out)
+    }
+
     /// The login's session insert (ADR 0009 section 5.2), in one transaction: the insert while
     /// the user still has the verified `password_changed_at` and is not disabled; and, only when
     /// a row was inserted, `prune_expired(now)`, the revoke of the presented session and the
@@ -430,24 +265,7 @@ impl Index {
         // The new session is counted by the `- 1` and excluded by its digest.
         let others = |cap: usize| i64::try_from(cap.saturating_sub(1)).unwrap_or(i64::MAX);
         let done = sql::write_tx_opt(&mut self.conn, OP, |w| {
-            let n = w
-                .write(
-                    sql::INSERT_SESSION_FOR_LOGIN,
-                    rusqlite::params![
-                        s.digest.as_bytes().as_slice(),
-                        s.user_id.get(),
-                        s.created_at.as_i64(),
-                        s.last_seen.as_i64(),
-                        s.expires_at.as_i64(),
-                        login.expected_password_changed_at.as_i64()
-                    ],
-                )
-                .map_err(|e| match e.sqlite_error_code() {
-                    Some(rusqlite::ErrorCode::ConstraintViolation) => {
-                        IndexError::Constraint { op: OP }
-                    }
-                    _ => IndexError::sqlite(OP)(e),
-                })?;
+            let n = insert_session(w, OP, s, Some(login.expected_password_changed_at))?;
             if n == 0 {
                 // Rolled back: nothing evicted, pruned or revoked.
                 return Ok(None);
@@ -556,6 +374,28 @@ pub fn store_error(e: &IndexError) -> AuthStoreError {
     }
 }
 
+/// [`store_error`] for [`UserAdmin::add`].
+#[must_use]
+pub fn add_user_error(e: &IndexError) -> AddUserError {
+    match e {
+        IndexError::ActorRefused => AddUserError::ActorRefused,
+        IndexError::UserNameTaken => AddUserError::NameTaken,
+        IndexError::TooManyUsers { .. } => AddUserError::Full,
+        other => AddUserError::Store(store_error(other)),
+    }
+}
+
+/// [`store_error`] for [`UserAdmin::change`].
+#[must_use]
+pub fn user_change_error(e: &IndexError) -> UserChangeError {
+    match e {
+        IndexError::ActorRefused => UserChangeError::ActorRefused,
+        IndexError::OwnAccount => UserChangeError::OwnAccount,
+        IndexError::LastAdmin => UserChangeError::LastAdmin,
+        other => UserChangeError::Store(store_error(other)),
+    }
+}
+
 impl UserStore for TokenIndex {
     fn list(&self) -> impl Future<Output = Result<Vec<UserRecord>, AuthStoreError>> + Send {
         std::future::ready(self.with(|i| i.list_users()).map_err(|e| store_error(&e)))
@@ -570,33 +410,51 @@ impl UserStore for TokenIndex {
 
     fn set_preferences(
         &self,
+        session: &SessionDigest,
         id: UserId,
         preferences: &UiPreferences,
+        now: UnixMs,
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
         std::future::ready(
-            self.with(|i| i.set_user_preferences(id, preferences))
+            self.with(|i| i.set_user_preferences(session, id, preferences, now))
                 .map_err(|e| store_error(&e)),
         )
     }
 }
 
 impl UserAdmin for TokenIndex {
-    fn add(&self, user: &NewUser) -> impl Future<Output = Result<UserId, AddUserError>> + Send {
-        std::future::ready(self.with(|i| i.add_user(user)).map_err(|e| match e {
-            IndexError::UserNameTaken => AddUserError::NameTaken,
-            IndexError::TooManyUsers { .. } => AddUserError::Full,
-            other => AddUserError::Store(store_error(&other)),
-        }))
+    fn add(
+        &self,
+        actor: &Actor,
+        user: &NewUser,
+    ) -> impl Future<Output = Result<UserId, AddUserError>> + Send {
+        std::future::ready(
+            self.with(|i| i.add_user(actor, user))
+                .map_err(|e| add_user_error(&e)),
+        )
     }
 
-    fn set_password(
+    fn change(
         &self,
-        name: &Username,
-        hash: &PasswordHash,
+        actor: &Actor,
+        user: &UserRef,
+        change: &UserChange,
         now: UnixMs,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
+    ) -> impl Future<Output = Result<UserChangeOutcome, UserChangeError>> + Send {
         std::future::ready(
-            self.with(|i| i.set_user_password(name, hash, now))
+            self.with(|i| i.change_user(actor, user, change, now))
+                .map_err(|e| user_change_error(&e)),
+        )
+    }
+
+    fn change_own_password(
+        &self,
+        session: &SessionDigest,
+        new: &OwnPassword,
+        now: UnixMs,
+    ) -> impl Future<Output = Result<InsertOutcome, AuthStoreError>> + Send {
+        std::future::ready(
+            self.with(|i| i.change_own_password(session, new, now))
                 .map_err(|e| store_error(&e)),
         )
     }
@@ -609,37 +467,6 @@ impl UserAdmin for TokenIndex {
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
         std::future::ready(
             self.with(|i| i.rehash_user_password(name, old, new))
-                .map_err(|e| store_error(&e)),
-        )
-    }
-
-    fn set_role(
-        &self,
-        name: &Username,
-        role: Role,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
-        std::future::ready(
-            self.with(|i| i.set_user_role(name, role).map(ChangeOutcome::from))
-                .map_err(|e| store_error(&e)),
-        )
-    }
-
-    fn disable(
-        &self,
-        name: &Username,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
-        std::future::ready(
-            self.with(|i| i.disable_user(name))
-                .map_err(|e| store_error(&e)),
-        )
-    }
-
-    fn delete(
-        &self,
-        name: &Username,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
-        std::future::ready(
-            self.with(|i| i.delete_user(name))
                 .map_err(|e| store_error(&e)),
         )
     }
@@ -683,6 +510,16 @@ impl SessionStore for TokenIndex {
     ) -> impl Future<Output = Result<(), AuthStoreError>> + Send {
         std::future::ready(
             self.with(|i| i.flush_sessions_last_seen(seen))
+                .map_err(|e| store_error(&e)),
+        )
+    }
+
+    fn count_active(
+        &self,
+        now: UnixMs,
+    ) -> impl Future<Output = Result<Vec<(UserId, u32)>, AuthStoreError>> + Send {
+        std::future::ready(
+            self.with(|i| i.count_active_sessions(now))
                 .map_err(|e| store_error(&e)),
         )
     }

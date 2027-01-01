@@ -6,7 +6,11 @@ use super::*;
 use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::session::{LoginInsert, SessionDigest, SessionRecord};
 use wardenlens_core::user::{PasswordHash, Role, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin};
 use wardenlens_index::WriteLockHolder;
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 /// A config with `listen`, optional TLS files and `allowed_origins` (a TOML array body).
 fn config(listen: &str, tls: bool, origins: &str) -> Config {
@@ -324,12 +328,16 @@ fn at(since_t0: i64) -> UnixMs {
 fn with_old_session(dir: &Path, last_seen: i64) -> (Index, SessionDigest) {
     let mut index = open(dir);
     let user_id = index
-        .add_user(&NewUser {
-            name: Username::parse("alice").unwrap(),
-            role: Role::Viewer,
-            password_hash: PasswordHash::new("$argon2id$synthetic").unwrap(),
-            now: at(0),
-        })
+        .add_user(
+            &HOST,
+            &NewUser {
+                name: Username::parse("alice").unwrap(),
+                role: Role::Viewer,
+                password_hash: PasswordHash::new("$argon2id$synthetic").unwrap(),
+                now: at(0),
+                password_origin: PasswordOrigin::Chosen,
+            },
+        )
         .unwrap();
     let digest = SessionDigest::from_bytes([7; 32]);
     let login = LoginInsert {

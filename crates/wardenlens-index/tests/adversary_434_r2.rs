@@ -17,7 +17,11 @@ use std::time::Duration;
 use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
 use wardenlens_index::{Index, IndexError};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 #[expect(dead_code, reason = "this test does not use `own_lines_union`")]
 mod common;
@@ -42,12 +46,16 @@ fn fixture() -> Fx {
 }
 
 fn add(idx: &mut Index, name: &str) {
-    idx.add_user(&NewUser {
-        name: Username::parse(name).unwrap(),
-        role: Role::Viewer,
-        password_hash: PasswordHash::new(HASH).unwrap(),
-        now: UnixMs::new(T0).unwrap(),
-    })
+    idx.add_user(
+        &HOST,
+        &NewUser {
+            name: Username::parse(name).unwrap(),
+            role: Role::Viewer,
+            password_hash: PasswordHash::new(HASH).unwrap(),
+            now: UnixMs::new(T0).unwrap(),
+            password_origin: PasswordOrigin::Chosen,
+        },
+    )
     .unwrap();
 }
 
@@ -348,7 +356,13 @@ fn an_idle_reader_does_not_stop_the_wal_from_being_reused() {
     for i in 0..1500u32 {
         // Add then delete (the user table is capped): two auth commits per step.
         add(&mut idx, "churn");
-        idx.delete_user(&Username::parse("churn").unwrap()).unwrap();
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(Username::parse("churn").unwrap()),
+            &UserChange::Delete,
+            UnixMs::new(1_700_000_000_000).unwrap(),
+        )
+        .unwrap();
         if i % 50 == 0 {
             assert_eq!(reader.auth_generation().unwrap(), u64::from(2 * i + 2));
         }

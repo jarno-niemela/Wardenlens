@@ -21,15 +21,16 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use wardenlens_ui::api::client::{
-    ApiError, CSRF_HEADER, Request, Response, Transport, TransportError,
+    ApiError, CSRF_HEADER, CallFailure, FRESH_HEADER, Request, Response, Transport, TransportError,
 };
 use wardenlens_ui::api::ops::{
-    GET_CAMERA, GET_MOTION_MASK, GET_PREFERENCES, GET_SESSION, GET_STORAGE, HEALTH, LIST_CAMERAS,
-    LIST_EVENTS, LIST_RECORDINGS, LOGOUT, Method, OPS, Op, OpKind, PUT_MOTION_MASK,
-    PUT_PREFERENCES, SET_EVENT_VERDICT,
+    ADD_USER, CHANGE_OWN_PASSWORD, CHANGE_USER, DELETE_USER, GET_CAMERA, GET_MOTION_MASK,
+    GET_MY_KEYS, GET_MY_PASSKEYS, GET_PREFERENCES, GET_SESSION, GET_STORAGE, GET_USER_ACCESS,
+    HEALTH, LIST_CAMERAS, LIST_EVENTS, LIST_RECORDINGS, LIST_USERS, LOGOUT, Method, OPS, Op,
+    OpKind, PUT_MOTION_MASK, PUT_PREFERENCES, RESET_PASSWORD, SET_EVENT_VERDICT, VERIFY_SESSION,
 };
 use wardenlens_ui::api::resilience::{SessionClient, SessionLink};
-use wardenlens_ui::api::types::Bootstrap;
+use wardenlens_ui::api::types::{Bootstrap, Secret};
 use wardenlens_ui::session::{SessionState, StateCell};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -177,6 +178,16 @@ fn page_operations() -> Vec<Row> {
         ),
         ("event socket re-check: session", &GET_SESSION, vec![]),
         ("logout", &LOGOUT, vec![]),
+        ("own password: change", &CHANGE_OWN_PASSWORD, vec![]),
+        ("own password: passkeys", &GET_MY_PASSKEYS, vec![]),
+        ("own password: keys", &GET_MY_KEYS, vec![]),
+        ("users: list", &LIST_USERS, vec![]),
+        ("users: add", &ADD_USER, vec![]),
+        ("users: check", &VERIFY_SESSION, vec![]),
+        ("users: change", &CHANGE_USER, vec![]),
+        ("users: delete", &DELETE_USER, vec![]),
+        ("users: access", &GET_USER_ACCESS, vec![]),
+        ("users: password", &RESET_PASSWORD, vec![]),
         ("filter: name of the camera", &GET_CAMERA, vec![]),
         ("filter: read", &GET_MOTION_MASK, vec![]),
         ("filter: switch", &PUT_MOTION_MASK, vec![]),
@@ -528,6 +539,90 @@ fn a_401_on_the_repeat_ends_exactly_the_sessions_the_call_was_made_under() {
     }
 }
 
+// ---- `change`: an unsafe call with its code, and the token of a fresh check (#881, #880) -------------------------------
+
+/// A failure is returned with the code and the delay of the answer; nothing is repeated.
+#[test]
+fn a_change_returns_the_code_and_the_delay_and_is_sent_once() {
+    let mut busy = reply(429, r#"{"error":"too_many_attempts"}"#);
+    if let Ok(r) = &mut busy {
+        r.retry_after = Some("90".to_owned());
+    }
+    let script = Script::new(vec![busy]);
+    let client = SessionClient::new(&script, cell("T"));
+    let result = block_on(client.change::<Bootstrap, ()>(&CHANGE_OWN_PASSWORD, &[], None, None));
+    let want = CallFailure {
+        error: ApiError::Status(429),
+        code: Some("too_many_attempts".to_owned()),
+        retry_after: Some(90),
+    };
+    assert_eq!(result, Err(want));
+    assert_eq!(script.count(), 1);
+    assert_eq!(script.headers_of(0), ["T"]);
+}
+
+/// The token of a check goes with the request that has it, once, and with no other.
+#[test]
+fn the_token_of_a_check_is_sent_only_with_the_change_that_has_it() {
+    let fresh = |script: &Script, n: usize| -> Vec<String> {
+        let seen = script.seen.borrow();
+        let of = seen[n].headers.iter().filter(|(k, _)| *k == FRESH_HEADER);
+        of.map(|(_, v)| v.clone()).collect()
+    };
+    let script = Script::new(vec![
+        reply(403, CSRF),
+        boot("NEW"),
+        reply(500, "{}"),
+        reply(500, "{}"),
+    ]);
+    let client = SessionClient::new(&script, cell("OLD"));
+    let token = Some(Secret::new("FRESH".to_owned()));
+    let _ = block_on(client.change::<(), ()>(&CHANGE_OWN_PASSWORD, &[], None, token));
+    let _ = block_on(client.change::<(), ()>(&CHANGE_OWN_PASSWORD, &[], None, None));
+    let _ = block_on(client.call::<(), ()>(&CHANGE_OWN_PASSWORD, &[], &[], None));
+    let sent: Vec<_> = (0..4).map(|n| fresh(&script, n)).collect();
+    assert_eq!(sent, [vec!["FRESH".to_owned()], vec![], vec![], vec![]]);
+}
+
+/// After `csrf_failed` the session is read again and adopted, so that the next try works; the change itself is not repeated.
+#[test]
+fn a_change_that_fails_csrf_is_not_repeated_and_the_next_one_has_the_new_token() {
+    let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(500, "{}")]);
+    let session = cell("OLD");
+    let client = SessionClient::new(&script, session.clone());
+    let result = block_on(client.change::<(), ()>(&CHANGE_OWN_PASSWORD, &[], None, None));
+    let code = result.expect_err("refused").code;
+    assert_eq!(code.as_deref(), Some("csrf_failed"));
+    assert_eq!(
+        script.count(),
+        2,
+        "the change and one question for the session"
+    );
+    assert_eq!(script.url_of(1), "/api/v1/session");
+    assert_eq!(token_of(&session).as_deref(), Some("NEW"));
+    let _ = block_on(client.change::<(), ()>(&CHANGE_OWN_PASSWORD, &[], None, None));
+    assert_eq!(script.headers_of(2), ["NEW"]);
+}
+
+/// A `401` of the change ends the session; any other refusal leaves it and asks nothing.
+#[test]
+fn a_401_of_a_change_ends_the_session_and_another_refusal_does_not() {
+    for (status, body, ends) in [
+        (401, "{}", true),
+        (403, r#"{"error":"verification_failed"}"#, false),
+        (403, r#"{"error":"fresh_check_required"}"#, false),
+        (503, "{}", false),
+    ] {
+        let script = Script::new(vec![reply(status, body)]);
+        let session = cell("T");
+        let client = SessionClient::new(&script, session.clone());
+        let result = block_on(client.change::<(), ()>(&CHANGE_OWN_PASSWORD, &[], None, None));
+        assert_eq!(result.expect_err("refused").status(), Some(status));
+        assert_eq!(token_of(&session).is_none(), ends, "{status} {body}");
+        assert_eq!(script.count(), 1);
+    }
+}
+
 // ---- the scan: a page cannot name an operation this table does not cover ---------------------------------------------
 
 fn page_source(file: &str) -> String {
@@ -537,6 +632,16 @@ fn page_source(file: &str) -> String {
     let text = std::fs::read_to_string(&path).expect("readable page source");
     // Only the code before the first test module: the pages keep their tests in sibling files.
     text.split("#[cfg(test)]").next().unwrap_or("").to_owned()
+}
+
+/// The constant of an operation whose name is not its id in capitals.
+fn constant_of(id: &str) -> Option<&'static str> {
+    match id {
+        "my_keys" => Some("GET_MY_KEYS"),
+        "my_passkeys" => Some("GET_MY_PASSKEYS"),
+        "user_access" => Some("GET_USER_ACCESS"),
+        _ => None,
+    }
 }
 
 /// Every operation constant a page source names is one the table above runs through the entry.
@@ -566,12 +671,17 @@ fn every_operation_a_page_names_is_in_the_table() {
         "filter_page.rs",
         "preferences_owner.rs",
         "settings_page.rs",
+        "own_password_page.rs",
+        "users_page.rs",
         "session.rs",
         "app.rs",
     ] {
         let text = page_source(file);
         for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-            let Some(op) = OPS.iter().find(|o| o.id.to_uppercase() == word) else {
+            let Some(op) = OPS
+                .iter()
+                .find(|o| o.id.to_uppercase() == word || constant_of(o.id) == Some(word))
+            else {
                 continue;
             };
             if by_url.contains(&op.id) || not_client_calls.contains(&op.id) {

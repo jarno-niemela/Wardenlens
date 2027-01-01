@@ -496,3 +496,57 @@ fn prints_synthetic_phc() {
     let hash = hash_new_password(&pw).unwrap();
     println!("{}", hash.expose());
 }
+
+// ---- generated passwords ----
+
+fn generated(bytes: [u8; 20]) -> String {
+    let made = generate_from(|out| {
+        out.copy_from_slice(&bytes);
+        Ok(())
+    });
+    made.unwrap().expose_secret().to_owned()
+}
+
+#[test]
+fn a_generated_password_is_the_random_bytes_as_four_groups_of_five() {
+    let count = |from: u8| std::array::from_fn(|i| from + u8::try_from(i).unwrap());
+    assert_eq!(generated(count(0)), "01234-56789-abcde-fghjk");
+    assert_eq!(generated(count(12)), "cdefg-hjkmn-pqrst-vwxyz");
+    // Only the low five bits count, so each character has the same share of the 256 values.
+    assert_eq!(generated(count(32 + 12)), generated(count(12)));
+    assert_eq!(generated([255; 20]), "zzzzz-zzzzz-zzzzz-zzzzz");
+}
+
+#[test]
+fn every_generated_password_is_new_and_passes_the_rules_for_one() {
+    let name = wardenlens_core::user::Username::parse("alice").unwrap();
+    let made: std::collections::BTreeSet<String> = (0..50)
+        .map(|_| generate_password().unwrap().expose_secret().to_owned())
+        .collect();
+    assert_eq!(made.len(), 50);
+    for password in &made {
+        assert_eq!(password.len(), 23);
+        assert_eq!(
+            wardenlens_core::user::check_password(&name, password),
+            Ok(())
+        );
+    }
+    // Every place varies, so none is fixed or left out.
+    for place in (0..23).filter(|i| i % 6 != 5) {
+        let seen: std::collections::BTreeSet<u8> =
+            made.iter().map(|p| p.as_bytes()[place]).collect();
+        assert!(seen.len() > 8, "{place}: {seen:?}");
+    }
+}
+
+#[test]
+fn the_text_of_a_generated_password_fills_its_buffer() {
+    let text = generated_text(&[0; 20]);
+    assert_eq!((text.len(), text.capacity()), (23, 23));
+}
+
+#[test]
+fn without_a_random_source_there_is_no_password() {
+    let made = generate_from(|_| Err(PasswordError::Random));
+    assert_eq!(made.err(), Some(PasswordError::Random));
+}

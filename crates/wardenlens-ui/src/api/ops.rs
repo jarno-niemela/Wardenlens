@@ -258,6 +258,116 @@ pub const PUT_PREFERENCES: Op = Op {
     response: Some("Preferences"),
 };
 
+/// `POST /api/v1/me/password`: another password for the caller, and a new session in place of all their logins.
+pub const CHANGE_OWN_PASSWORD: Op = Op {
+    id: "change_own_password",
+    kind: OpKind::Http(Method::Post),
+    path: OpPath::new("/api/v1/me/password"),
+    path_params: &[],
+    query: &[],
+    request: Some("OwnPasswordRequest"),
+    response: Some("Bootstrap"),
+};
+
+/// `GET /api/v1/me/passkeys`: the caller's passkeys.
+pub const GET_MY_PASSKEYS: Op = Op {
+    id: "my_passkeys",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/me/passkeys"),
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("PasskeyList"),
+};
+
+/// `GET /api/v1/me/keys`: the caller's API keys.
+pub const GET_MY_KEYS: Op = Op {
+    id: "my_keys",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/me/keys"),
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("KeyList"),
+};
+
+/// `POST /api/v1/session/verify`: asks the password again; the answer is the token for the changes that need it.
+pub const VERIFY_SESSION: Op = Op {
+    id: "verify_session",
+    kind: OpKind::Http(Method::Post),
+    path: OpPath::new("/api/v1/session/verify"),
+    path_params: &[],
+    query: &[],
+    request: Some("VerifyRequest"),
+    response: Some("FreshCheck"),
+};
+
+/// `GET /api/v1/users`: every user, for an admin.
+pub const LIST_USERS: Op = Op {
+    id: "list_users",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/users"),
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("UserList"),
+};
+
+/// `POST /api/v1/users`: adds a user with a generated password.
+pub const ADD_USER: Op = Op {
+    id: "add_user",
+    kind: OpKind::Http(Method::Post),
+    path: OpPath::new("/api/v1/users"),
+    path_params: &[],
+    query: &[],
+    request: Some("NewUserRequest"),
+    response: Some("AddedUser"),
+};
+
+/// `PATCH /api/v1/users/{id}`: another role, or whether the user can log in.
+pub const CHANGE_USER: Op = Op {
+    id: "change_user",
+    kind: OpKind::Http(Method::Patch),
+    path: OpPath::new("/api/v1/users/{id}"),
+    path_params: &["id"],
+    query: &[],
+    request: Some("UserChangeRequest"),
+    response: Some("UserDto"),
+};
+
+/// `DELETE /api/v1/users/{id}`; the server answers `204`.
+pub const DELETE_USER: Op = Op {
+    id: "delete_user",
+    kind: OpKind::Http(Method::Delete),
+    path: OpPath::new("/api/v1/users/{id}"),
+    path_params: &["id"],
+    query: &[],
+    request: None,
+    response: None,
+};
+
+/// `GET /api/v1/users/{id}/access`: what besides the password lets the user in.
+pub const GET_USER_ACCESS: Op = Op {
+    id: "user_access",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/users/{id}/access"),
+    path_params: &["id"],
+    query: &[],
+    request: None,
+    response: Some("UserAccess"),
+};
+
+/// `POST /api/v1/users/{id}/password`: another generated password.
+pub const RESET_PASSWORD: Op = Op {
+    id: "reset_password",
+    kind: OpKind::Http(Method::Post),
+    path: OpPath::new("/api/v1/users/{id}/password"),
+    path_params: &["id"],
+    query: &[],
+    request: Some("ResetRequest"),
+    response: Some("GeneratedPassword"),
+};
+
 /// `GET /api/v1/storage`: the storage tiers, their use and the latest check. It names no path.
 pub const GET_STORAGE: Op = Op {
     id: "get_storage",
@@ -466,6 +576,16 @@ pub const OPS: &[Op] = &[
     LOGOUT,
     GET_PREFERENCES,
     PUT_PREFERENCES,
+    CHANGE_OWN_PASSWORD,
+    GET_MY_PASSKEYS,
+    GET_MY_KEYS,
+    VERIFY_SESSION,
+    LIST_USERS,
+    ADD_USER,
+    CHANGE_USER,
+    DELETE_USER,
+    GET_USER_ACCESS,
+    RESET_PASSWORD,
     GET_STORAGE,
     GET_LIVE_CAPABILITIES,
     LIVE_STREAM,

@@ -83,7 +83,7 @@
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
 //! 1. `SetSensitiveRequestHeadersLayer` marks `Authorization`, `Cookie`, `Proxy-Authorization`
-//!    and `X-Wardenlens-Csrf` sensitive before anything can log them, so it must wrap the
+//!    `X-Wardenlens-Csrf` and `X-Wardenlens-Fresh` sensitive before anything can log them, so it must wrap the
 //!    trace layer.
 //! 2. `TraceLayer` logs requests and responses (headers redacted by 1). The span records
 //!    the method and the path, never the query string; a path segment containing `wl_`
@@ -182,7 +182,7 @@ pub use crate::events_ws::{
 use crate::headers::{is_api_path, security_headers};
 pub use crate::live::{LiveSettings, with_live};
 pub use crate::motion_mask::with_motion_masks;
-pub use crate::password::{PasswordError, hash_new_password, verify_stored};
+pub use crate::password::{PasswordError, generate_password, hash_new_password, verify_stored};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::routes::with_remote_status;
 pub use crate::session_codec::CsrfKey;
@@ -307,6 +307,8 @@ fn with_layers(router: Router, limits: Limits) -> Router {
             PROXY_AUTHORIZATION,
             // The CSRF token of a session (ADR 0009 section 3.7).
             HeaderName::from_static("x-wardenlens-csrf"),
+            // The token of a fresh check (ADR 0020 section 5).
+            crate::sessions::FRESH_HEADER,
         ]))
         .layer(trace::layer())
         // The session cookie a login sets (ADR 0009 section 3.7). A response passes outward, so

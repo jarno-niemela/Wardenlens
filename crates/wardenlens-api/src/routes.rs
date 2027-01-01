@@ -94,6 +94,7 @@ pub(crate) async fn health(remote: Option<Extension<RemoteReader>>) -> Json<Heal
     responses(
         (status = 200, description = "OpenAPI 3 document"),
         (status = 401, description = "Missing or invalid bearer token", body = crate::error::ErrorBody),
+        (status = 403, description = "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`", body = crate::error::ErrorBody),
         (status = 503, description = "The token store did not answer within the request's deadline; `Retry-After: 5`", body = crate::error::ErrorBody)
     )
 )]

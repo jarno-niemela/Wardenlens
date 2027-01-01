@@ -20,10 +20,16 @@ use wardenlens_core::token_store::{NewToken, TokenAdmin, TokenId, TokenName, Tok
 use wardenlens_core::user::{MAX_USERS, PasswordHash, Role, UserId, Username};
 
 use super::*;
+use crate::TokenIndex;
 use crate::error::IndexError;
 use crate::migrate::MIGRATIONS;
 use crate::sql;
-use crate::{RoleChange, TokenIndex};
+use wardenlens_core::user_change::{
+    Actor, LastAdmin, PasswordOrigin, UserChange, UserChangeOutcome, UserRef,
+};
+
+/// The command line with `--force`: these tests are not about the last admin.
+const HOST: Actor = Actor::CommandLine(LastAdmin::MayGo);
 
 const T0: i64 = 1_700_000_000_000;
 const HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g";
@@ -46,6 +52,7 @@ fn new_user(name: &str, role: Role, now: i64) -> NewUser {
         role,
         password_hash: phc(HASH),
         now: at(now),
+        password_origin: PasswordOrigin::Chosen,
     }
 }
 
@@ -85,7 +92,8 @@ fn used(digest: u8, now: i64) -> SessionUse {
 
 /// Adds a user created at `T0` and returns the id.
 fn add(idx: &mut Index, name: &str) -> UserId {
-    idx.add_user(&new_user(name, Role::Viewer, T0)).unwrap()
+    idx.add_user(&HOST, &new_user(name, Role::Viewer, T0))
+        .unwrap()
 }
 
 /// Logs `user` in (their `password_changed_at` is `T0`), asserting the insert.
@@ -120,7 +128,7 @@ fn index_gen(idx: &Index) -> i64 {
         .unwrap()
 }
 
-fn ready<F: Future>(f: F) -> F::Output {
+pub(super) fn ready<F: Future>(f: F) -> F::Output {
     match pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(v) => v,
         Poll::Pending => panic!("a TokenIndex future was not ready"),
@@ -256,11 +264,11 @@ fn a_token_role_outside_1_and_2_is_refused_by_the_schema_and_a_stored_one_is_cor
 }
 
 #[test]
-fn a_newer_version_than_9_is_refused_and_the_file_is_untouched() {
+fn a_newer_version_than_10_is_refused_and_the_file_is_untouched() {
     let f = fixture();
     drop(Index::open(&f.path).unwrap());
     raw(&f.path)
-        .execute_batch("PRAGMA user_version = 10;")
+        .execute_batch("PRAGMA user_version = 11;")
         .unwrap();
     let before = snapshot(f.dir.path());
     let err = Index::open(&f.path).unwrap_err();
@@ -268,8 +276,8 @@ fn a_newer_version_than_9_is_refused_and_the_file_is_untouched() {
         matches!(
             err,
             IndexError::SchemaTooNew {
-                found: 10,
-                supported: 9
+                found: 11,
+                supported: 10
             }
         ),
         "{err:?}"
@@ -310,9 +318,11 @@ fn every_open_sets_foreign_keys_and_a_raw_user_delete_cascades_to_its_sessions()
 #[test]
 fn a_user_round_trips_and_the_listing_is_oldest_first() {
     let (_f, mut idx) = open_new();
-    let a = idx.add_user(&new_user("alice", Role::Admin, T0)).unwrap();
+    let a = idx
+        .add_user(&HOST, &new_user("alice", Role::Admin, T0))
+        .unwrap();
     let b = idx
-        .add_user(&new_user("bob.2", Role::Viewer, T0 + 7))
+        .add_user(&HOST, &new_user("bob.2", Role::Viewer, T0 + 7))
         .unwrap();
     assert!(a.get() < b.get());
     let got = idx.find_user(a).unwrap().unwrap();
@@ -341,7 +351,7 @@ fn a_duplicate_username_is_refused_and_writes_nothing() {
     let a = add(&mut idx, "alice");
     let before = (n(&idx, "users"), auth_gen(&idx), index_gen(&idx));
     let err = idx
-        .add_user(&new_user("alice", Role::Admin, T0 + 5))
+        .add_user(&HOST, &new_user("alice", Role::Admin, T0 + 5))
         .unwrap_err();
     assert!(matches!(err, IndexError::UserNameTaken), "{err:?}");
     assert_eq!((n(&idx, "users"), auth_gen(&idx), index_gen(&idx)), before);
@@ -350,7 +360,7 @@ fn a_duplicate_username_is_refused_and_writes_nothing() {
     // The port names it.
     let store = TokenIndex::new(idx);
     assert_eq!(
-        ready(store.add(&new_user("alice", Role::Viewer, T0))),
+        ready(store.add(&HOST, &new_user("alice", Role::Viewer, T0))),
         Err(AddUserError::NameTaken)
     );
 }
@@ -363,7 +373,7 @@ fn the_user_table_holds_at_most_64_users() {
     }
     assert_eq!(n(&idx, "users"), 64);
     let err = idx
-        .add_user(&new_user("one-more", Role::Viewer, T0))
+        .add_user(&HOST, &new_user("one-more", Role::Viewer, T0))
         .unwrap_err();
     assert!(
         matches!(err, IndexError::TooManyUsers { max: 64 }),
@@ -372,12 +382,12 @@ fn the_user_table_holds_at_most_64_users() {
     assert_eq!(n(&idx, "users"), 64);
     // A taken name at the cap is still reported as taken.
     let err = idx
-        .add_user(&new_user("user3", Role::Viewer, T0))
+        .add_user(&HOST, &new_user("user3", Role::Viewer, T0))
         .unwrap_err();
     assert!(matches!(err, IndexError::UserNameTaken), "{err:?}");
     let store = TokenIndex::new(idx);
     assert_eq!(
-        ready(store.add(&new_user("one-more", Role::Viewer, T0))),
+        ready(store.add(&HOST, &new_user("one-more", Role::Viewer, T0))),
         Err(AddUserError::Full)
     );
 }
@@ -388,8 +398,14 @@ fn ids_are_never_reused_after_a_delete() {
     let a = add(&mut idx, "alice");
     let b = add(&mut idx, "bob");
     assert_eq!(
-        idx.delete_user(&uname("bob")).unwrap(),
-        ChangeOutcome::Changed
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("bob")),
+            &UserChange::Delete,
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Changed
     );
     let c = add(&mut idx, "carol");
     assert!(c.get() > b.get() && b.get() > a.get(), "{a} {b} {c}");
@@ -398,13 +414,15 @@ fn ids_are_never_reused_after_a_delete() {
 #[test]
 fn preferences_round_trip_and_nothing_else_changes() {
     let (_f, mut idx) = open_new();
-    let a = idx.add_user(&new_user("alice", Role::Admin, T0)).unwrap();
+    let a = idx
+        .add_user(&HOST, &new_user("alice", Role::Admin, T0))
+        .unwrap();
     let other = add(&mut idx, "bob");
     sign_in(&mut idx, a, 1, T0);
     let before = idx.find_user(a).unwrap().unwrap();
     let prefs = UiPreferences::new(12, 200, 100, 30, 4).unwrap();
     assert_eq!(
-        idx.set_user_preferences(a, &prefs).unwrap(),
+        idx.set_user_preferences(&dg(1), a, &prefs, at(T0)).unwrap(),
         ChangeOutcome::Changed
     );
     let after = idx.find_user(a).unwrap().unwrap();
@@ -420,16 +438,20 @@ fn preferences_round_trip_and_nothing_else_changes() {
     );
     let missing = UserId::new(other.get() + 50).unwrap();
     assert_eq!(
-        idx.set_user_preferences(missing, &prefs).unwrap(),
+        idx.set_user_preferences(&dg(1), missing, &prefs, at(T0))
+            .unwrap(),
         ChangeOutcome::NotFound
     );
     // Through the port.
+    sign_in(&mut idx, other, 2, T0);
     let store = TokenIndex::new(idx);
     assert_eq!(
         ready(UserStore::set_preferences(
             &store,
+            &dg(2),
             other,
-            &UiPreferences::default()
+            &UiPreferences::default(),
+            at(T0)
         )),
         Ok(ChangeOutcome::Changed)
     );
@@ -457,9 +479,17 @@ fn set_password_is_strictly_greater_and_ends_that_users_sessions_only() {
     for now in [T0, T0 - 5_000, T0 + 9_000_000, T0 + 9_000_000] {
         want = (want + 1).max(now);
         let r = idx
-            .set_user_password(&uname("alice"), &new_hash, at(now))
+            .change_user(
+                &HOST,
+                &UserRef::Name(uname("alice")),
+                &UserChange::Password {
+                    hash: new_hash.clone(),
+                    origin: PasswordOrigin::Chosen,
+                },
+                at(now),
+            )
             .unwrap();
-        assert_eq!(r, ChangeOutcome::Changed);
+        assert_eq!(r, UserChangeOutcome::Changed);
         let got = idx.find_user(a).unwrap().unwrap();
         assert_eq!(got.password_changed_at, at(want), "now {now}");
         assert_eq!(got.password_hash.expose(), new_hash.expose());
@@ -529,15 +559,48 @@ fn a_change_to_an_unknown_name_changes_and_deletes_nothing() {
     let before = (auth_gen(&idx), index_gen(&idx));
     let ghost = uname("ghost");
     assert_eq!(
-        idx.set_user_password(&ghost, &phc(HASH), at(T0)).unwrap(),
-        ChangeOutcome::NotFound
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(ghost.clone()),
+            &UserChange::Password {
+                hash: phc(HASH),
+                origin: PasswordOrigin::Chosen
+            },
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::NotFound
     );
     assert_eq!(
-        idx.set_user_role(&ghost, Role::Admin).unwrap(),
-        RoleChange::NotFound
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(ghost.clone()),
+            &UserChange::Role(Role::Admin),
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::NotFound
     );
-    assert_eq!(idx.disable_user(&ghost).unwrap(), ChangeOutcome::NotFound);
-    assert_eq!(idx.delete_user(&ghost).unwrap(), ChangeOutcome::NotFound);
+    assert_eq!(
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(ghost.clone()),
+            &UserChange::Disable,
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::NotFound
+    );
+    assert_eq!(
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(ghost.clone()),
+            &UserChange::Delete,
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::NotFound
+    );
     assert!(has_session(&idx, 1));
     assert_eq!((auth_gen(&idx), index_gen(&idx)), before);
 }
@@ -553,14 +616,26 @@ fn set_role_changes_only_the_role_and_ends_the_sessions_of_that_user() {
     // The same role again is no change of rights: nobody is logged out.
     let before = (auth_gen(&idx), index_gen(&idx));
     assert_eq!(
-        idx.set_user_role(&uname("alice"), Role::Viewer).unwrap(),
-        RoleChange::Same
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("alice")),
+            &UserChange::Role(Role::Viewer),
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Same
     );
     assert_eq!(n(&idx, "sessions"), 3);
     assert_eq!((auth_gen(&idx), index_gen(&idx)), before);
     assert_eq!(
-        idx.set_user_role(&uname("alice"), Role::Admin).unwrap(),
-        RoleChange::Changed
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("alice")),
+            &UserChange::Role(Role::Admin),
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Changed
     );
     let u = idx.find_user(a).unwrap().unwrap();
     assert_eq!(u.role, Role::Admin);
@@ -570,7 +645,13 @@ fn set_role_changes_only_the_role_and_ends_the_sessions_of_that_user() {
     assert!(has_session(&idx, 3), "another user's session stays");
     // Down again ends them too.
     sign_in(&mut idx, a, 4, T0);
-    idx.set_user_role(&uname("alice"), Role::Viewer).unwrap();
+    idx.change_user(
+        &HOST,
+        &UserRef::Name(uname("alice")),
+        &UserChange::Role(Role::Viewer),
+        at(T0),
+    )
+    .unwrap();
     assert!(!has_session(&idx, 4));
     assert_eq!(idx.find_user(a).unwrap().unwrap().role, Role::Viewer);
 }
@@ -583,8 +664,14 @@ fn disable_ends_the_sessions_keeps_the_row_and_blocks_a_login() {
     sign_in(&mut idx, a, 1, T0);
     sign_in(&mut idx, b, 2, T0);
     assert_eq!(
-        idx.disable_user(&uname("alice")).unwrap(),
-        ChangeOutcome::Changed
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("alice")),
+            &UserChange::Disable,
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Changed
     );
     assert!(idx.find_user(a).unwrap().unwrap().disabled);
     assert!(!has_session(&idx, 1));
@@ -595,10 +682,16 @@ fn disable_ends_the_sessions_keeps_the_row_and_blocks_a_login() {
         .unwrap();
     assert_eq!(r, InsertOutcome::UserChanged);
     assert!(!has_session(&idx, 9));
-    // There is no way back: a second disable still reports the user.
+    // A second disable still reports the user.
     assert_eq!(
-        idx.disable_user(&uname("alice")).unwrap(),
-        ChangeOutcome::Changed
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("alice")),
+            &UserChange::Disable,
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Changed
     );
 }
 
@@ -611,8 +704,14 @@ fn delete_removes_the_row_and_the_sessions_in_one_step() {
     sign_in(&mut idx, a, 2, T0);
     sign_in(&mut idx, b, 3, T0);
     assert_eq!(
-        idx.delete_user(&uname("alice")).unwrap(),
-        ChangeOutcome::Changed
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("alice")),
+            &UserChange::Delete,
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Changed
     );
     assert!(idx.find_user(a).unwrap().is_none());
     assert_eq!((n(&idx, "users"), n(&idx, "sessions")), (1, 1));
@@ -637,8 +736,14 @@ fn the_explicit_session_delete_does_not_need_the_foreign_key_pragma() {
         .execute_batch("PRAGMA foreign_keys = OFF;")
         .unwrap();
     assert_eq!(
-        idx.delete_user(&uname("alice")).unwrap(),
-        ChangeOutcome::Changed
+        idx.change_user(
+            &HOST,
+            &UserRef::Name(uname("alice")),
+            &UserChange::Delete,
+            at(T0)
+        )
+        .unwrap(),
+        UserChangeOutcome::Changed
     );
     assert_eq!(n(&idx, "sessions"), 0, "the command deletes them itself");
 }
@@ -989,12 +1094,20 @@ fn set_password_at_the_last_storable_instant_is_refused_and_writes_nothing() {
     for now in [T0, max] {
         let (_f2, mut i2) = open_new();
         let id2 = i2
-            .add_user(&new_user("edge", Role::Viewer, max - 1))
+            .add_user(&HOST, &new_user("edge", Role::Viewer, max - 1))
             .unwrap();
         assert_eq!(
-            i2.set_user_password(&uname("edge"), &new_hash, at(now))
-                .unwrap(),
-            ChangeOutcome::Changed
+            i2.change_user(
+                &HOST,
+                &UserRef::Name(uname("edge")),
+                &UserChange::Password {
+                    hash: new_hash.clone(),
+                    origin: PasswordOrigin::Chosen
+                },
+                at(now)
+            )
+            .unwrap(),
+            UserChangeOutcome::Changed
         );
         assert_eq!(
             i2.find_user(id2).unwrap().unwrap().password_changed_at,
@@ -1004,7 +1117,15 @@ fn set_password_at_the_last_storable_instant_is_refused_and_writes_nothing() {
         raw_session(&i2, &dg(1), id2.get(), T0, T0 + abs_ms());
         let gens = (auth_gen(&i2), index_gen(&i2));
         let err = i2
-            .set_user_password(&uname("edge"), &phc(HASH), at(now))
+            .change_user(
+                &HOST,
+                &UserRef::Name(uname("edge")),
+                &UserChange::Password {
+                    hash: phc(HASH),
+                    origin: PasswordOrigin::Chosen,
+                },
+                at(now),
+            )
             .unwrap_err();
         assert!(matches!(err, IndexError::PasswordTimeExhausted), "{err:?}");
         assert!(has_session(&i2, 1), "the refused change ended no session");
@@ -1014,9 +1135,17 @@ fn set_password_at_the_last_storable_instant_is_refused_and_writes_nothing() {
         assert_eq!((auth_gen(&i2), index_gen(&i2)), gens);
         // An unknown name is still NotFound, not the new error.
         assert_eq!(
-            i2.set_user_password(&uname("ghost"), &phc(HASH), at(now))
-                .unwrap(),
-            ChangeOutcome::NotFound
+            i2.change_user(
+                &HOST,
+                &UserRef::Name(uname("ghost")),
+                &UserChange::Password {
+                    hash: phc(HASH),
+                    origin: PasswordOrigin::Chosen
+                },
+                at(now)
+            )
+            .unwrap(),
+            UserChangeOutcome::NotFound
         );
     }
     let msg = IndexError::PasswordTimeExhausted.to_string();
@@ -1169,7 +1298,7 @@ fn prune_expired_deletes_only_the_expired_and_counts_them() {
 fn every_user_and_session_port_method_runs_on_the_adapter() {
     let (_f, idx) = open_new();
     let store = TokenIndex::new(idx);
-    let id = ready(store.add(&new_user("alice", Role::Viewer, T0))).unwrap();
+    let id = ready(store.add(&HOST, &new_user("alice", Role::Viewer, T0))).unwrap();
     let alice = uname("alice");
     assert_eq!(
         ready(UserStore::find(&store, id))
@@ -1188,22 +1317,55 @@ fn every_user_and_session_port_method_runs_on_the_adapter() {
     assert!(ready(SessionStore::find(&store, &dg(1))).unwrap().is_some());
     assert_eq!(ready(store.flush_last_seen(&[used(1, T0 + 1)])), Ok(()));
     assert_eq!(
-        ready(store.set_role(&alice, Role::Admin)),
-        Ok(ChangeOutcome::Changed)
+        ready(store.change(
+            &HOST,
+            &UserRef::Name(alice.clone()),
+            &UserChange::Role(Role::Admin),
+            at(T0)
+        )),
+        Ok(UserChangeOutcome::Changed)
     );
     assert_eq!(
-        ready(store.set_password(&alice, &phc(HASH), at(T0 + 2))),
-        Ok(ChangeOutcome::Changed)
+        ready(store.change(
+            &HOST,
+            &UserRef::Name(alice.clone()),
+            &UserChange::Password {
+                hash: phc(HASH),
+                origin: PasswordOrigin::Chosen
+            },
+            at(T0 + 2)
+        )),
+        Ok(UserChangeOutcome::Changed)
     );
     assert!(ready(SessionStore::find(&store, &dg(1))).unwrap().is_none());
-    assert_eq!(ready(store.disable(&alice)), Ok(ChangeOutcome::Changed));
     assert_eq!(
-        ready(UserAdmin::delete(&store, &alice)),
-        Ok(ChangeOutcome::Changed)
+        ready(store.change(
+            &HOST,
+            &UserRef::Name(alice.clone()),
+            &UserChange::Disable,
+            at(T0)
+        )),
+        Ok(UserChangeOutcome::Changed)
     );
     assert_eq!(
-        ready(UserAdmin::delete(&store, &alice)),
-        Ok(ChangeOutcome::NotFound)
+        ready(UserAdmin::change(
+            &store,
+            &HOST,
+            &UserRef::Name(alice.clone()),
+            &UserChange::Delete,
+            at(T0)
+        )),
+        Ok(UserChangeOutcome::Changed)
+    );
+    assert_eq!(
+        ready(UserAdmin::change(
+            &store,
+            &HOST,
+            &UserRef::Name(alice.clone()),
+            &UserChange::Delete,
+            at(T0)
+        )),
+        Ok(UserChangeOutcome::NotFound)
     );
 }
 
@@ -1331,6 +1493,15 @@ fn a_user_id_that_is_not_positive_and_a_bad_session_row_are_invalid_fields() {
         &idx,
         "(7, 'alice', 1, '$h', 0, 1700000000000, 1700000000000, '{}')",
     );
+    for (mark, is_ok) in [(0, true), (1, true), (2, false)] {
+        idx.conn
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; UPDATE users SET must_change_password = {mark};"
+            ))
+            .unwrap();
+        assert_eq!(idx.list_users().is_ok(), is_ok, "{mark}");
+    }
+    assert_eq!(corrupt_of(idx.list_users()), CorruptRow::InvalidField);
     for (owner_row, created, seen, expires) in [
         (-1_i64, T0, T0, T0),
         (7, 5, T0, T0),
@@ -1391,6 +1562,16 @@ fn every_check_of_the_new_tables_refuses_one_past_its_edge_and_accepts_the_edge(
     }
     for (d, ok) in [(0, true), (1, true), (2, false), (-1, false)] {
         cases.push((format!("disabled {d}"), user("a", 1, "$h", d, "{}"), ok));
+    }
+    for (m, ok) in [(0, true), (1, true), (2, false), (-1, false)] {
+        cases.push((
+            format!("must change {m}"),
+            format!(
+                "INSERT INTO users (name, role, password_hash, created_at_ms, \
+                 password_changed_at_ms, must_change_password) VALUES ('a', 1, '$h', 1, 1, {m});"
+            ),
+            ok,
+        ));
     }
     for (k, ok) in [(2, true), (2048, true), (2049, false)] {
         cases.push((
@@ -1500,6 +1681,7 @@ fn no_column_stores_a_plaintext_session_id_or_a_password() {
         ("created_at_ms", "INTEGER"),
         ("password_changed_at_ms", "INTEGER"),
         ("preferences", "TEXT"),
+        ("must_change_password", "INTEGER"),
     ];
     let want_sessions = [
         ("digest", "BLOB"),
@@ -1524,8 +1706,13 @@ fn no_column_stores_a_plaintext_session_id_or_a_password() {
         own(&[("id", "INTEGER"), ("n", "INTEGER")])
     );
     // By name, over every table of the schema: nothing says session id, password, csrf token or
-    // secret, except the two names that hold a hash and the per-install key.
-    let allowed = ["password_hash", "password_changed_at_ms", "csrf_key"];
+    // secret, except the names that hold a hash, a time, a mark and the per-install key.
+    let allowed = [
+        "password_hash",
+        "password_changed_at_ms",
+        "must_change_password",
+        "csrf_key",
+    ];
     let mut stmt = idx
         .conn
         .prepare(
@@ -1603,10 +1790,16 @@ fn the_auth_generation_moves_on_every_change_that_matters_and_on_nothing_else() 
     step(&idx, &mut g, "session insert", true);
     idx.flush_sessions_last_seen(&[used(1, T0 + 99)]).unwrap();
     step(&idx, &mut g, "last_seen flush", false);
-    idx.set_user_preferences(a, &UiPreferences::default())
+    idx.set_user_preferences(&dg(1), a, &UiPreferences::default(), at(T0 + 99))
         .unwrap();
     step(&idx, &mut g, "user update (preferences)", true);
-    idx.set_user_role(&uname("alice"), Role::Admin).unwrap();
+    idx.change_user(
+        &HOST,
+        &UserRef::Name(uname("alice")),
+        &UserChange::Role(Role::Admin),
+        at(T0),
+    )
+    .unwrap();
     step(&idx, &mut g, "user update (role)", true);
     // The role change ended the session (ADR 0020 section 2); a new one for the next step.
     sign_in(&mut idx, a, 1, T0);
@@ -1644,7 +1837,13 @@ fn the_auth_generation_moves_on_every_change_that_matters_and_on_nothing_else() 
         .execute_batch("UPDATE auth_keys SET csrf_key = randomblob(32);")
         .unwrap();
     step(&idx, &mut g, "auth_keys rotate", true);
-    idx.delete_user(&uname("alice")).unwrap();
+    idx.change_user(
+        &HOST,
+        &UserRef::Name(uname("alice")),
+        &UserChange::Delete,
+        at(T0),
+    )
+    .unwrap();
     step(&idx, &mut g, "user delete", true);
 }
 
@@ -1705,22 +1904,28 @@ fn the_user_lookups_search_an_index() {
         p[0].starts_with("SEARCH users USING COVERING INDEX sqlite_autoindex_users_1"),
         "{p:?}"
     );
-    // Statements keyed by a name search the name index; none scans the users table.
+    let p = plan_text(&idx, sql::USER_BY_NAME.text(), &[&"user1"]);
+    assert!(
+        p[0].starts_with("SEARCH users USING COVERING INDEX"),
+        "{p:?}"
+    );
+    // The changes search by the row id; none scans the users table.
     for stmt in [
         sql::SET_PASSWORD,
         sql::SET_ROLE,
         sql::DISABLE_USER,
+        sql::ENABLE_USER,
         sql::DELETE_USER,
     ] {
         let args: Vec<&dyn rusqlite::ToSql> = match stmt {
-            sql::SET_PASSWORD => vec![&"user1", &"$h", &1_i64, &2_i64],
-            sql::SET_ROLE => vec![&"user1", &1_i64],
-            _ => vec![&"user1"],
+            sql::SET_PASSWORD => vec![&1_i64, &"$h", &1_i64, &2_i64, &0_i64],
+            sql::SET_ROLE => vec![&1_i64, &1_i64],
+            _ => vec![&1_i64],
         };
         let p = plan_text(&idx, stmt, &args);
         assert!(
             p.iter()
-                .any(|l| l.contains("USING INDEX sqlite_autoindex_users_1")),
+                .any(|l| l.contains("SEARCH users USING INTEGER PRIMARY KEY")),
             "{stmt}: {p:?}"
         );
         assert!(
@@ -1733,14 +1938,16 @@ fn the_user_lookups_search_an_index() {
 #[test]
 fn the_per_user_session_statements_use_the_user_index() {
     let (_f, idx) = populated();
-    let rows: [(&str, &[&dyn rusqlite::ToSql]); 2] = [
-        (sql::DELETE_SESSIONS_OF_USER, &[&"user1"]),
-        (sql::DELETE_SESSIONS_FOR_NEW_ROLE, &[&"user1", &2_i64]),
-    ];
-    for (stmt, args) in rows {
-        let p = plan_text(&idx, stmt, args);
-        assert!(p.iter().any(|l| l.contains("INDEX sessions_user")), "{p:?}");
-        assert!(!p.iter().any(|l| l.starts_with("SCAN sessions")), "{p:?}");
+    let p = plan_text(&idx, sql::DELETE_SESSIONS_OF_USER, &[&1_i64]);
+    assert!(p.iter().any(|l| l.contains("INDEX sessions_user")), "{p:?}");
+    assert!(!p.iter().any(|l| l.starts_with("SCAN sessions")), "{p:?}");
+    // The actor's session is looked up by its digest.
+    for (stmt, more) in [(sql::ADMIN_OF_SESSION, 0), (sql::OWN_SESSION, 2)] {
+        let digest = [0u8; 32];
+        let digest = digest.as_slice();
+        let args: [&dyn rusqlite::ToSql; 4] = [&digest, &1_i64, &1_i64, &1_i64];
+        let p = plan_text(&idx, stmt.text(), &args[..2 + more]);
+        assert!(!p.iter().any(|l| l.starts_with("SCAN")), "{p:?}");
     }
     let p = plan_text(
         &idx,
@@ -1764,7 +1971,7 @@ fn the_per_user_session_statements_use_the_user_index() {
 // - revoke removed / `digest <> new` removed: the same test (sessions 1 and 6).
 // - the end's `<=` turned `<`: `prune_expired_uses_now_greater_or_equal_...` (both `==` rows).
 // - `MAX(?3, old + 1)` turned `?3`: `set_password_is_strictly_greater_...` (the same-millisecond row).
-// - DELETE_SESSIONS_OF_USER removed from set_password / disable / delete: the three tests that
+// - `end_sessions` removed from the password, disable or delete change: the three tests that
 //   check the sessions with the foreign key off or on (`the_explicit_session_delete_...`).
 // - Reorderings of the delete order (prune, revoke, per-user eviction, global eviction):
 //   per-user eviction before the revoke: `a_full_user_logging_in_over_a_presented_session_...`;

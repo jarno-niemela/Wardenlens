@@ -1,5 +1,6 @@
-//! `wardenlens user add|list|passwd|disable|delete|role` (#294, ADR 0009 section 2.6): the web UI
-//! users in the index at `database.path`. User management exists only here, on the host.
+//! `wardenlens user add|list|passwd|disable|enable|delete|role` (#294 and #923, ADR 0009 section
+//! 2.6, ADR 0020 section 4): the web UI users in the index at `database.path`. It is the way back in
+//! when no admin can log in, so it works without one.
 //!
 //! * Passwords never come from argv (there is no such argument). On a terminal the password is
 //!   asked for twice without echo and the two must match; otherwise it is one line of stdin, of
@@ -10,13 +11,15 @@
 //! * The hash is `wardenlens_api::hash_new_password`: the codec and the current cost a login
 //!   verifies at, so a user made here can log in and is not rehashed.
 //! * `passwd`, `disable`, `delete` and a `role` that changes the role delete the user's sessions in
-//!   the same transaction (the index does it). `passwd` clears nothing else; a running service sees the change within its
+//!   the same transaction (the index does it). `passwd` also clears "must change the password"; a running service sees the change within its
 //!   cache refresh (ADR 0009 section 7).
+//! * `disable`, `delete` and `role` refuse to take away the last active admin without `--force`.
 //! * `list` prints name, role, disabled and created time, never a hash.
 //!
 //! Exit codes: 0 success; 1 an unknown user or an invalid config; 2 anything else (the index, the
 //! input or the clock could not be used, the user limit); 3 the user already exists; 4 an invalid
-//! user name or password, including a prompt that was not repeated identically.
+//! user name or password, including a prompt that was not repeated identically; 5 the last active admin
+//! would be gone.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -24,12 +27,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use secrecy::SecretString;
 use wardenlens_api::{PasswordError, hash_new_password};
-use wardenlens_core::auth_store::{ChangeOutcome, NewUser};
+use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{
     InvalidPassword, InvalidUsername, MAX_PASSWORD_LEN, Role, UserRecord, Username, check_password,
 };
-use wardenlens_index::{Index, IndexError, RoleChange};
+use wardenlens_core::user_change::{
+    Actor, LastAdmin, PasswordOrigin, UserChange, UserChangeOutcome, UserRef,
+};
+use wardenlens_index::{Index, IndexError};
 use zeroize::Zeroizing;
 
 use super::{Context, report_error};
@@ -73,6 +79,11 @@ pub(crate) enum UserError {
     /// No user has this name.
     #[error("no user named {name}")]
     NotFound { name: String },
+    /// The change would take away the last active admin.
+    #[error(
+        "{name} is the last active admin; nothing was changed; make another admin first, or repeat it with --force"
+    )]
+    LastAdmin { name: String },
     /// The index holds the most users it accepts.
     #[error("the user limit of {max} is reached")]
     Full { max: usize },
@@ -98,6 +109,7 @@ impl UserError {
             | Self::NotUtf8
             | Self::MoreThanOneLine
             | Self::Mismatch => 4,
+            Self::LastAdmin { .. } => 5,
             Self::ReadPassword(_)
             | Self::Hash(_)
             | Self::Full { .. }
@@ -131,9 +143,7 @@ enum Request {
     Add(Username, Role),
     List,
     Passwd(Username),
-    Disable(Username),
-    Delete(Username),
-    SetRole(Username, Role),
+    Change(Username, UserChange, LastAdmin),
 }
 
 /// A [`Request`] with the password it needs, if any.
@@ -141,9 +151,7 @@ enum Parsed {
     Add(Username, Role, SecretString),
     List,
     Passwd(Username, SecretString),
-    Disable(Username),
-    Delete(Username),
-    SetRole(Username, Role),
+    Change(Username, UserChange, LastAdmin),
 }
 
 fn name(s: &str) -> Result<Username, UserError> {
@@ -151,13 +159,31 @@ fn name(s: &str) -> Result<Username, UserError> {
 }
 
 fn request(cmd: &UserCommand) -> Result<Request, UserError> {
+    let last_admin = |force: bool| {
+        if force {
+            LastAdmin::MayGo
+        } else {
+            LastAdmin::Keep
+        }
+    };
     Ok(match cmd {
-        UserCommand::Add { name: n, role } => Request::Add(name(n)?, Role::from(*role)),
+        UserCommand::Add { name: n, role } => Request::Add(name(n)?, *role),
         UserCommand::List => Request::List,
         UserCommand::Passwd { name: n } => Request::Passwd(name(n)?),
-        UserCommand::Disable { name: n } => Request::Disable(name(n)?),
-        UserCommand::Delete { name: n } => Request::Delete(name(n)?),
-        UserCommand::Role { name: n, role } => Request::SetRole(name(n)?, Role::from(*role)),
+        UserCommand::Disable { name: n, force } => {
+            Request::Change(name(n)?, UserChange::Disable, last_admin(*force))
+        }
+        UserCommand::Enable { name: n } => {
+            Request::Change(name(n)?, UserChange::Enable, LastAdmin::Keep)
+        }
+        UserCommand::Delete { name: n, force } => {
+            Request::Change(name(n)?, UserChange::Delete, last_admin(*force))
+        }
+        UserCommand::Role {
+            name: n,
+            role,
+            force,
+        } => Request::Change(name(n)?, UserChange::Role(*role), last_admin(*force)),
     })
 }
 
@@ -177,9 +203,7 @@ fn run(cmd: &UserCommand, ctx: &Context<'_>, term: &mut impl Terminal) -> Result
             Parsed::Passwd(n, pw)
         }
         Request::List => Parsed::List,
-        Request::Disable(n) => Parsed::Disable(n),
-        Request::Delete(n) => Parsed::Delete(n),
-        Request::SetRole(n, role) => Parsed::SetRole(n, role),
+        Request::Change(n, change, last_admin) => Parsed::Change(n, change, last_admin),
     };
     let mut index = Index::open(config.database_path()).map_err(UserError::Index)?;
     apply(&mut index, parsed, now()?, term)
@@ -198,9 +222,10 @@ fn apply(
                 name: n.clone(),
                 role,
                 password_hash,
+                password_origin: PasswordOrigin::Chosen,
                 now,
             };
-            match index.add_user(&new) {
+            match index.add_user(&Actor::CommandLine(LastAdmin::Keep), &new) {
                 Ok(_) => notice(term, &format!("created {role} user {n}")),
                 Err(IndexError::UserNameTaken) => {
                     return Err(UserError::Duplicate {
@@ -215,45 +240,57 @@ fn apply(
             print_table(&users, term.out()).map_err(UserError::Output)?;
         }
         Parsed::Passwd(n, pw) => {
-            let hash = hash_new_password(&pw).map_err(UserError::Hash)?;
-            let out = index
-                .set_user_password(&n, &hash, now)
-                .map_err(UserError::Index)?;
-            changed(out, &n)?;
-            notice(
-                term,
-                &format!("changed the password of {n} and ended its sessions"),
-            );
-        }
-        Parsed::Disable(n) => {
-            changed(index.disable_user(&n).map_err(UserError::Index)?, &n)?;
-            notice(term, &format!("disabled {n} and ended its sessions"));
-        }
-        Parsed::Delete(n) => {
-            changed(index.delete_user(&n).map_err(UserError::Index)?, &n)?;
-            notice(term, &format!("deleted {n}"));
-        }
-        Parsed::SetRole(n, role) => {
-            let out = index.set_user_role(&n, role).map_err(UserError::Index)?;
-            changed(out.into(), &n)?;
-            let text = if out == RoleChange::Same {
-                format!("{n} already is {role}; nothing changed")
-            } else {
-                format!("{n} is now {role}; ended its sessions")
+            let new = UserChange::Password {
+                hash: hash_new_password(&pw).map_err(UserError::Hash)?,
+                origin: PasswordOrigin::Chosen,
             };
-            notice(term, &text);
+            change(index, &n, &new, LastAdmin::Keep, now, term)?;
         }
+        Parsed::Change(n, new, last_admin) => change(index, &n, &new, last_admin, now, term)?,
     }
     Ok(())
 }
 
-fn changed(outcome: ChangeOutcome, n: &Username) -> Result<(), UserError> {
-    match outcome {
-        ChangeOutcome::Changed => Ok(()),
-        ChangeOutcome::NotFound => Err(UserError::NotFound {
-            name: n.as_str().to_owned(),
-        }),
-    }
+/// Makes the change and says what it did.
+fn change(
+    index: &mut Index,
+    n: &Username,
+    change: &UserChange,
+    last_admin: LastAdmin,
+    now: UnixMs,
+    term: &mut impl Terminal,
+) -> Result<(), UserError> {
+    let actor = Actor::CommandLine(last_admin);
+    let done = index
+        .change_user(&actor, &UserRef::Name(n.clone()), change, now)
+        .map_err(|e| match e {
+            IndexError::LastAdmin => UserError::LastAdmin {
+                name: n.as_str().to_owned(),
+            },
+            other => UserError::Index(other),
+        })?;
+    let is_same = match done {
+        UserChangeOutcome::NotFound => {
+            return Err(UserError::NotFound {
+                name: n.as_str().to_owned(),
+            });
+        }
+        UserChangeOutcome::Same => true,
+        UserChangeOutcome::Changed => false,
+    };
+    let text = match change {
+        UserChange::Password { .. } => {
+            format!("changed the password of {n} and ended its sessions")
+        }
+        UserChange::Disable => format!("disabled {n} and ended its sessions"),
+        UserChange::Enable if is_same => format!("{n} is not disabled; nothing changed"),
+        UserChange::Enable => format!("enabled {n}"),
+        UserChange::Delete => format!("deleted {n}"),
+        UserChange::Role(role) if is_same => format!("{n} already is {role}; nothing changed"),
+        UserChange::Role(role) => format!("{n} is now {role}; ended its sessions"),
+    };
+    notice(term, &text);
+    Ok(())
 }
 
 /// A confirmation on stderr. The change is already committed, so a failing stderr must not turn

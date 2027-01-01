@@ -32,7 +32,7 @@ const HEALTH: &str = "/api/v1/health";
 const MIN: i64 = 60_000;
 /// The hang guard of a test that takes ten or twenty shots: thirty took 40 s on the shared host (TEST-5).
 const MATRIX_GUARD: Duration = Duration::from_secs(600);
-/// The sections in the page's order.
+/// The sections that this file is about, in the page's order. Above them is [`OWN`] (#881).
 const PARTS: [&str; 5] = [
     "settings-live-view",
     "settings-storage",
@@ -40,6 +40,8 @@ const PARTS: [&str; 5] = [
     "settings-cameras",
     "settings-accounts",
 ];
+
+const OWN: &str = "settings-own-account";
 
 fn ago(minutes: i64) -> Timestamp {
     Timestamp::from_unix_millis(START_UNIX_MS.saturating_sub(minutes.saturating_mul(MIN)))
@@ -137,6 +139,7 @@ async fn states(f: &Fixture) -> Value {
 
 fn states_with(live_view: &str, storage: &str, system: &str) -> Value {
     json!([
+        [OWN, "ready"],
         [PARTS[0], live_view],
         [PARTS[1], storage],
         [PARTS[2], system],
@@ -620,7 +623,7 @@ async fn the_settings_page_matches_its_baselines_at_its_start_and_its_end() {
                     .await?;
                 assert_eq!(
                     layout,
-                    json!({ "width": width, "overflow": false, "parts": 5, "controls": 11, "beside": width >= 768 }),
+                    json!({ "width": width, "overflow": false, "parts": 6, "controls": 13, "beside": width >= 768 }),
                     "the Settings page at {width} px"
                 );
                 Ok(())

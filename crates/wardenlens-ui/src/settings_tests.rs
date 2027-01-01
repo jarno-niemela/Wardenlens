@@ -326,6 +326,8 @@ fn ids_are_unique_and_only_the_sections_that_wait_say_not_available() {
             hooks::FORM,
             hooks::SAVE,
             hooks::SAVE_STATUS,
+            hooks::OWN_PASSWORD,
+            hooks::MANAGE_USERS,
         ]
         .map(str::to_owned),
     );
@@ -335,8 +337,10 @@ fn ids_are_unique_and_only_the_sections_that_wait_say_not_available() {
     assert_eq!(ids.len(), total);
     for part in Part::ALL {
         let waits = matches!(part, Part::Cameras | Part::Accounts);
+        // Known from the session, so nothing is read that could fail.
+        let known = matches!(part, Part::OwnAccount | Part::Users);
         assert_eq!(part.not_available().is_some(), waits, "{part:?}");
-        assert_eq!(part.failed().is_empty(), waits, "{part:?}");
+        assert_eq!(part.failed().is_empty(), waits || known, "{part:?}");
         if let Some(text) = part.not_available() {
             assert!(text.starts_with("Not available yet."), "{text}");
         }
@@ -345,4 +349,13 @@ fn ids_are_unique_and_only_the_sections_that_wait_say_not_available() {
         [Load::Loading, Load::Ready, Load::Failed].map(state_attribute),
         ["loading", "ready", "error"]
     );
+}
+
+/// An admin sees every section; anybody else all but the users.
+#[test]
+fn only_an_admin_sees_the_section_of_the_users() {
+    for part in Part::ALL {
+        assert!(part.is_for(true), "{part:?}");
+        assert_eq!(part.is_for(false), part != Part::Users, "{part:?}");
+    }
 }

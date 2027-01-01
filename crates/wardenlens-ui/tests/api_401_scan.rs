@@ -141,14 +141,14 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "app.rs",
         function: "fetch_session",
-        uses: &[("fetch_bootstrap", 1), ("FetchTransport", 1)],
+        uses: &[("fetch_bootstrap", 1), ("AbortableFetchTransport", 1)],
         proof: "from_bootstrap(",
         reason: "the bootstrap is the session: `SessionState::from_bootstrap` maps a 401 to Anonymous",
     },
     Allowed {
         file: "app.rs",
         function: "LoginPage",
-        uses: &[("Client", 1), ("FetchTransport", 1)],
+        uses: &[("Client", 1), ("AbortableFetchTransport", 1)],
         proof: "LoginFailure::from_error",
         reason: "a 401 on the login call means wrong credentials, shown on the form, not a lost session",
     },
@@ -371,9 +371,9 @@ const TRANSPORT_IMPLEMENTORS: &[&str] = &["FetchTransport", "AbortableFetchTrans
 /// under the function above it and count it, so a newtype `struct Plain(AbortableFetchTransport)` (or
 /// `struct Plain(FetchTransport)`) that replaces another use keeps every count, and a use freed by `Default::default()`
 /// has somewhere to go. Naming the surroundings pins each use by the item that holds it: for the abortable transport,
-/// the struct, its constructor block, `impl Transport`, and the two spots in `session::authed_client_abortable`; for
-/// `FetchTransport`, the struct, `impl Transport`, the two spots in `session::authed_client`, and its one use in each of
-/// `app.rs`'s `fetch_bootstrap(&..` and `Client::new(..)`. A path prefix (`crate::web::`) is not part of the tokens.
+/// the struct, its constructor block, `impl Transport`, the two spots in `session::authed_client_abortable`, and its one use
+/// in each of `app.rs`'s `fetch_bootstrap(&..` and `Client::new(..)`, both with the time limit (#881); for
+/// `FetchTransport`, the struct, `impl Transport` and the two spots in `session::authed_client`. A path prefix (`crate::web::`) is not part of the tokens.
 const TRANSPORT_CONTEXTS: &[(&str, &str, &[&str], &[&str])] = &[
     ("AbortableFetchTransport", "web.rs", &["struct"], &["{"]),
     ("AbortableFetchTransport", "web.rs", &["impl"], &["{"]),
@@ -410,16 +410,16 @@ const TRANSPORT_CONTEXTS: &[(&str, &str, &[&str], &[&str])] = &[
         &[","],
     ),
     (
-        "FetchTransport",
+        "AbortableFetchTransport",
         "app.rs",
         &["fetch_bootstrap", "(", "&"],
-        &[","],
+        &[":", ":", "new", "(", "answer_limit"],
     ),
     (
-        "FetchTransport",
+        "AbortableFetchTransport",
         "app.rs",
         &["Client", ":", ":", "new", "("],
-        &[")"],
+        &[":", ":", "new", "(", "answer_limit"],
     ),
 ];
 
@@ -1311,7 +1311,7 @@ fn transport_context_problems(file: &str, code: &str) -> Vec<String> {
     for word in ["AbortableFetchTransport", "FetchTransport"] {
         for at in word_positions(&c, word) {
             let before = tokens_before(&c, at, 5);
-            let after = tokens_after(&c, at + word.len(), 4);
+            let after = tokens_after(&c, at + word.len(), 5);
             let ok = TRANSPORT_CONTEXTS.iter().any(|(w, f, b, a)| {
                 *w == word
                     && *f == file
@@ -2023,6 +2023,7 @@ const API_FORBIDDEN_PREFIXES: &[&str] = &["fetch_with"];
 const API_TRANSPORT_READS: &[(&str, &str, usize)] = &[
     ("api/client.rs", "send_detailed", 1),
     ("api/resilience.rs", "call_detailed", 1),
+    ("api/resilience.rs", "change", 1),
     ("api/resilience.rs", "recover_csrf", 1),
 ];
 
@@ -2504,7 +2505,7 @@ fn read_all_files() -> Vec<(String, String)> {
 #[test]
 fn every_page_call_goes_through_authed_client() {
     // The scan must see the calls it guards, or it guards nothing: each page that reads the API builds its client
-    // with `authed_client`.
+    // with `authed_client`, or with `authed_client_abortable`, the same entry with a time limit.
     let files = page_sources();
     for (file, minimum) in [
         ("app.rs", 1),
@@ -2515,6 +2516,8 @@ fn every_page_call_goes_through_authed_client() {
         ("cameras_page.rs", 1),
         ("preferences_owner.rs", 1),
         ("settings_page.rs", 1),
+        ("own_password_page.rs", 4),
+        ("users_page.rs", 4),
     ] {
         let source = &files
             .iter()
@@ -2524,7 +2527,7 @@ fn every_page_call_goes_through_authed_client() {
         let code = drop_test_items(&blank_non_code(source));
         let n = words(&code)
             .iter()
-            .filter(|w| **w == "authed_client")
+            .filter(|w| matches!(**w, "authed_client" | "authed_client_abortable"))
             .count();
         assert!(n >= minimum, "{file}: only {n} `authed_client` uses");
     }
@@ -3191,7 +3194,7 @@ fn every_same_named_function_needs_the_proof() {
         "the second `LoginPage` has no proof: {found:?}"
     );
     // Both with the proof: only the summed count is checked.
-    let both = "fn LoginPage() { Client::new(FetchTransport); LoginFailure::from_error(x); }\n";
+    let both = "fn LoginPage() { Client::new(AbortableFetchTransport::new(answer_limit())); LoginFailure::from_error(x); }\n";
     let found = problems(&[("app.rs".into(), both.into())], ALLOWED);
     assert!(!found.iter().any(|p| p.contains("LoginPage")), "{found:?}");
 }
@@ -5727,15 +5730,15 @@ fn t744r3_a_newtype_around_fetch_transport_is_reported() {
     );
     let in_app = t744_found_with("app.rs", |s| {
         s.replacen(
-            "fetch_bootstrap(&FetchTransport, &BrowserSleeper)",
-            "fetch_bootstrap(&Plain::<FetchTransport>::default().0, &BrowserSleeper)",
+            "&AbortableFetchTransport::new(answer_limit()),",
+            "&Plain::<AbortableFetchTransport>::default().0,",
             1,
         )
     });
     assert!(
         in_app
             .iter()
-            .any(|f| f.contains("`FetchTransport` is used outside")),
+            .any(|f| f.contains("`AbortableFetchTransport` is used outside")),
         "{in_app:?}"
     );
     let in_web = t744_found_with("web.rs", |s| {
@@ -5765,14 +5768,27 @@ fn t744r3_a_newtype_around_fetch_transport_is_reported() {
         ),
         (
             "app.rs",
-            "fetch_bootstrap(&FetchTransport, &BrowserSleeper)",
+            "fetch_bootstrap(&AbortableFetchTransport::new(answer_limit()), &BrowserSleeper)",
         ),
-        ("app.rs", "Client::new(FetchTransport).x()"),
+        (
+            "app.rs",
+            "Client::new(AbortableFetchTransport::new(answer_limit())).x()",
+        ),
     ] {
         assert_eq!(ok(file, fine), Vec::<String>::new(), "reported: {fine}");
     }
     for (file, bad) in [
         ("app.rs", "let c = Plain(FetchTransport);"),
+        // Without a time limit.
+        ("app.rs", "Client::new(FetchTransport).x()"),
+        (
+            "app.rs",
+            "fetch_bootstrap(&FetchTransport, &BrowserSleeper)",
+        ),
+        (
+            "app.rs",
+            "Client::new(AbortableFetchTransport::new(None)).x()",
+        ),
         ("app.rs", "SessionClient::new(FetchTransport, s)"),
         ("app.rs", "Client::new(FetchTransport, 1)"),
         ("session.rs", "fetch_bootstrap(&FetchTransport, &s)"),

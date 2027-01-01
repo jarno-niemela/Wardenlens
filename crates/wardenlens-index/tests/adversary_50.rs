@@ -148,7 +148,7 @@ fn a_version_1_index_migrates_to_2_keeping_segments_which_are_then_orphans() {
     let v: i64 = raw(&f.path)
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 9);
+    assert_eq!(v, 10);
 }
 
 #[test]

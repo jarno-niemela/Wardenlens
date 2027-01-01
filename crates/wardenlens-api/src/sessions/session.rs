@@ -41,13 +41,13 @@ where
     S: SessionStore + Send + Sync + 'static,
 {
     /// Authenticates from the session cookie (the layer only calls this without an
-    /// `Authorization` header, ADR 0009 section 4.1). No cookie, a duplicate, an oversized or
-    /// malformed one is a `401` **without** a clearing header; a genuine session that has ended
-    /// is a `401` that clears the cookie.
+    /// `Authorization` header, ADR 0009 section 4.1). Every `401` is the same and none clears the
+    /// cookie: another tab may have a new session by now, and the answer to a request with the old
+    /// one would delete its cookie (ADR 0020 section 2).
     async fn authenticate_cookie(&self, headers: &HeaderMap) -> Result<Authed, Refusal> {
-        let id = read_session_cookie(headers, self.cookie)
-            .ok_or_else(|| Box::new(unauthorized(None)))?;
-        let ended = || Box::new(unauthorized(Some(self.clearing())));
+        let id =
+            read_session_cookie(headers, self.cookie).ok_or_else(|| Box::new(unauthorized()))?;
+        let ended = || Box::new(unauthorized());
         let found = self.sessions.find(&digest(&id)).await.map_err(|e| {
             tracing::error!(cause = %e, "session lookup failed");
             Box::new(unavailable())
@@ -213,6 +213,16 @@ where
         self.check_cookie_request(headers, id, checks)
     }
 
+    fn check_fresh(&self, headers: &HeaderMap, caller: &Authed) -> Result<(), Refusal> {
+        if self.fresh.is_fresh(&caller.session.digest, headers) {
+            return Ok(());
+        }
+        Err(Box::new(coded_response(
+            StatusCode::FORBIDDEN,
+            "fresh_check_required",
+        )))
+    }
+
     fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal> {
         Self::check_origin_rule(headers, self.origin_allowed(headers), false)
     }
@@ -233,7 +243,7 @@ where
     path = "/api/v1/session",
     responses(
         (status = 200, description = "The session bootstrap; `Set-Cookie` renews the cookie (same value)", body = super::Bootstrap),
-        (status = 401, description = "No valid session; an ended session also clears the cookie", body = ErrorBody),
+        (status = 401, description = "No valid session; the cookie stays", body = ErrorBody),
         (status = 403, description = "`origin_not_allowed` (an `Origin` that is not allowed) or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)", body = ErrorBody),
         (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
     ),
@@ -286,6 +296,7 @@ where
         tracing::error!(cause = %e, "logout could not delete the session");
         return unavailable();
     }
+    svc.fresh.forget(&a.session.digest);
     tracing::info!(user = a.user.id.get(), "logout");
     let mut resp = axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT);
     if let Ok(v) = axum::http::HeaderValue::from_str(&svc.clearing()) {

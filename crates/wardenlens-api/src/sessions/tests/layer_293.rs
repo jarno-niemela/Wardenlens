@@ -481,7 +481,7 @@ fn clears_cookie(resp: &Response<Body>) -> bool {
 }
 
 #[tokio::test]
-async fn an_expired_or_revoked_session_is_401_and_clears_the_cookie() {
+async fn an_expired_or_revoked_session_is_401_and_keeps_the_cookie() {
     let limits = short_limits();
     for (what, advance_ms, revoke) in [
         (
@@ -518,7 +518,7 @@ async fn an_expired_or_revoked_session_is_401_and_clears_the_cookie() {
                 r.path
             );
             assert!(
-                clears_cookie(&resp),
+                !clears_cookie(&resp),
                 "{what} {} {}: {:?}",
                 r.method,
                 r.path,
@@ -767,6 +767,8 @@ fn table_with_post_cameras() -> &'static [Row] {
         csrf: Csrf::Always,
         head: Head::Inherit,
         touches: true,
+        while_must_change: crate::access::WhileMustChange::Closed,
+        fresh: false,
     });
     leak(rows)
 }
@@ -937,6 +939,8 @@ async fn an_unsafe_method_needs_origin_and_csrf_even_on_a_row_that_says_never() 
         csrf: Csrf::Never,
         head: Head::Inherit,
         touches: true,
+        while_must_change: crate::access::WhileMustChange::Closed,
+        fresh: false,
     });
     let h = harness();
     let app = full_app(&h, leak(rows));

@@ -6,16 +6,24 @@ use wardenlens_core::user::Role;
 use super::*;
 use crate::IndexReader;
 use crate::error::IndexError;
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 const HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g";
 
 fn add(idx: &mut Index, name: &str) {
-    idx.add_user(&wardenlens_core::auth_store::NewUser {
-        name: wardenlens_core::user::Username::parse(name).unwrap(),
-        role: Role::Viewer,
-        password_hash: wardenlens_core::user::PasswordHash::new(HASH).unwrap(),
-        now: UnixMs::new(BASE).unwrap(),
-    })
+    idx.add_user(
+        &HOST,
+        &wardenlens_core::auth_store::NewUser {
+            name: wardenlens_core::user::Username::parse(name).unwrap(),
+            role: Role::Viewer,
+            password_hash: wardenlens_core::user::PasswordHash::new(HASH).unwrap(),
+            now: UnixMs::new(BASE).unwrap(),
+            password_origin: PasswordOrigin::Chosen,
+        },
+    )
     .unwrap();
 }
 
