@@ -291,6 +291,21 @@ fn more_than_a_quarter_is_warned_of() {
         "{day}"
     );
     assert!(day.contains(warning), "{day}");
+    // One cell more than a quarter, and then a quarter again.
+    for (locked, is_too_large) in [(vec![[16, 0]], true), (vec![[16, 0], [16, 1]], false)] {
+        let of_these = MotionMaskDto {
+            learned: LearnedDto {
+                day: vec![area(&cells)],
+                infrared: Vec::new(),
+            },
+            added: None,
+            removed: None,
+            locked: Some(list(&locked)),
+            ..answer()
+        };
+        let [day, _] = both(&areas(&of_these));
+        assert_eq!(day.contains(warning), is_too_large, "{day}");
+    }
 }
 
 #[test]
