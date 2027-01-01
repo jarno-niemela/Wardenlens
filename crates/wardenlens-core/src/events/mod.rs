@@ -5,7 +5,7 @@
 //! - `verdict`: [`Verdict`] and [`FilterReason`], and which change of a verdict is allowed (ADR 0017 section 6).
 //! - `signal`: what a driver hands the engine: [`RawSignal`], [`SourceItem`] and the [`SignalSource`] port.
 //! - `filter`: the validated list query: [`EventFilter`], [`EventLimit`], [`EventCursor`], [`EventPage`].
-//! - `ports`: [`EventStore`] (writes), [`EventLister`] (reads), [`EventFeed`] and [`EventSubscribe`] (live).
+//! - `ports`: [`EventStore`] (writes), [`EventLister`] (reads), [`EventFeed`] and [`EventSubscribe`] (live), [`EventReview`] (a user's verdict).
 //!
 //! The kind and channel enums are the catalogue's ([`EventKind`], [`EventSource`]): ADR 0007 section 1
 //! keeps one enum for what a camera sends and what Wardenlens stores. The ADR's port for a driver is
@@ -17,6 +17,7 @@
 
 mod engine;
 mod engine_key;
+mod engine_review;
 mod engine_rules;
 mod engine_verdict;
 mod filter;
@@ -74,10 +75,10 @@ pub use model::{
     MAX_EVENT_DURATION_MS, Transition,
 };
 pub use ports::{
-    BACKSTOP_ROWS, EventFeed, EventListError, EventLister, EventStore, EventSubscribe, FeedError,
-    MAX_ROWS_PER_CAMERA, MIN_ROWS_PER_CAMERA, PrunePolicy, PrunePolicyError, PruneReport,
-    Subscription,
+    BACKSTOP_ROWS, EventFeed, EventListError, EventLister, EventReview, EventStore, EventSubscribe,
+    FeedError, MAX_ROWS_PER_CAMERA, MIN_ROWS_PER_CAMERA, PrunePolicy, PrunePolicyError,
+    PruneReport, ReviewError, Subscription,
 };
 pub use retention::backstop_cuts;
 pub use signal::{Arrival, RawSignal, SignalSource, SignalState, SourceError, SourceItem};
-pub use verdict::{FilterReason, Verdict};
+pub use verdict::{FilterReason, Verdict, VerdictCounts};

@@ -4,7 +4,7 @@
 - Date: 2026-11-29
 - Ticket: #275 (epic #17)
 - Consumed by ADR 0013 (#279): sections 1 (a viewer token for the staging restream), 3.3 (staging cookie name), 6.4 (`environment` badge) and 8 (TLS, `allowed_origins` with the staging port); no change to this ADR, except that risk 8 now points to ADR 0013, which gives staging **its own host name** (not a subdomain of production's) so the shared-host-name cookie exposure does not arise between the two instances.
-- Amended by: #420 (request-path busy timeout, pre-auth reserve, download deadline), #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
+- Amended by: #418 (sections 5.1, 5.2, 6.3 and 7, Consequences and risk 11: who computes a store step's deadline, writes on every route, the snapshot that ages out during a login, the flush duration, what #410 closed), #420 (request-path busy timeout, pre-auth reserve, download deadline), #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
 - Amended by #919: sections 2.2, 4.2, 5.3 and 9 (the name is trimmed, the referrer policy of requests, the log line of a login refused before the password check)
 - Amended by: **ADR 0016 (#496)**: Options item 5 "Crypto provider" (section C.5 of the tickets) and Owner action 1 (the rustls provider, its feature
   guard and the `aws-lc-rs`/`aws-lc-sys` ban) are superseded: the provider is `aws_lc_rs`, because only it has the hybrid group `X25519MLKEM768`.
@@ -326,13 +326,18 @@ soft, so it records there too) **and only then releases the per-key guard and th
 already sees the charge (a test, below). It is **disarmed in exactly three ways**: (a) **the job is spawned** (verification starts there): the guard moves into
 the blocking job (5.2), which owns the outcome from then on (a wrong password's `commit_failure` already counts in the peer
 scope, so there is never a double charge); (b) the login ends in a **server-side `503`** after admission (the hash queue is full,
-or the 2 s wait for hash units timed out: **both are uncharged**; a store error happens inside the job, already disarmed, and is
+or the 2 s wait for hash units timed out: **both are uncharged**; **the snapshot passed 300 s after the admission**, below; a store error happens inside the job, already disarmed, and is
 released, never charged, 5.2); (c) **the admission peek's own `429`** (below). **Every other end is charged**, because it held a slot and never reached a verification:
 `408`; `400` (malformed body, unknown or missing key, not UTF-8) however late in the 2 s it is answered; a `413` from the
 read limit; **a `429` from `try_reserve` after the body (the pair scope, the username ceiling or any other scope)**; and **a
 client reset or close at any point before the job is spawned** (the reservation is then
 released and the guard charges; **the wait for hash units is not before the spawn, it runs inside the job: Amendment #446**). The admission peek's own `429` is answered with the guard **disarmed** (the guards are released
-at once), so it charges nothing: that refusal costs the server no slot time. **The `408` failure of this section is the guard's
+at once), so it charges nothing: that refusal costs the server no slot time. **A snapshot that ages out
+during a login (amended by #418):** the snapshot is 299 s old at the head, so the login is admitted, and 301 s old when the user is read
+from it after the body. The answer is the same `503 unavailable` (`Retry-After: 5`), the reservation is released and the admission is
+disarmed: the server's refresher failed, not the client. A body refused before that read (`400`, `408`, `429`) is charged as always. Test,
+with form B: exactly this case leaves the peer count unchanged and nothing pending; form A has it for a failed user read
+(`a_user_read_failure_is_503_releases_the_slot_and_charges_nothing`). **The `408` failure of this section is the guard's
 charge, not a second record**: a `408` adds exactly one peer failure, and the #292 test asserts the count is exactly n after n
 attempts. **Drop order:** the `Reservation` has its own drop-release (it removes its pending count, 5.2) and is dropped
 **before** the admission, so the charge is recorded with the reservation already gone, and only then the per-key guard and the
@@ -480,8 +485,11 @@ shared `Mutex<Index>` while it writes, so each store step takes the lock with `l
   compare the clock with the deadline, return `LockTimeout` if the deadline is **reached (`now >= deadline`)**, otherwise sleep and retry.
 - **Backoff:** 1 ms, doubling to a **cap of 10 ms** (1, 2, 4, 8, 10, 10, ... ms), and the last sleep is cut to the time left, so the
   loop never overshoots the deadline by a sleep. (`std` has no timed lock.)
-- **Deadline:** **2 s**, computed **once** at entry as `monotonic_now + 2 s` from a **monotonic** clock (never the wall clock `now_ms`
-  of the throttle, which can jump), not extended per iteration.
+- **Deadline: absolute, given by the caller, never computed by the helper** (amended by #418; built in `wiring/index/cell.rs`). The caller
+  reads a **monotonic** clock (never the wall clock `now_ms` of the throttle, which can jump) when it asks for the store step, **before** it
+  waits for a permit, and passes that time + 2 s (for a write `start + D - 0.5 s`, section 7 rule 1). It is not extended per iteration. A
+  closure that starts late, behind a permit or a full pool, therefore gets what is left and never a fresh 2.5 s; at a deadline
+  already past it does not run. Test: `a_late_closure_gets_no_fresh_lock_budget`.
 - **Injected clock and sleeper:** the helper takes a `MonotonicClock { now() }` and a `Sleeper { sleep(d) }` (production:
   `Instant` and `thread::sleep`, running on the blocking pool), so the timeout branch is tested under TEST-5 without real waiting:
   with the lock held by the test and a fake clock that advances by each requested sleep, the helper returns `LockTimeout` after
@@ -692,7 +700,7 @@ lookup, the `Origin` check, the CSRF compare or the cookie-or-bearer exclusivity
 | 415 | `unsupported_media_type` | login without `Content-Type: application/json` | |
 | 429 | `too_many_attempts` | throttle (section 5); **also the admission peek of 5.1** (the peer key is at its hard limit, answered before the body is read); a `try_reserve` refusal after the body (charged by the admission guard, 5.1) | `Retry-After` |
 | 408 | `request_timeout` | login body not complete within 2 s of the head | |
-| 503 | `unavailable` | a store call or the auth step exceeded its timeout (a write: lock wait 2 s plus 0.5 s busy timeout; a lookup or an upgrade: 2 s, section 7) or hit `SQLITE_BUSY` (section 5.2: released, never counted); the snapshot is older than 300 s (**a login gets it before admission, uncharged**); **a login refused by admission**: no login slot (8), a login request is already in flight for the peer key, the hash queue (2 running + 4 waiting) is full, or no hash units within 2 s | `Retry-After: 5` |
+| 503 | `unavailable` | a store call or the auth step exceeded its timeout (a write: lock wait 2 s plus 0.5 s busy timeout; a lookup or an upgrade: 2 s, section 7) or hit `SQLITE_BUSY` (section 5.2: released, never counted); the snapshot is older than 300 s (**a login gets it before admission, or after the body when the snapshot ages out meanwhile (5.1); uncharged both times**); **a login refused by admission**: no login slot (8), a login request is already in flight for the peer key, the hash queue (2 running + 4 waiting) is full, or no hash units within 2 s | `Retry-After: 5` |
 
 **6.4 Session bootstrap.** `POST /api/v1/session` (login, `200` plus the cookie) and `GET /api/v1/session` return the same body:
 
@@ -730,7 +738,13 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
   readers do not wait for the writer): it polls the single row `auth_generation.n` every **1 s** in a read transaction and reloads when it
   changed, and reloads anyway every 30 s. (`PRAGMA data_version` is **not** used: it is file-wide, so every recorder commit and
   every `last_seen` touch would trigger a reload. The generation row is bumped by triggers on `users`, `sessions` and
-  `api_tokens` only for changes that matter to authentication, section 2.7.) The rows and the generation they belong to are
+  `api_tokens` only for changes that matter to authentication, section 2.7. **On `users` it fires on every update, a preferences `PUT`
+  included, and stays so (decided in #418):** the poll joins all changes of one second into one reload, so a client that saves
+  preferences in a loop costs at most one reload per second. **With #878 (ADR 0020 section 2) each move also wakes every
+  re-validation**, at most once a second: up to 128 open streams then look up their credential every second, in form A through the 16
+  permits. That is accepted with it: an early look that fails is not a failed period. A list of columns would fail open: the first new column that matters and is
+  forgotten in it, such as `must_change_password` of ADR 0020, would be a change that no snapshot sees. Test:
+  `the_auth_generation_moves_on_every_change_that_matters_and_on_nothing_else`.) The rows and the generation they belong to are
   read in **one** read transaction, so a snapshot carries the generation it reflects. The reader is a second read-only handle of the index crate (task #291 adds it; **ADR 0005 section 5's same-process
   registry must allow it**, an amendment that task records). **Fallback if that is refused:** the same refresher goes through the
   shared lock, off the request path. The benefit then is smaller but real: requests still never wait on the lock, and a stalled
@@ -748,8 +762,8 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      that read before a login's write must still contain that login's session. The `last_seen` advance of a session is kept in the
      same overlay as a **max-merge** (`max(loaded, overlay)`), applied **only to sessions present in the newly loaded snapshot** (a
      session the load removed stays removed; a refresh that read before the in-memory advance must not move it back), so idle expiry is never shortened by a
-     reload; the persisted copy lags by at most the 60 s flusher interval plus one flush duration (chunks of 2.5 s write steps, section 7 rule 2) plus one 30 s forced reload, so **after a restart a session
-     may expire up to about 90 s early plus one flush duration**, never late.
+     reload; the persisted copy lags by at most the 60 s flusher interval plus one flush duration (at most about 55 s at the caps, section 7 rule 2) plus one 30 s forced reload, so **after a restart a session
+     may expire up to about 90 s early plus one flush duration, 145 s at the very worst**, never late (if no flush failed: a failed one waits for the next).
   3. Expiry is evaluated at request time from the stored millisecond timestamps, never from a timer.
   4. **Staleness.** A snapshot not refreshed for **60 s** is *stale*: requests are still answered from it (a store outage must not
      log everybody out), the age is exported in the health error list of ADR 0007's pattern and logged; at **300 s** it is *too
@@ -769,8 +783,8 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      negative, and counts toward the 3 failed periods (1011).
 - **Timeouts (two figures, not one).** **A write step on the authentication path** (the login's rehash and insert, the logout
   delete, the preferences `PUT`, the flusher's batch) has a **2.5 s** budget made of the **2 s timed lock wait** (the helper of 5.2, injected clock) and the
-  **0.5 s `busy_timeout` of the auth write path** (ADR 0005 section 5's 5000 ms stays the default for every other caller; #291 records
-  the back-reference line there). **A credential lookup and the authentication step of a WebSocket upgrade have the 2 s deadline** that
+  **0.5 s `busy_timeout` of the auth write path** (ADR 0005 section 5's 5000 ms is left only to background callers that take the bare lock and to the command line: every
+  request-path read and write has 0.5 s, rule 4 and amendment #420; #291 records the back-reference line there). **A credential lookup and the authentication step of a WebSocket upgrade have the 2 s deadline** that
   ADR 0007 section 9 cites ("Timeouts"): they read the snapshot and need no store step. A timeout answers `503 unavailable` with
   `Retry-After: 5` (a `SQLITE_BUSY` is the same `503`, never a counted failure). The rehash is best effort and answers nothing (5.2).
   A wedged cache or lock answers `503` before an upgrade, never a hung connection, and holds no permit (the order of ADR 0007
@@ -780,8 +794,8 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
   bound cannot be "64 + 1". It is made by permits, **rules 1 to 3 for the authentication path and rule 4 for every other route**:
   1. **Every store closure the authenticated request path starts outside the login jobs takes one of ADR 0007 section 9's 16 lookup
      permits.** The writers, all named: **the logout delete** and **the preferences `PUT`**, which **rule 1 owns** (each with the write deadline **D = 2.5 s from
-     the request start**, where *start* is the moment the request reaches the handler). `GET /api/v1/me/preferences` reads
-     `users.preferences` from the **index** (the snapshot does not carry it), so it is a rule 4 route owned by #410. The permit is taken as `timeout(D, acquire_owned())` **inside the request's own deadline**, **moved into the
+     the start**, where *start* is the moment the handler asks for the store step, before the permit wait; the body and the authentication before it have their own bounds). `GET /api/v1/me/preferences` reads
+     `users.preferences` from the **index** (the snapshot does not carry it), so it is a rule 4 route. The permit is taken as `timeout(D - 0.5 s, acquire_owned())` **inside the request's own deadline**, **moved into the
      closure and released when the closure returns**, never when the future times out or is dropped. **The closure's timed-lock
      deadline is `start + D - 0.5 s` (that is, start + 2 s), plus the 0.5 s busy timeout**, so a permit wait that has used the
      time leaves the closure a lock wait already past (`LockTimeout`, `503` at once) and it never outlives D except for the disk
@@ -793,8 +807,10 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      the flusher's; ADR 0004 carries a back-reference line). A request marks its session or token **dirty in memory, and only after authentication succeeded** (a wrong secret never keeps a
      token's `last_used_at_ms` current); a bearer token is marked at most once per minute by an **in-memory per-token gate**, which
      needs no store call; the gate map is bounded by the token cap and **pruned with the snapshot**. The flusher runs every **60 s**,
-     **keeps at most one closure in flight** (chunks of 500 rows inside it, **not measured: #293 measures and restates the size** (ADR 0007 uses 250 and 256), each taking the timed lock afresh, each a 2.5 s write
-     step), and also runs `prune_expired(now)` once an hour in that same closure. Its statements are, for sessions **the statement of ADR 0020 section 1**, which
+     **keeps at most one closure in flight** (chunks of 500 rows inside it, **not measured: the task that builds the flusher measures and restates the size** (ADR 0007 uses 250 and 256), each taking the timed lock afresh, each a 2.5 s write
+     step), and also runs `prune_expired(now)` once an hour in that same closure, after the chunks. **One flush is therefore at most 22 chunks
+     (2 for 512 sessions, 20 for 10,000 tokens) x 2.5 s = 55 s** plus the disk time of the writes, and 57.5 s in the hourly run (amended by
+     #418): under the 60 s interval. A smaller measured chunk raises this, and that task restates it. Its statements are, for sessions **the statement of ADR 0020 section 1**, which
      moves `last_seen_ms` and `expires_at_ms` together and never revives an ended row, and for tokens, whose `last_used_at_ms` is **nullable** (ADR 0005) and where a scalar
      `max(NULL, x)` is `NULL` and would never write a never-used token, the **NULL-safe form keyed by the token `id`**:
      **`UPDATE api_tokens SET last_used_at_ms = CASE WHEN last_used_at_ms IS NULL OR last_used_at_ms < ?2 THEN ?2 ELSE last_used_at_ms
@@ -810,19 +826,24 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      to which form:** in **form A** (the credential lookup is a blocking `TokenStore` call, today) ADR 0007 section 9's bound applies
      to the lookups and the writes together: **at most 16** (ADR 0007 section 9, amendment #490: re-validations take the authenticated share of the 16 permits, so the long-lived responses add no term),
      with the 8 login jobs and the flusher on top; in **form B** (the snapshot, this section) lookups are snapshot reads with no
-     closure and the 16 permits cover the request-path writes only, so the figure is 26. **Not counted in the 26:** the other blocking users of the process (downloads, recorders, the storage tick and ADR 0007's event writer), which have their own bounds in their ADRs.
+     closure and the 16 permits cover the request-path writes (and, with rule 4, every request-path index closure), so the figure is 26. **Not counted in the 26:** the other blocking users of the process. **Downloads and clips** (amended by #418): each holds at
+     most one blocking thread, so at most `api.max_downloads` (8) + `clip.max_concurrent` (4) of ADR 0008 section 7; the slot moves into the blocking
+     open, so a client that hangs up frees no slot early, and the segment row that `open_segment` reads there is a rule 4 closure on that same
+     thread (amendment #420 below). The recorders and the storage tick have their bounds in their ADRs; the store calls of ADR 0007's event writer take the 16 permits too.
   4. **Every index closure a request starts on any other route takes the same 16 permits plus the timed lock and answers `503` at its
-     deadline** (a read route's deadline is the 2 s of the lookups): the routes that call the index through a bare `lock()` today
-     (the segment listing of `wiring/index.rs`, `GET /api/v1/me/preferences`, and any ADR 0007 / 0008 / 0012 route that reads the
-     index) are brought under the same two rules. **Only with rule 4 is 26 the bound for the request-path index closures whatever
-     the route.** **Today's routes do not do this; it is owned by #410 (filed, p1, blocked by #404).** **Until #410 lands no wedge
-     is needed for the damage:** any holder of one credential (a viewer session or a bearer token) can loop request-then-close on an
-     index route; every request leaves a closure queued on the `Mutex<Index>`, and closures arrive faster than the lock serves them
-     (a prototype passed 512 at 200 requests per second with a 20 ms lock hold). **A single credential holder can therefore take down the
-     whole service, the authentication path included, with two consequences:** (1) the full blocking pool starves the authentication
-     path's own 26 closures (the pool queue is first in, first out), so the refresher stops, the snapshot ages, and within 300 s every
-     authenticated request answers `503`; (2) login jobs stall in the pool queue while holding their hash units (and their slots), so
-     logins answer `503` too (open risk 11).
+     deadline. Built by #410 and #420** (`wiring/index/cell.rs`: the mutex is private to it, so request code cannot take a bare
+     `lock()`). **A read** has the 2 s of the lookups. **A write on any route** (a user, a camera change of ADR 0012) has the figures of rule 1 for
+     each store step (amended by #418): 2 s for permit and lock, the 0.5 s busy timeout, one transaction. Without the
+     busy timeout a write behind a CLI command would wait ADR 0005's 5 s for the writer lock with the shared lock held, and the 2 s of
+     every other caller would pass meanwhile. A route with more than one step, such as a camera
+     change, gives each step its own start and holds neither permit nor lock while it waits for a camera; a step that times out
+     before the camera was written ends the change without a write; after that the step that ends the change is tried again until it is stored, each
+     try with its own start and at most 30 s apart. Only a permanent error or the end of the service leaves it for the next start (ADR 0012
+     section 9.3). **Only with rule 4 is 26 the bound for the request-path index closures whatever
+     the route.** The case that made it necessary: any holder of one credential could loop request-then-close on an index route, every
+     request left a closure queued on the `Mutex<Index>` (a prototype passed 512 at 200 requests per second with a 20 ms lock hold), and the
+     full blocking pool stopped the authentication path too. What remains is open risk 11. Tests: `writes_take_the_same_sixteen_permits`,
+     `a_write_runs_under_the_half_second_busy_timeout_and_restores_it`.
   5. **Instrumented count, not the thread count:** a counter incremented when an auth-write closure starts and decremented when it
      returns (the idiom of ADR 0007 W1, whose counter includes these closures and the route closures of rule 4).
 - **Tests (#293, #291):** a revocation through a second handle is `401` within 2 s of virtual time; with the index lock held by
@@ -836,7 +857,8 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
   0 for them), and that **the flusher has at most 1 closure outstanding** (the dirty sessions and tokens are kept and flushed after the
   release). A second case cancels right after the spawn at a rate above 64 per 2.5 s. **Flusher test:** a session logged out, then a
   flush: the row stays absent (the `max()` update, no upsert), and the id has left the dirty set; **a revoked token stays in the snapshot, is flushed, and stays revoked (`revoked = 1` unchanged); a token whose `last_used_at_ms` is NULL is used once, flushed, and the column is then non-NULL (the `CASE` form), and a second use inside the minute is gated in memory; a request with a wrong secret marks nothing dirty.** **Rule 4
-  (with #410):** the same loop against a route that reads the index (the segment listing) keeps the count at most 16.
+  (#410):** the same loop against a route that reads the index (the segment listing) keeps the count at most 16
+  (`three_hundred_closed_connections_on_the_recordings_route_leave_at_most_16_closures`).
 
 > **Amendment #420 (marked; it restates no figure above).** (1) **Request-path reads also run under the scoped 0.5 s `busy_timeout`**, restored before the lock is released, so a statement that holds the lock cannot keep every other caller out for ADR 0005's 5 s; a read is at most its 2 s of permit and lock wait plus 0.5 s. (2) **Pre-authentication reserve:** of the 16 lookup permits, **4 are reserved for authenticated callers**; the bearer lookup (the only unauthenticated index read) takes one of 12 pre-auth permits first and then one of the 16, so a flood of unknown tokens holds at most 12 (form B). (3) **Downloads:** a download's segment row (and its one re-read after `ENOENT`) goes through the same permits and timed lock **under one absolute 2 s deadline per download**, waits fairly (FIFO) against the asynchronous readers, and answers `503` with `Retry-After: 5` at the deadline. (4) **A closure whose permit or lock arrives at or after its lock deadline does not run** (`Unavailable`): the deadline is checked before the first lock attempt and the clock is read again after every backoff sleep, before the next attempt, so a sleep that overshoots is a timeout. (5) **A write's permit wait is capped at its 2 s lock deadline** (D − 0.5 s), not at D: a permit that comes later would be refused anyway.
 
@@ -1027,7 +1049,8 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
 ## Consequences
 
 - Easier: one auth layer, one route table and one error vocabulary; revocation and role changes with a stated latency; a stalled
-  index no longer stops authentication; the UI gets one bootstrap call; TLS has one rule (mandatory off loopback) and one
+  index no longer stops authentication (once the snapshot of section 7 is built; in form A, which runs today, it answers `503` at the 2 s
+  deadline), and no credential holder can fill the blocking pool with index reads (#410); the UI gets one bootstrap call; TLS has one rule (mandatory off loopback) and one
   definition of `Secure`/HSTS that holds behind `tailscale serve`.
 - Harder or accepted:
   - **The Docker deployment and any LAN deployment must configure TLS** before they start; `docs/deploy.md` and the compose
@@ -1119,14 +1142,23 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
 > Amended by ADR 0015 (#372): the header trust of `tailscale serve` is answered by ADR 0015 (sections 1 and 4).
 
 10. **WebRTC** (spike #341) signals over this listener and so inherits sections 4 and 6; it adds no rule here.
-11. **Request-path index closures outside the authentication path are not yet bounded** (section 7 rule 4). **No index wedge is
-    needed**: any holder of one credential (a viewer session or a bearer token) can loop request-then-close on a route that calls the
-    index through a bare `lock()` inside `spawn_blocking` (the segment listing, `GET /api/v1/me/preferences`), and closures queue
-    faster than the lock serves them (a prototype passed 512 at 200 requests per second with a 20 ms hold). **Until #410 lands one
-    credential holder can take down the whole service, the authentication path included:** (1) the full blocking pool starves the
-    authentication path's closures, so the refresher stops and within 300 s everything answers `503`; (2) login jobs stall in the pool
-    queue holding their hash units and slots, so logins answer `503`. Owned by **#410** (p1, blocked by #404); the 26-thread bound of
-    section 7 covers the request-path index and authentication closures only once rule 4 is implemented.
+11. **The 16 permits are not shared fairly between principals** (amended by #418). The unbounded index closures that stood here are closed
+    by #410 and #420 (section 7 rule 4). A permit goes to the request that asked first, whoever sent it
+    (`adv420_a_download_lookup_that_waits_first_is_not_passed_over_by_later_readers`), so one authenticated caller
+    with many requests can hold all 16. While that lasts: other people's index requests and the store steps of logins wait, and answer
+    `503` after 2 s; the event writer, which takes the same permits, tries again with a backoff (an open event's write is dropped after three
+    attempts, its close writes the row); the storage tick and the set-up and index writes of a recorder that restarts take no permit, but wait
+    without a deadline for the same lock. The blocking pool no longer fills, so they lose time and not their threads.
+    In form A, which runs today, every authentication needs a permit as well, so the harm has two more effects. (1) **Streams of other people
+    end:** the 30 s re-validations miss their 2 s, and after three failed periods in a row (about 90 s) event sockets, live tiles, clips and
+    downloads close, the staging restream included; the attempts to connect again get `503`. (2) **An admin may not be able to revoke the
+    credential in the browser.** With 64 requests in flight this takes about 31 ms of lock time per request (2 s / 64, not measured), so a slow
+    disk or very heavy requests. Recording goes on.
+    **Remedy: the command line on the host**, `wardenlens token revoke <id>` or `wardenlens user disable <name>`: another process, which takes no
+    permit and waits only for SQLite's writer lock. The next request of that credential is `401`, and the streams of the others come back.
+    **Accepted, without a cap per principal:** the home network is trusted, the users are few, every credential is given out by an admin, and a
+    cap of 1 or 2 would make one page that sends several requests at once wait for itself. **It is looked at again when the service is
+    opened to the internet** (remote access, ADR 0015); the cap belongs where the permits are taken (`IndexCell::acquire`).
 
 ## Owner actions
 
@@ -1189,11 +1221,11 @@ and must be corrected there.**
 | #290 core domain | `Role`, `Username` (section 2.2), `Principal` and its key, **`record_peer_failure` (the unverified-login charge, 5.1)**, session expiry at the exact ms, the **throttle policy** (section 5, **including the tailnet full-address key, the admission peek of the hard peer bucket, the clear on `password_changed_at_ms`/`disabled`/`role` only (timestamps removed, pending kept) in the proptest model**; section 5: reserve/commit API, hard (username, peer) pair 5, soft username-wide 20, loopback-peer-soft 20, soft global 60 per 15 min, soft refusal = over the limit AND the pair dirty, username-wide soft 20 + hard ceiling 100, pair on the full canonical address, peer bucket on the /64 for every IPv6 peer (not the ADR 0008 class), eviction rule, `Retry-After` as the minimum of two clocks, in-flight proptest with invariants (a) and (b) and every named case of section 5.3), the PHC newtype with redacting `Debug`, the **pure snapshot verdict** (section 7), the `Origin` normaliser and comparison (section 4.2, table tests), `secure_origin` |
 | #291 index | section 2.7 DDL and migration (existing tokens to `viewer`), **a scoped `busy_timeout` setter restored by a drop guard (5.2; the ADR 0005 back-reference line)**, `auth_keys` and the `auth_generation` row with its triggers (not `data_version`), `PRAGMA foreign_keys = ON` on every connection and the user-delete cascade test, the second read-only handle (risk 2), `prune_expired(now)`, the `EXPLAIN QUERY PLAN` and schema assertions |
 | #292 api codec and routes | Argon2id parameters and bounds (2.4), dummy verification (also for an out-of-bounds stored hash), 2-unit weighted semaphore, throttle reserve/commit wiring with the permit and the reservation moved into the blocking job, the 20-concurrent, cancelled-after-start and queue-full tests (section 5), the 4-waiter login queue (2.4), the 8-slot login admission before the body read with its pre-admission head checks, the 2 s body deadline, the **one-login-in-flight-per-peer-key counter**, **the admission peek of the hard peer bucket, the `408` peer failure and the unverified-login charge by the `LoginAdmission` drop guard** (5.1) with its 21-attempt tests, guard ownership and the 10 s request-future deadline (**restated from the measured h and L, 5.2**), the **timed lock helper with an injected clock and sleeper**, **the residual restated with the measured hash median h and the measured legacy time L (5.1 formula)**, the **0.5 s auth-path busy timeout**, the **`password_changed_at_ms`-conditional session insert**, the two-device rehash test and the best-effort rehash (5.2), 9-simultaneous and 64-slow-body wiring tests, CSRF token as HMAC with the per-install key (3.2, literal test vector), cookie exactly as 3.3 (get_all crumbs, no clearing header on a duplicate), bootstrap body 6.4, login rules (Origin required, JSON only, 4 KiB, `insecure_transport`), error codes 6.3, throttle wiring and the log line, `password`/`Cookie` never in trace |
-| #293 auth layer | **the auth-write permits shared with ADR 0007's 16, the `last_seen` flusher, the 26-thread authentication-path bound, the flusher (sessions 512 + tokens 10,000, the session statement of ADR 0020 section 1 and NULL-safe `CASE` token updates keyed by id, `prune_expired` hourly, no `touch_last_used` on a request) and the 300-connection cancelled-request and flusher tests (section 7), the 503 for a too-stale snapshot before login admission**, order 6.1, route table 6.2 and its loop test (HEAD inherits, 405 with `Allow`, 404 after auth), the cache consumer and 2 s deadlines (section 7), CSRF/Origin/`Sec-Fetch-Site` (section 4), clearing the cookie, the mutation checks, adding `X-Wardenlens-Csrf` to the request sensitive list and a response-side layer for `Set-Cookie` (`Cookie` is already marked), the write-through overlay with the `last_seen` max-merge (section 7), `Public` routes matched before authentication, the login admission taken before the body (5.1): **the pre-admission head checks, the admission peek, the `408` peer failure and the unverified-login charge** (the layer owns the order, the guard is #292's), and the 2.5 s store timeouts (section 7) |
+| #293 auth layer | **the auth-write permits shared with ADR 0007's 16, the `last_seen` flusher, the bound of 26 threads for the request-path index closures (with rule 4) and the authentication closures, the flusher (sessions 512 + tokens 10,000, the session statement of ADR 0020 section 1 and NULL-safe `CASE` token updates keyed by id, `prune_expired` hourly, no `touch_last_used` on a request) and the 300-connection cancelled-request and flusher tests (section 7), the 503 for a too-stale snapshot before login admission**, order 6.1, route table 6.2 and its loop test (HEAD inherits, 405 with `Allow`, 404 after auth), the cache consumer and 2 s deadlines (section 7), CSRF/Origin/`Sec-Fetch-Site` (section 4), clearing the cookie, the mutation checks, adding `X-Wardenlens-Csrf` to the request sensitive list and a response-side layer for `Set-Cookie` (`Cookie` is already marked), the write-through overlay with the `last_seen` max-merge (section 7), `Public` routes matched before authentication, the login admission taken before the body (5.1): **the pre-admission head checks, the admission peek, the `408` peer failure and the unverified-login charge** (the layer owns the order, the guard is #292's), and the 2.5 s store timeouts (section 7) |
 | #294 cli users | `user add/list/passwd/disable/delete/role` (**`passwd` sets `password_changed_at_ms = max(now_ms, old + 1)`**, 5.2), `auth rotate-csrf-key`, first admin only here, stdin/TTY passwords, `token create --role`, deletion of sessions |
 | #295 TLS listener | **(provider, ban and health probe amended by ADR 0016: `aws_lc_rs`, no aws-lc ban, config from #497's `server_config`)** sections 8.1 to 8.6: loading and caps, key mode check, TLS 1.3 only, **ALPN `h2` + `http/1.1`**, handshake timeout, reload (`SIGHUP` and 60 s `fstat` fingerprint), final-component symlinks refused, health-probe TLS (no SNI, ALPN `http/1.1`, ~~no verification~~ **pins the configured leaf, ADR 0016 Decision 4a**), `rcgen` tests with ~~`default-features = false` + `ring`~~ (now `aws_lc_rs`, ADR 0016), ~~**criterion: `deny.toml` `[bans]` denies `aws-lc-rs` and `aws-lc-sys`**~~ (superseded by ADR 0016: removed), HSTS default 86400 never sent for local hosts; shares #344's connection bounds |
 | #297 UI login | **the UI honours the `Retry-After` of a login `429` (peer key or username ceiling) and `503`**; the CSRF header on **every** request, the bootstrap body, `ui_bundle`, no web storage, return-route rule (ADR 0010 section 9) |
-| #410 request-path index closures | section 7 rule 4: every request-path index closure (any route: the segment listing, `GET /api/v1/me/preferences` and the other index-reading routes; **the preferences `PUT` is section 7 rule 1's, #293**) takes the 16 lookup permits of ADR 0007 section 9 plus the timed lock of 5.2 and answers `503` at its deadline; the instrumented count of ADR 0007 W1 includes them; the rule 4 test of section 7; makes 26 the bound for the request-path index closures (risk 11) |
+| #410 request-path index closures | section 7 rule 4: every request-path index closure (any route: the segment listing, `GET /api/v1/me/preferences` and the other index-reading routes; **the preferences `PUT` is section 7 rule 1's, #293**) takes the 16 lookup permits of ADR 0007 section 9 plus the timed lock of 5.2 and answers `503` at its deadline (2 s for a read, rule 1's figures for a write); the instrumented count of ADR 0007 W1 includes them; the rule 4 test of section 7; makes 26 the bound for the request-path index closures. **Done** (with #420); what remains is risk 11 |
 | #447 serve wiring | `serve` builds the session routes from the config alone: the allowed `Origin` set of section 4.2 (the implied loopback or TLS-listener origins at the **bound** port, then `api.allowed_origins`), `secure_origin` of section 8.7, `service.environment`, the session lifetimes, `tls` = the listener itself terminates TLS (false until the TLS listener of ADR 0008 ships, so a plain listener refuses a non-loopback login), the bundle id of the UI actually loaded as `ui_bundle`; the CSRF key is created on first start and loaded on every start (`Index::ensure_auth_keys`, then `Index::csrf_key`; no `IndexReader` is held). **A key that cannot be created or read** (a corrupt row, no random source, a locked database) logs one `error` line with a fixed reason code and no key material; the service still starts and records, the token API works, and the cookie routes (`/api/v1/session`, `/api/v1/me/preferences`, every method) answer `503 unavailable`, **without `Retry-After`: the stand-in 503 is permanent until the operator repairs the row and restarts, so #297 must not poll it**; a stand-in response is marked so the trace layer logs it at `DEBUG` (the one start-up `error` line is the report; every other `5xx` keeps its `ERROR` line). The accept loop gives every request the socket's own peer as `ConnectInfo<SocketAddr>` |
 | #329 deploy | **`docs/deploy.md` records what #329 OBSERVED on the deployed compose, from an IPv4 and an IPv6 client: whether default DNAT keeps LAN peers' own addresses or the traffic is relayed (`docker-proxy`, `iptables: false`, rootless built-in port driver, hairpin) so that peers share the bridge-gateway key (5.1)**; no port number is decided here; both projects follow section 8.1, mount their own certificate and key, and use distinct cookie names (3.3); the recipe and migration steps in `docs/deploy.md` |
 | #387 | the reload of section 8.6 is what a `tailscale cert` renewal needs |

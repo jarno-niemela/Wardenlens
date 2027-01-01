@@ -4,6 +4,8 @@
 - Date: 2026-11-29
 - Ticket: #276 (epic #17)
 - Referenced by ADR 0015 (#372): section 5 (HSTS behind `tailscale serve` is sent by Wardenlens, unconditionally on the proxy listener; ADR 0015 section 1).
+- Amended by #391 (2026-12-31): sections 2 (both path spellings, asset order), 3 (where asset sources live), 5 (what an asset abort
+  ends), 7 (keywords of check 7) and 9 (bundle id, stale tab), and the downstream table.
 
 Cameras are referred to by inventory id only; examples use `192.0.2.x` or `*.invalid` and synthetic names (ARCH-7).
 Facts about crates were read from the crates.io API and `cargo info` on 2026-11-29; facts about the browser come from
@@ -177,14 +179,14 @@ Steps, in order; each failure prints one line starting `ui-build:` and exits wit
 
 | step | check or action | exit |
 |---|---|---|
-| 0 | `mkdir -p target/ui; exec 9>target/ui/.lock; flock -n 9`: a second concurrent run exits with `ui-build: another build is running`; `$PWD` shorter than 5 characters aborts (`ui-build: refusing a short build directory`); a `$PWD`, `$HOME` or cargo home that **starts with one of the remap targets** (`/wl-build`, `/wl-home`, `/wl-cargo`) aborts, so a remapped path can never contain its own original prefix; a `$HOME` of fewer than 5 characters (`/`, a container user's `/`) requires `CARGO_HOME` to be set (else abort: `ui-build: set CARGO_HOME`, because `$HOME/.cargo` would be a short, ambiguous prefix) and skips only the `$HOME` parts of steps 3 and 7b with one notice line | 1 |
+| 0 | `mkdir -p target/ui; exec 9>target/ui/.lock; flock -n 9`: a second concurrent run exits with `ui-build: another build is running`; the script first enters its own root by the physical path, and still treats `$PWD` and `$(pwd -P)` as two spellings, so no step depends on that; either one shorter than 5 characters aborts (`ui-build: refusing a short build directory`); a `$PWD`, `$(pwd -P)`, `$HOME` or cargo home that **starts with one of the remap targets** (`/wl-build`, `/wl-home`, `/wl-cargo`) aborts, so a remapped path can never contain its own original prefix; a `$HOME` of fewer than 5 characters (`/`, a container user's `/`) requires `CARGO_HOME` to be set (else abort: `ui-build: set CARGO_HOME`, because `$HOME/.cargo` would be a short, ambiguous prefix) and skips only the `$HOME` parts of steps 3 and 7b with one notice line | 1 |
 | 1 | `d=$(rustc --print target-libdir --target wasm32-unknown-unknown)`; the test is that the **directory `$d` exists and contains a `libstd-*.rlib`** (the command exits 0 even when the target is missing, so the exit code proves nothing); else print `ui-build: the wasm32-unknown-unknown target is missing; run: rustup target add --toolchain 1.100.0 wasm32-unknown-unknown` (the channel read from `rust-toolchain.toml`). Then the **offline dependency probe**: `cargo metadata --offline --locked --format-version 1 >/dev/null` (the whole graph, no `--filter-platform`). The wasm32-only dependencies (`leptos`, `web-sys`, ...) are never fetched by host builds, and a fetch restricted to `--target wasm32-unknown-unknown` skips the host-only build-script and proc-macro dependencies the wasm build still needs (M4), so without the probe `CARGO_NET_OFFLINE=true` would fail the build step with an opaque "failed to download" error; the probe fails first with `ui-build: the dependencies are not in the cargo cache; run: cargo fetch --locked` | 3 |
 | 2 | `wasm-bindgen --version` must print `wasm-bindgen X` where `X` equals the `version` of the `[[package]] name = "wasm-bindgen"` entry in `Cargo.lock` (parsed with `awk`); a missing tool or a different version prints the exact `cargo install --locked wasm-bindgen-cli --version X` command | 2 |
-| 3 | `CARGO_TARGET_DIR=target/ui-wasm CARGO_ENCODED_RUSTFLAGS=<flags joined by 0x1f> cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked`. The flags are `--remap-path-prefix=$HOME=/wl-home`, then `--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/wl-cargo`, then `--remap-path-prefix=$PWD=/wl-build` (rustc applies the **last** matching mapping, so the most specific prefix comes last; `CARGO_HOME` defaults to `$HOME/.cargo`, so an unset variable never yields an empty prefix, which would match every path). `CARGO_ENCODED_RUSTFLAGS` is used, not `RUSTFLAGS`, so a space in `$PWD` or `$HOME` cannot split a flag. A separate target directory so these flags never invalidate the host build. If a dependency needs a `--cfg` for the wasm backend (for example `getrandom`) it is added to this one list | 1 |
+| 3 | `CARGO_TARGET_DIR=target/ui-wasm CARGO_ENCODED_RUSTFLAGS=<flags joined by 0x1f> cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked`. The flags are `--remap-path-prefix=$HOME=/wl-home`, then `--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/wl-cargo`, then `--remap-path-prefix=$(pwd -P)=/wl-build`, then, only when it differs, `--remap-path-prefix=$PWD=/wl-build` (cargo and rustc see the physical path of a checkout reached through a symlink; rustc applies the **last** matching mapping, so the most specific prefix comes last; `CARGO_HOME` defaults to `$HOME/.cargo`, so an unset variable never yields an empty prefix, which would match every path). `CARGO_ENCODED_RUSTFLAGS` is used, not `RUSTFLAGS`, so a space in `$PWD` or `$HOME` cannot split a flag. A separate target directory so these flags never invalidate the host build. If a dependency needs a `--cfg` for the wasm backend (for example `getrandom`) it is added to this one list | 1 |
 | 4 | `rm -rf target/ui/dist.tmp; mkdir target/ui/dist.tmp` (so a stale tree can never leak in; this one directory is the work area of steps 4 to 8): `wasm-bindgen --target web --no-typescript --out-dir target/ui/dist.tmp --out-name wardenlens_ui target/ui-wasm/wasm32-unknown-unknown/release/wardenlens-ui.wasm` (a `[[bin]]` artefact keeps the hyphen of the package name, unlike a library's underscore) (ES-module glue, no `eval`, no inline code). **The output set is a whitelist**: exactly `wardenlens_ui.js` and `wardenlens_ui_bg.wasm`; any other entry, in particular a `snippets/` directory (which wasm-bindgen writes when a dependency ships JS snippets and which the manifest model cannot serve), fails with `ui-build: unexpected wasm-bindgen output: <names>` | 1 |
-| 5 | Name the files by content: `<stem>-<h>.<ext>` where `<h>` is the first 16 lowercase hex digits of the SHA-256 of the file. Order (acyclic): wasm, glue js, css, then `boot.js`, then `index.html`. `boot.js` is generated: `import init from "/assets/<glue name>"; await init({ module_or_path: "/assets/<wasm name>" });` and is hashed after the other two, because it contains their names; the bundle id (section 9) is computed from the other files and written into the rendered `index.html` as `<meta name="wl-bundle" ...>`; `index.html` is rendered from the committed template `crates/wardenlens-ui/index.template.html` (inside `crates/`, so it is in the Docker build context, ruling R7) and contains the names of the css and `boot.js` | 1 |
+| 5 | Name the files by content: `<stem>-<h>.<ext>` where `<h>` is the first 16 lowercase hex digits of the SHA-256 of the file. Order (acyclic): wasm, glue js, fonts and icons, then the css, then `boot.js`, then `index.html`: a file is hashed after every file whose name it contains, and the css names its fonts and icons as `/assets/<name>`, filled in from placeholders as in the index template. `boot.js` is generated: `import init from "/assets/<glue name>"; await init({ module_or_path: "/assets/<wasm name>" });` and is hashed after the other two, because it contains their names; the bundle id (section 9) is computed from the other files and written into the rendered `index.html` as `<meta name="wl-bundle" ...>`; `index.html` is rendered from the committed template `crates/wardenlens-ui/index.template.html` (inside `crates/`, so it is in the Docker build context, ruling R7) and contains the names of the css and `boot.js` | 1 |
 | 6 | Pre-compress `js`, `wasm`, `css`, `svg` and `html` files of at least 1024 bytes with `gzip -9 -n`, keeping the `.gz` only when it is smaller | 1 |
-| 7 | Verify, then write `manifest.json` (section 4, including `openapi_sha256` of `docs/openapi.json`): (a) for every `.gz`, `gunzip -c` equals the raw file byte for byte; (b) no `.wasm` or `.js` file contains the **directory-qualified** strings `"$PWD/"`, `"$HOME/"` or `"${CARGO_HOME:-$HOME/.cargo}/"`, tested with `LC_ALL=C grep -a -F -q -e <string> <file>` (`LC_ALL=C` so that bytes that are not valid UTF-8 are not treated as encoding errors, and `-a` so the file is always searched as text: without them the result depends on grep's binary-file heuristics, and a grep that skips or short-circuits binary files would turn the check into a no-op that can never fail on a `.wasm`; the strings are built from `$(pwd -P)` as well as `$PWD`, because cargo and rustc see the physical path when the checkout is reached through a symlink, and the remap of step 3 lists both spellings when they differ; the trailing `/` and the distinctive remap targets keep `/rustc/<hash>/library/...` and a container `WORKDIR /src` from matching; the Docker UI build stage uses the distinctive `WORKDIR /wardenlens-ui-build`, never `/src`). A tooling test in #283 builds **without** the remap and asserts step 7b fails (TEST-8); (c) the caps of section 4 on the built tree in bash: the file count (at most 64) and **each file against 8 MiB first**, and only then the sum, which after those two checks is at most 512 MiB and cannot overflow bash's 64-bit arithmetic; the authoritative `checked_add` sum is Rust code, `UiAssets::new`, at load and in its #288 unit test (over a cap prints the file and its size, exit 4) | 1 (4 for caps) |
+| 7 | Verify, then write `manifest.json` (section 4, including `openapi_sha256` of `docs/openapi.json`): (a) for every `.gz`, `gunzip -c` equals the raw file byte for byte; (b) no `.wasm` or `.js` file contains the **directory-qualified** strings `"$PWD/"`, `"$HOME/"` or `"${CARGO_HOME:-$HOME/.cargo}/"`, tested with `LC_ALL=C grep -a -F -q -e <string> <file>` (`LC_ALL=C` so that bytes that are not valid UTF-8 are not treated as encoding errors, and `-a` so the file is always searched as text: without them the result depends on grep's binary-file heuristics, and a grep that skips or short-circuits binary files would turn the check into a no-op that can never fail on a `.wasm`; the strings are built from `$(pwd -P)` as well as `$PWD`, because cargo and rustc see the physical path when the checkout is reached through a symlink, and the remap of step 3 lists both spellings when they differ; the trailing `/` and the distinctive remap targets keep `/rustc/<hash>/library/...` and a container `WORKDIR /src` from matching; the Docker UI build stage uses the distinctive `WORKDIR /wardenlens-ui-build`, never `/src`). A tooling test in #283 builds **without** the remap and asserts step 7b fails (TEST-8); (c) the caps of section 4 on the built tree in bash: the number of manifest entries (at most 64, `index.html` included and `.gz` files not counted: the same count as the loader's) and **each file against 8 MiB first**, and only then the sum, which after those two checks is at most 1 GiB (64 files and their `.gz`) and cannot overflow bash's 64-bit arithmetic; the authoritative `checked_add` sum is Rust code, `UiAssets::new`, at load and in its #288 unit test (over a cap prints the file and its size, exit 4) | 1 (4 for caps) |
 | 8 | The bundle is assembled in `target/ui/dist.tmp`, which step 4 starts by removing if it exists. Replace with: `rm -rf target/ui/dist.old; [ -d target/ui/dist ] && mv target/ui/dist target/ui/dist.old; mv -T target/ui/dist.tmp target/ui/dist; rm -rf target/ui/dist.old` (`mv -T`, so the rename can never nest the new directory inside an existing `dist`). The lock of step 0 serialises runs. A reader (`serve` loads at start-up only) sees at worst a missing directory for a few microseconds, which the loader treats as "UI refused", never a half bundle; a failure in any earlier step leaves the previous `dist` untouched | 1 |
 
 `index.html` references assets by **absolute** path (`/assets/<name>`), because client routes are nested
@@ -210,11 +212,15 @@ is load-bearing).
 ### 3. Bundle contents and size budget
 
 Files: `index.html`, `boot-<h>.js`, `wardenlens_ui-<h>.js`, `wardenlens_ui_bg-<h>.wasm`, `app-<h>.css`, and static
-icons or fonts, all in one flat directory. No inline script, no inline style, no `style=` attribute, no `on*=`
-attribute, no `javascript:` URL, no `<base>` in `index.html`: a native unit test over the generated `index.html`
-asserts each (#283). The wasm size has **not** been measured (no wasm target or Leptos in the lock on this host, see
-"Measurements"); #283 records the real raw and gzip sizes in its PR and sets the build's warning budget to 1.5 times the
-measured size. Until then only the hard caps of section 4 apply.
+icons or fonts, all in one flat directory. **Their sources live under `crates/wardenlens-ui/`** (`style/app.css` today; `icons/` and
+`fonts/` when there are any), because the Docker UI stage copies `crates/` but not `docs/` or `scripts/` (ruling R7). A source is named
+`<stem>.<ext>` with a stem of `[a-z0-9_]+`, so a font is `inter_regular.woff2`, not `Inter-Regular.woff2`: the hyphen separates the
+hash (section 4), and step 7 refuses any other name. The UI ships no font or icon file today (`app.css` uses `system-ui`).
+
+No inline script, no inline style, no `style=` attribute, no `on*=` attribute, no `javascript:` URL, no `<base>` in
+`index.html`: a native unit test over the generated `index.html` asserts each (#283). The wasm size was not measured
+for this ADR (see "Measurements"); #283 records the real raw and gzip sizes in its PR and sets the build's warning
+budget to 1.5 times the measured size. Until then only the hard caps of section 4 apply.
 
 **No JavaScript is authored or bundled (ruling R8).** The live and clip player is Rust code using `web-sys`
 (`MediaSource`, `SourceBuffer`, `WebSocket`, `fetch`) inside the wasm; the only JavaScript in the bundle is the
@@ -379,7 +385,10 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   expires, ruling R9 applies: hyper 1.12 stops polling a body while a chunk waits for HTTP/2 stream capacity, so no
   per-stream reset from the application can be relied on, and the deadline aborts the **whole connection** through
   #344's per-connection abort handle (`GOAWAY`, then a hard close after 1 s; on HTTP/1 the same handle closes the
-  connection) and the client reconnects. The deadline's guard rides in the response body (#737), and the body is served as
+  connection) and the client reconnects. On HTTP/2 the browser carries all its requests to the server on one connection, so
+  this abort also ends every live tile on it, other tabs' included; a tile counts that as `source_lost` and reconnects (ADR
+  0008 section 4). Accepted: it takes an asset that is slower than 120 s, and assets are cached for a year after the first load.
+  The deadline's guard rides in the response body (#737), and the body is served as
   16 KiB chunks (`Bytes::split_to`, no copy; `Content-Length` and `size_hint` stay exact) that report the end of the stream
   only after the last chunk: a single-frame body is dropped by hyper as soon as it has taken its only chunk into its write
   buffer, so the guard would end long before a slow reader had the bytes. **What the 120 s covers, exactly:** delivery up to
@@ -499,11 +508,26 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   7. `Ws` ops: the UI's WebSocket message types are validated against **the schema file each owning ADR commits** (ADR 0007 for the event messages, ADR 0008 for the
      video socket's text messages; this ADR names no directory), **not** against OpenAPI components (ruling R4). Each message type declares the schema file and the
      definition name it mirrors; the test loads the file at test time (same resolver rules as above, fail closed) and
-     checks field existence, kinds, `required` and enums as in 4 to 6. A `Ws` op without a declared schema file cannot
-     be added.
+     checks field existence, kinds, `required` and enums as in 5 and 6 (the server sends, the client decodes). A `Ws` op without
+     a declared schema file cannot be added. Not built yet: the test refuses every `Ws` op, so the two sockets are `Http(GET)`
+     rows without a type, and nothing compares their message types with the files.
+
+  **Keywords and `$ref` roots, by kind of schema.** A keyword outside its row fails the test, so a schema cannot grow a
+  constraint that the test silently skips. *Read* takes part in the checks; *ignored* is known and has no effect, because it
+  documents, or narrows a value and not its shape (a request that breaks such a limit gets the server's `400`).
+
+  | schema | `$ref` root | read | ignored |
+  |---|---|---|---|
+  | OpenAPI (checks 1 to 6) | `#/components/schemas/<name>` | `$ref`, `type`, `properties`, `required`, `items`, `enum`, `allOf`, `oneOf`, `anyOf`, `format` and `minimum` (the width and sign of an integer), `minItems` and `maxItems` (refused in a request) | `description`, `title`, `example`, `deprecated`, `default`, `maximum`, `minLength`, `maxLength`, `pattern`, `additionalProperties` |
+  | WebSocket schema file (check 7) | `#/$defs/<name>` | `$ref`, `$defs`, `type`, `properties`, `required`, `items`, `enum`, `const` (an enum of one value), `oneOf` (at the root only: the list of messages), `minimum` and `maximum` (the range of an integer, as these files have no `format`; without a `maximum` it is an `int64`) | `$schema`, `$id`, `description`, `title`, `minLength`, `maxLength`, `minItems`, `maxItems`, `pattern`, `additionalProperties` |
+
+  A `<name>` is one segment; a `$ref` to the other kind's root, to a deeper path or to another file is unresolvable. `const` and
+  `$defs` stay refused in the OpenAPI document, which uses neither. The WebSocket row is the list that the server's own
+  test of the files accepts (`events_ws/tests.rs`), so a new keyword has to be added on both sides.
   Fabricated-input tests (TEST-8) make each check fail: a made-up path, method, path-param name, query parameter,
   request field, response field, wrong kind, a non-nullable field over a nullable spec property, a response type name
-  that differs from the `$ref`, an enum value the spec lacks, an unresolvable `$ref`.
+  that differs from the `$ref`, an enum value the spec lacks, an unresolvable `$ref`, an unsupported
+  keyword (for check 7 also `format` and a `$ref` to `#/components/schemas/`).
 - **Source scan (R1 guard).** A native test **walks `CARGO_MANIFEST_DIR` recursively with `std::fs`** (excluding
   `target/` and `tests/`), reads every `.rs`, `.html`, `.css` and `.js` file, and fails if the text `"/api/` or
   `/api/v1` occurs in any file other than `src/api/ops.rs` (and the test's own file). It asserts the walk found at
@@ -517,7 +541,7 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
 
 ### 8. Facts the WebSocket, live-video and auth ADRs must carry
 
-Ownership (controller ruling 2026-11-29, ADR 0007 section 9 in PR #336): **ADR 0007 section 9 owns the shared
+Ownership (controller ruling 2026-11-29, ADR 0007 section 9): **ADR 0007 section 9 owns the shared
 WebSocket plumbing**: the axum `ws` dependency, `serve_connection_with_upgrades` in the accept loop, the connection
 permit hand-off and shutdown of upgraded connections. **ADR 0008 owns only the video route, its framing and limits.**
 This ADR owns neither; it supplies the measurement and the requirements below as input.
@@ -553,12 +577,58 @@ carry the CSRF header, as does every other request (section 7).
 
 **Stale tab (bundle id).** A tab that stays open across a UI update would run the old wasm against the new API. Every
 bundle has a **bundle id**: the first 16 hex digits of the SHA-256 of the text lines `<name> <sha256>\n` of all manifest
-files except `index.html`, in manifest order (so it does not depend on the index it is written into). Step 5 writes it
-into `index.html` as `<meta name="wl-bundle" content="<id>">`; `UiAssets` computes the same id at load, and the session
-bootstrap response (ADR 0009, #297) carries it as `ui_bundle`. When the client sees a different id it reloads the page
-once; if the page load was itself a reload (`performance` navigation type `reload`) and the id still differs, it shows a
-"reload required" banner instead, so there is never a reload loop and no web storage is used. #288 tests the id
-computation and #297 tests the client rule. Everything else (hashing, throttling, roles, TLS, cookie flags) is ADR 0009's.
+files except `index.html` (the id is written into it), **sorted byte-wise by name**. `scripts/ui-build` (`LC_ALL=C sort`) and
+`UiAssets` each sort for themselves: an order taken from a locale or from the manifest could give one bundle two ids,
+and then every tab reloads once and shows the banner for ever.
+
+- **Server.** Step 5 writes the id into `index.html` as `<meta name="wl-bundle" content="<id>">`. `UiAssets::new` computes it
+  and **refuses the bundle unless the raw `index.html` contains `<meta name="wl-bundle" content="` exactly once, followed by that
+  id and `">`** (a byte search, no HTML parser; no tag and two tags are refusals too). The file hashes cannot show this
+  fault: they only prove that the index is the one the manifest lists. The session bootstrap response (ADR 0009 section 6.4)
+  carries the id as `ui_bundle`.
+- **Client.** It compares its own tag with the `ui_bundle` of **every bootstrap body it reads**: at page load, at the login that
+  follows a `401`, and at each re-fetch or re-check of the session. It also reads `GET /api/v1/session` again at **every `hello`
+  of the event WebSocket, the first included**: a new UI needs a restart of `serve`, which drops that socket, so the
+  reconnect is the first sign of an update; and the first `hello` can come long after the page load, when a tab opened on Archive goes
+  to Live. The cost is one small request per connection and tab: one more at a page load with the socket, and one per open tab after a
+  restart, spread by the jitter of the reconnects. A `null` id (no UI loaded) is not compared. A page without that socket (Archive,
+  Settings) learns of the update at its next bootstrap body. A failed read says nothing.
+- **On a different id** the client reloads the page or shows a "reload required" banner with a button. The first row that fits decides:
+
+  | the document | action |
+  |---|---|
+  | plays a recording or has an open form (a live tile does not count: the restart of `serve` cut it anyway, and a wall display has nobody to press a button) | banner: it asks and never reloads by itself (#927) |
+  | was not made by a reload (`performance` navigation type) | reloads |
+  | was made by a reload, and no answer has matched its tag yet | banner: the reload did not help |
+  | was made by a reload, an answer has matched, and it is at least 10 minutes old | reloads: this is a later update |
+  | the same, but younger | banner, and it reads the session again when it is 10 minutes old |
+
+  The banner goes when an answer matches again. **It cannot loop:** the first automatic reload makes a document of type `reload`, and
+  such a document reloads itself only after 10 minutes and one match. No web storage is used.
+- **The cases.** *Two updates and a wall display:* on Live or Recent it reloads at the first, and at the second too (after 10 minutes at the latest);
+  the grid is in the preferences of the user, so it comes back as it was. *F5 before an update:* the document is of
+  type `reload` but its ids matched, so the update reloads it. *A tab opened on Archive:* the first `hello` on Live finds the difference, and the page reloads. *The server goes back to the old version:* that is a different id like any other; the page reloads and gets the old bundle.
+  *Two servers with different bundles behind one address* (not a supported set-up: one process owns the index): the answers alternate, and
+  a tab reloads itself at most once per 10 minutes after the first time; the banner comes and goes.
+- **Shared test vector.** Inputs of `scripts/ui-build`: a `wardenlens_ui_bg.wasm` of the 8 bytes `\0asm\x01\0\0\0`, a
+  `wardenlens_ui.js` of `export default function init() {}\n` and an `app.css` of `body{}\n`; `boot.js` follows from step 5.
+  The sorted lines (each with its `\n`) and the id:
+
+  ```
+  app-2708d73bf31c36cd.css 2708d73bf31c36cdfa1aa466551ed101017280fa546caba4473cfef6e92a93b5
+  boot-e32d92b900904307.js e32d92b900904307bce0a0f2d255734bf1ee3651cfa0b340d8573faca28de318
+  wardenlens_ui-3860102765872d75.js 3860102765872d756a2fdae1d7b43d53e604655a19e966820342d8eb30b85b7c
+  wardenlens_ui_bg-93a44bbb96c75121.wasm 93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476
+  bundle id: aaf0b5ffec74c2ef
+  ```
+
+  The tooling test (#283) gets the id from the script with fake tools that write these files; the unit test (#288) gets it
+  from `UiAssets` with the entries in this order **and reversed**, and shows a refusal for a wrong, a missing and a doubled tag. #297
+  (#927) tests the client rule: each trigger, each row of the table on both sides of the 10 minutes, `null`, and answers that alternate (at most one reload).
+
+Built so far: the script, the tag, and `ui_bundle` in the bootstrap. Not yet: `UiAssets` hashes in manifest order (the same id for
+every bundle of `scripts/ui-build`, which lists the files sorted) and does not read the tag, and the client only shows
+`ui_bundle` in Settings. Everything else (hashing, throttling, roles, TLS, cookie flags) is ADR 0009's.
 
 ### 10. Supply chain (SEC-8)
 
@@ -679,8 +749,8 @@ was `cargo check`, not `clippy -D warnings`, and no Leptos macro was involved. T
 expands to `unsafe` and breaks the forbid was wrong.
 
 **Not measured, and why.** Wasm size, build time, native `cargo test --workspace` time with Leptos in the tree, and
-any real Leptos behaviour: the wasm target and `wasm-bindgen-cli` are now installed on this host (Owner actions), but the Leptos crates are not in
-`Cargo.lock`, so there is no real UI to build; a hello-world wasm would not represent the size. #283 records these numbers in its PR (build time, raw and gzip wasm size, host test time, the real
+any real Leptos behaviour: the wasm target and `wasm-bindgen-cli` are now installed on this host (Owner actions), but the Leptos crates were not in
+`Cargo.lock` at the time of this spike, so there was no real UI to build; a hello-world wasm would not represent the size. #283 records these numbers in its PR (build time, raw and gzip wasm size, host test time, the real
 `cargo deny` result).
 
 ## Consequences
@@ -700,15 +770,15 @@ any real Leptos behaviour: the wasm target and `wasm-bindgen-cli` are now instal
 
 | task | takes |
 |---|---|
-| #283 crate, `scripts/ui-build`, client skeleton | sections 1, 2, 3, 7; `crates/wardenlens-api/ui-routes.txt` and the UI-side test of it (section 5); `deny.toml` exceptions (section 10, owner-approved) and the recorded `cargo deny`, `cargo tree -e features` and proc-macro/`build.rs` list (stop and ask on any further licence); the build-step checks (whitelist output, no `snippets/`, gunzip equality, no `$PWD`/`$HOME` strings, `dist` replacement, step 0 lock, step 1 libdir test); the contract test and the directory-walking source scan of section 7; records the unmeasured numbers; the `unsafe`, lint and `style=` checks of "Open risks" |
+| #283 crate, `scripts/ui-build`, client skeleton | sections 1, 2, 3, 7; `crates/wardenlens-api/ui-routes.txt` and the UI-side test of it (section 5); `deny.toml` exceptions (section 10, owner-approved) and the recorded `cargo deny`, `cargo tree -e features` and proc-macro/`build.rs` list (stop and ask on any further licence); the build-step checks (whitelist output, no `snippets/`, gunzip equality, no `$PWD`/`$HOME` strings, `dist` replacement, step 0 lock, step 1 libdir test, the bundle-id vector of section 9); the contract test and the directory-walking source scan of section 7; records the unmeasured numbers; the `unsafe`, lint and `style=` checks of "Open risks" |
 | #284 gate | section 2 last paragraph: fail on missing target or tool, offline, clippy for wasm32 |
 | #285 e2e (ADR 0011) | permanent CSP probe (M1); zero `securitypolicyviolation` events; deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` returns `index.html`; CSS-only styling rule |
 | #286 CI (human) | the same target (`--toolchain` form) and `wasm-bindgen-cli` version pinned in the workflow, in place before #284 can merge if CI runs the UI gate step |
 | #287 config | `[ui] assets_dir` as in section 6 |
-| #288 `UiAssets` and headers | sections 4 and 5: caps (per-entry 8 MiB check before summing, `checked_add`), routing table including the **no-UI `404` (with `no-store`) everywhere outside `/api/`**, pass-list from `crates/wardenlens-api/ui-routes.txt` (api-side test of the file and the constant), headers including `Cross-Origin-Resource-Policy` and `media-src blob:`, `Cache-Control: no-store` on every `/api/` response, the hyper-generated `400` boundary test, query-string and `Accept-Encoding` tables (`*`, `x-gzip`, case), health `ui` field and `docs/openapi.json` update, the **slow-reader permit-hold test over a real socket through the accept loop** (depends on #344), the asset handler starting the 120 s deadline handle, `openapi_sha256` comparison warning |
+| #288 `UiAssets` and headers | sections 4 and 5: caps (per-entry 8 MiB check before summing, `checked_add`), routing table including the **no-UI `404` (with `no-store`) everywhere outside `/api/`**, pass-list from `crates/wardenlens-api/ui-routes.txt` (api-side test of the file and the constant), headers including `Cross-Origin-Resource-Policy` and `media-src blob:`, `Cache-Control: no-store` on every `/api/` response, the hyper-generated `400` boundary test, query-string and `Accept-Encoding` tables (`*`, `x-gzip`, case), health `ui` field and `docs/openapi.json` update, the **slow-reader permit-hold test over a real socket through the accept loop** (depends on #344), the asset handler starting the 120 s deadline handle, `openapi_sha256` comparison warning; section 9: the bundle id (sorted by name, the shared vector) and the refusal of an index with another `wl-bundle` |
 | #344 accept loop bounds | write stall 10 s, h2 idle 30 s with `GOAWAY`, the first-HEADERS deadline of ADR 0008 section 4, h1 keep-alive idle 10 s, 120 s total for public asset responses through a request-extension handle; live, upgraded and download responses exempt from the total but not from the write stall (ruling R3) |
 | #289 loader and Dockerfile | sections 5 (loader) and 6; image path `/usr/local/share/wardenlens/ui`; refused bundle gives health `refused` and `404` outside `/api/` |
-| #297 login | section 7 (one client, CSRF header on every request including `GET`/`HEAD`, path-parameter table; test that the server requires it on unsafe methods and on ADR 0008 section 6's media GETs), section 9 (validated return route) |
+| #297 login | section 7 (one client, CSRF header on every request including `GET`/`HEAD`, path-parameter table; test that the server requires it on unsafe methods and on ADR 0008 section 6's media GETs), section 9 (validated return route; the stale-tab rule on the session field `ui_bundle`, which ADR 0009 section 6.4 adds) |
 | ADR 0007 section 9 tasks (WebSocket plumbing: `ws` dependency, `serve_connection_with_upgrades`, permit hand-off into the `on_upgrade` task, shutdown) and ADR 0009 | the `Origin` rule of ruling R1 (section 5): foreign-port and foreign-host origins refused, cookie upgrades without `Origin` refused; the committed WebSocket schema files that check 7 reads |
 | ADR 0008 video route tasks (#301/#302) | only the route, framing and limits; the CSP of section 5 admits `wss` and blob media only (no cookie media URLs) |
 

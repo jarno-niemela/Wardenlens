@@ -8,6 +8,7 @@ pub mod archive;
 pub mod archive_open;
 pub mod cameras;
 pub mod day;
+pub mod event_filter;
 pub mod event_share;
 pub mod event_stream;
 pub mod layout;
@@ -16,6 +17,7 @@ pub mod own_password;
 pub mod preferences;
 pub mod ready;
 pub mod recent;
+pub mod review;
 pub mod routes;
 pub mod selection;
 pub mod session;
@@ -37,6 +39,8 @@ mod archive_view;
 mod cameras_page;
 #[cfg(target_arch = "wasm32")]
 mod event_link;
+#[cfg(target_arch = "wasm32")]
+mod filter_page;
 #[cfg(target_arch = "wasm32")]
 mod live;
 #[cfg(target_arch = "wasm32")]

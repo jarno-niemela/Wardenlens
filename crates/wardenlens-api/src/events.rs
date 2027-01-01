@@ -56,6 +56,7 @@ use wardenlens_core::events::{
 use wardenlens_core::time::{Timestamp, UnixMs};
 
 use crate::error::ErrorBody;
+use crate::event_verdict::ReviewPort;
 use crate::rfc3339;
 
 /// The widest `to - from` a `kind` filter accepts: seven days, in milliseconds. The store reads
@@ -268,6 +269,8 @@ where
 #[derive(Clone)]
 pub struct EventSettings {
     pub(crate) port: Arc<dyn EventPort>,
+    /// Changes the verdict of an event (`event_verdict`).
+    pub(crate) review: Option<Arc<dyn ReviewPort>>,
 }
 
 impl EventSettings {
@@ -280,6 +283,7 @@ impl EventSettings {
     {
         Self {
             port: Arc::new(events),
+            review: None,
         }
     }
 }

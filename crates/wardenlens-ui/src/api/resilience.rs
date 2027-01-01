@@ -122,9 +122,9 @@ pub fn media_csrf_stale(status: u16, code: Option<&str>) -> bool {
 
 /// The result of the shared loop ([`refresh_core`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Refreshed<R> {
+pub(crate) struct Refreshed<R, E> {
     /// The result of the call (of its repeat, when there was one).
-    pub result: Result<R, ApiError>,
+    pub result: Result<R, E>,
     /// The bootstrap fetched after a `csrf_failed`: the session's truth now (the cookie may belong to another user
     /// after a sign-in in another tab), so the caller rebuilds its state from all of it, not from the token alone
     /// (`SessionState::after_refresh`). Its token is a `Secret`, so `Debug` never prints it.
@@ -132,7 +132,7 @@ pub(crate) struct Refreshed<R> {
 }
 
 #[cfg(test)]
-impl<R> Refreshed<R> {
+impl<R, E> Refreshed<R, E> {
     /// The CSRF token of [`Refreshed::refetched`].
     pub(crate) fn new_csrf(&self) -> Option<&str> {
         self.refetched.as_ref().map(|b| b.csrf_token.expose())
@@ -158,8 +158,12 @@ pub(crate) async fn call_with_csrf_refresh<
     path_params: &[(&str, &str)],
     query: &[(&str, &str)],
     body: Option<&B>,
-) -> Refreshed<R> {
-    refresh_core(transport, Some(csrf), None, op, path_params, query, body).await
+) -> Refreshed<R, ApiError> {
+    let refreshed = refresh_core(transport, Some(csrf), None, op, path_params, query, body).await;
+    Refreshed {
+        result: refreshed.result.map_err(|failure| failure.error),
+        refetched: refreshed.refetched,
+    }
 }
 
 /// What a `401` runs: the session of the page ends if it is still the one holding the given token (#640).
@@ -211,7 +215,7 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
     path_params: &[(&str, &str)],
     query: &[(&str, &str)],
     body: Option<&B>,
-) -> Refreshed<R> {
+) -> Refreshed<R, CallFailure> {
     let captured = csrf.map(str::to_owned);
     let client = client_with(transport.clone(), csrf, hook, vec![captured.clone()]);
     let failure = match client.call_detailed(op, path_params, query, body).await {
@@ -225,14 +229,14 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
     };
     let OpKind::Http(method) = op.kind else {
         return Refreshed {
-            result: Err(failure.error),
+            result: Err(failure),
             refetched: None,
         };
     };
     let replay = match csrf_next(method, &failure) {
         CsrfNext::No => {
             return Refreshed {
-                result: Err(failure.error),
+                result: Err(failure),
                 refetched: None,
             };
         }
@@ -242,22 +246,22 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
     // The re-fetch carries the session's token like every request (ADR 0009 section 4.3).
     let fresh = match refetch_session(transport, csrf, hook).await {
         Ok(boot) => boot,
-        Err(ApiError::Unauthenticated) => {
+        Err(error @ ApiError::Unauthenticated) => {
             return Refreshed {
-                result: Err(ApiError::Unauthenticated),
+                result: Err(CallFailure::bare(error)),
                 refetched: None,
             };
         }
         Err(_) => {
             return Refreshed {
-                result: Err(failure.error),
+                result: Err(failure),
                 refetched: None,
             };
         }
     };
     if !replay {
         return Refreshed {
-            result: Err(failure.error),
+            result: Err(failure),
             refetched: Some(fresh),
         };
     }
@@ -270,7 +274,7 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
         hook,
         vec![captured, Some(new.clone())],
     )
-    .call(op, path_params, query, body)
+    .call_detailed(op, path_params, query, body)
     .await;
     Refreshed {
         result,
@@ -333,6 +337,23 @@ impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
         query: &[(&str, &str)],
         body: Option<&B>,
     ) -> Result<R, ApiError> {
+        self.call_detailed(op, path_params, query, body)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// As [`SessionClient::call`], and a failure also carries the error `code`, for a page that says more than the status does.
+    ///
+    /// # Errors
+    ///
+    /// A [`CallFailure`] whose `error` is what [`SessionClient::call`] returns.
+    pub async fn call_detailed<R: DeserializeOwned, B: Serialize>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        query: &[(&str, &str)],
+        body: Option<&B>,
+    ) -> Result<R, CallFailure> {
         let captured = self.link.csrf_token();
         let hook = self.end_hook();
         let refreshed = refresh_core(
@@ -346,9 +367,8 @@ impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
         )
         .await;
         // A call that ended in `401` hands nothing to the session: the hook ended (or rightly kept) it already.
-        if !matches!(refreshed.result, Err(ApiError::Unauthenticated))
-            && let Some(fresh) = &refreshed.refetched
-        {
+        let is_ended = matches!(&refreshed.result, Err(f) if f.error == ApiError::Unauthenticated);
+        if !is_ended && let Some(fresh) = &refreshed.refetched {
             self.link.adopt(captured.as_deref(), fresh);
         }
         refreshed.result

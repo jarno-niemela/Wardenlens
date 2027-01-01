@@ -41,6 +41,7 @@ pub const BASELINE_PAGES: &[&str] = &[
     "archive",
     "recent",
     "cameras",
+    "filter",
     "settings",
     "settings-storage",
     "settings-end",

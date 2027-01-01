@@ -3,8 +3,8 @@
 - Status: proposed
 - Date: 2026-12-05
 - Ticket: #278 (epic #17)
-- Number: `docs/adr/0012-*` did not exist on `origin/main` at `855b8ee` (0013 is #279, 0014 is #345 and 0015 is #372, all not yet
-  merged; 0016 is merged), so the ticket's number is used.
+- Number: `docs/adr/0012-*` did not exist on `origin/main` at `855b8ee` (0013 is #279, 0014 is #345 and 0015 is #372, all merged
+  since; 0016 was merged before), so the ticket's number is used.
 - Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources (section 5.1 here).
 - Amended by ADR 0020 (#876): section 10 (a bearer token needs the permission `manage_cameras`; vendor accounts and vendor grants need it for all cameras).
 - Amended by #282 (controller ruling on `docs/protocols/dahua-cgi.md` note Q4, 2026-12-21): the Dahua multipart parser tolerates a missing blank line and a missing or wrong `Content-Length`; the delimiter decides where a part ends (section 5.2 here).
@@ -35,14 +35,19 @@
   credential is accepted).
 - **Amended by #784:** sections 3.2 and 5.4 (the same for Dahua, where its port and channel come from, and one login guard per host) and section 5.1 (a denied
   connection is tried again every 15 minutes, for both).
+- **Amended by #574** (open findings of the last review of #278): sections 3.2, 4.4, 5.4, 8, 9.1 to 9.6 and 11, and open risks 10, 11, 14, 16 and 18.
+  The largest: a change supersedes the `applied` row of its camera and feature whatever its id, and an index allows only one; an old `failed`
+  change cannot be recovered until every one applied after it is reverted; T8 freezes the whole change, T9 to T12 guard the inserts; a refusal whose
+  fingerprint cannot be checked counts as equal.
+- **Amended by #418:** section 9.3 (which journal errors are tried again and which wait for the next start-up) and the 9.3a table.
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
   (TLS 1.3 only unless a recorded measurement says otherwise; the cargo feature stays for that case).
-  ADR 0016 section 5 is **extended** (inventory rows 24 to 30, section 4.4 here); ADR 0016 section 4 is **amended** (above). Every
+  ADR 0016 section 5 is **extended** (inventory rows 24 to 32, section 4.4 here); ADR 0016 section 4 is **amended** (above). Every
   back-reference in the other ADRs says the same (ADR 0002, 0004, 0006, 0009 and 0016 headers; ADR 0009's `tls12` line 1105 and its header).
-- Defers to: ADR 0013 (#279, restreaming: **not merged**; open risk 11), ADR 0014 (operating modes and the egress connector port, spike #345, **not merged**: section 8 states what this ADR
-  needs from it and nothing more).
+- Defers to: ADR 0013 (#279, merged by #538: the staging rules of section 11 and which cameras are restreamed; open risk 11), ADR 0014 (operating modes
+  and the egress connector port, #345, merged: section 8 states what this ADR needs from it and nothing more).
 - Cross-referenced by ADR 0014 (#345, merged after this ADR): section 8 here is answered by ADR 0014 sections 2.2 (row E8), 4 (the `Connector` port; E1 to E4 are met by 4.2 and 4.3) and 5 (`409 {"error":"mode_forbids"}` is confirmed). Where the names differ, ADR 0014 wins, as section 8 says.
 
 Examples use camera ids such as `cam-a`, TEST-NET-1 `192.0.2.x`, `*.invalid` and made-up secrets (ARCH-7). No camera model, address or
@@ -177,7 +182,7 @@ pub trait ChangeJournal { /* async: insert_proposed, transition(id, from, to, ac
 | the vendor-native protocol of the entry (exactly one of `baichuan`, `dahua_cgi`, `tapo_https`) | names the **configurator** driver (`Baichuan`, `Dahua`, `Tapo`) for every `configurable` feature of the entry |
 | a required protocol missing, or a driver not built | the plan omits it and reports `driver_missing` in health; **never** a guess from the vendor name |
 | a model not in the catalogue | no vendor driver; ingest only |
-| a camera that is **restreamed, not driven** (ADR 0013, #279: not merged) | `plan_drivers` takes a `restreamed: bool` input and returns **no drivers** for such a camera; ADR 0013 decides what makes a camera restreamed, this ADR only fixes that the input exists and wins over the table above |
+| a camera that is **restreamed, not driven** (ADR 0013 Decision 4: in staging, every camera that is not in `restream.direct`) | `plan_drivers` takes a `restreamed: bool` input and returns **no drivers** for such a camera; ADR 0013 decides what makes a camera restreamed, this ADR only fixes that the input exists and wins over the table above |
 
 **Amended by #783: one event session per camera.** An entry that lists more than one event channel gets one source: the vendor's
 own channel first, ONVIF as the fallback (ADR 0002, Decision), also when the vendor channel's protocol has no port in the entry.
@@ -255,6 +260,10 @@ these rows to it in their PRs):
 | 28 | `tapo` TLS | pinned-leaf client, ADR 0016 provider and groups | | hybrid offered, classical accepted (ADR 0016 section 2) | none |
 | 29 | `dahua`, `tapo` | `getrandom::fill` client nonce, 16 bytes | | n/a | none |
 | 30 | `baichuan` | **withdrawn by #316**: the protocol has no client nonce (note 5.3); the camera alone supplies the nonce. The number is kept so the references to it stay valid | | n/a | none |
+| 31 | `cli` fingerprints of a camera's host and credential, and the id of their key (9.5, 5.4) | HMAC-SHA256 (`aws_lc_rs::hmac`), one domain label each | 256-bit key and output | adequate | none |
+| 32 | `cli` generation of `service:camera-fp-key` (9.5) | `aws_lc_rs::rand::fill` | 32 bytes | adequate (random bytes of the library) | none |
+
+Of rows 31 and 32 the code has the credential fingerprint only, with a key that lives in memory (5.4, #783). **Amended by #574.**
 
 ### 5. Protocol subsets and limits
 
@@ -430,17 +439,25 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   credential value **passed to the driver for that attempt** (exactly what would be sent), with the key of 9.5 (`service:camera-fp-key`; the
   domain label separates it from the host fingerprint). The index holds the keyed hash only, never the value.
 - **State.** Index table `camera_driver_refusals (camera_id TEXT NOT NULL REFERENCES cameras (id) ON DELETE CASCADE, driver INTEGER NOT NULL
-  CHECK (driver BETWEEN 1 AND 255), cred_fp BLOB NOT NULL CHECK (length(cred_fp) = 32), refused_at_ms INTEGER NOT NULL, PRIMARY KEY (camera_id,
-  driver)) STRICT` (at most cameras x drivers rows). A session that ends as `CredentialsRefused` writes the fingerprint of the refused credential.
-- **Rule at each attempt.** No row: proceed. A row whose `cred_fp` **equals** the current one: **no connection, no byte** (health
-  `credentials_refused`). A row whose `cred_fp` **differs** (the credential changed; amended by #783 below): delete the row (the lock-out budget of 5.2 and 5.1 is
-  reset) and proceed with **one** authentication. An **absent** key is created once by `serve` (9.5, under the 7.3 lock); an **unreadable vault or a malformed value** (not 64 lowercase hex) is the
+  CHECK (driver BETWEEN 1 AND 255), cred_fp BLOB NOT NULL CHECK (length(cred_fp) = 32), key_id BLOB NOT NULL CHECK (length(key_id) = 32), refused_at_ms INTEGER
+  NOT NULL, PRIMARY KEY (camera_id, driver, cred_fp)) STRICT`: one row per refused fingerprint, at most **8** per camera, the oldest goes first (as #783 below;
+  with one row per driver a second refusal would free the first credential). A session that ends as `CredentialsRefused` writes the
+  fingerprint of the refused credential and `key_id = HMAC-SHA256(key, "wl-camera-fp-key-id-v1")`, which names the key without revealing it.
+- **A refusal of another key counts as equal (#574).** While the camera has a row whose `key_id` is not that of the current key, that row cannot be checked, so it is treated as
+  a match: **no connection, no byte**, whatever the credential, until the admin retry below. Otherwise a new key would turn every refusal
+  into "the credential changed": a staging service with a copy of the production index and its own vault would send refused credentials to
+  production's cameras and feed their lock-out. Test (with the table): a copy of an index with a refusal and a fresh vault: a fake camera counts zero
+  connections and bytes over 10 ticks and a restart; after the retry, exactly one authentication.
+- **Rule at each attempt.** No row: proceed. A row of another key: above. A row whose `cred_fp` **equals** the current one: **no connection, no
+  byte** (health `credentials_refused`). Rows that all **differ** (the credential changed): proceed with **one** authentication (the lock-out budget of 5.2
+  and 5.1 starts again); the rows stay until the camera has accepted another credential (#783). An **absent** key is created once by `serve` (9.5, under the 7.3 lock); an **unreadable vault or a malformed value** (not 64 lowercase hex) is the
   typed error `FingerprintKeyUnavailable`: the driver does not start (fail closed) and the entry is never overwritten (tests in 9.5).
 - **Admin retry.** `POST /api/v1/cameras/{id}/driver-retry` (`Admin`, CSRF `Always`, empty body; section 10) deletes the camera's refusal
   rows (and asks a Tapo session to retry once); at most one per camera per 60 s (`429 retry_too_soon`); `200 {"cleared":n}`. It permits **one**
   authentication; if that is refused too, the row is written again.
 - **Test obligations (fake camera, injected clock, multi-tick):** after a refusal, 10 reconnect ticks with the same credential send **zero
-  bytes**; a changed credential gives exactly one new attempt; the retry route resets the budget and a second retry within 60 s is `429`; the
+  bytes**; a changed credential gives exactly one new attempt; after a second credential was refused too, going back to the first sends
+  zero bytes; a ninth refusal removes the oldest row only; the retry route resets the budget and a second retry within 60 s is `429`; the
   refusal survives a restart (it is a row); deleting the camera removes its rows (cascade); a mutation that forces the comparison "equal" or
   "different" fails one of these; the index and every log are scanned for the seeded password and user name.
 - **Amended by #783 (Baichuan in `serve`) and #784 (Dahua, the same).** The rule at each attempt is in force with this fingerprint, but the table, the vault key
@@ -518,8 +535,8 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
     there, because they never had one. If there are so many, and each lookup takes so long (10 or more siblings and 3 to 4 s, by a model),
     that one of them always waits, the camera gets no turn for as long as the vault stays that slow. Nothing is sent meanwhile. Left to a
     follow-up ticket of #784.
-- **Residual:** if the vault (and with it the key) is lost, every fingerprint differs and each refused camera gets **one** extra authentication
-  once (open risk 16).
+- **Residual:** if the vault (and with it the key) is lost, each refused camera stays off until an admin retry, also when its credential was
+  corrected (open risk 16).
 
 ### 6. Tapo transport: certificate pinned after an explicit, warned enrolment (`wardenlens-tls` gains two modes)
 
@@ -686,14 +703,14 @@ a seeded secret and login name scanned for in every response body and captured l
 
 ### 8. Mode `full` and the egress connector port (epic #343; ADR 0014 owns the port)
 
-ADR 0014 is not merged; this ADR **states what it needs and nothing else**. Names are ADR 0014's; if it differs in naming, the
+This ADR **states what it needs from ADR 0014 and nothing else**. Names are ADR 0014's; where it differs in naming, the
 requirements below stand and ADR 0014 wins on names.
 
 1. **Availability.** One pure core function `mode_permits_vendor_accounts(mode) -> bool`, an exhaustive `match` over ADR 0014's mode type
    (a new mode does not compile until decided, TEST-9): **true only for `full`**; an unknown or unreadable mode is **false** (fail closed).
 2. **Where it is enforced (three places, each with a test):** the routes that **create, replace or opt in** (`PUT /api/v1/vendor-accounts/...`
    and `PUT /api/v1/cameras/{id}/vendor-grants/...`, the **real** paths of section 10; a prefix match on `/vendor-grants*` would match nothing)
-   answer **`409 {"error":"mode_forbids"}`** (provisional; ADR 0014 may name the status and code); `VendorCredentials::credential` returns
+   answer **`409 {"error":"mode_forbids"}`** (confirmed by ADR 0014 section 5); `VendorCredentials::credential` returns
    `VendorError::ModeForbids` **before it touches the vault** (so a route bug cannot leak a credential); and the `cli` driver registry does
    not start a driver whose descriptor purpose is granted (health `vendor_accounts: "disabled_by_mode"`, per camera `degraded:
    vendor_account_unavailable`). Accounts, grants and vault entries are **kept** (inert), not deleted, when the mode is not `full`. **`DELETE` of an account or a grant, and
@@ -721,7 +738,7 @@ rule gates, **and the policy-table test enumerates every (rule, operation) cell*
 
 | # | rule | refusal | propose | apply | revert |
 |---|---|---|---|---|---|
-| 1 | `cameras.allow_changes` is true **or** the camera id is in `cameras.lent` | `changes_disabled` (403) | yes | yes | **yes (owner-ruled, below)** |
+| 1 | `cameras.allow_changes` is true **or** the camera id is in `cameras.lent` (**staging can only use `lent`**, section 11) | `changes_disabled` (403) | yes | yes | **yes (owner-ruled, below)** |
 | 2 | the principal is an admin (ADR 0009 route table: `Admin`, CSRF `Always`) | `forbidden` (403) | yes | yes | yes |
 | 2a | the camera exists, and its **identity is unchanged** (9.5: host fingerprint and generation) | `camera_identity_changed` / `camera_replaced` (409) | yes | yes | yes |
 | 3 | the model's catalogue entry lists the feature in `configurable` | `feature_not_configurable` (422) | yes | yes | **no** |
@@ -739,7 +756,7 @@ forbade at propose only for a value that was not already there (a test: revertin
 - **Rule 1 (`allow_changes` / `lent`).** The plan rule is that staging never changes a camera unless it is explicitly lent, and a revert is a camera
   write. A revert on a camera that is **no longer lent (or with `allow_changes` off)** is refused with **`403 changes_disabled`**, **the
   change stays as it was (`applied`, or `failed` for a 9.3a recovery) and nothing is written**; **the remedy is to lend the camera again**
-  (`cameras.lent`, or `allow_changes = true`), then revert. This is what stops a staging service, started from a copy of a production index,
+  (`cameras.lent`; in production also `allow_changes = true`), then revert. This is what stops a staging service, started from a copy of a production index,
   from reverting production changes. The UI shows the fixed message **"This change cannot be reverted now: changes are not enabled for this
   camera. Lend the camera again, or undo the setting on the camera itself."** Test cell: the policy-table test has the cell (rule 1, revert,
   not lent): refused, a fake camera receives no byte.
@@ -758,12 +775,12 @@ Rules 2, 2a and 5 gate a revert too.
 |---|---|---|---|
 | 1 | `proposed` | (new) | `POST .../changes` (read-only on the camera: it reads `before`, computes `after` and the diff, writes the journal) |
 | 2 | `applying` | `proposed` | `POST .../apply` (compare-and-set; written **before** the camera is touched) |
-| 3 | `applied` | `applying`; **`superseded`, only by the exit of code 8** | the write succeeded **and the read-back equals `after`** (by `POST .../apply` **and by the start-up resolution of 9.3: every transition into `applied` supersedes the earlier `applied` rows of that camera and feature, code 8, in the same transaction**) |
+| 3 | `applied` | `applying`; **`superseded`, only by the exit of code 8** | the write succeeded **and the read-back equals `after`** (by `POST .../apply` **and by the start-up resolution of 9.3: every transition into `applied` supersedes the `applied` row of that camera and feature, code 8, in the same transaction**) |
 | 4 | `reverting` | `applied`; **`failed`, only when `wrote = 1` (9.3a)** | `POST .../revert` |
 | 5 | `reverted` | `reverting` | the write succeeded and the read-back equals `before` |
 | 6 | `failed` | `applying`, `reverting`; `proposed` when the camera's generation changed (code 9) or its host fingerprint changed (code 11) at the CAS of 9.3 step 2 | any other end (failure code below) |
 | 7 | `expired` | `proposed` | **`now >= expires_at_ms`** (a lazy check on read, a start-up sweep and the 24-hour tick of 9.5; the same boundary everywhere: a proposal is live while `expires_at_ms > now`, so at exactly `expires_at_ms` it is expired; tests at `now = expires_at_ms - 1` and `= expires_at_ms`) |
-| 8 | `superseded` | `applied` | **a later change of the same camera and the same feature reaches `applied`**: in that change's transition into `applied` (`apply`, or the start-up resolution) every earlier `applied` row of that camera and feature becomes `superseded` (`superseded_by` = the later change's id; one log row each, the later change's actor). Its `before` equals the earlier `after` (the stale check of 9.3 step 3). **The earlier one cannot be reverted on its own (`409 not_applied`), but the owner rule "each change can be reverted" holds:** when the later change is **reverted**, in the **same transaction** as its `reverting -> reverted` (the `failed -> reverting -> reverted` recovery of 9.3a included) every row whose `superseded_by` is that change goes **`superseded -> applied`** (one log row each, the reverting actor, `superseded_by` cleared): the only exit of `superseded`, and the camera then holds exactly that earlier `after` again (it was the later change's `before`). The later change's own revert is the only way back |
+| 8 | `superseded` | `applied` | **another change of the same camera and the same feature reaches `applied`**: in that change's transition into `applied` (`apply`, or the start-up resolution) the `applied` row of that camera and feature becomes `superseded` (`superseded_by` = that change's id; one log row, that change's actor). **There is at most one: a partial unique index (9.5). So the old row becomes `superseded` first, and then the new one `applied`.** **"Earlier" and "later" here mean the order of applying, never the id (#574):** a proposal may be applied after one that was made after it. **The earlier one cannot be reverted on its own (`409 not_applied`), but the owner rule "each change can be reverted" holds:** when the later change is **reverted**, in the **same transaction** as its `reverting -> reverted` (the `failed -> reverting -> reverted` recovery of 9.3a included) the row whose `superseded_by` is that change goes **`superseded -> applied`**, after it (one log row, the reverting actor, `superseded_by` cleared): the only exit of `superseded`. The camera then holds the later change's `before`, which is the earlier `after` **unless the camera was changed outside Wardenlens between the two**. The drift check protects that case: the revert of the earlier change is then `409 drifted` and writes nothing (test: apply A, change the camera outside, apply B, revert B, revert A: a fake camera counts no byte written by the last step). The later change's own revert is the only way back, and only while the earlier row is not pruned (open risk 18) |
 
 `reverted` and `expired` are terminal; `superseded` is closed **except** for its one exit back to `applied` (code 8); `failed` is terminal **except** for the recovery of 9.3a. `apply` and `revert` are idempotent on a retry that finds the target state already
 reached (a repeated `apply` of an `applied` change returns it, 200).
@@ -776,16 +793,18 @@ written) **and only while the host fingerprint (9.5) equals the one taken at pro
 is `failed(stale)` and **nothing is written** (someone changed the camera since the preview); **(3a) in the same transaction as the step-4 start, set
 `wrote = 1`** (the marker "a write may have reached the camera"; before it, no failure can have changed the camera); (4) `write(after)`; (5) read back with up to
 3 attempts 2 s apart, extended by `cameras.change_verify_deadline_secs` (default **120 s**) when the connection drops (a camera that
-reboots after a write; ADR 0002 risk 9: whether it does is untested): equal to `after` is `applied` (**and, in the same transaction, the earlier `applied` changes of that camera and feature become `superseded`, 9.2 code 8**); not equal is `failed(verify_mismatch)`
+reboots after a write; ADR 0002 risk 9: whether it does is untested): equal to `after` is `applied` (**and, in the same transaction, the `applied` change of that camera and feature becomes `superseded` first, 9.2 code 8**); not equal is `failed(verify_mismatch)`
 **and an automatic restore write of `before` is tried once, its outcome recorded**; no answer in time is `failed(verify_timeout)` with **no
 restore** (the camera may be rebooting; the state says "needs attention"). Every transition is one journal transaction with the actor.
 **Revert** is the mirror image: allowed from `applied` (and from `failed` as in 9.3a), gated by 9.1's revert column (**including rule 1: a revert on a camera that is not lent is `403 changes_disabled`, nothing written**); the same identity checks (generation and host fingerprint, recomputed **before any write**); re-read; if the current value is not `after` it is `failed(drifted)` and
 **nothing is written** (a later change made by someone else is not overwritten); otherwise write `before` (from `before_raw` when present,
-re-parsed), read back, `reverted` (**and, in the same transaction, the rows this change superseded go back to `applied`, 9.2 code 8**).
-**A crash** mid-write leaves `applying` or `reverting`: `serve` resolves each at start-up by one read **(rule 1 first: a change whose camera is not lent, nor has `allow_changes`, is
+re-parsed), read back, `reverted` (**and, in the same transaction, the row this change superseded goes back to `applied`, 9.2 code 8**).
+**A crash** mid-write leaves `applying` or `reverting`. **An `applying` row with `wrote = 0` becomes `failed(interrupted)` at start-up, without a read and
+on every camera (#574):** Wardenlens wrote nothing, so a camera that holds `after` got it from someone else, and an `applied` row with
+`wrote = 0` could be neither recovered nor kept by the prune. `serve` resolves each other row at start-up by one read **(rule 1 first: a change whose camera is not lent, nor has `allow_changes`, is
 never contacted, see below)** (**refused with `failed(camera_replaced)` or `failed(identity_changed)`
-and no read at all when the generation or the host fingerprint differs**): equal to the target is `applied` (**superseding the earlier `applied` rows exactly as in step 5**) or
-`reverted` (**restoring the rows it superseded, 9.2 code 8**); equal to the origin is `failed(interrupted)`; neither is `failed(interrupted)` and a health flag (the same read is the
+and no read at all when the generation or the host fingerprint differs**): equal to the target is `applied` (**superseding the `applied` row exactly as in step 5**) or
+`reverted` (**restoring the row it superseded, 9.2 code 8**); equal to the origin is `failed(interrupted)`; neither is `failed(interrupted)` and a health flag (the same read is the
 only action; it **never writes**). **A change whose driver needs a vendor account (Tapo) and whose resolution cannot read the camera because the
 mode is not `full` or the grant or account is gone** is not read at all: it becomes **`failed(vendor_unavailable)`** (its `wrote` marker kept), the
 camera's health shows `degraded: vendor_account_unavailable`, and it follows 9.3a afterwards (if `wrote = 1` and the mode is `full` again, a
@@ -795,37 +814,71 @@ credential or a vendor login, so it is gated by rule 1 (not lent and `allow_chan
 staging service started from a copy of a production index from logging in to production cameras (and feeding their lock-out counters). Such a row
 **stays exactly as it is** (`applying` or `reverting`, nothing written, no read), the camera's health shows `degraded: change_unresolved`, the one-active
 slot stays held (a new proposal is `409 change_in_progress` until it is resolved), and the resolution runs again at the next start-up
-at which rule 1 allows it. The refusals that need no contact (`camera_replaced`, `identity_changed`, `vendor_unavailable`) are not gated. Test: a copy
-of an index with an `applying` and a `reverting` row on cameras that are not lent: a fake camera counts **zero** connections and bytes, the
+at which rule 1 allows it. The ends that need no contact (`wrote = 0`, `camera_replaced`, `identity_changed`, `vendor_unavailable`) are not gated. Test: a copy
+of an index with an `applying` (`wrote = 1`) and a `reverting` row on cameras that are not lent: a fake camera counts **zero** connections and bytes, the
 rows are unchanged, the health flag is set; lend the camera, restart: the row resolves by one read.
+**When a journal transaction fails: which error waits for the next start-up (amended by #418).** It rolls back as a whole. What follows
+depends on the error and on the step:
+- **Transient** (`Unavailable`: no permit or lock within its 2 s; `Busy`: another process holds the writer lock for more than 0.5 s; ADR
+  0009 section 7 rule 4). A transaction that **ends** the change (out of `applying` or `reverting`, the resolution at start-up included) is
+  **tried again, each try with its own start, after a wait that begins at 100 ms, doubles and is never more than 30 s**, as the event writer
+  does. The number of tries has no limit, and they go on when the client has left. The camera is not contacted again for it. A try that finds
+  its own transition already in the log is done. Meanwhile health shows `degraded: change_unresolved` and the slot stays held. Reason: the
+  camera has the value already, so giving up would turn a wait of 2 s into `409 change_in_progress` until a restart.
+- **Transient, before the write to the camera.** A start of an apply or revert (the compare-and-set of step 2, `applied` or `failed` to
+  `reverting`) is not tried again: `503`, state unchanged. If step 3a times out, `write(after)` does not run and the change ends
+  `failed(interrupted)`, `503`; that end is a transaction of the first kind.
+- **Permanent** (every other error: an aborting trigger, a full disk, a constraint), **or the service stops:** no more tries, the row waits
+  for the next start-up.
+
+Test (task `cli: wiring`): the index lock is held for 3 s at the last step of an apply: the change ends `applied` without a restart, with one write
+to the camera and one log row; the same for a revert; the lock held for 3 s at step 3a: no write to the camera, `failed(interrupted)`, and a new
+proposal is accepted.
+**When the transaction of a resolution fails for good,** `serve` runs all the
+same: the row stays `applying` or `reverting` with its `wrote`, an error is logged, health shows `degraded: change_unresolved`, the slot stays held, and
+the next start-up tries again. Nothing is written to the camera, because the journal could not record it. The same holds for a permanent error in the last
+transaction of a running apply or revert. Test: a journal that fails once with an aborting trigger: `serve` runs, the row is
+unchanged, and the next start resolves it. **Amended by #574.**
 
 **9.3a Recovery from `failed` (a route back to the camera's old value).** A failure can leave `after` on the camera with the journal saying
 `failed`. The split is **by phase, not by code**: the change row's `wrote` marker (9.3 step 3a) says whether a write **may have reached the
 camera**. **`failed -> reverting` is allowed exactly when `wrote = 1`** (whatever the code: `verify_mismatch`, `verify_timeout`,
 `unreachable`, `interrupted`, `vendor_unavailable` met at start-up resolution, and also `credentials_refused` or `write_refused` met **after** the write started, for
 example a session that lost its credential between the write and the read-back), by the same `POST .../revert`, gated by 9.1's revert column
-(rule 1 included) and the identity checks. **A fresh re-read then decides:** equal to `after` means the revert proceeds (write `before`, read
+(rule 1 included) and the identity checks. **Changes are undone newest first (#574):** while another change of the same camera and feature went
+`applying -> applied` after this row's last transition **and is not `reverted`**, the answer is `409 not_applied`, the camera is not contacted and
+nothing changes. A newer change that is `failed` counts too: its own revert may have failed before it wrote, so its value can still be on the
+camera, and the row it superseded waits for it. Otherwise the old revert would overwrite the newer change, or bring back a row that then
+stands beside another `applied` one. The order is that of the log (`pos`, 9.5), not of a clock; a row that came back from `superseded` does not count as
+applied later, and neither does an apply that ended `failed`. **The way out when the newer change cannot be reverted** (the camera no longer holds its
+`after`): propose a new change with the wanted value, which no old row blocks; or set the camera itself to the newer change's `after` and
+revert it, then the older ones. A value that rule 4 refuses can only be set on the camera itself. **A fresh re-read then decides:** equal to `after` means the revert proceeds (write `before`, read
 back, `reverted`); **equal to `before` means an earlier revert attempt had already landed (a `reverting -> failed` after a write that
-succeeded, for example a read-back timeout), and counts only for a row whose log holds a transition into `reverting`**: the change goes `failed -> reverting -> reverted` in one transaction with two log rows and
+succeeded, for example a read-back timeout), and counts only for a row whose log holds a transition into `reverting`** (for a revert that failed before its
+own write, `drifted` included, someone else put the value back: it is what that revert asked for, so the row ends the same way): the change goes `failed -> reverting -> reverted` in one transaction with two log rows and
 no write**; anything else is refused (`409 not_applied`, nothing written, state unchanged) and the admin proposes a new change from the camera's
 actual value. **A `failed` row with no `reverting` entry in its log** (an apply that failed, whose automatic restore, or a camera that never took the write,
 left `before` on the camera) **is `409 not_applied` and never becomes `reverted`**: no revert ran, and a `reverted` row would claim one. **`wrote = 0` is never recoverable** (nothing was written; the same codes met **before** the write, at the permit, the CAS, the
-re-read or the login, are "never wrote"). **`stale` and `drifted` are decided before step 3a, and `camera_replaced` and `identity_changed` are never
+re-read or the login of an **apply**, are "never wrote"). **A revert starts only from a row with `wrote = 1` and nothing clears the marker, so every
+failure during a revert has `wrote = 1`**, before its own write too. **`stale` is decided before step 3a, `drifted` only by a revert, and `camera_replaced` and `identity_changed` are never
 recoverable whatever `wrote` says**: a start-up resolution can set them on a row with `wrote = 1`, and every revert's identity check refuses
 that row (`409 camera_replaced` or `camera_identity_changed`, nothing written). A recovery that fails is again `failed` (a log row each time).
 **The 9.3a table** (the state-table test asserts every row):
 
 | `failed` with | `wrote` | revert |
 |---|---|---|
-| `stale`, `drifted` | 0 | refused (`not_applied`) |
+| `stale` | 0 | refused (`not_applied`) |
 | `camera_replaced`, `identity_changed` | 0 or 1 | refused (identity check) |
-| `credentials_refused`, `unreachable`, `write_refused`, `vendor_unavailable` (any phase before step 3a) | 0 | refused (`not_applied`) |
+| `credentials_refused`, `unreachable`, `write_refused`, `vendor_unavailable` (an apply, any phase before step 3a), `interrupted` (a crash before step 3a, found at start-up, or a time-out of step 3a) | 0 | refused (`not_applied`) |
 | `verify_mismatch`, `verify_timeout`, `interrupted`, `credentials_refused`, `unreachable`, `write_refused`, **`vendor_unavailable` (start-up resolution)** | 1 | re-read equals `after`: reverting; equals `before` **and the log holds a `reverting` entry**: reverted without a write; **equals `before` without one, or neither: `not_applied`** |
+| `drifted` (only a revert sets it) | 1 | as the row above |
+| `credentials_refused`, `unreachable`, `write_refused`, `verify_mismatch`, `verify_timeout`, `interrupted`, `vendor_unavailable`, **during a revert, before or after its own write** | 1 | as the row above; the log holds a `reverting` entry |
+| any | 1 | while another change of the camera and feature, applied after this row's last transition, is not `reverted`: `not_applied`, no contact |
 | any | 1 | on a camera that is not lent: `changes_disabled`; through a vendor-account driver outside `full`: `mode_forbids` or `grant_missing` (state unchanged) |
 
 **State-table test obligation:** the table test of 9.2 enumerates every (state, `wrote`,
-failure code, action) triple and asserts exactly the transitions above, including that `failed(stale, wrote=0)` cannot be reverted,
-`failed(credentials_refused, wrote=0)` cannot, `failed(credentials_refused, wrote=1)` can when the re-read equals `after`, `failed(verify_timeout,
+failure code, action) combination, each with and without a change applied later, and asserts exactly the transitions above, including that `failed(stale, wrote=0)` cannot be reverted,
+that `failed(drifted, wrote=0)` does not exist (`reverting -> failed(drifted)` keeps `wrote = 1`), `failed(interrupted, wrote=0)` and `failed(credentials_refused, wrote=0)` cannot, `failed(credentials_refused, wrote=1)` can when the re-read equals `after`, `failed(verify_timeout,
 wrote=1)` can, **`failed(identity_changed, wrote=1)` cannot, and `failed(vendor_unavailable, wrote=1)` from a start-up resolution can once the mode is `full`**;
 an integration test runs apply, camera reboots past the deadline, `failed(verify_timeout)`, revert after the camera returns; and one runs a
 revert whose write landed but whose read-back timed out (`failed`), then a second revert that finds `before` and ends `reverted` with no write; **and `failed(verify_mismatch, wrote=1)` after the automatic restore (a fake camera holding `before`, no `reverting` entry in the log) is `not_applied` with no write.**
@@ -843,7 +896,7 @@ CREATE TABLE camera_changes (
   camera_id TEXT NOT NULL CHECK (length(camera_id) BETWEEN 1 AND 32),          -- no FK: removing a camera keeps its journal
   camera_gen INTEGER NOT NULL CHECK (camera_gen >= 1),                         -- the camera's generation when proposed (below)
   host_fp BLOB NOT NULL CHECK (length(host_fp) = 32),                          -- keyed hash of the configured host string and port at propose (below)
-  wrote INTEGER NOT NULL DEFAULT 0 CHECK (wrote IN (0, 1)),                    -- 1 once a write may have reached the camera (9.3 step 3a)
+  wrote INTEGER NOT NULL DEFAULT 0 CHECK (wrote IN (0, 1) AND (wrote = 1 OR state IN (1, 2, 6, 7))),  -- 1 once a write may have reached the camera (9.3 step 3a)
   feature INTEGER NOT NULL CHECK (feature BETWEEN 1 AND 255),                  -- ConfigFeature::code
   driver INTEGER NOT NULL CHECK (driver BETWEEN 1 AND 255),                    -- DriverKind::code; the range is checked in core (from_code), so a new driver needs no table rebuild
   state INTEGER NOT NULL CHECK (state BETWEEN 1 AND 8),                        -- 9.2 codes (8 superseded); a new state would need a migration
@@ -855,11 +908,14 @@ CREATE TABLE camera_changes (
   failure INTEGER CHECK (failure IS NULL OR failure BETWEEN 1 AND 255)) STRICT;
 CREATE INDEX camera_changes_camera ON camera_changes (camera_id, id DESC);
 CREATE UNIQUE INDEX camera_changes_one_active ON camera_changes (camera_id) WHERE state IN (2, 4);
+CREATE UNIQUE INDEX camera_changes_one_applied ON camera_changes (camera_id, feature) WHERE state = 3;  -- 9.2 code 8
 CREATE TABLE camera_generations (camera_id TEXT PRIMARY KEY, gen INTEGER NOT NULL CHECK (gen >= 1)) STRICT;   -- survives the camera's deletion
+INSERT INTO camera_generations (camera_id, gen) SELECT id, 1 FROM cameras;      -- the cameras that predate this migration
 CREATE TABLE camera_change_log (                                                -- append-only except the prune's delete below
+  pos INTEGER PRIMARY KEY,                                                      -- the order of all transitions, without a clock: a new row gets the highest + 1
   change_id INTEGER NOT NULL REFERENCES camera_changes (id), seq INTEGER NOT NULL, at_ms INTEGER NOT NULL,
   from_state INTEGER NOT NULL, to_state INTEGER NOT NULL, actor_kind INTEGER NOT NULL, actor_ref TEXT NOT NULL, failure INTEGER,
-  PRIMARY KEY (change_id, seq)) STRICT;
+  UNIQUE (change_id, seq)) STRICT;
 CREATE TABLE camera_change_prune_gate (id INTEGER PRIMARY KEY CHECK (id = 1), open INTEGER NOT NULL CHECK (open IN (0, 1))) STRICT;
 INSERT INTO camera_change_prune_gate VALUES (1, 0);                             -- the prune opens it inside its own transaction and closes it before commit
 -- "Closed" below means: state 5, 6, 7 or 8, or state 3 (applied) with an ORPHANED camera: the camera id is gone from `cameras`, or its generation moved on
@@ -891,15 +947,20 @@ CREATE TRIGGER camera_changes_closed BEFORE UPDATE ON camera_changes
                                AND EXISTS (SELECT 1 FROM camera_changes s WHERE s.id = OLD.superseded_by AND s.state = 5
                                            AND s.camera_id = OLD.camera_id AND s.feature = OLD.feature)))
   BEGIN SELECT RAISE(ABORT, 'terminal'); END;
--- T4b: a row becomes superseded only from applied, by a LATER applied change of the same camera and feature (the service does both in one transaction)
+-- T4b: a row becomes superseded only from applied, by a change of the same camera and feature that is `applying` and has written, whatever its id
+-- (the next statement of the same transaction makes that one applied; the other order would break camera_changes_one_applied)
 CREATE TRIGGER camera_changes_supersede BEFORE UPDATE ON camera_changes
   WHEN NEW.state = 8 AND OLD.state <> 8
-   AND NOT (OLD.state = 3 AND EXISTS (SELECT 1 FROM camera_changes s WHERE s.id = NEW.superseded_by AND s.state = 3
-                                      AND s.id > OLD.id AND s.camera_id = OLD.camera_id AND s.feature = OLD.feature))
+   AND NOT (OLD.state = 3 AND EXISTS (SELECT 1 FROM camera_changes s WHERE s.id = NEW.superseded_by AND s.state = 2 AND s.wrote = 1
+                                      AND s.camera_id = OLD.camera_id AND s.feature = OLD.feature))
   BEGIN SELECT RAISE(ABORT, 'supersede'); END;
--- T5: a failed row leaves `failed` only into reverting, only with wrote = 1 (kept at 1); so failed -> failed, and any other update of a failed row, is refused
+-- T5: a failed row leaves `failed` only into reverting, only with wrote = 1 (kept at 1); so failed -> failed, and any other update of a failed row, is refused.
+-- And not until every change applied after this row's last transition is `reverted` (9.3a). The row is updated first, its log row follows
 CREATE TRIGGER camera_changes_failed_exit BEFORE UPDATE ON camera_changes
-  WHEN OLD.state = 6 AND NOT (NEW.state = 4 AND OLD.wrote = 1 AND NEW.wrote = 1)
+  WHEN OLD.state = 6 AND NOT (NEW.state = 4 AND OLD.wrote = 1 AND NEW.wrote = 1
+    AND NOT EXISTS (SELECT 1 FROM camera_changes s JOIN camera_change_log l ON l.change_id = s.id
+                    WHERE s.state <> 5 AND s.camera_id = OLD.camera_id AND s.feature = OLD.feature AND l.from_state = 2 AND l.to_state = 3
+                      AND l.pos > (SELECT COALESCE(MAX(o.pos), 0) FROM camera_change_log o WHERE o.change_id = OLD.id)))
   BEGIN SELECT RAISE(ABORT, 'failed-exit'); END;
 -- T6: updated_at_ms never goes back, and wrote never goes 1 -> 0 (a row cannot leave the cap's count). The writer stores max(OLD.updated_at_ms, now), so a clock step back cannot trip it
 CREATE TRIGGER camera_changes_monotonic BEFORE UPDATE ON camera_changes
@@ -909,17 +970,37 @@ CREATE TRIGGER camera_changes_monotonic BEFORE UPDATE ON camera_changes
 CREATE TRIGGER camera_changes_wrote_phase BEFORE UPDATE ON camera_changes
   WHEN NEW.wrote = 1 AND OLD.wrote = 0 AND OLD.state <> 2
   BEGIN SELECT RAISE(ABORT, 'wrote-phase'); END;
--- T8: once a write may have reached the camera (wrote = 1, also in the very update that sets it) the revert target and the identity of the change are frozen
+-- T8: once a write may have reached the camera (wrote = 1, also in the very update that sets it) the whole change is frozen: what, where and the revert target
 CREATE TRIGGER camera_changes_frozen BEFORE UPDATE ON camera_changes
   WHEN (OLD.wrote = 1 OR NEW.wrote = 1)
    AND (NEW.before_json IS NOT OLD.before_json OR NEW.before_raw IS NOT OLD.before_raw
-        OR NEW.camera_gen IS NOT OLD.camera_gen OR NEW.host_fp IS NOT OLD.host_fp)
+        OR NEW.camera_gen IS NOT OLD.camera_gen OR NEW.host_fp IS NOT OLD.host_fp
+        OR NEW.camera_id IS NOT OLD.camera_id OR NEW.feature IS NOT OLD.feature
+        OR NEW.driver IS NOT OLD.driver OR NEW.after_json IS NOT OLD.after_json)
   BEGIN SELECT RAISE(ABORT, 'frozen'); END;
+-- T9: a change starts as a new proposal; every other state is reached by an update, so T4 to T8 see it
+CREATE TRIGGER camera_changes_insert BEFORE INSERT ON camera_changes
+  WHEN NOT (NEW.state = 1 AND NEW.wrote = 0 AND NEW.superseded_by IS NULL AND NEW.failure IS NULL)
+    OR EXISTS (SELECT 1 FROM camera_changes c WHERE c.id = NEW.id)
+  BEGIN SELECT RAISE(ABORT, 'insert'); END;
+-- T10 to T12 (and the EXISTS of T9): no insert takes the key of an existing row, so INSERT OR REPLACE replaces nothing
+CREATE TRIGGER camera_change_log_insert BEFORE INSERT ON camera_change_log
+  WHEN EXISTS (SELECT 1 FROM camera_change_log l WHERE l.pos = NEW.pos OR (l.change_id = NEW.change_id AND l.seq = NEW.seq))
+  BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER camera_change_prune_gate_insert BEFORE INSERT ON camera_change_prune_gate BEGIN SELECT RAISE(ABORT, 'gate'); END;
+CREATE TRIGGER camera_generations_insert BEFORE INSERT ON camera_generations
+  WHEN EXISTS (SELECT 1 FROM camera_generations g WHERE g.camera_id = NEW.camera_id)
+  BEGIN SELECT RAISE(ABORT, 'generation'); END;
 ```
+
+**Why triggers against `INSERT OR REPLACE` (#574).** It deletes the row in its way without running that table's delete triggers, unless the connection
+has `recursive_triggers = ON`, which is off by default and which the index does not set. A trigger is part of the file and holds for every
+connection. The bump of a generation is therefore an `UPDATE`, and an `INSERT` only when no row was there: an upsert would trip T12.
+`UPDATE OR REPLACE` cannot remove another change either: its log rows hold it by the foreign key, which the index does set.
 
 **Each obligation, the trigger that enforces it, and its test** (SQL probes through the index crate, each run **before** the prune tests and
 each one of them the kill for a mutant that drops that trigger or its `WHEN` clause; the DDL above was run on SQLite 3.46.1 and every probe
-below behaved as stated. **Which message:** when two triggers apply to one statement SQLite reports **one** abort, observed to be the
+below behaved as stated; those of #574, and all the others again with them, on 3.46.1. **Which message:** when two triggers apply to one statement SQLite reports **one** abort, observed to be the
 **later-created** trigger's (T8 before T7 before T6 before T5 before T4b before T4); so a probe that breaks two rules is asserted to abort **with
 that trigger's message**, as listed, and a single-fault probe with its own):
 
@@ -932,20 +1013,35 @@ that trigger's message**, as listed, and a single-fault probe with its own):
 | a change cannot be deleted outside the prune | T3 | `DELETE FROM camera_changes` of a terminal change with the gate closed: `retention` |
 | the log changes only by append | T1 | `UPDATE camera_change_log ...`: `append-only` |
 | a reverted or expired row stays as it was | T4 | `UPDATE camera_changes SET updated_at_ms = ...` on each: `terminal` |
-| a superseded row leaves only to `applied`, only after its superseder is `reverted` | T4 | on a `superseded` row: any update while the superseder is `applied`: `terminal`; to `reverting` after the superseder is `reverted`: `terminal`; to `applied` with `superseded_by` NULL after it is `reverted`: ok; the same with `wrote` 1 to 0: `monotonic` (T6 reports first) |
-| a row becomes superseded only from `applied`, by a later `applied` change of the same camera and feature | T4b | `applied -> superseded` with `superseded_by` = an earlier id, a `proposed` change, or another camera's `applied` change: `supersede`; `failed -> superseded`: `failed-exit`; with a later `applied` change of the same camera and feature: ok |
-| `superseded_by` is set exactly in state 8 | `CHECK` | an insert with state 8 and no `superseded_by`: `CHECK constraint failed` |
+| a superseded row leaves only to `applied`, only after its superseder is `reverted` | T4 | on a `superseded` row: any update while the superseder is not `reverted`: `terminal`; to `reverting` after the superseder is `reverted`: `terminal`; to `applied` with `superseded_by` NULL after it is `reverted`: ok; the same with `wrote` 1 to 0: `monotonic` (T6 reports first) |
+| a row becomes superseded only from `applied`, by an `applying` change of the same camera and feature that has written | T4b | `applied -> superseded` with `superseded_by` = its own id, a `proposed` change, an `applying` one with `wrote = 0`, or another camera's or feature's `applying` change: `supersede`; `failed -> superseded`: `failed-exit`; with an `applying` change with `wrote = 1` of the same camera and feature, of a higher or a lower id: ok |
+| one `applied` row per camera and feature | index `camera_changes_one_applied` | a second change set to `applied` before the first is `superseded`: `UNIQUE constraint failed`; in the order of 9.2 code 8: ok; two features of a camera: ok |
+| the order of applying counts, not the id (#574) | T4b, T4 | propose P1 (X to Y) and P2 (X to Z), apply P2, propose and apply P3 (Z to X), apply P1: ok, P1 is the only `applied` row; revert P1: P3 is `applied`; revert P3: P2 is `applied` |
+| a newer change is not overwritten by the recovery of an older one | T5 | apply A (X to Y), camera set to W outside, revert A: `failed(drifted)`, apply B (W to Y), revert A: `failed-exit`, B stays `applied`; revert B, then `failed -> reverting` of A: ok (the service's re-read decides) |
+| a recovery does not bring back a row beside a newer one | T5, index | apply A0 (X to Y) and A (Y to Z), revert A fails `unreachable`, apply B (Z to W) and C (W to Z), revert A: `failed-exit`, C is the only `applied` row; revert C, B, A: each ok, then A0 is `applied` |
+| the same after a drifted revert | T5, index | apply B (X to Y) and C (Y to Z), camera set to W outside, revert C: `failed(drifted)`, apply D (W to Z), revert C: `failed-exit`, D is the only `applied` row |
+| a newer change whose own revert failed still counts | T5 | apply A (X to Y), camera set to W outside, revert A: `failed(drifted)`, apply B (W to Y), revert B fails `unreachable`, revert A: `failed-exit`; revert B, then A `failed -> reverting`: ok |
+| two failed reverts do not block the camera | T5, index | apply A0 (X to Y) and A (Y to Z), revert A fails `unreachable`, apply B (Z to Y) and C (Y to Z), revert C fails `unreachable`; revert A: `failed-exit`, also when the camera is set to Z outside; then C, B, A and A0 are each reverted: ok |
+| a failed recovery does not make a row the newest | T5 | the same, but A is tried first, so that it would fail a second time: `failed-exit`; revert C, camera set to Z outside, revert A: `failed-exit`, B is the only `applied` row |
+| no order of steps breaks 9.2 to 9.3a | all | a random search, seeds fixed: applies (an older proposal first, too), reverts, failures before and after each write, crashes with a start-up, and outside changes, on two and three values. After each order: no statement aborted, no row is left `applying` or `reverting`, no revert wrote over a newer change that was applied and is not `reverted`; newest first, each with the camera put to its `after`, all applied changes end `reverted`; and a new change can be applied |
+| a row restored from `superseded` does not count as applied later | T5 | apply P (X to Y); apply A (Y to Z) ends `failed(verify_timeout)`; apply B (Z to W), revert B (P is `applied` again), revert A: ok |
+| `applied`, `reverting`, `reverted` and `superseded` have `wrote = 1` | `CHECK` | `applying` with `wrote = 0` to `applied`: `CHECK constraint failed`; to `failed`: ok. State-table test: a crash after the CAS and before step 3a, the camera then set to `after` outside: start-up gives `failed(interrupted)` and a fake camera counts no connection |
+| `superseded_by` is set exactly in state 8 | `CHECK` | `superseded_by` set on a `proposed` row, and the exit of a superseded row to `applied` without clearing it: `CHECK constraint failed` |
 | `failed` is left only into `reverting`, only when `wrote = 1` | T5 | `failed -> failed` with `updated_at_ms` moved, or with `failure` changed: `failed-exit`; with `wrote` 1 to 0: `monotonic` (T6 reports first; the row is refused either way); `failed(wrote=0) -> reverting`: `failed-exit`; `failed(wrote=1) -> applied`: `failed-exit`; `failed(wrote=1) -> reverting`: ok |
 | `updated_at_ms` is monotonic (T6) **and the writer cannot trip it** | T6 | an update that lowers it, on a row of every state 1 to 4 and 6: `monotonic`; an update that keeps it equal: ok; **writer test (injected clock): a transition after the clock stepped back succeeds and stores `max(OLD.updated_at_ms, now)`, i.e. the old value, and a start-up resolution after a backward step is not aborted** |
 | `wrote` goes only 0 to 1 | T6, T7 | `wrote` 1 to 0 on a live row (`applied`, `applying`, `reverting`) and on a `failed` one: `monotonic`; 0 to 1 on a `proposed` row: `wrote-phase`; 0 to 1 on an `applying` row: ok |
-| the revert target and the identity are frozen once `wrote = 1` | T8 | with `wrote = 1` (an `applied` row, and a `failed(wrote=1) -> reverting` update): an update of `before_json`, `before_raw`, `camera_gen` or `host_fp`: `frozen`; the update that sets `wrote` 0 to 1 together with any of the four: `frozen`; the same four on a `proposed` (`wrote = 0`) row: ok |
+| the whole change is frozen once `wrote = 1` | T8 | with `wrote = 1` (an `applied` row, and a `failed(wrote=1) -> reverting` update): an update of `before_json`, `before_raw`, `camera_gen`, `host_fp`, `camera_id`, `feature`, `driver` or `after_json`, one probe each: `frozen`; the update that sets `wrote` 0 to 1 together with any of the eight: `frozen`; the same eight on a `proposed` (`wrote = 0`) row: ok |
+| no insert replaces a row | T9 to T12 | with `foreign_keys` on, and `recursive_triggers` off and on, `INSERT OR REPLACE` of the key of: an `applied` change: `insert`; a log row, by `pos` and by `(change_id, seq)`: `append-only`; the gate row: `gate`; a generation: `generation`. `UPDATE OR REPLACE` that sets a second change of a camera to `applying`: `FOREIGN KEY constraint failed` (with the pragma on: `retention`) |
+| a change starts as a plain proposal | T9 | an insert with `state` 3, with `wrote` 1, with `superseded_by` set, with `failure` set, one probe each: `insert`; a proposal: ok. So a test reaches every other state by updates, as the service does |
+| pruning a superseded row does not block the revert of its superseder | T3, T4 | apply B, apply C, prune B, revert C: ok, no row is restored and nothing aborts (open risk 18) |
 | the gate row stays | T0 | `DELETE FROM camera_change_prune_gate`: `gate`; after a prune, and after a prune that failed and rolled back, `open = 0` |
 
 These triggers **guard against service bugs, not against a writer with access to the database file**, who can open the gate, update then
 delete, or drop a trigger; they claim nothing about the clock or the age. **What a trigger cannot see is stated, not hidden:** that the
 `applied -> superseded` and the `superseded -> applied` updates happen in **the same transaction** as the other change's transition is the
-service's rule (the triggers check only the other row's state); a **transaction test** makes the second statement fail and shows that the
-first is rolled back (no row is left `reverted` with its predecessor still `superseded`, no `applied` pair).
+service's rule (the triggers check only the other row's state; the index alone excludes an `applied` pair); a **transaction test** makes the second
+statement fail and shows that the first is rolled back (no row is left `reverted` with its predecessor still `superseded`, or `superseded` by a
+change that is not `applied`).
 
 **Camera identity (a re-used or re-pointed camera id must never receive another device's write or revert).** Two guards, because the
 camera's host lives in the **vault** (`cam:<id>:host`, ADR 0006), changed by `vault set`, `vault rm` and `import-legacy`, none of which can
@@ -960,17 +1056,26 @@ touch the index:
    an entry and the CLI never creates it.** **A vault that cannot be read (any error but not-found), or a value that is not exactly 64
    lowercase hex characters, is the typed error `FingerprintKeyUnavailable`: fail closed (no fingerprint, no driver start, no apply or revert),
    and the entry is left untouched, never "repaired" by a new key** (an overwrite would silently change every fingerprint and unlock refused
-   credentials). Tests, **one each:** (i) absent: created exactly once, 64 lowercase hex, two concurrent first needs leave one key and equal
-   fingerprints; (ii) unreadable vault (a fake vault returning an I/O error): `FingerprintKeyUnavailable`, no write call reaches the vault;
+   credentials). Tests, **one each:** (i) absent, and no fingerprint in the index: created exactly once, 64 lowercase hex, two concurrent first needs leave one key and equal
+   fingerprints, no health flag; (ii) unreadable vault (a fake vault returning an I/O error): `FingerprintKeyUnavailable`, no write call reaches the vault;
    (iii) malformed value (63 characters, uppercase, a non-hex character): `FingerprintKeyUnavailable` and the vault's bytes for the entry are unchanged
    (compared before and after), so the index holds no plaintext host and no value that can be brute-forced from the small IPv4 space. The same key, with another domain label, keys the camera-credential fingerprint of 5.4. **Apply
    (step 2), revert, the 9.3a recovery and the start-up resolution recompute it and refuse before any write (and, at start-up, before any read)
    when it differs**: `camera_identity_changed` (409) for apply and revert, `failed(identity_changed)` for a change in flight. **Test
    obligation:** apply a change, re-point the host with `vault set cam:<id>:host`, then revert: refused, nothing written (a fake camera counts
    bytes); the same for the port; and an unreadable or malformed `service:camera-fp-key` is the typed error `FingerprintKeyUnavailable`, never a silent pass (an absent one is created once, above).
+   **Absent while the index holds fingerprints** (any `camera_changes` or `camera_driver_refusals` row): the vault was lost or replaced. `serve`
+   still creates the key, because without one no camera with a vendor driver would report events again, but **not silently**: it logs an
+   error and health shows `degraded: fingerprint_key_replaced` until the next start, and for as long as a refusal of another key is held (5.4).
+   When the index cannot be asked, no key is created (`FingerprintKeyUnavailable`). The old changes then fail closed as `identity_changed`. Test: a
+   journal with one change and an empty vault: the flag is set, one key exists, and a revert is `409 camera_identity_changed` with no byte sent.
+   **Amended by #574.**
 2. **Generation (delete and re-add).** `camera_generations.gen` is incremented on **every create of a camera id** (an id deleted and added
    again gets the next number, because the table is not tied to `cameras` by a foreign key) and on a change of the camera's **model or RTSP port
-   in the index**. A change records the generation at propose; apply, revert, recovery and start-up resolution refuse on a mismatch
+   in the index**. The migration gives every camera that exists generation 1, and a create stores the stored number plus 1, or 1 for an id
+   that has none (`UPDATE` first, T12); without the backfill a camera that predates the migration would come back with the generation its old changes carry.
+   Test (#574): migrate an index that holds a camera, apply a change, delete the camera and add it again: a revert is `camera_replaced`.
+   A change records the generation at propose; apply, revert, recovery and start-up resolution refuse on a mismatch
    (`camera_replaced`). A test per registry writer entry point (`camera add`, `camera set`, `import`) shows the bump.
 Residual: a DHCP re-assignment to another device **with an unchanged configured host** is not detected by either guard; the stale check of
 9.3 step 3 (the camera must still hold `before`) and the drift check of a revert are the remaining defences (open risk 13).
@@ -994,18 +1099,22 @@ camera and keeps no evidence worth a year).
   the start-up resolution (9.3) turns it into `failed(camera_replaced)` first. Tests: delete a camera, then its `applied` and its latest
   `failed(wrote=1)` rows are pruned by the age rule and not before; bump the generation of a present camera: the same; a present camera at its
   generation: its `applied` row is kept at any age.
-- **A `failed` row with `wrote = 1` that is still the latest `wrote = 1` row of its (camera, feature) and whose camera is not orphaned is kept
+- **A `failed` row with `wrote = 1` that is still the latest `wrote = 1` row of its (camera, feature), the one whose entry into `applying` has the
+  highest `pos` (a lower id may be applied last, 9.2 code 8), and whose camera is not orphaned is kept
   by every prune** (it may be the only route back, 9.3a); the command's output reports how many were kept, and deleting them takes the
   explicit flag `--include-latest-failed`.
 - **The automatic prune (`serve`).** `serve` runs, at **start-up and every 24 hours** (injected clock), first the expiry sweep (every
   `proposed` row with `now >= expires_at_ms` becomes `expired`, one log row each: a proposal nobody reads again must not stay `proposed`
   for ever) and then `prune(now, Automatic)`, which deletes **only closed rows with `wrote = 0`** and older than 7 days (`<`). It never
   touches a `wrote = 1` row: those go only by the owner's command below. **Bound of the `wrote = 0` rows:** the propose rate is 120 an hour
-  (9.6), a row is deleted at the first tick after it is 7 days old, so at most 120 x 24 x (7 + 1) = **23,040** rows exist at any time (the
-  tick interval is the extra day). **Multi-tick test (fake clock):** seed rows at ages around 7 days; tick at start-up (nothing younger than
-  7 d goes), advance 24 h per tick for 8 ticks, assert that each row goes at the first tick at which it is older than 7 d (and not before:
-  `now - updated_at_ms` = 7 d - 1 ms, exactly 7 d and + 1 ms), that a never-read `proposed` row is expired by the sweep and then pruned 7 d
-  later, that no `wrote = 1` row and no non-closed row is ever deleted, and that a tick that fails halfway leaves the gate closed and every row in place.
+  (9.6), and a row lives at most 9 days and 1 hour: a never-read proposal that is still live at a tick (made up to 1 hour before it, the longest
+  TTL) is expired by the next tick, is exactly 7 days old at the tick 7 days later and is kept there (`<`), and goes one tick after that. So
+  at most 120 x (24 x 9 + 1) = **26,040** rows exist at any time, plus at most one unresolved row per camera (9.3).
+  **Multi-tick test (fake clock):** seed rows at ages around 7 days; tick at start-up (nothing younger than
+  7 d goes), advance 24 h per tick for 9 ticks, assert that each row goes at the first tick at which it is older than 7 d (and not before:
+  `now - updated_at_ms` = 7 d - 1 ms, exactly 7 d and + 1 ms), that a never-read proposal made 1 ms after the
+  start-up tick, and one made just before it, are expired at tick 1, still there at tick 8 and gone at tick 9, that no `wrote = 1` row and no
+  non-closed row is ever deleted, and that a tick that fails halfway leaves the gate closed and every row in place.
 - Test obligations (in the prune's tests): at **`now - updated_at_ms` = 365 d - 1 ms** a `wrote = 1` row is kept, at **exactly 365 d** it is kept
   (`<`, not `<=`), at **+ 1 ms** it is pruned with its log; the same three for 7 d with `wrote = 0`; a non-closed row of any age is kept; a latest
   `failed(wrote=1)` row of a present camera of any age is kept, and a `failed` row that a newer `wrote = 1` change of the same camera and
@@ -1015,7 +1124,8 @@ camera and keeps no evidence worth a year).
 **The cap counts rows that touched a camera:** at most **10,000** `camera_changes` rows with `wrote = 1` (any state); `wrote = 0` rows are not
 counted (the automatic prune above bounds them). **The cap's remedy works because every `wrote = 1` row ends closed:** `reverted`, `failed`
 (only the latest of its camera and feature, on a camera that is not orphaned, is protected, so at most cameras x features rows are exempt),
-`expired` (only with `wrote = 0`), `superseded` (9.2 code 8; closed once a later applied change of the same camera and feature exists) or
+`expired` (only with `wrote = 0`), `superseded` (9.2 code 8; closed at once, also while its superseder is live: if it had to wait, a chain under one
+`applied` row would never close and the cap would have no remedy; the price is open risk 18) or
 `applied` of an orphaned camera; and the one `applied` row per (camera, feature) that is current is bounded by cameras x features. At the cap a
 new **proposal** is refused (`journal_full`, 507) naming the remedy: the owner runs `wardenlens camera-changes prune --older-than <days>`, which
 prunes closed `wrote = 1` rows through the same prune statement and the same exemption, **never touching a non-closed row**. **The floor of
@@ -1034,12 +1144,15 @@ values of 2 (no secrets by construction); `before_raw` is the camera's own bytes
 leak scan (ADR 0006 section 7) is run over a journal export in the tests.
 
 **9.6 Rates and the arithmetic (so the journal cannot be filled by a script).** Propose is limited to **12 per camera per hour** and
-**120 per hour in total** (`429 too_many_proposals`, `Retry-After`); apply and revert are gated by the proposals they follow and by the login
-budget of 5.3. Arithmetic: `wrote = 0` rows are at most 120 x 24 x (7 + 1) = **23,040** live at any time (the automatic prune of 9.5 deletes
-them 7 days after their last transition, on a 24-hour tick); a `wrote = 1` row needs an apply, so at the total maximum of 120 per hour the
+**120 per hour in total** (`429 too_many_proposals`, `Retry-After`). **Both are counted from the journal, in the transaction that inserts the
+proposal, so a restart does not reset them (#574):** refused when the newest 12 rows of the camera, or the newest 120 of all, by id, were all created in
+`(now - 1 h, now]`. No such row can be pruned yet (the shortest age is 1 day). A clock that steps back frees one more hour's budget; it never blocks
+proposals. Test: 12 proposals (at most 7 of them live, rule 6), restart, the 13th is `429`, and 1 h after the first it is accepted. Apply and revert
+are gated by the proposals they follow and by the login budget of 5.3. Arithmetic: `wrote = 0` rows are at most 120 x (24 x 9 + 1) = **26,040** at any time (9.5: the automatic prune runs
+on a 24-hour tick and deletes them when they are more than 7 days past their last transition); a `wrote = 1` row needs an apply, so at the total maximum of 120 per hour the
 10,000 cap is reached in 10,000 / 120 = **83 hours**. **The cap is therefore reachable in under 365 d at the maximum rate**, and this ADR does
 not pretend otherwise: it bounds disk (a row is at most 4 + 4 + 8 KiB of values plus its log: about **165 MiB** for 10,000 `wrote = 1` rows,
-plus the live `wrote = 0` rows, 23,040 x 16 KiB = **360 MiB** and about 7 MiB of their log, so **about 530 MiB combined at the maxima**; the
+plus the live `wrote = 0` rows, 26,040 x 16 KiB = **407 MiB** and about 8 MiB of their log, so **about 580 MiB combined at the maxima**; the
 implementing task measures the real row size and records it), the cap's refusal names a remedy whose floor is 1 day for the bulk of the rows
 (9.5), and a human making changes (tens a day at most) reaches it in about **a year or more**. The automatic prune touches only `wrote = 0` rows
 (they never touched a camera); a `wrote = 1` row goes only by the owner's command (`--older-than` defaults to 365).
@@ -1062,7 +1175,7 @@ implementing task measures the real row size and records it), the cap's refusal 
 | `POST /api/v1/cameras/{id}/changes` | propose: `{"feature":"service_ports","intent":{"set_service_enabled":{"service":"http","enabled":true}}}` | 1 KiB; **`201` with the change**; errors: `403 forbidden`, `403 changes_disabled`; `404 not_found`; `409 camera_identity_changed`, `409 camera_replaced`, `409 mode_forbids`, `409 grant_missing`; `422 feature_not_configurable`, `422 would_break_ingest`, `422 no_change`; `429 too_many_proposals`; `503 driver_unavailable`; `507 journal_full` |
 | `GET /api/v1/cameras/{id}/changes/{change}` | one change | |
 | `POST /api/v1/cameras/{id}/changes/{change}/apply` | 9.3 | empty body; **`200` with the change** (also an idempotent repeat, and a change that ended `failed` after the write started: `verify_mismatch`, `verify_timeout`, `unreachable`, `credentials_refused`, `write_refused`, `vendor_unavailable` are a `200` whose body has `state: failed` and the `failure` code). Errors: `403 forbidden`, `403 changes_disabled`; `404 not_found`; `409 change_in_progress`, `409 proposal_expired`, `409 camera_identity_changed`, `409 camera_replaced`, `409 stale` (change `failed(stale)`, nothing written), `409 mode_forbids`, `409 grant_missing`; `422 feature_not_configurable`, `422 would_break_ingest`, `422 no_change`; `429 vendor_rate_limited`; `503 driver_unavailable` |
-| `POST /api/v1/cameras/{id}/changes/{change}/revert` | 9.3, 9.3a (accepts `applied`, and `failed` with `wrote = 1`) | empty body; **`200` with the change** (as above for a failure after the write started). Errors: `403 forbidden`, **`403 changes_disabled`** (9.1 rule 1: the camera is not lent); `404 not_found`; `409 change_in_progress`, `409 camera_identity_changed`, `409 camera_replaced`, `409 drifted` (change `failed(drifted)`, nothing written), `409 not_applied` (the change is not `applied`, a `failed` one is not recoverable, or the re-read matches neither value), `409 mode_forbids`, `409 grant_missing`; `429 vendor_rate_limited`; `503 driver_unavailable` |
+| `POST /api/v1/cameras/{id}/changes/{change}/revert` | 9.3, 9.3a (accepts `applied`, and `failed` with `wrote = 1`) | empty body; **`200` with the change** (as above for a failure after the write started). Errors: `403 forbidden`, **`403 changes_disabled`** (9.1 rule 1: the camera is not lent); `404 not_found`; `409 change_in_progress`, `409 camera_identity_changed`, `409 camera_replaced`, `409 drifted` (change `failed(drifted)`, nothing written), `409 not_applied` (the change is not `applied`, a `failed` one is not recoverable or a change applied later is not reverted yet (9.3a), or the re-read matches neither value), `409 mode_forbids`, `409 grant_missing`; `429 vendor_rate_limited`; `503 driver_unavailable` |
 
 A change is returned as `{"id":17,"camera":"cam-a","feature":"service_ports","state":"proposed","before":{...},"after":{...},
 "diff":[{"path":"http.enable","before":false,"after":true}],"actor":{"kind":"user","name":"admin1"},"created_at":"2026-12-05T10:00:00Z",
@@ -1074,15 +1187,16 @@ route-table loop test of ADR 0009 section 6.2 (a viewer is `403`, unauthenticate
 
 | key | default | bounds | meaning |
 |---|---|---|---|
-| `[cameras] allow_changes` | `false` | bool | the staging default; production sets `true` (plan rule) |
-| `[cameras] lent` | `[]` | at most 64 valid camera ids | a camera staging may change although `allow_changes` is false; **a camera must be lent (or `allow_changes` true) for a revert too** (9.1 rule 1) |
+| `[cameras] allow_changes` | `false` | bool; `true` is refused in staging (below) | production sets `true` (plan rule) |
+| `[cameras] lent` | `[]` | at most 64 valid camera ids; in staging each also in `restream.direct` (below) | a camera staging may change although `allow_changes` is false; **a camera must be lent (or `allow_changes` true) for a revert too** (9.1 rule 1) |
 | `[cameras] change_proposal_ttl_secs` | 900 | 60..=3600 | a proposal's life |
 | `[cameras] change_verify_deadline_secs` | 120 | 10..=600 | how long apply and revert wait for the camera to answer again |
 
 A `lent` id that is not a valid camera id, a duplicate, or a number out of bounds is a config error at load (typed, no value echoed).
-The mode of 8 is ADR 0014's key and is not defined here. **ADR 0013 (#279, not merged) is expected to add to these keys**: `allow_changes`
-refused (a config error) in the staging deployment, and `lent` required to be a subset of `restream.direct`. The keys here are **provisional
-against it** (open risk 11).
+The mode of 8 is ADR 0014's key and is not defined here. **With `service.environment = "staging"` two more are config errors at load** (ADR 0013
+Decision 4; the pure checks are in `core::restream`, its Decision 5): `allow_changes = true`, so that one key cannot open every camera to staging; and
+a `lent` id that is not in `restream.direct`, because a restreamed camera has no connection to change it through. One test each, and one that
+production accepts both. **Amended by #574.**
 
 ### 12. What is logged, never logged, and health
 
@@ -1154,18 +1268,17 @@ has `cipher` 0.5.2 and `inout` 0.2.6, and no `aes`, `cfb-mode`, `cbc`, `hmac` or
 8. **The service holds a vault write path** (ADR 0006 amendment): a `vault rekey` while `serve` runs must not interleave with a PUT; the
    implementing task reads ADR 0006 section 6 and states how `serve` re-opens (follow-up if it does not).
 9. **Plain-text camera protocols** stay plain (ADR 0016 items 15, 21, rows 24 to 26 here).
-10. **The mode `full` list and the egress port are ADR 0014's**; a conflict with section 8 is resolved by amending whichever ADR merges second.
-11. **ADR 0013 (#279) is not merged** and is expected to constrain section 11 (`allow_changes` refused in staging; `lent` a subset of
-    `restream.direct`) and to say what a restreamed camera is (the `restreamed` input of 3.2); the conflict rule of item 10 applies.
+10. **The mode `full` list and the egress port are ADR 0014's**; a conflict with section 8 is resolved by amending this ADR (ADR 0014 wins on names).
+11. **The `restreamed` input of 3.2 is not wired yet.** ADR 0013 Decision 4 says which cameras are restreamed, but neither `plan_drivers` nor
+    `[restream]` exists in the code; the task that builds the later of the two passes the input and tests that such a camera gets no driver.
 12. **Pin enrolment is trust on first use** (6.3): the stable-twice check catches a changing impostor, not one present from the first
     capture (ARP spoofing on the LAN at enrolment). Mitigations that exist: no password-derived byte before the camera's proof (5.3); a
     mismatch is never auto-repaired and re-enrolment is a separate warned action with a journal line. Residual accepted; a better anchor (a
     fingerprint the camera or its app shows) would replace it if one exists.
 13. **Camera identity is the configured host, port and id** (9.5): a DHCP re-assignment to another device with an unchanged configured host is caught only by the stale and drift checks.
 14. **The prune trusts the service clock.** `prune(now)` takes the injected `now` (9.5); a clock stepped far into the future would prune
-    young terminal rows early. **No ADR bounds the clock today** (ADR 0007 does not), so this is a residual, not a mitigation: the prune
-    the automatic prune runs at start-up and every 24 hours (9.5) and deletes only closed `wrote = 0` rows, never a non-closed row, and the `wrote = 1` rows
-    go only by the owner's command; the journal stores `updated_at_ms = max(OLD, now)`, so a step back never wedges a row and a step forward is
+    young terminal rows early. **No ADR bounds the clock today** (ADR 0007 does not), so this is a residual, not a mitigation. What limits it:
+    the automatic prune (9.5) deletes only closed `wrote = 0` rows, and `wrote = 1` rows go only by the owner's command; the journal stores `updated_at_ms = max(OLD, now)`, so a step back never wedges a row and a step forward is
     corrected by keeping rows longer, not by deleting them early. A clock-sanity bound would be one shared decision for every prune (a follow-up).
 15. **A revert through a vendor-account driver outside `full`, or after the account's deletion, is refused** (9.1 rule 5a). **Owner ruling of
     2026-12-06 ("Accept, refuse revert"), recorded, not open:** the one place the "a harmful change must always be revertible" principle
@@ -1173,15 +1286,18 @@ has `cipher` 0.5.2 and `inout` 0.2.6, and no `aes`, `cfb-mode`, `cbc`, `hmac` or
     stays `applied`, nothing is written, and the UI shows the message of 9.1; a test per code and a test that no byte reaches a fake camera.
 16. **The camera fingerprint key** (`service:camera-fp-key`, 9.5) is a vault entry the service creates; losing the vault loses the key and
     every in-flight and recent change then fails `identity_changed` on its next apply or revert (safe, noisy, recoverable by a new
-    proposal), and each camera whose Baichuan or Dahua credential was refused gets **one** extra authentication (5.4), since every fingerprint
-    differs. The value is 64 lowercase hex characters; it is created by `serve` only when absent (under the 7.3 lock), and an unreadable vault or a malformed value
+    proposal), and each camera whose Baichuan or Dahua credential was refused stays off until an admin retry (5.4), since its fingerprint cannot be
+    checked; health shows `degraded: fingerprint_key_replaced` (9.5). The same rule covers a staging service with a copy of the production index and its own
+    vault. The value is 64 lowercase hex characters; it is created by `serve` only when absent (under the 7.3 lock), and an unreadable vault or a malformed value
     is `FingerprintKeyUnavailable`, never an overwrite.
 17. **A revert needs the camera to be lent** (9.1 rule 1; owner ruling): staging restored from a copy of a production index cannot revert a
     production change, and a production camera that was un-lent must be lent again first. A change cannot then be undone by Wardenlens
     while the camera is not lent; the message of 9.1 says so, and the setting can still be undone on the camera itself.
-18. **Superseded changes cannot be reverted on their own** (9.2 code 8): the owner reverts the latest change, which restores the earlier
-    `after` **and puts the earlier change back to `applied`** (so "each change can be reverted" holds, one step at a time, newest first).
-    A superseded row the owner pruned (`--older-than`, 9.5) is simply not restored.
+18. **Superseded changes cannot be reverted on their own** (9.2 code 8): the owner reverts the latest change, which restores the value before it
+    **and puts the earlier change back to `applied`** (so "each change can be reverted" holds, one step at a time, newest first).
+    **A superseded row the owner pruned (`--older-than`, 9.5) is lost for this:** the revert of its superseder succeeds and restores nothing more, so
+    Wardenlens cannot go further back. Accepted: only the owner's command prunes it, and keeping it would leave the cap without a remedy (9.5).
+    Test: apply B, apply C, prune B, revert C: `reverted`, the camera holds C's `before`, no row becomes `applied`, no error.
 19. **A flood of `failed` rows with `wrote = 1` keeps the journal full for up to 30 days** (9.5): the 1-day floor of the cap remedy covers
     `superseded` and `reverted` rows only. It needs an admin and real write attempts against lent cameras at no more than 120 an hour; accepted
     because a failed write is evidence, and lowering the floor for it is a one-line amendment if it ever happens.
@@ -1207,12 +1323,12 @@ criteria below**. Every task also carries ADR 0016 Decision 8's gate steps where
 | task (new ticket) | what this ADR fixes for it |
 |---|---|
 | core: `camera::change` and `vendor` | the types, ports and state table of 2 and 9.2 (eight states, `superseded` included with its one exit back to `applied` when its superseder is reverted; expiry at `now >= expires_at_ms`); `plan_drivers` and its catalogue tests 3.3 (a) to (e); `ConfigFeature::code`; the policy 9.1 as a pure function with one test per refusal and a mutation check for each (a removed `?`, a forced-true `allow_changes`), **and one test per (rule, operation) cell including (rule 1, revert) and (rule 4, revert)**; `VendorDescriptor` and its drift test (7.1: the 12-cell `Network` x `tls` x `Transport` enumeration); `mode_permits_vendor_accounts` as an exhaustive `match` with a table test; **the state-table test of 9.3a** (every state, failure code and action triple); `plan_drivers` with the `restreamed` input |
-| index: migrations | the DDL of 7.2 and 9.5 (one migration each, append-only), the partial unique index test (two `applying` rows for one camera refused), the structural triggers T0 to T8 of 9.5 with their obligations table (log update aborts; delete of a closed change's log row alone aborts; delete of a non-closed change or its log aborts; a reverted or expired row cannot be updated and a superseded one only back to `applied`; `failed` leaves only into `reverting` with `wrote = 1`; `updated_at_ms` monotonic with the writer storing `max(OLD, now)` and a backward-clock-step test; `wrote` only 0 to 1; `before_json`, `before_raw`, `camera_gen` and `host_fp` frozen once `wrote = 1`; the orphaned-camera rows), the `superseded` transition and its un-supersede in the revert transaction, the cap-remedy test (1-day and 30-day floors), and the prune (`prune(now, scope)`, 365 d with `wrote = 1`, 7 d with `wrote = 0`, log first) with the +/-1 ms test obligations of 9.5 **and the `serve` expiry sweep and automatic `wrote = 0` prune at start-up and every 24 h (multi-tick test)**, the `wrote`-based cap and `camera-changes prune`, the proposal rates of 9.6, `host_fp` and `wrote` columns, `vendor_pending`, `camera_generations` and its bump at every registry writer entry point, the `vendor_uses` cascade test (7.2), `camera_tls_pins`, `camera_driver_refusals` (5.4); **the SQL probes of the 9.5 obligations table (terminal log delete, `failed -> failed`, `wrote` 1 to 0, and the rest) as Rust tests, and the prune-gate tests**; a read-only open of an older index reports `NeedsMigration` |
+| index: migrations | the DDL of 7.2 and 9.5 (one migration each, append-only), the partial unique index test (two `applying` rows for one camera refused), the structural triggers T0 to T12 and the index `camera_changes_one_applied` of 9.5 with their obligations table (log update aborts; delete of a closed change's log row alone aborts; delete of a non-closed change or its log aborts; a reverted or expired row cannot be updated and a superseded one only back to `applied`; `failed` leaves only into `reverting` with `wrote = 1`; `updated_at_ms` monotonic with the writer storing `max(OLD, now)` and a backward-clock-step test; `wrote` only 0 to 1; the eight columns of T8 frozen once `wrote = 1`; an insert only as a proposal; the orphaned-camera rows), the `superseded` transition and its un-supersede in the revert transaction, the cap-remedy test (1-day and 30-day floors), and the prune (`prune(now, scope)`, 365 d with `wrote = 1`, 7 d with `wrote = 0`, log first) with the +/-1 ms test obligations of 9.5 **and the `serve` expiry sweep and automatic `wrote = 0` prune at start-up and every 24 h (multi-tick test)**, the `wrote`-based cap and `camera-changes prune`, the proposal rates of 9.6, `host_fp` and `wrote` columns, `vendor_pending`, `camera_generations` with its backfill and its bump at every registry writer entry point, the `vendor_uses` cascade test (7.2), `camera_tls_pins`, `camera_driver_refusals` (5.4); **the SQL probes of the 9.5 obligations table (terminal log delete, `failed -> failed`, `wrote` 1 to 0, the out-of-order apply, the recoveries under a newer change, the random search, `INSERT OR REPLACE` on each table, a pruned superseded row, `reverting -> failed(drifted)` with `wrote` kept, and the rest) as Rust tests, and the prune-gate tests**; a read-only open of an older index reports `NeedsMigration` |
 | `wardenlens-tls`: camera modes | section 6 in full (1 to 6) |
 | `wardenlens-baichuan` | 5.1: the protocol note first; the message subset, limits and timeouts as numbers; `SignalSource` with reset-on-reconnect; `CameraConfigurator` for `ServicePorts`; tests with a fake camera: a truncated frame, `body_len` over the cap + 1 (**Amended by #316**: the cap of the stage, not a fixed 1 MiB), an unknown message id, an XML bomb (depth 65, 4,097 elements), a flooding peer (65 frames/s), a refused login (no retry), a quiet connection then a dead one (liveness) |
 | `wardenlens-dahua` | 5.2: Digest (MD5 and SHA-256 vectors from RFC 7616; `auth-int`, `-sess`, `userhash` refused, Basic without the opt-in too (**amended by #318**); `stale=true` answered once), parser limits, liveness, the auxiliary-session lock (3.4), `CredentialsRefused` ends the session and the failed-authentication budget of 5.2 with the camera-credential fingerprint of 5.4 (no byte after a refusal while the fingerprint is unchanged, one attempt after a change or an admin retry) |
 | `wardenlens-tapo` | 5.3 and 6: the login budget (4 per 60 s counting every login, read-back reconnects and device-state reads included; propose plus apply fits, `vendor_rate_limited` before the CAS), handshake variants without RSA and **proof-first only** (`UnsupportedHandshake` for RSA and for hash-first, one test each), the lockout rule, limits, pinned transport; first features `privacy_mode`, `person_detection` |
-| cli: wiring | the driver registry from `plan_drivers`; **the camera-credential fingerprint and refusal rows of 5.4 and the admin retry route**; **`service:camera-fp-key` created only when absent under the 7.3 lock, with the unreadable-vault and malformed-value tests (`FingerprintKeyUnavailable`, never overwritten)**; `VendorAccountStore`, `VendorCredentials` (the order of 7.3 with one test per error variant, **a mutation that swaps (1) and (3) fails**) and `ChangeJournal` over vault and index; the **host fingerprint** (9.5) with the re-point test, the per-service vendor-account lock, `vendor_pending` and the start-up sweep (7.3, kill-point tests); start-up resolution of `applying`/`reverting` (9.3, it never writes, **never contacts a camera that rule 1 does not allow (a staging copy of a production index: zero connections)**, and a Tapo change outside `full` becomes `failed(vendor_unavailable)`); the mode check at the driver registry |
+| cli: wiring | the driver registry from `plan_drivers`; **the camera-credential fingerprint and refusal rows of 5.4 and the admin retry route**; **`service:camera-fp-key` created only when absent under the 7.3 lock, with the unreadable-vault and malformed-value tests (`FingerprintKeyUnavailable`, never overwritten) and the flag for a key created over existing fingerprints**; `VendorAccountStore`, `VendorCredentials` (the order of 7.3 with one test per error variant, **a mutation that swaps (1) and (3) fails**) and `ChangeJournal` over vault and index; the **host fingerprint** (9.5) with the re-point test, the per-service vendor-account lock, `vendor_pending` and the start-up sweep (7.3, kill-point tests); start-up resolution of `applying`/`reverting` (9.3, it never writes, `wrote = 0` is `failed(interrupted)` without a read, **never contacts a camera that rule 1 does not allow (a staging copy of a production index: zero connections)**, and a Tapo change outside `full` becomes `failed(vendor_unavailable)`); the mode check at the driver registry |
 | API: vendor and change routes | section 10, the route-table rows, the 409 codes, the seeded-secret leak test (7.5), the descriptor-driven UI test (7.4); `GET` never returns a value; **a mode loop: DELETE and GET of accounts and grants succeed in every mode, PUT is `409` outside `full`, on the real paths of section 10** |
 | catalogue: `cameras/tp-link/tapo-c110.toml` | its quirk "Wardenlens does not use that API" is replaced by the ADR 0012 text (local API used for settings with the vendor account, events stay ONVIF); **a `configurable = [...]` entry for each feature the Tapo task implements, the matching `ConfigFeature` variants (with `code`s) in core, and the `DriverKind -> [ConfigFeature]` table entry of 3.3 c**; the tests of 3.3 still pass |
 | UI: Settings, Vendor accounts and camera changes | rendered from the descriptors only; the preview diff, the confirm step, revert; no vendor name in a UI source file |

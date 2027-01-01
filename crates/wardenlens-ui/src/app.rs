@@ -20,16 +20,18 @@ use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::cameras_page::{CamerasReady, cameras_page};
+use crate::filter_page::filter_page;
 use crate::live::{LiveReady, live_page};
 use crate::own_password::MAYBE_CHANGED_AT_LOGIN;
 use crate::own_password_page::{first_password, own_password_page};
 use crate::preferences_owner::PreferencesOwner;
 use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
-use crate::routes::{Route, Section, SettingsView, resolve};
+use crate::routes::{Route, Section, SettingsView, filter_camera, resolve};
 use crate::session::{
-    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, after_question, answer_limit,
-    ask_before_login, authed_client_abortable, guard, has_edge_space, hooks,
+    Environment, LoginFailure, LogoutOutcome, SIGN_IN_ENDED, SessionState, ViewKey, after_question,
+    answer_limit, ask_before_login, authed_client_abortable, guard, has_edge_space, hooks,
+    sign_in_ended,
 };
 use crate::settings_page::{SettingsReady, settings_page};
 use crate::theme::Theme;
@@ -213,6 +215,26 @@ fn Root() -> impl IntoView {
             logout_failed.set(false);
         }
     });
+    // Whether the login page has to say why it is there: the user did not ask for it.
+    let is_leaving = RwSignal::new(false);
+    provide_context(Leaving(is_leaving));
+    let has_ended = RwSignal::new(false);
+    Effect::new(move |was: Option<ViewKey>| {
+        let now = current.get();
+        // The question before the login is no step of its own: what counts is the page before it and the answer.
+        if asking.get() {
+            return was.unwrap_or(now);
+        }
+        if was.as_ref() != Some(&now) {
+            has_ended.set(sign_in_ended(
+                was.as_ref(),
+                &now,
+                is_leaving.get_untracked(),
+            ));
+        }
+        is_leaving.set(false);
+        now
+    });
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     let on_login = Memo::new(move |_| route.get() == Route::Login);
     provide_readiness(state, route);
@@ -254,7 +276,7 @@ fn Root() -> impl IntoView {
                 }
                 ViewKey::Anonymous => {
                     if on_login.get() {
-                        view! { <LoginPage state doubt /> }.into_any()
+                        view! { <LoginPage state has_ended doubt /> }.into_any()
                     } else {
                         ().into_any()
                     }
@@ -353,7 +375,11 @@ pub(crate) fn reveal_password(
 /// The login form. The fields are read when the form is sent, never on `input`: a password manager can fill them in
 /// without that event (#919). The password field is cleared whatever the outcome; nothing is written to browser storage.
 #[component]
-fn LoginPage(state: RwSignal<SessionState>, doubt: RwSignal<bool>) -> impl IntoView {
+fn LoginPage(
+    state: RwSignal<SessionState>,
+    has_ended: RwSignal<bool>,
+    doubt: RwSignal<bool>,
+) -> impl IntoView {
     let username = NodeRef::<leptos::html::Input>::new();
     let password = NodeRef::<leptos::html::Input>::new();
     let shown = RwSignal::new(false);
@@ -408,6 +434,17 @@ fn LoginPage(state: RwSignal<SessionState>, doubt: RwSignal<bool>) -> impl IntoV
     view! {
         <main class="login">
             <h1>"Sign in to Wardenlens"</h1>
+            {move || {
+                has_ended
+                    .get()
+                    .then(|| {
+                        view! {
+                            <p id=hooks::LOGIN_ENDED role="status">
+                                {SIGN_IN_ENDED}
+                            </p>
+                        }
+                    })
+            }}
             {move || {
                 doubt
                     .get()
@@ -496,6 +533,10 @@ const fn icon(section: Section) -> &'static str {
 #[derive(Clone, Copy)]
 pub(crate) struct ArchiveMemory(pub(crate) RwSignal<Option<Return>>);
 
+/// Set while the user signs out ([`sign_in_ended`]).
+#[derive(Clone, Copy)]
+struct Leaving(RwSignal<bool>);
+
 #[component]
 fn Shell(
     state: RwSignal<SessionState>,
@@ -506,6 +547,10 @@ fn Shell(
     let location = use_location();
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     let settings_view = Memo::new(move |_| SettingsView::of(&location.pathname.get()));
+    let filter_of = {
+        let pathname = location.pathname;
+        Memo::new(move |_| filter_camera(&pathname.get()).map(str::to_owned))
+    };
     let memory = use_context::<ArchiveMemory>();
     // Made here, so that it outlives the pages and ends with the signed-in user (another identity rebuilds the shell).
     let preferences = PreferencesOwner::new(state);
@@ -547,7 +592,10 @@ fn Shell(
                     Route::Section(Section::Live) => live_page(state, preferences).into_any(),
                     Route::Section(Section::Recent) => recent_page(state).into_any(),
                     Route::Section(Section::Archive) => archive_page(state).into_any(),
-                    Route::Section(Section::Cameras) => cameras_page(state).into_any(),
+                    Route::Section(Section::Cameras) => match filter_of.get() {
+                        Some(camera) => filter_page(state, camera).into_any(),
+                        None => cameras_page(state).into_any(),
+                    },
                     Route::Section(Section::Settings) => {
                         match settings_view.get() {
                             SettingsView::Index => settings_page(state, preferences).into_any(),
@@ -570,6 +618,7 @@ pub(crate) struct SignOut {
     state: RwSignal<SessionState>,
     failed: RwSignal<bool>,
     confirmed: Option<SignedOut>,
+    leaving: Option<Leaving>,
 }
 
 impl SignOut {
@@ -579,6 +628,7 @@ impl SignOut {
             state,
             failed,
             confirmed: use_context::<SignedOut>(),
+            leaving: use_context::<Leaving>(),
         }
     }
 
@@ -587,12 +637,19 @@ impl SignOut {
             state,
             failed: logout_failed,
             confirmed: signed_out,
+            leaving,
         } = self;
+        let set_leaving = move |is_leaving| {
+            if let Some(Leaving(signal)) = leaving {
+                let _ = signal.try_set(is_leaving);
+            }
+        };
         // Without a session there is nothing to end (and no CSRF token to send).
         if state.get_untracked().csrf_token().is_none() {
             return;
         }
         logout_failed.set(false);
+        set_leaving(true);
         spawn_local(async move {
             // The one API entry reads the CSRF token now. On 403 csrf_failed it fetches the bootstrap once and hands it to
             // the session; the logout is not replayed (ADR 0009 section 3.2), so the failure is shown and the next click
@@ -608,7 +665,10 @@ impl SignOut {
                     state.set(SessionState::Anonymous);
                 }
                 LogoutOutcome::SignedOut => {}
-                LogoutOutcome::Failed => logout_failed.set(true),
+                LogoutOutcome::Failed => {
+                    set_leaving(false);
+                    logout_failed.set(true);
+                }
             }
         });
     }

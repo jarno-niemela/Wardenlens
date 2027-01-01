@@ -236,6 +236,17 @@ pub enum IndexError {
         /// What was being done.
         op: &'static str,
     },
+    /// `COMMIT` failed, so it is not known whether the change is stored. Only
+    /// [`Index::save_mask_areas`](crate::Index::save_mask_areas) and
+    /// [`Index::make_event_real`](crate::Index::make_event_real) tell it from the failures before it, which
+    /// change nothing.
+    #[error("{op}: the commit failed: {code:?}")]
+    CommitFailed {
+        /// What was being done.
+        op: &'static str,
+        /// The SQLite result code, if any.
+        code: Option<ErrorCode>,
+    },
     /// A segment with the same camera and start time exists.
     #[error("a segment with this camera and start time already exists")]
     Duplicate,

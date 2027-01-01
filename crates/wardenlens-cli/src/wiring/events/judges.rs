@@ -1,5 +1,6 @@
 //! The engine's side of the judges of `motion` events (ADR 0017 section 6): what a judge sends the engine,
-//! what the engine tells it, and the two queues between them.
+//! what the engine tells it, and the two queues between them. A user's word on an event ([`super::review`]) comes in the
+//! same queue, so that the engine sees one order of verdicts.
 //!
 //! **The engine never waits for a judge.** When one of the queues is full:
 //!
@@ -18,8 +19,9 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
-    Change, Engine, EventId, EventSources, OpenTimes, Transition, Verdict,
+    Change, Engine, Event, EventId, EventSources, OpenTimes, Transition, Verdict,
 };
+use wardenlens_core::motion::Judgement;
 use wardenlens_core::time::MonoMs;
 
 /// The openings and closings that wait for one judge.
@@ -40,12 +42,16 @@ pub(crate) enum FromJudge {
     /// Video of `camera` arrives again after a silence. This does not come from the judge, which may be the one that
     /// hangs.
     VideoArrives { camera: CameraId },
-    /// A verdict on an event of `camera`. `is_complete`: its video is lost, and the evidence up to there is complete.
+    /// What the judge says of an event of `camera`.
     Judged {
         camera: CameraId,
-        id: EventId,
-        verdict: Verdict,
-        is_complete: bool,
+        judgement: Judgement,
+    },
+    /// Not from a judge: a user said that this event is no false alarm, and this is how it is stored now.
+    MadeReal {
+        event: Event,
+        /// Whether that changed the store; if not, everybody has heard of it.
+        is_change: bool,
     },
 }
 

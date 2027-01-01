@@ -186,6 +186,21 @@ impl SettingsView {
     }
 }
 
+/// The last segment of [`filter_path`].
+const FILTER_SEGMENT: &str = "filter";
+
+/// The camera id of the page with the false-alarm filter of a camera, `/cameras/<id>/filter` (task #912), or `None` for any
+/// other path. The same rules as [`fullscreen_camera`]; the page says so if no camera has the id.
+pub fn filter_camera(path: &str) -> Option<&str> {
+    let (id, last) = path.strip_prefix("/cameras/")?.split_once('/')?;
+    (last == FILTER_SEGMENT && is_valid_segment(id)).then_some(id)
+}
+
+/// The path of the page with the false-alarm filter of camera `id`, or `None` when `id` is not a valid path segment.
+pub fn filter_path(id: &str) -> Option<String> {
+    is_valid_segment(id).then(|| format!("{}/{id}/{FILTER_SEGMENT}", Section::Cameras.path()))
+}
+
 /// The query key that carries the recorded playback time of the full-screen view (task #309).
 pub const PLAYBACK_KEY: &str = "t";
 
@@ -519,6 +534,41 @@ mod tests {
             &format!("/archive/{}", "a".repeat(65)),
         ] {
             assert_eq!(archive_camera(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn the_filter_path_names_one_valid_camera_and_round_trips() {
+        assert_eq!(
+            filter_path("cam-a").as_deref(),
+            Some("/cameras/cam-a/filter")
+        );
+        for id in ["cam-a", "filter", "a.b_c~d:e+f", &"a".repeat(64)] {
+            let path = filter_path(id).expect("valid");
+            assert_eq!(filter_camera(&path), Some(id));
+            assert_eq!(resolve(&path), Route::Section(Section::Cameras));
+        }
+        for id in ["", "..", "a/b", "a b", "%2e", "a?t=1", &"a".repeat(65)] {
+            assert_eq!(filter_path(id), None, "{id:?}");
+        }
+        for path in [
+            "",
+            "/cameras",
+            "/cameras/",
+            "/cameras/cam-a",
+            "/cameras/filter",
+            "/cameras/cam-a/",
+            "/cameras/cam-a/filter/",
+            "/cameras/cam-a/filter/x",
+            "/cameras/cam-a/Filter",
+            "/cameras/cam-a/filters",
+            "/cameras//filter",
+            "/cameras/../filter",
+            "/cameras/a b/filter",
+            "/live/cam-a/filter",
+            "cameras/cam-a/filter",
+        ] {
+            assert_eq!(filter_camera(path), None, "{path:?}");
         }
     }
 

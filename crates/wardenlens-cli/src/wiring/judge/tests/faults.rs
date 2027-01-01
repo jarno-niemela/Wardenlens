@@ -134,9 +134,6 @@ async fn a_verdict_after_the_deadline_changes_nothing() {
 /// noticed the time yet.
 #[tokio::test(start_paused = true)]
 async fn a_verdict_that_waited_too_long_is_refused() {
-    let filtered = wardenlens_core::events::Verdict::Filtered(
-        wardenlens_core::events::FilterReason::UsualMotion,
-    );
     let mut world = World::new().await;
     let engine = world.service.judges().clone();
     world.starts();
@@ -146,9 +143,11 @@ async fn a_verdict_that_waited_too_long_is_refused() {
         }
         let message = FromJudge::Judged {
             camera: cam("cam-a"),
-            id: EventId::new(1).unwrap(),
-            verdict: filtered,
-            is_complete: false,
+            judgement: Judgement {
+                event: EventId::new(1).unwrap(),
+                finding: wardenlens_core::motion::Finding::UsualMotion,
+                is_complete: false,
+            },
         };
         engine.send(message).await.unwrap();
         world.nothing(1).await;

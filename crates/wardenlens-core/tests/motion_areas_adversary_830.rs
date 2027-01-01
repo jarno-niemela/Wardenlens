@@ -30,11 +30,12 @@ fn everything_learned(block: u32) -> MotionMask {
     let mut bytes = MotionMask::new().to_bytes();
     assert_eq!(bytes.len(), MASK_BYTES);
     bytes[4..8].copy_from_slice(&block.to_le_bytes());
-    for cell in bytes[16..].chunks_mut(25) {
+    for cell in bytes[16..].chunks_mut(26) {
         cell[1] = 0x01; // one hour, two blocks ago
         cell[22] = 9; // 9 cells
         cell[23] = 2;
         cell[24] = 0x80;
+        cell[25] = 2;
     }
     seal(&mut bytes, 12);
     MotionMask::from_bytes(&bytes).unwrap()

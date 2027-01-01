@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
-    Arrival, Engine, EngineCounters, EngineInput, EventId, EventSource, SourceItem,
+    Arrival, Engine, EngineCounters, EngineInput, Event, EventId, EventSource, SourceItem,
+    Transition,
 };
 use wardenlens_core::time::{Clock, MonoMs, MonotonicClock};
 
@@ -93,8 +94,12 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
                     Some(EngineInput::VideoArrives { camera, at: now() })
                 }
                 // Not the time of the evidence: a verdict that waited here must meet its deadline.
-                FromJudge::Judged { camera, id, verdict, is_complete: complete } => {
-                    Some(EngineInput::Judged { id, camera, verdict, complete, at: now() })
+                FromJudge::Judged { camera, judgement } => {
+                    Some(judgement.input(camera, now()))
+                }
+                FromJudge::MadeReal { event, is_change } => {
+                    steps.made_real(event, is_change, now());
+                    None
                 }
             },
             _ = ticker.tick() => {
@@ -106,7 +111,9 @@ pub(crate) async fn run<W: Clock, M: MonotonicClock>(
             },
         };
         match input {
-            Some(input @ EngineInput::Judged { id, .. }) => steps.judged(id, input, now().mono),
+            Some(input @ (EngineInput::Judged { id, .. } | EngineInput::FilterOff { id, .. })) => {
+                steps.judged(id, input, now().mono);
+            }
             Some(input) => steps.step(input, now().mono),
             None => {}
         }
@@ -136,10 +143,30 @@ impl Steps {
     fn step(&mut self, input: EngineInput, now: MonoMs) {
         let mut out = Vec::new();
         self.engine.step(input, &mut out);
+        self.after(out, now);
+    }
+
+    /// What follows a step that was taken at `now`.
+    fn after(&mut self, out: Vec<Transition>, now: MonoMs) {
         // Before the next step: the engine knows a closed event for a while only.
         self.judges.tell(&self.engine, &out, now);
         self.hub.publish(out);
         report(self.engine.counters(), &mut self.seen);
+    }
+
+    /// A user has said that `event` is real, and the store has it so; `is_change` if it had not before.
+    fn made_real(&mut self, event: Event, is_change: bool, at: Arrival) {
+        let mut out = Vec::new();
+        let only_stored = if is_change {
+            self.engine.made_real(event, at, &mut out)
+        } else {
+            self.engine.real_if_held(&event, at, &mut out);
+            None
+        };
+        self.after(out, at.mono);
+        if let Some(t) = only_stored {
+            self.hub.announce(t);
+        }
     }
 
     /// The step of a verdict on event `id`. The judge has logged it before the engine decides, so a verdict that comes

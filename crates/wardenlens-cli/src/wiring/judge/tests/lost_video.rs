@@ -94,7 +94,7 @@ async fn an_event_of_the_analysis_is_shown_when_the_evidence_is_not_complete() {
                 }
             }
             "bird" => world.play(&bird(plant(10))).await,
-            "judge ends" => world.judges.0[0].1.abort(),
+            "judge ends" => world.judges.tasks[0].1.abort(),
             _ => {}
         }
         world.nothing(1_800).await;
@@ -259,11 +259,9 @@ impl Desk {
     fn words(&mut self) -> Vec<(&'static str, bool)> {
         let told = self.told().into_iter();
         let words = told.filter_map(|message| match message {
-            FromJudge::Judged {
-                verdict,
-                is_complete,
-                ..
-            } => Some((verdict.as_str(), is_complete)),
+            FromJudge::Judged { judgement, .. } => {
+                Some((judgement.verdict().as_str(), judgement.is_complete))
+            }
             _ => None,
         });
         words.collect()
@@ -285,17 +283,11 @@ impl Desk {
     fn complete(&mut self) -> usize {
         let told = self.told();
         for message in &told {
-            let FromJudge::Judged {
-                id,
-                verdict,
-                is_complete,
-                ..
-            } = message
-            else {
+            let FromJudge::Judged { judgement, .. } = message else {
                 panic!("{message:?}");
             };
-            assert!(*is_complete && id.get() == 7);
-            assert!(matches!(verdict, Verdict::Filtered(_)));
+            assert!(judgement.is_complete && judgement.event.get() == 7);
+            assert!(matches!(judgement.verdict(), Verdict::Filtered(_)));
         }
         told.len()
     }

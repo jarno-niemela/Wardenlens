@@ -6,6 +6,13 @@ use super::constants::{NEGLIGIBLE_LEVEL, PIXEL_CHANGE, PIXELS};
 use super::grid::{CellSet, per_cell};
 use super::median::median;
 
+/// A level of the running average after it took over the share `rate` of its
+/// `difference` to the current frame.
+pub(super) fn learned(average: f32, difference: f32, rate: f32) -> f32 {
+    let level = average + rate * difference;
+    if level < NEGLIGIBLE_LEVEL { 0.0 } else { level }
+}
+
 /// The running average of the pictures of one camera.
 ///
 /// The values are averages of bytes, so they stay between 0 and 255 and are
@@ -56,8 +63,7 @@ impl Background {
         let pixels = self.average.iter_mut().zip(levels);
         for (difference, (average, now)) in self.difference.iter_mut().zip(pixels) {
             *difference = now - *average;
-            let level = *average + rate * *difference;
-            *average = if level < NEGLIGIBLE_LEVEL { 0.0 } else { level };
+            *average = learned(*average, *difference, rate);
         }
         self.ordered.copy_from_slice(&self.difference);
         let median = median(&mut self.ordered);

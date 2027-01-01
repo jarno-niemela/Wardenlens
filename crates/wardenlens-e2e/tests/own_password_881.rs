@@ -127,9 +127,32 @@ async fn a_user_with_a_generated_password_gets_the_form_first_and_goes_on_after_
 async fn the_form_that_comes_first_lets_the_user_sign_out() {
     with(generated(), async |f| {
         log_in_at(f, "/cameras", "viewer-1", "own-password").await;
+        // A sign-out that fails is no sign-out: a login that ends later is announced.
+        f.world().answer_503_on(SESSION);
+        tap(f, "#logout-button").await;
+        f.wait_for("!!document.getElementById('logout-error')")
+            .await
+            .unwrap();
+        f.world().stop_answering_503_on(SESSION);
+        f.world().end_sessions();
+        fill_in(f, password(), NEW, NEW).await;
+        tap(f, "#own-password-submit").await;
+        ready(f, "login").await;
+        assert!(text(f, "#login-ended").await.contains("has ended"));
+        hooked::log_in(f, "viewer-1", password()).await;
+        ready(f, "own-password").await;
         tap(f, "#logout-button").await;
         ready(f, "login").await;
+        assert_eq!(text(f, "#login-ended").await, "");
         assert_eq!(f.world().session_count(), 0);
+        // The next login that ends by itself is announced again.
+        hooked::log_in(f, "viewer-1", password()).await;
+        ready(f, "own-password").await;
+        f.world().end_sessions();
+        fill_in(f, password(), NEW, NEW).await;
+        tap(f, "#own-password-submit").await;
+        ready(f, "login").await;
+        assert!(text(f, "#login-ended").await.contains("has ended"));
     })
     .await;
 }
@@ -294,7 +317,9 @@ async fn a_change_whose_cookie_is_lost_too_leads_to_a_login_that_says_so() {
         }
         eval(f, "wl.release()").await;
         ready(f, "login").await;
+        // Beside the line that says why the login is there.
         assert_eq!(text(f, "#login-notice").await, NOTICE);
+        assert!(text(f, "#login-ended").await.contains("has ended"));
         assert_eq!(sent(f, "POST", CHANGE).await.len(), 1);
         hooked::log_in(f, "viewer-1", NEW).await;
         ready(f, "settings").await;

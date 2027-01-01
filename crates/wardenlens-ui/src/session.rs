@@ -29,6 +29,8 @@ pub mod hooks {
     pub const LOGIN_ERROR: &str = "login-error";
     /// Says at the login that an own password change may have been made (#881), present only then.
     pub const LOGIN_NOTICE: &str = "login-notice";
+    /// The line that says why a signed-in user is asked again, present only then.
+    pub const LOGIN_ENDED: &str = "login-ended";
     /// The "sign-in unavailable" notice (the permanent 503 stand-in of ADR 0009 #447).
     pub const SIGNIN_UNAVAILABLE: &str = "signin-unavailable";
     /// The notice shown when the session could not be read for another reason, with a manual retry button.
@@ -55,6 +57,7 @@ pub mod hooks {
         LOGIN_SUBMIT,
         LOGIN_ERROR,
         LOGIN_NOTICE,
+        LOGIN_ENDED,
         SIGNIN_UNAVAILABLE,
         SESSION_FAILED,
         SESSION_RETRY,
@@ -174,6 +177,19 @@ pub enum ViewKey {
         /// The user sees only the form for their own password.
         must_change_password: bool,
     },
+}
+
+/// What the login page says to a user who was signed in a moment ago and did not ask to leave.
+pub const SIGN_IN_ENDED: &str = "Your sign-in has ended. Sign in again to go on where you were.";
+
+/// Whether the login page says [`SIGN_IN_ENDED`] when the view changes from `was` to `now`. `is_leaving`: the user has asked to
+/// sign out.
+#[must_use]
+pub const fn sign_in_ended(was: Option<&ViewKey>, now: &ViewKey, is_leaving: bool) -> bool {
+    matches!(
+        (was, now),
+        (Some(ViewKey::Active { .. }), ViewKey::Anonymous)
+    ) && !is_leaving
 }
 
 /// What the UI knows about the session.
@@ -1178,6 +1194,20 @@ mod tests {
         // Anonymous on the login page stays; signed in elsewhere stays.
         assert_eq!(guard(&SessionState::Anonymous, "/login", None), None);
         assert_eq!(guard(&active(), "/live", None), None);
+    }
+
+    #[test]
+    fn only_a_sign_in_that_ended_by_itself_is_announced() {
+        let was = active().view_key();
+        let others = [ViewKey::Loading, ViewKey::Unavailable, ViewKey::Failed];
+        assert!(sign_in_ended(Some(&was), &ViewKey::Anonymous, false));
+        assert!(!sign_in_ended(Some(&was), &ViewKey::Anonymous, true));
+        assert!(!sign_in_ended(Some(&was), &was, false));
+        assert!(!sign_in_ended(None, &ViewKey::Anonymous, false));
+        for other in &others {
+            assert!(!sign_in_ended(Some(other), &ViewKey::Anonymous, false));
+            assert!(!sign_in_ended(Some(&was), other, false));
+        }
     }
 
     #[test]

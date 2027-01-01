@@ -18,11 +18,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::broadcast;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
-    Event, EventFeed, EventId, EventSubscribe, FeedError, Subscription, Transition,
+    Event, EventFeed, EventId, EventSubscribe, FeedError, Subscription, Transition, VerdictCounts,
 };
 
 use super::queue::{QueueCounters, WriteQueue};
-use super::tally::{Tally, VerdictCounts};
+use super::tally::Tally;
 
 /// The broadcast's capacity, in transitions (ADR 0007 section 6).
 pub(crate) const BROADCAST_CAPACITY: usize = 4_096;
@@ -44,6 +44,8 @@ pub(crate) struct Hub {
     inner: Mutex<Inner>,
     /// Wakes the writer when a step queued something (a stored permit, so no wake is missed).
     wake: tokio::sync::Notify,
+    /// Wakes whoever waits in [`Hub::written`].
+    finished: tokio::sync::Notify,
 }
 
 impl Hub {
@@ -65,6 +67,7 @@ impl Hub {
                 tx: Some(tx),
             }),
             wake: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
         }
     }
 
@@ -110,6 +113,43 @@ impl Hub {
     /// Ends every feed: they see `Closed` after the transitions already sent.
     pub(crate) fn close(&self) {
         self.lock().tx = None;
+        self.finished.notify_waiters();
+    }
+
+    /// Whether event `id` is open.
+    pub(crate) fn is_open(&self, id: EventId) -> bool {
+        self.lock().open.contains_key(&id)
+    }
+
+    /// Tells the subscribers of `t`, a change of a closed event that is stored already. The open set does not change and
+    /// nothing is queued.
+    pub(crate) fn announce(&self, t: Transition) {
+        let mut g = self.lock();
+        g.seq = t.seq;
+        g.tally.correct(&t.event);
+        if let Some(tx) = &g.tx {
+            let _ = tx.send(t);
+        }
+    }
+
+    /// Waits until no write of event `id` is queued or under way. `false` if the hub closes before.
+    pub(crate) async fn written(&self, id: EventId) -> bool {
+        loop {
+            let finished = self.finished.notified();
+            tokio::pin!(finished);
+            // From here on no wake is missed.
+            finished.as_mut().enable();
+            {
+                let g = self.lock();
+                if !g.queue.holds(id) {
+                    return true;
+                }
+                if g.tx.is_none() {
+                    return false;
+                }
+            }
+            finished.await;
+        }
     }
 
     /// Takes up to `n` queued transitions for the writer.
@@ -120,6 +160,7 @@ impl Hub {
     /// The writer reports a batch committed or dropped.
     pub(crate) fn finish(&self, ids: impl IntoIterator<Item = EventId>) {
         self.lock().queue.finish(ids);
+        self.finished.notify_waiters();
     }
 
     /// Entries waiting in the write queue.

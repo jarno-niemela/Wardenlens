@@ -342,11 +342,11 @@ impl Status {
             Self::Imported => "imported".to_owned(),
             Self::Updated => "updated".to_owned(),
             Self::UpdatedWithoutMask => {
-                "updated; its motion mask was dropped (address or stream changed), so it learns again"
+                "updated; its motion mask was dropped (address or stream changed), so it learns again; areas drawn by hand are gone, and its filter is on again if it was off"
                     .to_owned()
             }
             Self::Repaired => {
-                "updated; its stored address could not be decrypted and was replaced, so it learns its usual motion again"
+                "updated; its stored address could not be decrypted and was replaced, so it learns its usual motion again; areas drawn by hand are gone, and its filter is on again if it was off"
                     .to_owned()
             }
             Self::Skipped(why) => format!("skipped: {}", why.text()),

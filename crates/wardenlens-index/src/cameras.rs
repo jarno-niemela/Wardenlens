@@ -127,6 +127,14 @@ pub struct Registration {
     pub(crate) number: i64,
 }
 
+impl Registration {
+    /// What tells it from every other one of the camera: a random number that means nothing by itself.
+    #[must_use]
+    pub const fn number(&self) -> i64 {
+        self.number
+    }
+}
+
 /// What a change of a camera did to its stored motion mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskFate {

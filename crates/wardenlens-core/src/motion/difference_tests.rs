@@ -5,42 +5,9 @@
     reason = "test code over synthetic data; an overflow is a failing test"
 )]
 
+use super::eyes::{Camera, Eye, NOTHING, even_person, near_the_limits};
 use super::scene::{Dice, Picture, block};
 use super::*;
-use crate::events::Arrival;
-use crate::time::{DurationMs, MonoMs, UnixMs};
-
-const NOTHING: CellSet = CellSet::EMPTY;
-
-/// A method with the pictures it is shown.
-struct Eye<M> {
-    method: M,
-    smooth: Smooth,
-}
-
-impl<M: Method + Default> Eye<M> {
-    fn new() -> Self {
-        Self {
-            method: M::default(),
-            smooth: Smooth::new(),
-        }
-    }
-
-    fn see(&mut self, picture: &Picture, order: Order) -> CellSet {
-        self.smooth.advance(picture.frame().luma());
-        self.method.step(&self.smooth, order)
-    }
-
-    /// The cells of the last of `pictures`; the first one is a start.
-    fn see_all(pictures: &[Picture]) -> CellSet {
-        let mut eye = Self::new();
-        let mut cells = eye.see(&pictures[0], Order::Start);
-        for picture in &pictures[1..] {
-            cells = eye.see(picture, Order::Steady);
-        }
-        cells
-    }
-}
 
 /// 3x3 cells of one level on grey 100.
 fn patch(level: u8) -> Picture {
@@ -152,23 +119,6 @@ fn only_the_new_place_moves_and_not_the_one_that_was_left() {
     }
 }
 
-/// Pictures that differ by about as much as the limit, in areas of about as
-/// many pixels as the other limit.
-fn near_the_limits(dice: &mut Dice) -> Picture {
-    let mut picture = Picture::flat(100);
-    let even = i8::try_from(dice.roll(41)).unwrap() - 20;
-    for y in (0..240).step_by(5) {
-        for x in (0..320).step_by(5) {
-            if dice.roll(2) == 0 {
-                let level = u8::try_from(80 + dice.roll(41)).unwrap();
-                let [width, height] = [(); 2].map(|()| usize::try_from(1 + dice.roll(8)).unwrap());
-                picture.fill(x, y, width, height, level);
-            }
-        }
-    }
-    picture.brighter(even)
-}
-
 /// The rule as ADR 0019 writes it down, with all frames kept.
 fn by_the_book(now: &[f32], last: &[f32], earlier: &[f32]) -> CellSet {
     let moves = |before: &[f32]| -> Vec<bool> {
@@ -250,59 +200,6 @@ fn a_reseed_is_a_start_with_the_picture_of_the_light_step() {
     assert!(moved > 100, "{moved}");
 }
 
-/// A detector and its rules at every sensitivity, fed at 5 frames per second.
-struct Camera<M> {
-    detector: Detector<M>,
-    rules: [MotionRules; 3],
-    /// How often each of the rules began an event.
-    starts: [u32; 3],
-    ms: u64,
-}
-
-const SENSITIVITIES: [Sensitivity; 3] = [Sensitivity::Low, Sensitivity::Medium, Sensitivity::High];
-
-impl<M: Method + Default> Camera<M> {
-    /// Past the warm-up in front of `picture`.
-    fn at(picture: &Picture) -> Self {
-        let mut camera = Self {
-            detector: Detector::new(),
-            rules: [(); 3].map(|()| MotionRules::new(DurationMs::from_secs(5))),
-            starts: [0; 3],
-            ms: 0,
-        };
-        for _ in 0..25 {
-            assert_eq!(camera.see(picture), Err(None));
-        }
-        camera
-    }
-
-    /// The active cells, or what the frame is instead: a light step or, without
-    /// one, a warm-up.
-    fn see(&mut self, picture: &Picture) -> Result<CellSet, Option<StepCause>> {
-        self.ms += 200;
-        let arrival = Arrival {
-            wall: UnixMs::new(1_700_000_000_000 + i64::try_from(self.ms).unwrap()).unwrap(),
-            mono: MonoMs::from_millis(self.ms),
-        };
-        let time = FrameTime {
-            media: DurationMs::from_millis(self.ms),
-            arrival: arrival.mono,
-        };
-        let report = self.detector.push(picture.frame(), time);
-        let rules = self.rules.iter_mut().zip(SENSITIVITIES);
-        for ((rules, sensitivity), starts) in rules.zip(&mut self.starts) {
-            let mut out = Vec::new();
-            rules.observe(&report, arrival, sensitivity, &mut out);
-            *starts += u32::from(out.iter().any(|s| matches!(s, MotionSignal::Active(_))));
-        }
-        match report.activity {
-            Activity::WarmingUp => Err(None),
-            Activity::LightStep(step) => Err(Some(step.cause)),
-            Activity::Valid(frame) => Ok(*frame.cells()),
-        }
-    }
-}
-
 /// Whoever switched the lamp on is seen in the first frame after it, also where
 /// they are as much brighter than the dark picture as most of the lit one: that
 /// picture is not compared any more.
@@ -365,20 +262,6 @@ fn each_sensitivity_starts_an_event_from_its_own_size() {
         }
         assert_eq!(camera.starts, starts, "{cells}");
     }
-}
-
-/// Somebody in an even coat, 24x60 pixels and `contrast` levels darker than the
-/// wall, after a way of `way` hundredths of a pixel. A pixel at the edge is as
-/// dark as the share of it that is covered, as a lens shows it.
-fn even_person(contrast: usize, way: usize) -> Picture {
-    let mut picture = Picture::flat(160);
-    let (left, right) = (6_000 + way, 6_000 + way + 2_400);
-    for x in left / 100..=right / 100 {
-        let covered = right.min(100 * x + 100).saturating_sub(left.max(100 * x));
-        let level = 160 - (contrast * covered + 50) / 100;
-        picture.fill(x, 90, 1, 60, u8::try_from(level).unwrap());
-    }
-    picture
 }
 
 /// Its known weakness: slow movement. An edge of `contrast` levels that moves by

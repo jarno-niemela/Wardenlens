@@ -385,7 +385,7 @@ pub(crate) fn learn_again(
         .ok_or(CameraCmdError::NotFound)?;
     let result = match index.forget_view(&id).map_err(CameraCmdError::Index)? {
         MaskFate::Dropped => {
-            "what was learned of its usual motion and the areas drawn by hand were deleted"
+            "what was learned of its usual motion and the areas drawn by hand were deleted, and its filter is on again if it was off"
         }
         MaskFate::Kept => "nothing was stored of its usual motion",
     };

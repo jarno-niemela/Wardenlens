@@ -75,6 +75,8 @@ pub(crate) fn install(cdp: &Cdp, layers: &Layers, adopted: &str) -> Ready {
     cdp.on_event("Network.loadingFinished", move |ev| m.request_ended(ev));
     let m = monitor.clone();
     cdp.on_event("Network.loadingFailed", move |ev| m.request_ended(ev));
+    let m = monitor.clone();
+    cdp.on_event("Page.frameNavigated", move |ev| m.navigated(ev));
     let m = monitor;
     cdp.on_event("Target.detachedFromTarget", move |ev| m.detached(ev));
     rx
@@ -172,6 +174,26 @@ impl Monitor {
             id,
             text(&ev.params, &["request", "url"]),
             text(&ev.params, &["type"]),
+        );
+        self.layers.in_flight().sent_by(
+            session,
+            id,
+            text(&ev.params, &["frameId"]),
+            text(&ev.params, &["loaderId"]),
+        );
+    }
+
+    /// `Page.frameNavigated`: a new document is there, and the requests of the one before it never say that they ended.
+    fn navigated(&self, ev: &Event) {
+        let (Some(session), Some(frame)) = (ev.session_id.as_deref(), ev.params.get("frame"))
+        else {
+            return;
+        };
+        self.layers.in_flight().navigated(
+            session,
+            text(frame, &["id"]),
+            text(frame, &["loaderId"]),
+            frame.get("parentId").is_none(),
         );
     }
 

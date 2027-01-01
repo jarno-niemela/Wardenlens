@@ -37,8 +37,10 @@ use leptos_router::NavigateOptions;
 use leptos_router::hooks::use_navigate;
 
 use crate::api::client::ApiError;
-use crate::api::ops::{LIST_CAMERAS, LIST_EVENTS};
-use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
+use crate::api::ops::{LIST_CAMERAS, LIST_EVENTS, SET_EVENT_VERDICT};
+use crate::api::types::{
+    CameraDto, CameraList, EventDto, EventList, UserVerdict, VerdictRequest, VerdictResponse,
+};
 use crate::event_link::EventLink;
 use crate::event_stream::LinkState;
 use crate::event_stream::Step;
@@ -47,12 +49,15 @@ use crate::recent::{
     Query, REPEAT_REQUERY_MS, Range, Requeries, RequeryEnd, Rereads, Show, card_href,
     duration_text, kind_label, recent_data_ready, requery_end, start_text, unsettled,
 };
+use crate::review::{self, Correction, is_offered, mask_link};
 use crate::session::{
     SessionState, authed_client, end_session_from, recheck_session, session_token,
 };
 use crate::tiles::Load;
 use crate::verdict::{Verdict, mark_text};
-use crate::web::{ViewObserver, after_frames, near_viewport, now_ms, sleep_ms};
+use crate::web::{
+    ViewObserver, after_frames, focus_in_place, has_focus, near_viewport, now_ms, sleep_ms,
+};
 
 /// The Recent page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its first
 /// data load has rendered (the first page answered, the camera list answered).
@@ -756,7 +761,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
                     each=move || ctx.feed.with(|f| f.cards().to_vec())
                     // The event, not its state: a card that changes keeps its element, and so the keyboard focus.
                     key=|event| (event.id, event.started_at, event.camera.clone())
-                    children=move |event| view! { <Card event feed=ctx.feed cameras /> }
+                    children=move |event| view! { <Card event ctx cameras /> }
                 />
             </ul>
             <div class="recent-sentinel" id="recent-sentinel" node_ref=sentinel></div>
@@ -800,10 +805,17 @@ fn camera_name(cameras: &[CameraDto], id: &str) -> String {
         .map_or_else(|| id.to_owned(), |c| c.display_name.clone())
 }
 
+/// The element id of the text of the card of event `id`.
+fn text_id(id: u64) -> String {
+    format!("event-text-{id}")
+}
+
 /// One event: a link to its clip when its camera and time allow one, otherwise the same card without a link.
 #[component]
-fn Card(event: EventDto, feed: RwSignal<Feed>, cameras: RwSignal<Vec<CameraDto>>) -> impl IntoView {
+fn Card(event: EventDto, ctx: Ctx, cameras: RwSignal<Vec<CameraDto>>) -> impl IntoView {
     let navigate = use_navigate();
+    let feed = ctx.feed;
+    let link = NodeRef::<leptos::html::A>::new();
     let href = card_href(&event);
     let id = event.id;
     let started = event.started_at;
@@ -830,7 +842,7 @@ fn Card(event: EventDto, feed: RwSignal<Feed>, cameras: RwSignal<Vec<CameraDto>>
         };
         view! {
             <span class="event-thumb" aria-hidden="true" data-kind=kind></span>
-            <span class="event-text">
+            <span class="event-text" id=text_id(id)>
                 <span class="event-camera">{name}</span>
                 <span class="event-kind">{kind_text}</span>
                 <span class="event-start">{start}</span>
@@ -863,7 +875,7 @@ fn Card(event: EventDto, feed: RwSignal<Feed>, cameras: RwSignal<Vec<CameraDto>>
                 );
             };
             view! {
-                <a class="event-link" href=href data-hook="event-link" on:click=on_click>
+                <a class="event-link" href=href data-hook="event-link" node_ref=link on:click=on_click>
                     {body}
                 </a>
             }
@@ -880,6 +892,114 @@ fn Card(event: EventDto, feed: RwSignal<Feed>, cameras: RwSignal<Vec<CameraDto>>
             data-started-at=started
         >
             {inner}
+            <Review now ctx link />
         </li>
+    }
+}
+
+/// What an admin can do about a false alarm, under its card: say that it is none, and see what the camera has learned.
+#[component]
+fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl IntoView {
+    let correction = RwSignal::new(Correction::default());
+    let offered = Memo::new(move |_| {
+        ctx.session.with(|s| match s {
+            SessionState::Active(user) => now.with(|e| is_offered(&user.role, e)),
+            _ => false,
+        })
+    });
+    let button_ref = NodeRef::<leptos::html::Button>::new();
+    let had_focus = StoredValue::new(false);
+    // The button goes when the event is no false alarm any more, maybe before the answer: the socket can be faster. If it had the
+    // focus, the keyboard goes on from the card then, not from the top of the page.
+    Effect::new(move |_| {
+        if !offered.get()
+            && had_focus.get_value()
+            && let Some(link) = link.get_untracked()
+        {
+            focus_in_place(&link);
+        }
+    });
+    let on_click = move |_| {
+        if correction.get_untracked() != Correction::Saving {
+            correction.set(Correction::Saving);
+            spawn_local(correct(ctx, now.with_untracked(|e| e.id), correction));
+        }
+    };
+    let button = move || {
+        let is_offered = offered.get();
+        // The last moment before the button goes.
+        let has = !is_offered && button_ref.get_untracked().is_some_and(|b| has_focus(&b));
+        had_focus.set_value(has);
+        is_offered.then(|| {
+            let (id, camera) = now.with_untracked(|e| (e.id, e.camera.clone()));
+            view! {
+                <button
+                    type="button"
+                    node_ref=button_ref
+                    data-hook="event-real"
+                    // The button of which card: a screen reader reads the text of the card with it.
+                    aria-describedby=text_id(id)
+                    aria-disabled=move || (correction.get() == Correction::Saving).to_string()
+                    on:click=on_click
+                >
+                    {review::LABEL}
+                </button>
+                {mask_link(&camera)
+                    .map(|href| {
+                        view! {
+                            <a class="event-mask" href=href>
+                                "What is usual motion here"
+                            </a>
+                        }
+                    })}
+            }
+        })
+    };
+    let shown = Memo::new(move |_| {
+        let is_real = now.with(|e| e.verdict.as_deref() == Some("real"));
+        correction.get().shown(is_real)
+    });
+    // A card that was never offered the button has nothing of this. Once it was, the block stays: a screen reader says a text only
+    // if its live region was there before.
+    let was_offered = Memo::new(move |was: Option<&bool>| offered.get() || was == Some(&true));
+    let is_used = move || offered.get() || shown.get() != Correction::Idle;
+    move || {
+        was_offered.get().then(|| {
+            view! {
+                <div
+                    class="event-review"
+                    data-correction=move || shown.get().name()
+                    hidden=move || !is_used()
+                >
+                    {button}
+                    <p
+                        class="event-review-text"
+                        class:recent-error=move || matches!(shown.get(), Correction::Failed(_))
+                        role="status"
+                    >
+                        {move || shown.get().text()}
+                    </p>
+                </div>
+            }
+        })
+    }
+}
+
+/// Tells the server that event `id` is no false alarm. The card changes when it is stored; when that fails it stays as it is.
+async fn correct(ctx: Ctx, id: u64, correction: RwSignal<Correction>) {
+    let body = VerdictRequest {
+        verdict: UserVerdict::Real,
+    };
+    let result = authed_client(ctx.session)
+        .call::<VerdictResponse, _>(
+            &SET_EVENT_VERDICT,
+            &[("id", &id.to_string())],
+            &[],
+            Some(&body),
+        )
+        .await;
+    let _ = correction.try_set(Correction::after(&result));
+    if let Ok(VerdictResponse { event }) = result {
+        let _ = ctx.feed.try_update(|feed| feed.corrected(event));
     }
 }

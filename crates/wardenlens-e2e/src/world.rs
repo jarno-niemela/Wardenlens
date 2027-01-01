@@ -32,6 +32,7 @@ use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
 use crate::error::Error;
 use crate::events::{EventQuery, EventSeed, FakeEvents};
 use crate::layers::IcePorts;
+use crate::masks::{FakeMasks, SeededMask};
 use crate::recordings::{ClipRequest, Recordings, RequestLog, Run, SharedFiles};
 
 mod users;
@@ -97,6 +98,7 @@ pub struct World {
     ice: IcePorts,
     recordings: Recordings,
     events: FakeEvents,
+    masks: FakeMasks,
     requests: RequestLog,
     /// Paths the server answers `401` whatever the session (a test-only switch, [`World::answer_401_on`]).
     denied: Arc<Mutex<Vec<String>>>,
@@ -152,6 +154,7 @@ impl World {
             ice: IcePorts::new(),
             recordings: Recordings::new(),
             events: FakeEvents::new(),
+            masks: FakeMasks::new(Timestamp::from_unix_millis(START_UNIX_MS)),
             requests: RequestLog::default(),
             denied: Arc::default(),
             denied_once: Arc::default(),
@@ -402,6 +405,16 @@ impl World {
         self.events.judge(id, verdict)
     }
 
+    /// From now on a "Not a false alarm" of a user is stored and answered, but no socket hears of it.
+    pub fn silence_corrections(&self) {
+        self.events.silence_corrections();
+    }
+
+    /// Lets every "Not a false alarm" of a user wait before it is stored, or lets those that wait go on.
+    pub fn hold_corrections(&self, hold: bool) {
+        self.events.hold_corrections(hold);
+    }
+
     /// Takes an event out of the store without a message, as the retention of the filtered events does.
     pub fn delete_event(&self, id: u64) {
         self.events.delete(id);
@@ -431,6 +444,42 @@ impl World {
             .iter()
             .filter_map(|r| EventQuery::parse(r))
             .collect()
+    }
+
+    /// Gives a seeded camera a false-alarm filter that is on and has learned nothing yet (task #912).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when the camera is not seeded.
+    pub fn with_mask(self, camera: &str) -> Result<Self, Error> {
+        let id = CameraId::new(camera).map_err(|e| invalid("the camera id", e))?;
+        if !lock(&self.db).cameras.iter().any(|c| *c.id() == id) {
+            return Err(invalid("a mask", format!("camera {camera} is not seeded")));
+        }
+        self.masks.seed(&id);
+        Ok(self)
+    }
+
+    /// Changes the filter of `camera` behind the back of the page.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when the camera has none ([`World::with_mask`]).
+    pub fn change_mask(
+        &self,
+        camera: &str,
+        change: impl FnOnce(&mut SeededMask),
+    ) -> Result<(), Error> {
+        if self.masks.change(camera, change) {
+            Ok(())
+        } else {
+            Err(invalid("a mask", format!("camera {camera} has none")))
+        }
+    }
+
+    /// The masks, for the router, when the world serves them.
+    pub(crate) fn masks_port(&self) -> Option<FakeMasks> {
+        self.masks.is_enabled().then(|| self.masks.clone())
     }
 
     /// The events, for the router, when the world serves them.

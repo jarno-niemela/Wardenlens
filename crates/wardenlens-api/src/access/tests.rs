@@ -227,6 +227,13 @@ fn the_table_has_the_adr_rows() {
     let r = find(Method::GET, "/api/v1/events/ws");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::OriginOnly));
     assert!(r.touches, "an upgrade keeps the session alive");
+    let r = find(Method::POST, "/api/v1/events/{id}/verdict");
+    assert_eq!((r.access, r.csrf), (Access::Admin, Csrf::Always));
+    let mask = |m| find(m, "/api/v1/cameras/{id}/motion-mask");
+    let r = mask(Method::GET);
+    assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Never));
+    let r = mask(Method::PUT);
+    assert_eq!((r.access, r.csrf), (Access::Admin, Csrf::Always));
     // The media rows (ADR 0008) are the only ones whose `HEAD` is refused: live, its WebSocket,
     // clip and recap. The HTTP ones are viewer `GET`s that need the CSRF header of a cookie
     // caller; the WebSocket is an upgrade, so `Origin` (rule 2) and no CSRF header.

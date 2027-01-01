@@ -1,7 +1,6 @@
 //! The running average as a method (ADR 0017 section 3, ADR 0019 section 2).
 
 use super::background::Background;
-use super::constants::{SETTLING_RATE, STEADY_RATE};
 use super::grid::CellSet;
 use super::method::{Method, Order};
 use super::smooth::Smooth;
@@ -25,18 +24,9 @@ impl Default for Average {
 
 impl Method for Average {
     fn step(&mut self, picture: &Smooth, order: Order) -> CellSet {
-        let rate = match order {
-            Order::Start => {
-                self.background.replace(picture.levels());
-                SETTLING_RATE
-            }
-            Order::Reseed => {
-                self.background.replace(picture.before());
-                SETTLING_RATE
-            }
-            Order::Settle => SETTLING_RATE,
-            Order::Steady => STEADY_RATE,
-        };
-        self.background.update(picture.levels(), rate)
+        if let Some(levels) = order.new_background(picture) {
+            self.background.replace(levels);
+        }
+        self.background.update(picture.levels(), order.rate())
     }
 }

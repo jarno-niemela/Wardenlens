@@ -52,6 +52,7 @@ mod judges;
 mod maintenance;
 mod pump;
 mod queue;
+mod review;
 mod tally;
 mod vendor;
 mod writer;
@@ -66,7 +67,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::SignalSource;
 use wardenlens_core::events::{
     Engine, EngineCounters, EnginePolicy, EventCursor, EventFilter, EventLimit, EventListError,
-    EventLister, EventPage, EventSource, EventStore, EventSubscribe, Subscription,
+    EventLister, EventPage, EventSource, EventStore, EventSubscribe, Subscription, VerdictCounts,
 };
 use wardenlens_core::storage::StorageSnapshot;
 use wardenlens_core::time::{Clock, UnixMs};
@@ -76,6 +77,7 @@ pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};
 pub(crate) use self::judges::{FromJudge, NOTICE_CAPACITY, Notice};
 pub(crate) use self::maintenance::Cadence;
+use self::review::Review;
 pub(crate) use self::vendor::{
     BaichuanEvents, BlockingLookup, DahuaEvents, FingerprintKey, FingerprintKeyUnavailable, Hosts,
     OneAtATime, Parts as VendorParts,
@@ -192,16 +194,22 @@ impl Default for Tuning {
 }
 
 /// The ports of the event routes: the store's lister and the hub's subscription. Cheap to clone;
-/// handed to `with_events` and to the recap.
+/// handed to `with_events` and to the recap. With them comes the way for a user's word on an event.
 #[derive(Clone)]
 pub(crate) struct Ports {
     lister: SharedIndex,
     hub: Arc<Hub>,
+    review: Review,
 }
 
 impl Ports {
-    pub(crate) fn new(lister: SharedIndex, hub: Arc<Hub>) -> Self {
-        Self { lister, hub }
+    pub(crate) fn new(lister: SharedIndex, hub: Arc<Hub>, engine: mpsc::Sender<FromJudge>) -> Self {
+        let review = Review::new(Arc::clone(&hub), engine);
+        Self {
+            lister,
+            hub,
+            review,
+        }
     }
 }
 
@@ -255,8 +263,9 @@ where
     E: EventDriver + Send + 'static,
 {
     let hub = Arc::new(Hub::new());
-    let ports = Ports::new(index.clone(), Arc::clone(&hub));
-    let service = Service::start(Arc::new(index.clone()), hub, sources, storage, tuning);
+    let store = Arc::new(index.clone());
+    let service = Service::start(store, Arc::clone(&hub), sources, storage, tuning);
+    let ports = Ports::new(index.clone(), hub, service.judges().clone());
     (service, ports)
 }
 
@@ -313,6 +322,20 @@ impl Service {
     pub(crate) fn has_unwritten(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let hub = Arc::clone(&self.hub);
         move || !hub.queue_idle()
+    }
+
+    /// Tells how the `motion` events of a camera ended since the start.
+    pub(crate) fn verdict_counts(
+        &self,
+    ) -> impl Fn(&CameraId) -> VerdictCounts + Send + Sync + 'static {
+        let hub = Arc::clone(&self.hub);
+        move |camera| {
+            let counts = hub
+                .verdict_counts()
+                .into_iter()
+                .find(|(of, _)| of == camera);
+            counts.map_or_default(|(_, counts)| counts)
+        }
     }
 
     /// Where the judges of the cameras send. The engine reads it once the start-up recovery is done.

@@ -5,7 +5,8 @@ use super::super::areas::AreaMark::{self, Added, Locked, Removed};
 use super::super::areas::{AreasEdit, FilterSwitch};
 use super::super::grid::CellSet;
 use super::super::mask::scenes::{
-    Clip, area, clip, cloth, hits, live, mask_from, mask_of, play, windy,
+    Clip, QUIET, area, clip, cloth, hits, live, live_in, mask_from, mask_of, pass_blocks, play,
+    windy,
 };
 use super::super::scene::{block, union};
 use super::stage::*;
@@ -272,5 +273,55 @@ fn a_quarter_of_the_picture_is_counted_on_the_effective_mask() {
         };
         assert_eq!(MaskUse::of(&mask, Mode::Day), used, "{name}");
         assert_eq!(judged(&mask, &motion), verdict, "{name}");
+    }
+}
+
+/// Somebody of 20 cells worked in an area of 16, and a leaf moves there now and then. The
+/// next one of 20 is hidden for 90 blocks and then never again (#917).
+#[test]
+fn a_leaf_does_not_keep_the_next_person_hidden_after_90_blocks_in_either_mode() {
+    let place = block(8, 8, 4, 4);
+    let slot = |cells: CellSet, size: u8| {
+        let mut hits = [[0; 32]; 24];
+        for cell in cells.iter() {
+            hits[usize::from(cell.row())][usize::from(cell.column())] = size;
+        }
+        hits
+    };
+    let next: Clip = clip(40, |k| area(8.0 + (k / 3.0).floor() % 2.0, 7.0, 4, 5));
+    for mode in [Mode::Day, Mode::Infrared] {
+        let verdict = |mask: &MotionMask| {
+            let mut stage = Stage::new(mask.clone());
+            stage.mode = mode;
+            stage.play(&[QUIET; 40]);
+            stage.open(1);
+            stage.play(&next);
+            stage.play(&[QUIET; 25]);
+            stage.close(1);
+            stage.play(&[QUIET; 3]);
+            stage.verdict(1)
+        };
+        let restarted = |mask: &MotionMask| {
+            let mut back = MotionMask::from_bytes(&mask.to_bytes()).unwrap();
+            assert!(!back.restore_areas(mask.areas().clone()));
+            back
+        };
+        let mut mask = MotionMask::new();
+        edit(&mut mask, &[(Added, place)]);
+        assert_eq!(verdict(&mask), REAL, "{mode:?}, the default is 8");
+        live_in(&mut mask, mode, &[slot(place, 20)]);
+        for _ in 0..2 {
+            pass_blocks(&mut mask, 45);
+            live_in(&mut mask, mode, &[slot(block(9, 9, 2, 2), 4)]);
+            mask = restarted(&mask);
+        }
+        assert_eq!(verdict(&mask), USUAL, "{mode:?}, 90 blocks");
+        for _ in 0..3 {
+            pass_blocks(&mut mask, 1);
+            mask = restarted(&mask);
+            assert_eq!(verdict(&mask), REAL, "{mode:?}, old");
+            live_in(&mut mask, mode, &[slot(block(9, 9, 2, 2), 4)]);
+            assert_eq!(verdict(&mask), REAL, "{mode:?}, a leaf after that");
+        }
     }
 }

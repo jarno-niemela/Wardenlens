@@ -409,6 +409,11 @@ pub(crate) const LATE_VERDICT: &str = "UPDATE events SET verdict = ?2, filter_re
     WHERE id = ?1 AND ended_at_ms IS NOT NULL AND ((verdict = 1 AND ?2 <> 1) \
     OR (verdict = 0 AND ?2 = 2) OR (verdict = 3 AND ?2 IN (0, 2)))";
 
+/// A user says that an event is no false alarm. ?1 id. Every verdict may become 2 (`real`), of an open and
+/// of a closed row; only `motion` (kind 1) has one.
+pub(crate) const MAKE_EVENT_REAL: &str = "UPDATE events SET verdict = 2, filter_reason = NULL \
+    WHERE id = ?1 AND kind = 1 AND verdict <> 2";
+
 /// ?1 id, ?2 the instant. Only an open row changes and `updated_at_ms` never goes down.
 pub(crate) const TOUCH_EVENT: &str = "UPDATE events SET updated_at_ms = MAX(updated_at_ms, ?2) \
     WHERE id = ?1 AND ended_at_ms IS NULL";
@@ -860,14 +865,39 @@ pub(crate) fn is_transaction_ended(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::InvalidParameterName(m) if m == TRANSACTION_ENDED)
 }
 
-/// The one way to change the database after creation: `BEGIN IMMEDIATE`, `f`, the generation
-/// bump, `COMMIT`. `f` returning `Ok(None)` or an error rolls everything back (no bump, no
-/// frame). Every segment write and every migration step goes through here.
+/// Why a write transaction failed.
+pub(crate) enum TxError {
+    /// Before its `COMMIT`: rolled back, nothing has changed.
+    Before(IndexError),
+    /// Its `COMMIT` failed: whether it is stored is not known.
+    Commit(IndexError),
+}
+
+impl From<IndexError> for TxError {
+    fn from(e: IndexError) -> Self {
+        Self::Before(e)
+    }
+}
+
+/// [`write_tx_told`] for a caller to whom every failure is the same.
 pub(crate) fn write_tx_opt<T>(
     db: &mut Db,
     op: &'static str,
     f: impl FnOnce(&WriteTx<'_>) -> std::result::Result<Option<T>, IndexError>,
 ) -> std::result::Result<Option<T>, IndexError> {
+    write_tx_told(db, op, f).map_err(|e| match e {
+        TxError::Before(e) | TxError::Commit(e) => e,
+    })
+}
+
+/// The one way to change the database after creation: `BEGIN IMMEDIATE`, `f`, the generation
+/// bump, `COMMIT`. `f` returning `Ok(None)` or an error rolls everything back (no bump, no
+/// frame). Every segment write and every migration step goes through here.
+pub(crate) fn write_tx_told<T>(
+    db: &mut Db,
+    op: &'static str,
+    f: impl FnOnce(&WriteTx<'_>) -> std::result::Result<Option<T>, IndexError>,
+) -> std::result::Result<Option<T>, TxError> {
     let guard = Tx::begin(db, op)?;
     let out = {
         let w = WriteTx { db: guard.db };
@@ -881,7 +911,7 @@ pub(crate) fn write_tx_opt<T>(
             .map_err(IndexError::sqlite(op))?;
         out
     };
-    guard.commit(op)?;
+    guard.commit(op).map_err(TxError::Commit)?;
     Ok(Some(out))
 }
 

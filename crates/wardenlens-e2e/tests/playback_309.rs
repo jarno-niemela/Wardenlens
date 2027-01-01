@@ -6,7 +6,7 @@
 //! The recordings of `cam-sub`: run A is 30 segments (a minute) starting 30 minutes before the world's start, run B the
 //! same starting 10 minutes before it; the timeline shows the last hour, so the two are two spans with a gap.
 //!
-//! Needs a Chrome and the built bundle (`scripts/ui-build`), so every test is `#[ignore]`d and run by `scripts/gate-ui`
+//! Needs a Chrome and the built bundle (`scripts/ui-build`), so every test of the page is `#[ignore]`d and run by `scripts/gate-ui`
 //! (`cargo test -p wardenlens-e2e --tests -- --ignored`).
 
 #![expect(
@@ -723,6 +723,47 @@ async fn a_second_click_on_the_same_spot_after_a_refused_clip_plays() {
     .expect("the test hung");
 }
 
+/// Where each picture differs from the one before it. The pictures are kept, because this happens too rarely to look for it
+/// again (#908).
+fn what_differs(dir: &std::path::Path, pictures: &[Vec<u8>]) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    for (n, picture) in pictures.iter().enumerate() {
+        std::fs::write(dir.join(format!("paused-clip-{n}.png")), picture).unwrap();
+    }
+    let image = |picture: &[u8]| wardenlens_e2e::png::decode(picture).unwrap();
+    let steps = pictures.iter().zip(pictures.iter().skip(1)).map(|(a, b)| {
+        let verdict = wardenlens_e2e::compare::compare(&image(a), &image(b));
+        format!("equal: {}, {verdict:?}", a == b)
+    });
+    let steps: Vec<_> = steps.collect();
+    format!(
+        "{}; the pictures are in {}",
+        steps.join("; "),
+        dir.display()
+    )
+}
+
+#[test]
+fn a_failed_comparison_says_where_the_pictures_differ() {
+    use wardenlens_e2e::png::{Image, encode};
+    let picture = |last: u8| {
+        let mut rgba = vec![255; 3 * 2 * 4];
+        rgba[4 * 4] = last;
+        encode(&Image::new(3, 2, rgba).unwrap())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let text = what_differs(dir.path(), &[picture(0), picture(0), picture(9)]);
+    assert_eq!(
+        std::fs::read(dir.path().join("paused-clip-2.png")).unwrap(),
+        picture(9)
+    );
+    assert!(
+        text.starts_with("equal: true, Match; equal: false, Mismatch("),
+        "{text}"
+    );
+    assert!(text.contains("count: 1, bounds: (1, 1, 1, 1)"), "{text}");
+}
+
 /// ADR 0011 section 5 item 7, the measurement #285 owed (M14 seeked a `data:` URL, not the production path): a clip that
 /// plays through the real `fetch` into `MediaSource` and a `blob:` URL is paused and seeked to the fixed time (0.5 s,
 /// frame 5 of the 10 fps fixture). The `seeked` listener and the frame callback are registered **before** the seek (M13);
@@ -761,7 +802,11 @@ async fn a_clip_paused_and_seeked_through_media_source_shoots_identically() {
             let first = f.shoot().await.unwrap();
             let second = f.shoot().await.unwrap();
             let third = f.shoot().await.unwrap();
-            assert!(first == second && second == third, "three shots of a paused, seeked clip differ ({seek})");
+            assert!(
+                first == second && second == third,
+                "three shots of a paused, seeked clip differ ({seek}): {}",
+                what_differs(&wardenlens_e2e::paths::diff_dir(&std::env::vars().collect()), &[first, second, third])
+            );
             // Still where it was put: nothing in the page resumed it.
             assert_eq!(
                 page.evaluate("(() => { const v = document.querySelector('#live-full-video'); return [v.paused, v.currentTime]; })()")

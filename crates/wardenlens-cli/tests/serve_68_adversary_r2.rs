@@ -8,6 +8,8 @@
     reason = "integration-test helpers; a panic is a failure; small synthetic durations"
 )]
 
+mod serve_child;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -17,6 +19,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
+use serve_child::Serve;
 use tempfile::TempDir;
 
 fn free_port() -> u16 {
@@ -121,31 +124,6 @@ impl Site {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("the API did not come up");
-    }
-}
-
-/// A `serve` that does not outlive the test, also when an assertion fails.
-struct Serve(Child);
-
-impl std::ops::Deref for Serve {
-    type Target = Child;
-
-    fn deref(&self) -> &Child {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Serve {
-    fn deref_mut(&mut self) -> &mut Child {
-        &mut self.0
-    }
-}
-
-impl Drop for Serve {
-    fn drop(&mut self) {
-        // It has ended already unless the test failed.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 

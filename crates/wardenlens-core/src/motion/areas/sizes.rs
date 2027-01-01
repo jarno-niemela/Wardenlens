@@ -8,6 +8,18 @@ use super::{at, put};
 /// The least usual size of an added cell that was never hit. Section 4, "added".
 const LEAST_SIZE: f32 = 3.0;
 
+/// The size of what moved on a cell in one mode, in cells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::motion) enum Measured {
+    /// Nothing hit the cell yet.
+    Never,
+    /// Something did, and something of at least half this size in the last 90 blocks.
+    Lately(f32),
+    /// Nothing as large did for 90 whole blocks. It may have been somebody who worked there
+    /// once.
+    LongAgo(f32),
+}
+
 /// The usual size of each added cell in one mode, worked out when the areas or the
 /// measured sizes change and not for every frame.
 #[derive(Debug, Clone)]
@@ -18,26 +30,46 @@ impl AddedSizes {
         Self(Box::new([[0.0; COLUMNS]; ROWS]))
     }
 
-    /// `measured` gives the size of what moved on a cell, 0 before the first hit.
+    /// A cell whose size was renewed lately has its own. The others of its connected area expect
+    /// no more than the largest of these, or somebody who touches one of them could be as
+    /// large as half the area.
     ///
-    /// A cell that was hit has its own. The others of its connected area expect no more
-    /// than the largest of these, or somebody who touches one of them could be as large
-    /// as half the area.
-    pub(in crate::motion) fn update(&mut self, added: &CellSet, measured: impl Fn(Cell) -> f32) {
+    /// A cell with a size from long ago is one of these others, but keeps its size if that is
+    /// less. If no size in the area is from lately, the smallest size counts instead of the
+    /// largest: else a large one that small cloth had replaced would be back when the cloth
+    /// rests. So **time alone never raises a size**.
+    pub(in crate::motion) fn update(
+        &mut self,
+        added: &CellSet,
+        measured: impl Fn(Cell) -> Measured,
+    ) {
         *self.0 = [[0.0; COLUMNS]; ROWS];
         let mut left = *added;
         while let Some(area) = left.take_blob() {
             let half = f32::from(u16::try_from(area.len()).unwrap_or(u16::MAX)) / 2.0;
             let half = half.max(LEAST_SIZE);
-            let largest = area.iter().map(&measured).fold(0.0, f32::max);
-            let expected = if largest > 0.0 {
-                half.min(largest.max(LEAST_SIZE))
-            } else {
-                half
-            };
+            let (mut lately, mut long_ago) = (None, None);
             for cell in area.iter() {
-                let own = measured(cell);
-                put(&mut self.0, cell, if own > 0.0 { own } else { expected });
+                match measured(cell) {
+                    Measured::Never => {}
+                    Measured::Lately(own) => {
+                        lately = Some(lately.map_or(own, |most: f32| most.max(own)));
+                    }
+                    Measured::LongAgo(own) => {
+                        long_ago = Some(long_ago.map_or(own, |least: f32| least.min(own)));
+                    }
+                }
+            }
+            let expected = lately
+                .or(long_ago)
+                .map_or(half, |size| half.min(size.max(LEAST_SIZE)));
+            for cell in area.iter() {
+                let size = match measured(cell) {
+                    Measured::Never => expected,
+                    Measured::Lately(own) => own,
+                    Measured::LongAgo(own) => own.min(expected),
+                };
+                put(&mut self.0, cell, size);
             }
         }
     }
@@ -55,8 +87,14 @@ mod tests {
 
     fn sizes(added: &CellSet, hit: &CellSet, size: f32) -> impl Fn(u8, u8) -> Option<f32> + use<> {
         let mut sizes = AddedSizes::new();
-        sizes.update(&block(0, 0, 32, 24), |_| 24.0); // it forgets what was before
-        sizes.update(added, |cell| if hit.contains(cell) { size } else { 0.0 });
+        sizes.update(&block(0, 0, 32, 24), |_| Measured::Lately(24.0)); // it forgets what was before
+        sizes.update(added, |cell| {
+            if hit.contains(cell) {
+                Measured::Lately(size)
+            } else {
+                Measured::Never
+            }
+        });
         move |column, row| sizes.of(Cell::new(column, row).unwrap())
     }
 

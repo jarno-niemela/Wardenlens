@@ -651,8 +651,10 @@ mod lasting_877;
 mod layer_293;
 mod layer_293_adv_r2;
 mod live_301;
+mod mask_831;
 mod revalidate_490;
 mod users_879;
+mod verdict_841;
 
 #[tokio::test]
 async fn a_correct_login_sets_the_adr_cookie_exactly_and_returns_the_bootstrap() {

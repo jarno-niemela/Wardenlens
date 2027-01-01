@@ -26,7 +26,7 @@ async fn verdict(world: &World) -> String {
 #[tokio::test(start_paused = true)]
 async fn a_judge_that_ends_after_lost_video_shows_the_event() {
     let mut world = complete().await;
-    world.judges.0[0].1.abort();
+    world.judges.tasks[0].1.abort();
     for _ in 0..25 {
         world.show(0, None);
         tokio::time::sleep(FRAME).await;

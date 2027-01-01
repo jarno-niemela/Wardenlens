@@ -14,7 +14,7 @@
 - Defers to: ADR 0012 (the first outbound TLS client, #278) and ADR 0015 (the `tailscale serve` front end, #372), which are named,
   not decided, here.
 - Answered by ADR 0015 (#372): section 5 row 23 (the `tailscale serve` front end: not observed, ADR 0015 measurement M12).
-- Amended by ADR 0012 (#278), **section 4** only: the Tapo client gets two camera-pin connectors (TLS 1.3 only unless a recorded measurement says otherwise), and the **enrolment connector** accepts any end-entity certificate while still verifying the handshake signature against the leaf it shows (ADR 0012 section 6). Extended by ADR 0012, **section 5**: inventory rows 24 to 30 (ADR 0012 section 4.4).
+- Amended by ADR 0012 (#278), **section 4** only: the Tapo client gets two camera-pin connectors (TLS 1.3 only unless a recorded measurement says otherwise), and the **enrolment connector** accepts any end-entity certificate while still verifying the handshake signature against the leaf it shows (ADR 0012 section 6). Extended by ADR 0012, **section 5**: inventory rows 24 to 32 (ADR 0012 section 4.4; 31 and 32 by #574).
 
 Cameras are referred to by inventory id only; this ADR needs none. Hosts in examples are `*.example.test`. Every number below was
 observed on this host on 2026-12-04 unless it says "not observed". The prototype of Appendix A lives outside the workspace
@@ -310,6 +310,8 @@ Not found by the pattern but part of the inventory (the ticket's list; each a **
 | 23 | **`tailscale serve` TLS front end** (ADR 0015, #372) | whether it offers `X25519MLKEM768`: **not observed** (no front end was run; not touched by this spike) | #329 states the check and #372 records the answer. The check, once a front end exists: `openssl s_client -groups X25519MLKEM768 -connect <host>:<port>` (OpenSSL 3.5 or newer) and read "Negotiated TLS1.3 group". Until then the in-process listener is the only path that is PQ by our own test |
 | 26 | `wardenlens-dahua` HTTP Digest (ADR 0012 4.4, #318) | MD5 (`md-5`) and SHA-256 (`aws-lc-rs`) answer to the camera's challenge, `qop=auth`; Basic only with the camera's opt-in | classical, over plaintext HTTP on the LAN; a protocol fixed by the camera | **residual**: SHA-256 is preferred when offered; a strong camera password |
 | 29 | `wardenlens-dahua` client nonce (ADR 0012 4.4, #318) | `getrandom::fill`, 16 bytes | n/a | none |
+| 31 | `wardenlens-cli/src/wiring/events/vendor/gate.rs`: fingerprint of a refused camera credential (ADR 0012 5.4, #783); the host fingerprint and the key id of ADR 0012 9.5 and 5.4 are not built yet | HMAC-SHA256 (`aws_lc_rs::hmac`), 256-bit key and output: adequate | none |
+| 32 | the key of row 31 | today `hmac::Key::generate` with `SystemRandom`, in memory, new at each start; ADR 0012 9.5 makes it the vault entry `service:camera-fp-key`, 32 bytes of `aws_lc_rs::rand::fill`: adequate | none |
 
 ### 6. Residuals
 
