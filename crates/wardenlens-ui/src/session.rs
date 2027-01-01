@@ -179,6 +179,14 @@ pub enum ViewKey {
     },
 }
 
+impl ViewKey {
+    /// Whether the page does not know yet if somebody is signed in.
+    #[must_use]
+    pub const fn is_undecided(&self) -> bool {
+        matches!(self, Self::Loading | Self::Failed)
+    }
+}
+
 /// What the login page says to a user who was signed in a moment ago and did not ask to leave.
 pub const SIGN_IN_ENDED: &str = "Your sign-in has ended. Sign in again to go on where you were.";
 
@@ -1204,6 +1212,9 @@ mod tests {
         assert!(!sign_in_ended(Some(&was), &ViewKey::Anonymous, true));
         assert!(!sign_in_ended(Some(&was), &was, false));
         assert!(!sign_in_ended(None, &ViewKey::Anonymous, false));
+        let undecided = others.each_ref().map(ViewKey::is_undecided);
+        assert_eq!(undecided, [true, false, true]);
+        assert!(!was.is_undecided() && !ViewKey::Anonymous.is_undecided());
         for other in &others {
             assert!(!sign_in_ended(Some(other), &ViewKey::Anonymous, false));
             assert!(!sign_in_ended(Some(&was), other, false));

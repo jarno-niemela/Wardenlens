@@ -383,10 +383,10 @@ async fn the_form_that_comes_first_stays_until_the_server_has_the_change() {
         tap(f, "#own-password-submit").await;
         ready(f, "cameras").await;
         assert_eq!(sent(f, "POST", CHANGE).await.len(), 2);
-        // The server does not ask for it any more, so it was made: no doubt is left.
+        // The server does not ask for one any more, but another tab may have chosen it.
         tap(f, "#logout-button").await;
         ready(f, "login").await;
-        assert_eq!(text(f, "#login-notice").await, "");
+        assert_eq!(text(f, "#login-notice").await, NOTICE);
     })
     .await;
 }
@@ -396,8 +396,18 @@ async fn the_form_that_comes_first_stays_until_the_server_has_the_change() {
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn no_request_of_the_page_waits_for_ever() {
     with(generated(), async |f| {
-        log_in_at(f, "/cameras", "viewer-1", "own-password").await;
+        f.open("/cameras").await.unwrap();
+        ready(f, "login").await;
         stop_clock(f).await;
+        add_rule(f, &rule("hold", "POST", SESSION, 0, &Value::Null)).await;
+        hooked::log_in(f, "viewer-1", password()).await;
+        give_up_held(f).await;
+        f.wait_for("!!document.getElementById('login-error')")
+            .await
+            .unwrap();
+        assert!(text(f, "#login-error").await.contains("Try again."));
+        hooked::log_in(f, "viewer-1", password()).await;
+        ready(f, "own-password").await;
         add_rule(f, &rule("hold", "DELETE", SESSION, 0, &Value::Null)).await;
         tap(f, "#logout-button").await;
         give_up_held(f).await;
@@ -455,10 +465,17 @@ async fn the_forms_with_a_password_never_go_into_an_address() {
 async fn a_login_that_ended_meanwhile_leads_to_the_login() {
     with(world(), async |f| {
         open_page(f).await;
+        stop_clock(f).await;
+        // The question before the login gets no answer at first.
+        add_rule(f, &rule("hold", "GET", SESSION, 0, &Value::Null)).await;
         f.world().end_sessions();
         fill_in(f, password(), NEW, NEW).await;
         tap(f, "#own-password-submit").await;
+        give_up_held(f).await;
+        ready(f, "session-failed").await;
+        tap(f, "#session-retry").await;
         ready(f, "login").await;
+        assert!(text(f, "#login-ended").await.contains("has ended"));
         assert_eq!(location(f).await, "/login?next=%2Fsettings%2Fpassword");
         assert_eq!(sent(f, "POST", CHANGE).await.len(), 1);
     })

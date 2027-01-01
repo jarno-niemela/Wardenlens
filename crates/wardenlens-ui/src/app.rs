@@ -38,7 +38,7 @@ use crate::theme::Theme;
 use crate::tiles::Load;
 use crate::users_page::users_page;
 use crate::web::{
-    BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme,
+    AbortableFetchTransport, BrowserSleeper, LayoutWatch, after_frames, apply_theme,
     is_plain_click_on_shown_link, push_path_if_absent, set_ready,
 };
 
@@ -73,7 +73,12 @@ fn fetch_session(state: RwSignal<SessionState>, question: Option<Question>) {
     state.set(SessionState::Loading);
     spawn_local(async move {
         // A transient 503 is retried once after its Retry-After; the permanent stand-in is not (api::resilience).
-        let result = fetch_bootstrap(&FetchTransport, &BrowserSleeper).await;
+        // Both are over at the limit, and the page then offers "Try again".
+        let result = fetch_bootstrap(
+            &AbortableFetchTransport::new(answer_limit()),
+            &BrowserSleeper,
+        )
+        .await;
         // Signed in meanwhile: by the answer to an own password change that was under way. That session is the newer one. (A
         // second late `401` leaves the page signed out, and there the answer counts.)
         if state.try_with_untracked(|s| matches!(s, SessionState::Active(_))) == Some(true) {
@@ -98,7 +103,7 @@ fn fetch_session(state: RwSignal<SessionState>, question: Option<Question>) {
 struct SignedOut(RwSignal<bool>);
 
 /// Set while an own password change may have been made without the page knowing (#881): the login then says so. It lives as
-/// long as the page, in memory only, and a login ends it.
+/// long as the page, in memory only, and a login ends it. A reload loses it, on purpose: nothing about a password is stored.
 #[derive(Clone, Copy)]
 pub(crate) struct PasswordDoubt(pub(crate) RwSignal<bool>);
 
@@ -221,8 +226,9 @@ fn Root() -> impl IntoView {
     let has_ended = RwSignal::new(false);
     Effect::new(move |was: Option<ViewKey>| {
         let now = current.get();
-        // The question before the login is no step of its own: what counts is the page before it and the answer.
-        if asking.get() {
+        // The question before the login is no step of its own, nor is one that failed and is asked again: what counts is the
+        // page before it and the answer.
+        if asking.get() || now.is_undecided() {
             return was.unwrap_or(now);
         }
         if was.as_ref() != Some(&now) {
@@ -404,7 +410,7 @@ fn LoginPage(
             password: Secret::new(password),
         };
         spawn_local(async move {
-            let result = Client::new(FetchTransport)
+            let result = Client::new(AbortableFetchTransport::new(answer_limit()))
                 .call_detailed::<Bootstrap, _>(&LOGIN, &[], &[], Some(&body))
                 .await;
             field.set_value("");

@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::api::client::TransportError;
-use crate::api::types::{BootstrapUser, Secret};
 
 const CURRENT: &str = "synthetic-old-pass";
 const NEW: &str = "synthetic-new-pass";
@@ -144,36 +143,29 @@ fn every_refusal_but_an_ended_session_says_something_of_its_own() {
     assert_eq!(Refusal::SessionEnded.message(), None);
 }
 
-/// Only a user who had to choose a password, and does not have to any more, has it for certain.
+/// A refusal says nothing about an earlier change that is in doubt, so each one points to the new password then.
 #[test]
-fn only_an_end_of_the_order_to_choose_proves_a_change() {
-    for (first, user, must, want) in [
-        (true, "ann", Some(false), true),
-        (true, "ann", None, true),
-        (true, "ann", Some(true), false),
-        (true, "ben", Some(false), false),
-        (false, "ann", Some(false), false),
-        (false, "ann", Some(true), false),
+fn a_refusal_while_a_change_is_in_doubt_points_to_the_new_password() {
+    for refusal in [
+        Refusal::Wrong,
+        Refusal::Throttled(Some(60)),
+        Refusal::Address,
+        Refusal::Again,
+        Refusal::NewRefused,
+        Refusal::Other,
     ] {
-        let found = Bootstrap {
-            user: BootstrapUser {
-                name: user.to_owned(),
-                role: "viewer".to_owned(),
-            },
-            csrf_token: Secret::new("synthetic-token".to_owned()),
-            environment: "production".to_owned(),
-            idle_expires_at_ms: 1,
-            absolute_expires_at_ms: 2,
-            ui_bundle: None,
-            must_change_password: must,
-            fresh: None,
-        };
-        assert_eq!(
-            is_proof(first, "ann", &found),
-            want,
-            "{first} {user} {must:?}"
-        );
+        let plain = refusal.message().unwrap();
+        assert_eq!(refusal_text(refusal, false), Some(plain.clone()));
+        let said = refusal_text(refusal, true).unwrap();
+        assert!(said.ends_with(MAYBE_CHANGED_BEFORE), "{said}");
+        // Only the old password is not to be tried again.
+        assert_eq!(said.starts_with(&plain), refusal != Refusal::Wrong);
     }
+    assert_eq!(
+        refusal_text(Refusal::Wrong, true).unwrap(),
+        "That is not your current password. The new password from your earlier try may already be the current one. If so, sign out and sign in with it."
+    );
+    assert_eq!(refusal_text(Refusal::SessionEnded, true), None);
     assert!(
         MAYBE_CHANGED.contains("may already be changed")
             && MAYBE_CHANGED.contains("try the new one first")

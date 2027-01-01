@@ -15,7 +15,7 @@ use crate::access_view::{Removal, Whose, access_choice};
 use crate::api::ops::{CHANGE_OWN_PASSWORD, GET_MY_KEYS, GET_MY_PASSKEYS, GET_SESSION};
 use crate::api::types::{Bootstrap, KeyList, OwnPasswordRequest, PasskeyList, Secret};
 use crate::app::{PasswordDoubt, SignOut, reveal_password};
-use crate::own_password::{Access, Field, MAYBE_CHANGED, Refusal, check, hooks, is_proof};
+use crate::own_password::{Access, Field, MAYBE_CHANGED, Refusal, check, hooks, refusal_text};
 use crate::session::{
     SessionState, answer_limit, authed_client_abortable, hooks as session_hooks, session_token,
 };
@@ -236,7 +236,6 @@ fn Form(
         // From now on until the server says how it ended: another request may lead to the login first.
         let in_doubt = doubt.get_untracked();
         doubt.set(true);
-        let name = name.clone();
         spawn_local(async move {
             let before = session_token(session);
             match change(session, body).await {
@@ -251,9 +250,6 @@ fn Form(
                     let _ = busy.try_set(false);
                     let _ = error.try_set(Some(MAYBE_CHANGED.to_owned()));
                     if let Some(boot) = found {
-                        if is_proof(first, &name, &boot) {
-                            let _ = doubt.try_set(false);
-                        }
                         let _ = session.try_update(|s| {
                             *s = s.after_refresh_from(before.as_deref(), Some(&boot));
                         });
@@ -263,7 +259,7 @@ fn Form(
                     // An earlier change may still be in doubt.
                     let _ = doubt.try_set(in_doubt);
                     let _ = busy.try_set(false);
-                    let _ = error.try_set(refusal.message());
+                    let _ = error.try_set(refusal_text(refusal, in_doubt));
                     match refusal {
                         Refusal::Wrong => {
                             if let Some(input) = current.try_get_untracked().flatten() {

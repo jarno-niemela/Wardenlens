@@ -6,7 +6,7 @@
 //! and answer with a [`Problem`].
 
 use crate::api::client::{ApiError, CallFailure};
-use crate::api::types::{AccessItem, Bootstrap};
+use crate::api::types::AccessItem;
 use crate::recent::start_text;
 
 /// Element ids and `data-` hooks that the browser tests drive.
@@ -212,7 +212,8 @@ impl Refusal {
 }
 
 /// What the form says after a change without an answer. Another session, or the old one, proves nothing: the change may come
-/// late, and a login in another tab makes a new session too.
+/// late, and a login in another tab makes a new session too. Nor does a first password that is chosen now: another tab may
+/// have chosen it.
 pub const MAYBE_CHANGED: &str = "The server did not answer in time. Your password may already be changed. \
      If you have to sign in again, or the old password is refused, try the new one first.";
 
@@ -220,11 +221,22 @@ pub const MAYBE_CHANGED: &str = "The server did not answer in time. Your passwor
 pub const MAYBE_CHANGED_AT_LOGIN: &str =
     "Your password may have been changed. Try the new one first.";
 
-/// Whether the session that the server gives after a change without an answer proves that it was made: only for `user`, who
-/// had to change a generated password (`first`), and does not have to any more.
+/// What the form adds to a refusal while an earlier change is in doubt: the refusal says nothing about that one.
+pub const MAYBE_CHANGED_BEFORE: &str = "The new password from your earlier try may already be the current one. \
+     If so, sign out and sign in with it.";
+
+/// What the form says after a refused change. `in_doubt`: an earlier one may have been made.
 #[must_use]
-pub fn is_proof(first: bool, user: &str, found: &Bootstrap) -> bool {
-    first && found.user.name == user && found.must_change_password != Some(true)
+pub fn refusal_text(refusal: Refusal, in_doubt: bool) -> Option<String> {
+    let text = refusal.message()?;
+    Some(match (in_doubt, refusal) {
+        (false, _) => text,
+        // Not "try again": the old password would be refused each time.
+        (true, Refusal::Wrong) => {
+            format!("That is not your current password. {MAYBE_CHANGED_BEFORE}")
+        }
+        (true, _) => format!("{text} {MAYBE_CHANGED_BEFORE}"),
+    })
 }
 
 /// What to say after too many wrong passwords. `secs` is rounded up to minutes, so nobody comes back too early.
