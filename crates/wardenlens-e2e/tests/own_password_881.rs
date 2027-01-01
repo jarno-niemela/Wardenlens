@@ -310,6 +310,14 @@ async fn a_change_whose_cookie_is_lost_too_leads_to_a_login_that_says_so() {
 async fn an_old_session_that_still_works_is_no_proof_either() {
     with(world(), async |f| {
         open_page(f).await;
+        // A clear "no" leaves no doubt.
+        fill_in(f, "not my password", NEW, NEW).await;
+        refused(f).await;
+        tap(f, "#logout-button").await;
+        ready(f, "login").await;
+        assert_eq!(text(f, "#login-notice").await, "");
+        hooked::log_in(f, "viewer-1", password()).await;
+        ready(f, "settings").await;
         unavailable(f, "answer").await;
         fill_in(f, password(), NEW, NEW).await;
         assert_eq!(refused(f).await, MAYBE);
