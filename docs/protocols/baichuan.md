@@ -1,6 +1,6 @@
 # Baichuan protocol note (Reolink "media port", TCP 9000)
 
-Status: draft   Ticket: #316 (epic #17)   Written: 2026-12-20, from public material only.
+Status: draft   Ticket: #316 (epic #17), #946 (epic #945: 7.8 to 7.21)   Written: 2026-12-20, extended 2027-01-01, from public material only.
 Audience: the implementer of `wardenlens-baichuan`, who writes the codec from this note alone.
 
 ## 0. Provenance and clean-room rules
@@ -45,8 +45,10 @@ From ADR 0012 section 5.1 and ticket #316, the codec needs:
   ports, plus keep-alive (**93**, section 7.6) and logout (**2**, section 7.7), which ADR 0012's subset does not list;
 - unknown-id handling and the size limits seen in practice.
 
+Sections 7.8 to 7.21 (#946) add the messages for cameras that turn: abilities, movement, lights, siren, talk, tracking.
+
 Out of scope here: video and audio streams (message 3 and binary mode), UDP transport (battery cameras), the
-device-to-device magic, and every other message id.
+device-to-device magic, and every message id that section 7 does not name.
 
 ---
 
@@ -141,7 +143,7 @@ The body of a 24-byte-header message has two parts, split by `payload_offset` (2
 - `payload_offset == 0` means **no extension**: the whole body is the payload. A message with `body_len == 0` (a
   "header-only" message) has neither part. This is how many requests and acknowledgements look.
 - 20-byte-header messages have no payload_offset. Their whole body is one document (2S).
-- Every request Wardenlens sends has `payload_offset = 0`: no extension (2S, both send 31, 36, 37, 93 and the modern login
+- Every request of 7.1 to 7.7 has `payload_offset = 0`: no extension (2S, both send 31, 36, 37, 93 and the modern login
   without an extension). Camera replies to these were documented with payload_offset 0 ([NL-M] messages 1, 31, 33).
 - **Validation (INF, security):** `payload_offset > body_len` is malformed: reject it. Neolink subtracts without a
   check, so do not rely on its behaviour as a guide.
@@ -323,7 +325,7 @@ Security consequences (INF), already accepted as residuals in ADR 0012 crypto it
 
 ## 7. Messages used by Wardenlens
 
-All requests below use a 24-byte header with class `14 64`, status 0, payload_offset 0 and no extension (2S unless noted).
+All requests of 7.1 to 7.7 use a 24-byte header with class `14 64`, status 0, payload_offset 0 and no extension (2S unless noted).
 
 ### 7.1 Message 1: login
 See section 6.
@@ -442,6 +444,298 @@ See section 6.
   [NL-M] message 2). **Wardenlens must never do this.**
 - Recommendation (INF): logout is optional. Either send reolink_aio's credential-free form or just close the TCP
   connection. ADR 0012's subset does not list message 2, so closing the socket is the default unless the subset is amended.
+
+### 7.8 PTZ and camera features: common rules (#946)
+
+Sections 7.8 to 7.20 describe what the protocol offers for a camera that turns. They are not part of the subset
+ADR 0012 5.1 allows today; an ADR amendment decides which of them Wardenlens sends.
+
+| fact | confidence | citation |
+|---|---|---|
+| Every request below uses a 24-byte header, class `14 64`, status 0, and the session cipher (5.3). | 2S | [NL-X] each `bc_protocol/*.rs`; [AIO2] `send` |
+| A per-channel request carries an **extension** `<Extension version="1.1"><channelId>N</channelId></Extension>`, so `payload_offset` is the length of the extension and is not 0. The extension and the payload are encrypted as two segments (5.2, 5.3). | 2S | as above |
+| The `channelId` is 0-based, 0 on a single camera. It is repeated inside most payloads. | 2S | as above |
+| A camera with two lenses may have sub-channels: the extension then also carries `<subChannel>M</subChannel>`. | 1S | [AIO2] `xmls.py`, `get_abilities` |
+| Captures of messages 18 and 19 in [NL-M] show `payload_offset` 0, so at least one camera accepted them without an extension. | 1S | [NL-M] 18, 19 |
+| A read is answered with status 200 and a payload. A write is answered with status 200 and no body. | 2S | [NL-X]; [NL-M]; [AIO2] |
+| Some cameras do not answer a successful write of message 209 (neolink waits 500 ms, then assumes success). Treat no answer as **unknown** and read back, as in 7.5. | 1S; advice INF | [NL-X] `ledstate.rs` |
+| Status 400 is what an unsupported or malformed request gets; reolink_aio retries it after 1.5 s (a sleeping battery camera also answers so) and takes it as "not supported" for message 58. Status 422 is specific to talk (7.17). No other refusal code is documented, so the code for "this user may not" is not known (Q13). | 1S | [AIO2] `send`, `GetUser`; [NL-X] `talk.rs` |
+| A settings write is read, change, write back: the whole document is read, one element is changed, and the document is sent back. An element the camera did not send is never added. | 2S | [AIO2] `SetAiCfg`, `set_status_led`, `set_floodlight`; [NL-X] `ledstate.rs` |
+
+**Login level.** A Reolink account is an administrator (`userLevel` 1) or a user (`userLevel` 0) (2S: [NL-X] `xml.rs` `User`;
+[AIO2] `GetUser`). What the account may do is reported by message 151 (7.9). Reolink's own pages disagree about what a plain user may
+do: one says such an account can "view and operate" but set no parameters [RL-4], and a staff answer says common users cannot control
+PTZ [RL-5] (each 1S, seen only as a search excerpt). Home Assistant requires an administrator account [HA-D]. So read message 151
+and do not assume.
+
+### 7.9 Abilities: messages 199 and 151
+
+**Message 199, `Support`: what the camera has.** Client to camera, header-only, no extension. The answer is `<Support>` with elements for
+the whole device and one `<item>` per channel, keyed by `chnID`; `<subItem>` elements describe sub-channels (2S for the message and `item`:
+[NL-X] `support.rs`, `xml.rs`; [AIO2] `get_abilities`. `subItem`: 1S [AIO2]). All values are integers; an absent element means
+"not supported" (1S [AIO2] `api_version`). Several are bit fields. The bit meanings are 1S [AIO2] `get_host_data`, `get_channel_data`.
+
+| element | where | meaning |
+|---|---|---|
+| `ptzType` | item | 0 none. Zoom for 1, 2, 5. Pan for 2, 3, 5, 6, 7. Tilt for 2, 3, 5, 6. The HTTP API uses the same field name and labels 1 to 5 (`reolink-http.md` 3.2) |
+| `ptzControl` | item | bit 1 set: **no** diagonal moves. Bit 2: guard. Bit 3: calibration. Bit 4: digital zoom. Bit 6: speed can be chosen |
+| `ptzPreset`, `ptzPatrol` | item | above 0: saved positions, patrol. reolink_aio ignores `ptzPatrol` and reads the list (7.13) instead |
+| `autoPt` | item | above 0: the `Auto` (continuous turning) command |
+| `supportPtz3DLocation` | item | above 0: point and zoom to a rectangle (7.11) |
+| `autoFocus` | item | autofocus; the meaning of its values is not established |
+| `aitype` | item | bit 1 people, 2 vehicle, 3 face, 4 dog or cat, 6 other (PIR), **7 tracking**, 8 delay, 9 sensitivity, **13 tracking limits**, 17 package, 22 crying, 23 the newer detector (7.18), 25 tamper |
+| `ledCtrl` | item | bit 0 status light; bits 1 and 2 together: white light; bit 12 infrared brightness; bit 17 colour temperature; bit 19 light on events |
+| `audioVersion` | item | bit 2: siren can be sounded; bits 4, 5, 9: volume settings |
+| `ipcAudioTalk` (item), `audioTalk` (device) | | above 0: ask message 10 (7.17) |
+| `newIspCfg` | item | bit 0: day and night mode |
+| `rtsp`, `onvif`, `rtmp` | device | above 0: the service exists. It does **not** say that it is switched on; message 37 does |
+| `netPort` | device | the low 6 bits at 0 or 1: the camera has no HTTP API |
+
+**Message 151, `AbilityInfo`: what this account may do.** The request has no payload; the extension carries `userName` (the plain user name)
+and `token`, a comma-separated list of groups: `system`, `streaming`, `PTZ`, `IO`, `security`, `replay`, `disk`, `network`, `alarm`, `record`,
+`video`, `image` (2S: [NL-X] `abilityinfo.rs`; [AIO2] sends `image, video`). The answer has one element per group with `subModule` children,
+each with an optional `channelId` and an `abilityValue`, a comma-separated list of names ending in `_rw` or `_ro` (2S).
+
+| ability | group | covers | confidence |
+|---|---|---|---|
+| `control` | `PTZ` | messages 18, 19, 190, 294, 295. neolink demands `rw` for all but the 294 read | 1S [NL-X] `ptz.rs`; the group is INF from its name |
+| `ledState` | `image` | 208, 209 | 2S |
+| `port` | `network` | 37, 36 | INF from the name; listed in [NL-M] 151 |
+| not known | | guard, patrol, tracking, white light, siren, talk | Q13 |
+
+**Do not send message 58.** It returns the user list, and the public example shows a `password` element for each user (1S [NL-M] 58).
+Message 151 answers the question without that.
+
+### 7.10 Move and stop: message 18, `PtzControl`
+
+Payload: `<PtzControl version="1.1">` with `channelId`, optional `speed`, `command`, and for a patrol `patrolId`.
+
+| fact | confidence | citation |
+|---|---|---|
+| Commands `left`, `right`, `up`, `down`, `leftUp`, `leftDown`, `rightUp`, `rightDown`, `stop`. | 2S for the set | [NL-X] `xml.rs`; [NL-M] 18; [AIO2] `PtzEnum` |
+| **The sources disagree on case.** neolink sends `left`, `stop`; reolink_aio passes the HTTP names through unchanged: `Left`, `Stop`. Both are used on real cameras, so the camera probably ignores case (INF). Q12. | each 1S | [NL-X] `ptz.rs`; [AIO2] `set_ptz_command` |
+| Also `ZoomInc`, `ZoomDec`, `Auto`, `StartPatrol`, `StopPatrol`. | 1S | [AIO2] `PtzEnum`, `ctrl_ptz_patrol` |
+| `FocusInc`, `FocusDec` exist in the HTTP API. Whether message 18 takes them is not known. Use 7.11 for focus. | INF | `reolink-http.md` 4.1 |
+| One note says the diagonals "do not seem to work"; `ptzControl` bit 1 tells which cameras lack them. | 1S each | [NL-M] 18; [AIO2] |
+| `speed`: neolink always sends it, default 32, and 0 with `stop`. reolink_aio leaves it out unless the camera reports that speed can be chosen. Home Assistant offers 1 to 64. | 1S each | [NL-X] `ptz.rs`, `src/ptz/mod.rs`; [AIO2]; [HA-C] `services.yaml` |
+| **A move has no end of its own.** The camera turns until it gets `stop` or reaches its mechanical limit. | 2S | [HA-D]; [NL-X] `src/ptz/mod.rs` (moves, waits, then sends stop) |
+| There is no time-out field in the message. | 2S (neither source has one) | [NL-X]; [AIO2] |
+
+**If the connection drops while the camera moves.** No source says that the camera stops. The message has no time-out, so assume that
+it **keeps turning to its limit** (INF, Q14). A driver therefore needs (INF):
+
+1. a deadline of its own for every move, after which it sends `stop` whatever the browser does;
+2. `stop` as the first request after a reconnect, if a move was open when the session was lost;
+3. `stop` sent ahead of anything queued, and repeated if its answer does not come;
+4. no automatic resend of a move. A resend of `stop` is harmless.
+
+**Is it moving, and where is it pointing?**
+
+| message | direction | content | confidence |
+|---|---|---|---|
+| 542 | pushed | `channelId`, `ptzRunning` 1 or 0 | 1S [AIO2] |
+| 723 | pushed when a move has ended | `coordinatePoint` with `channel` or `channelId`. reolink_aio only takes it as a hint to read 433 | 1S [AIO2] |
+| 433 | read, channel extension | `pPos` and `tPos`, integers. Unit, zero and direction are not documented (Q15) | 1S [AIO2] |
+| 341 | write, channel extension, no payload | starts the calibration: the camera runs to its limits | 1S [AIO2] |
+
+### 7.11 Zoom and focus: messages 294, 295, 224, 225, 445
+
+| message | body | confidence |
+|---|---|---|
+| 294 read, channel extension | answer `PtzZoomFocus`: `channelId`, `zoom` and `focus`, each with `minPos`, `maxPos`, `curPos` (integers) | 2S |
+| 295 write | `StartZoomFocus`: `channelId`, `command`, `movePos` (an absolute position inside the range of 294) | 2S |
+| 224 read, 225 write | `AutoFocus`: `channelId`, `disable` (1 = autofocus off) | 1S [AIO2] |
+| 445 write | `Ptz3DLocation`: `channelId`, `posX`, `posY` (centre of the rectangle), `posWidth`, `posHeight`, `speed` (1 to 64, default 20), `width`, `height` (the picture these pixels refer to) | 1S [AIO2] |
+
+- `command` for zoom is `zoomPos` in neolink and `ZoomPos` in reolink_aio; for focus `FocusPos` [AIO2]. Same question of case: Q12.
+- The range differs per camera: one example has zoom 1000 to 6000 and focus 1 to 100 (1S [NL-M] 294), and older HTTP comments have 0 to 33
+  and 0 to 223 (1S [AIO2] `api.py`). Always take it from 294. neolink reads 1000 as 1x, "not sure" (1S).
+- A move to a position ends by itself, so 295 is the safer way to zoom: no stop is needed (INF).
+- While the camera zooms, 542 is pushed too; reolink_aio reads 294 again on each (1S).
+
+### 7.12 Saved positions: messages 190 and 19
+
+| message | body | confidence |
+|---|---|---|
+| 190 read, channel extension | answer `PtzPreset`: `channelId`, `presetList` with `preset` elements: `id`, `name` | 2S |
+| 19 go to | `PtzPreset`: `channelId`, `presetList/preset` with `id` and `command` = `toPos` | 2S |
+| 19 save the current position | the same with `command` = `setPos` and `name` | 1S [NL-X] `ptz.rs`, [NL-M] 19 |
+
+- Ids: [NL-M] shows id 0; the HTTP guide says 1 to 64 (`reolink-http.md` 4.3). Use the ids that 190 returns; which id a new position
+  may take is Q16.
+- No source deletes a position over this protocol. HTTP can (`enable` 0).
+- The list may hold only the positions in use: reolink_aio takes every entry with an id and a name as valid (1S).
+
+### 7.13 Patrol: message 64
+
+Read with a channel extension. The answer has `cruiseList` with `cruise` elements: `id`, `name`, `enable` (1 = set up), `cruising` (1 = running)
+(1S [AIO2] `get_ptz_patrol`). Start and stop are message 18 with `StartPatrol` or `StopPatrol` and `patrolId` (1S [AIO2]). Changing a patrol over
+this protocol is not documented. Whether a `stop` ends a patrol is not known, so send `StopPatrol` (INF). A patrol runs on
+when the client leaves: it is the camera's own function (INF).
+
+### 7.14 Home position ("guard"): messages 332 and 331
+
+The guard is one saved position to which the camera returns by itself after a time without movement or detection (1S [HA-D]).
+
+| message | body | confidence |
+|---|---|---|
+| 332 read, channel extension | `benable` (return by itself, 1 or 0), `bvalid` (1 = a guard position exists), `timeout` (seconds) | 1S [AIO2] |
+| 331 write | `PtzGuard`: `channelId`, `benable`, `command` (`setGrd` to change the setting, `toGrd` to go there now), `timeout`, `needSetPos` (1 = save the present position as guard), `imageName` (empty) | 1S [AIO2] |
+
+- `timeout`: Home Assistant offers 10 to 300 s (1S [HA-C] `number.py`); Reolink's HTTP guide says only 60 works ([RG8] 3.7.15, 2023). Q17.
+- Send `needSetPos` 0 for everything except "save this position", or the guard is silently moved (INF).
+- A guard with `benable` 1 also brings a camera back that was left turned away after a lost connection. It does not stop the movement (INF).
+
+### 7.15 Tracking: messages 299, 300, 434, 435
+
+`AiCfg` is read with 299 (channel extension) and the whole document is written back with 300 (read 2S: [NL-M] 299, [AIO2]; write 1S [AIO2]).
+
+| element | meaning | confidence |
+|---|---|---|
+| `smartTrack` | tracking on, 1 or 0 | 2S |
+| `smartTrackMode` | 2 digital, 3 digital first, 4 pan and tilt first (1 is probably pan and tilt only) | 1S [AIO2] `TrackMethodEnum` |
+| `smartTrackModeAbility` | bit field. Offer a choice only when more than one bit is set. The example is 14; that bit n stands for mode n+1 is a guess | 1S; the mapping INF |
+| `smartTrackObjectStopDelay`, `smartTrackObjectDisappearDelay` | seconds until the camera turns back after the object stopped or was lost | 2S for the names, 1S for the meaning [HA-D] |
+| `smartTrackType` | what is followed, e.g. `people` | 1S [NL-M] |
+| `detectType` | what is detected, comma-separated | 1S [NL-M] |
+| `smartTrackPt` | not explained | 1S [NL-M] |
+
+Limits: 434 reads and 435 writes `leftLimit` and `rightLimit`; -1 means none (1S [AIO2]). The upper end is 2700 in reolink_aio and 6000 in Home
+Assistant, so the sources disagree: Q15. Tracking turns the camera without any client; it may work against a user who
+steers by hand. What wins is not documented: Q18.
+
+### 7.16 Lights, infrared and siren
+
+**Infrared and status light: 208 read, 209 write, `LedState`** (2S: [NL-X] `ledstate.rs`, [NL-M]; [AIO2]).
+
+| element | values |
+|---|---|
+| `state` | infrared: `auto`, `close` (off), `open` (on). `open` is 1S [NL-X] |
+| `lightState` | status light: `open`, `close` |
+| `IRLedBrightness` | optional, if `ledCtrl` bit 12; the range is not documented (1S [AIO2]) |
+| `ledVersion` | only in the answer. neolink removes it before writing, reolink_aio sends it back |
+
+**White light.**
+
+| message | body | confidence |
+|---|---|---|
+| 288 write | `FloodlightManual`: `channelId`, `status` 1 or 0, `duration` in seconds (both sources use 180). The light goes out by itself after it (INF from the name) | 2S |
+| 291 pushed | `FloodlightStatusList/FloodlightStatus`: `channel`, `status` | 2S |
+| 289 read (reolink_aio), 438 read (neolink) | `FloodlightTask`, see below. **The sources use different ids**; reolink_aio parses both the same way | 1S each |
+| 290 write | `FloodlightTask`, written back | 2S |
+
+`FloodlightTask`: `brightness_cur`, with `brightness_min` and `brightness_max` in the answer; `alarmMode` and `enable` (the mode, written to both);
+`duration` (seconds on after an event); a schedule (`startHour`, `startMin`, `endHour`, `endMin`) (2S for the names). Modes: 0 off, 1 automatic, 2 on at
+night, 3 schedule, 4 schedule plus, 5 automatic adaptive, 6 adaptive, 7 automatic with PIR. Values from 4 up differ from the HTTP numbers (1S [AIO2]).
+
+**Siren: 263 write, `audioPlayInfo`** (2S for the message: [NL-X] `siren.rs`; [AIO2] `AudioAlarmPlay`).
+
+| use | `playMode` | `playTimes` | `onOff` | `playDuration` |
+|---|---|---|---|---|
+| sound n times | 0 | n | 1 (neolink sends 0) | 10 (neolink 0) |
+| on until switched off | 2 | 1 | 1 | 10 |
+| off | 2 | 1 | 0 | 10 |
+| short warning sound | 4 | absent | absent | absent |
+
+- Table: 1S [AIO2] except the neolink values. Status is pushed as 547, `SirenStatus` with `channel` and `status` (1S [AIO2]).
+- One sound lasts about 5 s (INF from [AIO2], which counts `times` x 5 s).
+- **Firmware fault:** "off" does not end a run started with mode 0. reolink_aio first sends "on" (mode 2), then "off" (1S).
+- Some cameras refuse mode 2 "on"; reolink_aio then plays 2 times instead (1S).
+- Mode 2 has no end of its own, like a move: a lost connection may leave the siren on (INF, Q14). **Prefer mode 0 with a small count.**
+
+### 7.17 Talk: messages 10, 201, 202, 11
+
+1. **10 read**, channel extension: `TalkAbility` with lists of `duplex` (`FDX`), `audioStreamMode` (`followVideoStream`; `mixAudioStream`) and
+   `audioConfig`: `audioType` `adpcm`, `sampleRate` 16000, `samplePrecision` 16, `lengthPerEncoder` 1024, `soundTrack` `mono` (1S [NL-M], [NL-X] for the
+   values). reolink_aio reports two-way audio only when `mixAudioStream` is listed (1S).
+2. **201 write**: `TalkConfig` with `channelId`, one `duplex`, one `audioStreamMode` and one `audioConfig` chosen from the answer (1S [NL-X]).
+   Status **422**: another client is talking, or an earlier talk was not ended. neolink sends 11 and tries again, as it says the
+   official client does (1S). That cuts off the other speaker.
+3. **202**: audio. The extension has `binaryData` 1 and `channelId`; the payload is binary and not XORed (5.2). Whether it is AES-encrypted
+   at level 0x12 is Q19. Each block is an 8-byte packet header (`30 31 77 62`, then the size twice as u16 LE), 2 bytes `00 01`
+   (or `00 7a`), a u16 with the block size divided (by 2, INF), then 4 bytes of predictor state and the block of `lengthPerEncoder` / 2 bytes of DVI-4
+   ADPCM (1S [NL-X] `mediapacket.md`, `talk.rs`). [NL-M] says there is no answer; neolink's streaming path waits for one (sources disagree).
+   Send at the speed of playback.
+4. **11**, channel extension, no payload: end. It cuts off sound that is still playing (1S [NL-X]).
+
+This is the only group that needs the binary mode of section 4.
+
+### 7.18 Detection of people, vehicles and animals
+
+Message 33 (7.3) carries it: `AItype` with `people`, `vehicle`, `dog_cat`, `face`, `other`. Messages 600 and 696 are pushed by cameras with the newer
+detector (`aitype` bit 23): per `channel`, `YoloWorldType` elements with `type` (`person`, `motor vehicle`, `animal`, `package`, `non-motor vehicle`), and
+in 696 also `subTypeList/subType` such as `dog` or `van` (1S [AIO2]). A type missing from the next message has ended (1S [AIO2]). Settings: 342 read
+(`AiDetectCfg` with `chn` and `type`) gives `sensitivity` and `stayTime`; 343 writes it back (1S [AIO2]).
+
+### 7.19 Switching RTSP, ONVIF and HTTP on
+
+Messages 37 and 36 (7.4, 7.5) do it: **yes, each of these services can be switched on over port 9000** (2S: [NL-C] `services.rs`; [AIO2] `_login_try_ports`
+switches HTTPS, RTSP and ONVIF on this way and waits 5 s for the web server to start).
+
+| service | port | on by default? | confidence |
+|---|---|---|---|
+| Baichuan | 9000 | yes, except battery cameras | 1S [RL-1] |
+| HTTP | 80 | no | 2S: [RG8] 2.1 "By default, http is turned off"; [RL-3] |
+| HTTPS | 443 | disputed: [RG8] says nothing and its example shows it on; a staff post says all ports, HTTPS included, are off after updates to v3.1.0.764 and v3.1.0.804 | 1S [RL-6] |
+| RTSP, ONVIF | 554, 8000 | no on "some models" [RL-3], and off after the same updates [RL-6] | 1S each |
+| RTMP | 1935 | no on "some models" | 1S [RL-3] |
+
+[RL-3] and [RL-6] were seen only as search excerpts (the pages refuse automated reading). Which firmware ships how is not listed
+anywhere, so **read message 37, never assume**. An absent `enable` means that the camera cannot switch that service (1S [AIO2], [NL-C] for
+RTMP). Some cameras have no HTTP API at all (`netPort`, 7.9).
+
+Security (INF): each service switched on is another login surface on the camera. Nothing in 7.10 to 7.18 needs one, which is
+a reason to stay on port 9000. A write of this kind falls under ADR 0012 section 9.
+
+### 7.20 Other features seen
+
+All 1S [AIO2] unless noted; named for completeness, not described.
+
+| feature | messages |
+|---|---|
+| picture settings; day and night mode, exposure, anti-flicker | 26 read, 25 write (2S) |
+| switching threshold for day and night | 296, 297 |
+| siren on detection | 232, 231 |
+| privacy mode (the camera sleeps) | 574 read, 575 write, 623 pushed |
+| masked areas | 52, 53 |
+| line, zone and lingering detection | 527 to 532 |
+| volume settings | 264, 265 |
+| tamper alarm | 763, 764 |
+| a setting was changed by another client | 580 pushed, with `cmdId` of the setting to read again |
+
+### 7.21 Which protocol for which feature
+
+B = this note, H = `reolink-http.md`, O = `onvif-ptz.md`. "Conf." is the confidence of the recommended way.
+
+| feature | offered by | how the camera reports it | conf. | use |
+|---|---|---|---|---|
+| abilities | B 199 + 151; H `GetAbility`; O `GetNodes` | itself | 2S | **B** |
+| pan, tilt, stop | B 18; H `PtzCtrl`; O `ContinuousMove`, `Stop` | B `ptzType`; H `ptzType`; O a velocity space in the node | 2S | **B**, with the driver's own deadline (7.10) |
+| speed | B, H, O | B `ptzControl` bit 6; H `supportPtzSpeed` | 1S | **B** |
+| zoom and focus to a position | B 295; H `StartZoomFocus`; O `AbsoluteMove`, imaging `Move` | a range in 294 | 2S | **B** |
+| point and zoom to a rectangle | B 445; H `Set3DPos` | `supportPtz3DLocation` | 1S | **B** |
+| saved positions: list, go to, save | B 190, 19; H; O | `ptzPreset` above 0 | 2S (save 1S) | **B** |
+| saved positions: delete | H `SetPtzPreset`; O `RemovePreset` | as above | 1S | H, if it is on; otherwise leave it out |
+| patrol: list, start, stop | B 64, 18; H; O preset tours | a non-empty list | 1S | **B** |
+| patrol: change | H `SetPtzPatrol`; O | H `ptzPatrol` | 1S | leave it to the Reolink app |
+| home position (guard) | B 332, 331; H; O home position | B `ptzControl` bit 2; H `GetPtzGuard` answers | 1S | **B** |
+| tracking | B 299, 300; H `GetAiCfg`, `SetAiCfg` | B `aitype` bit 7; H `aiTrack` | 1S (read 2S) | **B** |
+| tracking limits | B 434, 435; H | B `aitype` bit 13; H `supportAITrackLimit` | 1S | **B** |
+| infrared | B 208, 209; H; O `IRLamp` | B `ledState_rw` in 151; H `ledControl` | 2S | **B** |
+| white light | B 288 to 291; H | B `ledCtrl` bits 1 and 2; H `floodLight`, `supportFLswitch` | 2S | **B** |
+| siren | B 263; H `AudioAlarmPlay` | B `audioVersion` bit 2; H `supportAudioAlarm` | 2S | **B**, a count, not "on" |
+| talk | B 10, 201, 202, 11 | B `ipcAudioTalk`, `audioTalk`, then 10 | 1S | **B**, later: binary mode |
+| people, vehicles, animals | B 33 pushed; H `GetAiState` polled; O events | B `aitype`; H `support` per type | 2S | **B** |
+| switch services on | B 36; H `SetNetPort` | `enable` present in 37 | 2S | **B** |
+
+Why Baichuan (INF from the facts above):
+- **Reliability:** Wardenlens already holds this session for events; movement, light and siren states are pushed on it. HTTP must be
+  polled and its token expires. ONVIF covers only part of the list.
+- **Login:** Baichuan sends a digest over a nonce (6.2), weak but not the password. HTTP sends the password itself, and its
+  TLS certificate is normally self-signed. ONVIF sends a digest, usually over plain HTTP.
+- **On by default:** only port 9000 is.
+- **The one advantage of ONVIF:** `ContinuousMove` has a time-out on the camera's side. If Q14 shows that a camera turns on after a
+  lost connection, this is the way to get a real stop, provided that the camera honours it (`onvif-ptz.md` Q1).
 
 ---
 
@@ -591,6 +885,16 @@ little-endian fields.
 | Q9 | Does message 36 always reply? neolink says some cameras do not reply on success. | The configurator's success detection | Test on an owner camera that is lent for changes |
 | Q10 | Are the `status` and `AItype` token lists complete? The sources list different sets. | The ticket keeps unknown values as counted `Other`, so nothing breaks | Captures over time |
 | Q11 | Is there a server-side limit on simultaneous Baichuan sessions per camera? | ADR 0012 3.4 connection budget | Not documented by any source |
+| Q12 | Are `command` values case-sensitive: `left` or `Left`, `zoomPos` or `ZoomPos`? | 7.10, 7.11: a wrong guess means a camera that does not move, or **does not stop** | Cannot be settled by reading. First write test on an owner camera: `stop` and `Stop` while it stands still, and look at the status |
+| Q13 | Which ability covers guard, patrol, tracking, white light, siren and talk, and which status does a refused user get? | 7.8, 7.9: what to show to whom | Read only: 151 with all group names, once as administrator and once as a plain user. The status needs a write |
+| Q14 | Does the camera stop, or the siren end, when the TCP connection drops? | 7.10, 7.16: safety of every move | Cannot be settled by reading. With the owner's consent: a slow move, drop the connection, then watch 542 and 433 on a second session |
+| Q15 | Unit, zero and range of `pPos`, `tPos`, `leftLimit`, `rightLimit` | 7.10, 7.15: showing a direction | Read only: 433 and 434 while the owner turns the camera with the Reolink app |
+| Q16 | Which ids does 190 return: only those in use, from 0 or from 1, how many at most? | 7.12: saving without overwriting | Read only: 190 before and after the owner saves a position in the app |
+| Q17 | Which guard `timeout` values does the camera accept? | 7.14 | Read only: 332 after the owner sets another time in the app |
+| Q18 | What happens to a manual move while tracking is on? | 7.15: the page must explain it | Read only: 299, then 542 and 433 while the owner steers in the app with tracking on |
+| Q19 | Is the audio of 202 encrypted at level 0x12, and is each packet answered? | 7.17 | Not by reading: needs a talk session. Read only: 10 shows the formats |
+| Q20 | Is the white light read with 289 or 438? | 7.16 | Read only: send both, compare |
+| Q21 | Which services are on after a factory reset with the present firmware? | 7.19 | Read only: 37 before anything is changed on a new camera |
 
 ## Follow-ups for ADR 0012 (not protocol facts; for the controller)
 
@@ -605,7 +909,7 @@ little-endian fields.
 
 ## 12. Sources
 
-All were fetched on 2026-12-20. Source files were read in a scratch directory outside the repository and never executed.
+All were fetched on 2026-12-20 unless the row says otherwise. Source files were read in a scratch directory outside the repository and never executed.
 
 | key | source | licence | what was used |
 |---|---|---|---|
@@ -618,6 +922,15 @@ All were fetched on 2026-12-20. Source files were read in a scratch directory ou
 | [TTF] | George Hilliard (thirtythreeforty), "Hacking Reolink cameras for fun and profit", 2020-05, https://thirtythreeforty.net/posts/2020/05/hacking-reolink-cameras-for-fun-and-profit | blog post, all rights reserved (facts only) | magic, legacy/modern split, XOR is a scrambler, port 9000 |
 | [RL-1] | Reolink Support, "What is the Media Port for Reolink Cameras", https://support.reolink.com/articles/900000628846-What-is-the-Media-Port-for-Reolink-Cameras/ | Reolink, all rights reserved | default port 9000, also called the Basic Service Port, on by default, configurable |
 | [RL-2] | Reolink Community, "what protocol is the media port", https://community.reolink.com/topic/1240/what-protocol-is-the-media-port | Reolink forum | the protocol is proprietary, not a standard one. Known only from a search-engine excerpt: the page returned 404, and its mirror https://reolink.com/topic/what-protocol-is-the-media-port/ returned 503, on 2026-12-20 |
+| [NL-X] | neolink, same commit as [NL-C], read 2027-01-01: `crates/core/src/bc/{model,xml}.rs`, `crates/core/src/bc_protocol/{abilityinfo,support,ptz,ledstate,floodlight,siren,talk}.rs`, `src/ptz/mod.rs`, `dissector/mediapacket.md` | AGPL-3.0 (facts only) | 7.8 to 7.17. [NL-M] was read again for messages 10, 18, 19, 58, 151, 190, 199, 201, 202, 288 to 299, 438 |
+| [AIO2] | reolink_aio, a later commit than [AIO]: 2dcd81b46befa8d90462761ae64743acb8a2db03, read 2027-01-01: `reolink_aio/api.py`, `reolink_aio/enums.py`, `reolink_aio/const.py`, `reolink_aio/baichuan/{baichuan,xmls}.py` | MIT | 7.8 to 7.20. Same lineage as [AIO] |
+| [HA-C] | Home Assistant, `homeassistant/components/reolink/{services.yaml,number.py}`, https://github.com/home-assistant/core (commit 831a1e83a513fc44816cae7ac31de832a14efd2e) | Apache-2.0 | ranges of speed, guard time and tracking limits. It uses reolink_aio, so it shares its lineage |
+| [HA-D] | Home Assistant documentation, "Reolink", https://www.home-assistant.io/integrations/reolink/, read 2027-01-01 | CC BY-NC-SA 4.0 (facts only) | moves run until stop or the limit; guard; tracking; administrator account. Same lineage as [HA-C] |
+| [RG8] | Reolink, "Camera HTTP API User Guide", version 8, 2023-4; see `reolink-http.md` Sources | Reolink, all rights reserved (facts only) | HTTP off by default; guard time |
+| [RL-3] | Reolink Support, "How to Configure Reolink Ports Settings", https://support.reolink.com/articles/900000621783-How-to-Configure-Reolink-Ports-Settings/ | Reolink, all rights reserved | search excerpt only (the page answers 403), 2027-01-01 |
+| [RL-4] | Reolink Support, "How to Add Admin/User Accounts to Reolink Cameras", https://support.reolink.com/articles/360011355734-How-to-Add-Admin-User-Accounts-to-Reolink-Cameras/ | Reolink, all rights reserved | search excerpt only, 2027-01-01 |
+| [RL-5] | Reolink Community, "PTZ controls", https://community.reolink.com/topic/6418/ptz-controls/1 | Reolink forum | search excerpt only (the page answers 404), 2027-01-01 |
+| [RL-6] | Reolink Community, staff post on port settings, https://community.reolink.com/topic/15846/step-by-step-guide-how-to-configure-reolink-port-settings or https://community.reolink.com/post/13012; the excerpt did not say which | Reolink forum | search excerpt only (the first page answers 403), 2027-01-01 |
 
 Looked at but not used for facts: the neolink upstream https://github.com/thirtythreeforty/neolink (the origin of the
 dissector; the maintained fork above was read instead) and the search listing for `bairelay` on docs.rs (an RTSP relay that
