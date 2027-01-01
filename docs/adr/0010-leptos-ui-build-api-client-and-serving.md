@@ -4,6 +4,7 @@
 - Date: 2026-11-29
 - Ticket: #276 (epic #17)
 - Referenced by ADR 0015 (#372): section 5 (HSTS behind `tailscale serve` is sent by Wardenlens, unconditionally on the proxy listener; ADR 0015 section 1).
+- Amended by ADR 0022 (#948): section 5 (the header `Permissions-Policy`); ADR 0022 section 9.
 - Amended by #391 (2026-12-31): sections 2 (both path spellings, asset order), 3 (where asset sources live), 5 (what an asset abort
   ends), 7 (keywords of check 7) and 9 (bundle id, stale tab), and the downstream table.
 
@@ -355,6 +356,8 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   > Amended by ADR 0009 section 8.7: the HSTS value and when it is sent are owned there. The default `max-age` is the 86400 shown
   > above, but it is configurable (`api.hsts_max_age_secs`, 0 to 31536000) and the header is **never sent when the request's host is
   > `localhost`, a `*.localhost` name or a loopback literal**; this fixed line defers to ADR 0009.
+  >
+  > Amended by ADR 0022 (#948): one more header, `Permissions-Policy: microphone=(self)`, comes with the talk function (ADR 0022 section 9).
 
   `Strict-Transport-Security` and the cookie `Secure` flag are keyed on the **scheme of the browser-facing public origin,
   not on the listener** (ruling R6, owned by ADR 0009): they apply when an `https` origin is configured (an `https`

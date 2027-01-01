@@ -9,6 +9,7 @@
   ADR 0008 sections 1 and 10 (the sub session of an analysed camera is held whenever the camera serves it; no recap of a filtered event: sections 1 and 7 here)
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
 - Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
+- Amended by ADR 0022 (#948): sections 4, 5, 6 and 8 and risk 7 (a camera that turns: nothing is hidden or learned outside its normal view); ADR 0022 section 6.
 - Amended by #911 (2026-12-30): section 12 (an admin marks a false alarm, switches rules off, starts the learning over), with the sentences of sections 4 to 9 that it changes
 
 Cameras are never named. Results on real video are counts only. Each number comes from a command in Appendix A or from the source named beside it.
@@ -173,6 +174,8 @@ a plain picture come from synthetic video only: `wardenlens analysis measure` re
 wide change or light step add no blobs, and a light step ends all tracks. A track is **ended** when it had no blob for more than 2 frames.
 
 ## 4. The learned mask
+
+> Amended by ADR 0022 (#948): the mask of a camera that turns is used and trained only while it is proved to show its normal view (ADR 0022 section 6).
 
 One mask per camera and mode (day, infrared). All times here count **analysed time** (valid frames) of the camera, with one counter for both modes, not the clock: a **slot** is
 300 s, an **hour** 12 slots, a **block** 8 hours. A clock jump or a camera that is switched off therefore changes nothing. A slot with a mode change trains neither mask, nor does one with more than 128 tracks at a time.
@@ -340,6 +343,8 @@ or a start-over in the web UI (section 12) deletes the old mask (residual risk 7
 ## 5. The rules
 
 > Amended by ADR 0019 (#845): only while an event's sources are exactly `{analysis}`, R4 needs `min(2, s)` cells, `s` = the sensitivity; for every other event 2 cells, as below. For events with source `analysis`, R0 has two more cases: a blob outside `E` that only the raising method sees, and a series of light steps that raised or continued the event (ADR 0019 section 4).
+>
+> Amended by ADR 0022 (#948): for a camera that turns, every picture without proof of the normal view is doubt, R0 (ADR 0022 section 6).
 
 Only kind `motion` is judged. The judge sees the valid frames from 15 frames (3 s) before the **first activity** of the event until 0.4 s after its close and until any second look is over (a frame can be 0.4 s
 older than its arrival). It runs at every frame, in this order. `E` is the effective mask; cells outside it are *outside*.
@@ -398,6 +403,8 @@ R4 and R5 wait.
 ## 6. The verdict on an event
 
 > Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 127 s longer (ADR 0019 section 4).
+>
+> Amended by ADR 0022 (#948): when a camera starts to turn, its `pending` and `filtered` events that the engine holds become `none`; `marked` ones stay (ADR 0022 section 6).
 
 | code | `verdict` | meaning | shown |
 |---|---|---|---|
@@ -522,6 +529,8 @@ change future decisions, the card links to the mask, where the area can be remov
 for a deleted event.
 
 ## 8. API, roles and accessibility
+
+> Amended by ADR 0022 (#948): four more states of the mask, `turning`, `view_unknown`, `view_not_set` and `elsewhere`, between `off` and `too_large` (ADR 0022 section 6).
 
 | route | role | rule |
 |---|---|---|
@@ -788,7 +797,7 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
    frame) can look like a light change, by day too.
 6. **The lamp shows a person who then stands still** for the whole second look: he is part of the new background, and the event is filtered as a light change. When he moves, the
    camera reports again. A lens covered by something with a pattern is not a plain picture and can be filtered the same way.
-7. After a camera is turned, the old mask stays for 30 days, over restarts too. A start-over in the web UI removes it at once and can keep the areas drawn by hand; `wardenlens camera learn-again <id>` and a restart remove it all. **Nothing in the mask limits the share of the picture that is learned:** small places all
+7. After a camera is turned, the old mask stays for 30 days, over restarts too. A start-over in the web UI removes it at once and can keep the areas drawn by hand; `wardenlens camera learn-again <id>` and a restart remove it all. **Amended by ADR 0022 (#948):** this is now about a camera that is turned by hand; for one that turns itself see ADR 0022 section 6 and its risk 4. **Nothing in the mask limits the share of the picture that is learned:** small places all
    over it that move in the same gusts (shadows of leaves, a camera that shakes) taught over 40 % of it. The judge therefore filters nothing above a quarter (section 5).
 8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, at most one core (shared by the
    decoders), and 512 MiB per decoder and 256 threads for all that start together. Decoders

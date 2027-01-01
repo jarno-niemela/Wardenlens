@@ -7,6 +7,7 @@
   since; 0016 was merged before), so the ticket's number is used.
 - Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources (section 5.1 here).
 - Amended by ADR 0020 (#876): section 10 (a bearer token needs the permission `manage_cameras`; vendor accounts and vendor grants need it for all cameras).
+- Amended by ADR 0022 (#948): sections 3.4 and 5.1 (requests over the open event session, more messages), 9 (a fixed list of settings is written directly) and 11 (`lent` for every control in staging); ADR 0022 sections 1, 2 and 5.
 - Amended by #282 (controller ruling on `docs/protocols/dahua-cgi.md` note Q4, 2026-12-21): the Dahua multipart parser tolerates a missing blank line and a missing or wrong `Content-Length`; the delimiter decides where a part ends (section 5.2 here).
 - Amends:
   - **ADR 0002 section 4** ("Do not use the cloud-password API"; "do not store the cloud password"): owner ruling 2026-11-28 and
@@ -205,6 +206,8 @@ vendor driver adds at most **2** concurrent sessions on a camera, and a configur
 lock is held by an operation that is itself proof the camera answers); only a liveness request that ran and failed counts. Whether a cheap SoC tolerates
 that next to RTSP main, sub and a live session is **not measured here** (ADR 0002 risk 4); the implementing tasks measure it on a camera
 the owner lends and record it.
+**Amended by ADR 0022 (#948):** controls (turning, light, settings written directly) go over the open event session and never take the auxiliary slot; a move and a
+change of section 9 exclude each other (ADR 0022 section 2).
 
 ### 4. Cryptography and crates (SEC-7)
 
@@ -293,7 +296,8 @@ Of rows 31 and 32 the code has the credential fingerprint only, with a key that 
   counted; it never reaches a parser. **Amended by #316 (note 6, 7.6, 7.7):** the ids are now the note's (public-source
   facts with confidences). Also sent: message 93, the keep-alive (a header-only request), and message 2, a logout in the form without
   any user name or password (`<LoginUser><userVer>1</userVer></LoginUser>`; the form that carries the credentials is never built). An
-  id outside the set is framed and its body skipped without decrypting it.
+  id outside the set is framed and its body skipped without decrypting it. **Amended by ADR 0022 (#948):** more messages are sent and read; the list
+  is in ADR 0022 section 1. Message 58 is never built.
 - **Events:** `SignalSource` on the `Baichuan` channel: MSG 33, **hypothesis to confirm from captures** (element names such as
   `AlarmEventList/AlarmEvent`, `status` values `MD`/`none`, `AItype` and `timeStamp` come from ADR 0002 section 2, which was produced with
   `neolink_core`, so they are **not facts and not clean-room inputs** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them); **amended by #316**: the note, 7.3, records these names with their confidences,
@@ -732,6 +736,8 @@ requirements below stand and ADR 0014 wins on names.
    test (7.1) is what makes a `Cloud` purpose without an allow-list fail the gate.
 
 ### 9. Camera changes (D4, plan rules)
+
+> Amended by ADR 0022 (#948): tracking, home position, infrared, light mode and saved positions are written directly, on one press of an admin (ADR 0022 section 5). Everything else stays under this section.
 
 **9.1 Refusal policy** (pure, core; each refusal a distinct typed error and HTTP code, each with a test; the table says which operation each
 rule gates, **and the policy-table test enumerates every (rule, operation) cell**):
@@ -1184,6 +1190,8 @@ at most **64** entries; `failure` the code name). Errors are `{"error":"<code>"}
 route-table loop test of ADR 0009 section 6.2 (a viewer is `403`, unauthenticated `401`, `HEAD` follows its `GET`).
 
 ### 11. Config keys and defaults
+
+> Amended by ADR 0022 (#948): in staging every control of a camera needs it in `lent`; `allow_changes` does not guard the settings that are written directly (ADR 0022 section 5).
 
 | key | default | bounds | meaning |
 |---|---|---|---|

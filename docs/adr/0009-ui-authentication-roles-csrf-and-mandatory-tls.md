@@ -10,6 +10,7 @@
   guard and the `aws-lc-rs`/`aws-lc-sys` ban) are superseded: the provider is `aws_lc_rs`, because only it has the hybrid group `X25519MLKEM768`.
 - Amended by ADR 0020 (#876): sections 1, 2.6, 3.3 to 3.6, 5 (passkey logins and the fresh check use this throttle too), 6.2, 7 (a write of `last_seen_ms` moves `expires_at_ms` with it), 8.2 and Consequences (users and API keys over the web, a login that lasts while it is used, what ends a login, rights of
   keys, passkeys). Where a sentence was replaced it is corrected in place; the rules are in ADR 0020 only.
+- Amended by ADR 0022 (#948): sections 6.2 (access `Control`) and 6.4 (`control_cameras` in the session answer); ADR 0022 section 4.
 - Amends: ADR 0004 section 9 (API authentication, "no roles in v1", "no cookies", "no TLS in v1", the bind rules). ADR 0002 is not
   amended (it records camera protocols and says nothing about the API's own authentication); the back-reference is in ADR 0004 only.
 - Amended by ADR 0015 (#372): sections 5.3, 8.1, 8.7 and 8.8 and open risks 5 and 9 (the proxy listener `remote.proxy_listen`, its own peer key, HSTS unconditional on it, `trusted_proxies` must not hold loopback with `remote.access = "tailscale"`, the mode ceiling on the bind; ADR 0015 sections 1 to 4).
@@ -661,6 +662,8 @@ authenticated first and then `404` (ADR 0004 and ADR 0010 section 5: unknown `/a
 
 What a bearer token may reach is no longer its role: each row also names the permission a key needs and how cameras are filtered (ADR 0020 section 6, with all routes).
 
+> Amended by ADR 0022 (#948): one more value, `Control`: role `admin`, or a user with the right `control_cameras` (ADR 0022 section 4, with the controls it covers).
+
 `csrf` is `Always` (unsafe methods and the ADR 0008 media GETs) or `Never`. `head` is `inherit` or `405`: **a `HEAD` inherits the
 row of the `GET` of the same path (same access, same `csrf` rule)** except the ADR 0008 section 4 media rows (`live`, `live/ws`,
 `clip`, `recap`), which say `405` so that a framework mapping `HEAD` to the `GET` handler can never open a stream or take a
@@ -712,6 +715,8 @@ lookup, the `Origin` check, the CSRF compare or the cookie-or-bearer exclusivity
  "idle_expires_at_ms":1764453200000,
  "absolute_expires_at_ms":1764996400000}
 ```
+
+> Amended by ADR 0022 (#948): `user` also has `control_cameras`, true if the user may control cameras (ADR 0022 section 4).
 
 `environment` is `service.environment` (`production` or `staging`, task #287) and drives the badge; `ui_bundle` is the 16-hex
 bundle id of ADR 0010 section 9 (`null` when no UI bundle is loaded), which is the **session field ADR 0010 asked this ADR to
