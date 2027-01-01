@@ -423,7 +423,7 @@ impl Oracle {
                 // Nothing is analysed any more: closed events first, then the open one closes as none.
                 self.frames.clear();
                 for (id, k) in &mut self.keys {
-                    Self::forget_full(k);
+                    Self::forget_full(k, m);
                     let open = k.ev.take();
                     Self::run_out(k, *id, m, None, out);
                     k.ev = open;
@@ -448,8 +448,9 @@ impl Oracle {
         self.step(In::Tick, wall, mono, out);
         let f = self.frames.entry(cam).or_insert(mono);
         *f = mono.max(*f);
+        let m = self.last;
         if let Some(k) = self.keys.get_mut(&(cam, 1)) {
-            Self::forget_full(k);
+            Self::forget_full(k, m);
             k.back = None;
         }
         self.show_the_unwatched(cam, out);
@@ -466,14 +467,18 @@ impl Oracle {
     /// Nobody judges the events of `cam` any more.
     pub(super) fn no_judge(&mut self, cam: char, (wall, mono): (i64, u64), out: &mut Vec<Rec>) {
         self.step(In::Tick, wall, mono, out);
+        let m = self.last;
         if let Some(k) = self.keys.get_mut(&(cam, 1)) {
-            Self::forget_full(k);
+            Self::forget_full(k, m);
         }
         self.show_the_unwatched(cam, out);
     }
 
-    fn forget_full(k: &mut Key) {
-        for e in k.shut.iter_mut().map(|s| &mut s.e).chain(&mut k.ev) {
+    /// From instant `m` on no evidence is complete. What closed 30 s before or earlier is settled: its lease ended long
+    /// ago, so without this it would change now, as if that had happened while it was kept (#937).
+    fn forget_full(k: &mut Key, m: u64) {
+        let shut = k.shut.iter_mut().filter(|s| s.alive(m)).map(|s| &mut s.e);
+        for e in shut.chain(&mut k.ev) {
             e.full = false;
         }
     }

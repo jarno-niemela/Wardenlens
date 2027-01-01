@@ -164,7 +164,7 @@ pub enum EngineInput {
         /// When the newest valid frame arrived.
         at: Arrival,
     },
-    /// A verdict on a `motion` event that is open or closed at most 30 s ago (ADR 0017 section 6).
+    /// A verdict on a `motion` event that is open or closed less than 30 s ago (ADR 0017 section 6).
     /// A change that [`Verdict::may_become`] allows emits one `Updated`; any other is only counted.
     /// `Pending` for a pending event says that a second look is running: it then becomes `None`
     /// 30 s after the open instead of 10 s.
@@ -217,7 +217,7 @@ pub enum EngineInput {
         at: Arrival,
     },
     /// The service stops: every open event closes as `restart`. No verdict is awaited any more, so
-    /// what was `Pending` or `Filtered`, open or closed at most 30 s ago, becomes `None`.
+    /// what was `Pending` or `Filtered`, open or closed less than 30 s ago, becomes `None`.
     Shutdown(Arrival),
 }
 
@@ -268,8 +268,8 @@ pub struct EngineCounters {
     pub dropped_ids_exhausted: u64,
     /// Transitions the model refused to build; an engine bug, so it must stay 0.
     pub invalid_transitions: u64,
-    /// Verdicts for an event the engine does not hold: unknown, of another camera, or closed more
-    /// than 30 s ago.
+    /// Verdicts for an event the engine does not hold: unknown, of another camera, or closed 30 s
+    /// ago or earlier.
     pub verdicts_unknown_event: u64,
     /// Verdicts for an open event of a kind other than `motion`.
     pub verdicts_wrong_kind: u64,

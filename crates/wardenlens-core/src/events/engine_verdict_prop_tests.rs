@@ -690,6 +690,99 @@ proptest! {
     }
 }
 
+/// The engine equals the oracle on `evs`, with a hold of 0. Returns the last verdict of each event.
+fn last_verdicts(evs: Vec<(u64, Op2)>) -> Vec<Verdict> {
+    let c = Case {
+        burst: 2,
+        hold: 0,
+        max: 60_000,
+        end: 420_000,
+        evs,
+        step: (0, 0),
+    };
+    let evs = with_ticks(&c, None);
+    let (out, _) = run_checked(&c, &evs);
+    assert_eq!(recs(&out), per_key(run_oracle(&c, &evs).0), "{c:?}");
+    let verdicts = out.iter().map(|t| (t.event.id(), t.event.verdict()));
+    verdicts.collect::<BTreeMap<_, _>>().into_values().collect()
+}
+
+fn usual(back: usize, complete: bool) -> Op2 {
+    Op2::Judge {
+        cam: 'a',
+        kind: MOTION,
+        back,
+        verdict: VERDICTS[3],
+        complete,
+    }
+}
+
+const FRAME: Op2 = Op2::Frame { cam: 'a' };
+const VIDEO: Op2 = Op2::Video { cam: 'a' };
+const NO_JUDGE: Op2 = Op2::NoJudge { cam: 'a' };
+
+/// The case that the random test found (#937). Its first event closed at 100, so at 30,100 it is settled: nobody can take its
+/// complete evidence back then. The oracle did.
+#[test]
+fn a_judge_that_ends_30_s_after_the_close_leaves_the_event_as_it_is() {
+    let ours = |op| Op2::Base(sig('a', MOTION, ANALYSIS, op));
+    let verdicts = last_verdicts(vec![
+        (0, FRAME),
+        (100, ours(Op::Active)),
+        (100, ours(Op::Pulse)),
+        (500, usual(0, false)),
+        (1_500, usual(0, true)),
+        (5_607, VIDEO),
+        (5_607, FRAME),
+        (5_707, ours(Op::Active)),
+        (6_107, usual(0, false)),
+        (8_607, FRAME),
+        (10_107, usual(1, true)),
+        (12_821, VIDEO),
+        (12_821, FRAME),
+        (13_821, FRAME),
+        (15_321, usual(1, true)),
+        (20_100, VIDEO),
+        (30_100, NO_JUDGE),
+    ]);
+    assert_eq!(verdicts, [VERDICTS[3], Verdict::None]);
+}
+
+/// Everything that ends complete evidence shows an event that closed less than 30 s ago, and no older one: nothing that comes
+/// then says anything about it (ADR 0017 section 6).
+#[test]
+fn what_ends_complete_evidence_reaches_the_events_of_the_last_30_s() {
+    const CLOSED: u64 = 6_000;
+    let tick = Op2::Base(In::Tick);
+    let ours = |op| Op2::Base(sig('a', MOTION, ANALYSIS, op));
+    let lost = In::Lost {
+        cam: 'a',
+        src: ANALYSIS,
+    };
+    for (after, is_shown) in [(29_999, true), (30_000, false), (50_000, false)] {
+        let at = CLOSED + after;
+        for (what, ends) in [
+            ("no judge", vec![(at, NO_JUDGE)]),
+            ("doubt", vec![(at, usual(0, false))]),
+            ("video that nobody judges", vec![(at - 10_000, VIDEO)]),
+            // Its lease ended while the event was kept, but that is known only now.
+            ("a frame read late", vec![(at, tick), (25_000, FRAME)]),
+            ("a stop", vec![(at, Op2::Base(In::Shutdown))]),
+        ] {
+            let mut evs = vec![
+                (0, FRAME),
+                (100, ours(Op::Active)),
+                (500, usual(0, false)),
+                (1_500, usual(0, true)),
+                (CLOSED, Op2::Base(lost)),
+            ];
+            evs.extend(ends);
+            let expected = if is_shown { Verdict::None } else { VERDICTS[3] };
+            assert_eq!(last_verdicts(evs), [expected], "{what} after {after} ms");
+        }
+    }
+}
+
 /// P7: the generator reaches every branch the properties are about.
 #[test]
 fn the_generator_reaches_every_verdict_branch() {
