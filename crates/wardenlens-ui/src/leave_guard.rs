@@ -10,7 +10,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use leptos::prelude::RwSignal;
+use leptos::prelude::{
+    LocalStorage, RwSignal, StoredValue, UpdateValue, WithValue, on_cleanup, provide_context,
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 
@@ -41,12 +43,43 @@ pub(crate) enum Wish {
 }
 
 type Listener<E> = Closure<dyn FnMut(E)>;
+type OnStep = Rc<dyn Fn(&web_sys::Event)>;
+
+/// Who hears of a step in the history before the router does.
+#[derive(Clone, Copy)]
+pub(crate) struct Steps(StoredValue<Option<OnStep>, LocalStorage>);
+
+/// Listens to the steps in the history for [`LeaveGuard`], which finds [`Steps`] in the context. Call it before the router is
+/// made: for an event of the window itself, browsers keep to the order in which the listeners were added, whether they
+/// capture or not. A listener of the page would come after the router has left that page.
+pub(crate) fn watch_steps() {
+    let on_step = StoredValue::new_local(None::<OnStep>);
+    let listener: Listener<web_sys::Event> = Closure::new(move |ev| {
+        let run = on_step.try_with_value(Option::clone).flatten();
+        if let Some(run) = run {
+            run(&ev);
+        }
+    });
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let _ = window.add_event_listener_with_callback("popstate", listener.as_ref().unchecked_ref());
+    let listener = StoredValue::new_local(Some(listener));
+    on_cleanup(move || {
+        if let Some(listener) = listener.try_update_value(Option::take).flatten() {
+            let run = listener.as_ref().unchecked_ref();
+            let _ = window.remove_event_listener_with_callback("popstate", run);
+        }
+    });
+    provide_context(Steps(on_step));
+}
 
 /// Listens for as long as it lives.
 pub(crate) struct LeaveGuard {
     window: web_sys::Window,
     on_click: Listener<web_sys::MouseEvent>,
-    on_popstate: Listener<web_sys::Event>,
+    steps: Steps,
+    on_step: OnStep,
     on_unload: Listener<web_sys::Event>,
     /// The answer was to go, so the next click or step of the history passes.
     lets_go: Rc<Cell<bool>>,
@@ -56,6 +89,7 @@ impl LeaveGuard {
     /// Calls `ask` instead of leaving the page at `here` while `has_unsaved`. The address bar may still show the page before it,
     /// because the router builds a page first. `None` if the browser refuses to listen.
     pub(crate) fn new(
+        steps: Steps,
         here: String,
         has_unsaved: impl Fn() -> bool + 'static,
         ask: impl Fn(Wish) + 'static,
@@ -76,9 +110,9 @@ impl LeaveGuard {
                 }
             })
         };
-        let on_popstate = {
+        let on_step: OnStep = {
             let (lets_go, has_unsaved) = (lets_go.clone(), has_unsaved.clone());
-            Closure::new(move |ev: web_sys::Event| {
+            Rc::new(move |ev: &web_sys::Event| {
                 if lets_go.take() || !has_unsaved() || path_of(&shown_full_path()) == here {
                     return;
                 }
@@ -95,10 +129,12 @@ impl LeaveGuard {
         let guard = Self {
             window,
             on_click,
-            on_popstate,
+            steps,
+            on_step: on_step.clone(),
             on_unload,
             lets_go,
         };
+        let _ = steps.0.try_update_value(|run| *run = Some(on_step));
         // While capturing, so before the router.
         for (name, listener) in guard.listeners() {
             guard
@@ -109,10 +145,9 @@ impl LeaveGuard {
         Some(guard)
     }
 
-    fn listeners(&self) -> [(&'static str, &js_sys::Function); 3] {
+    fn listeners(&self) -> [(&'static str, &js_sys::Function); 2] {
         [
             ("click", self.on_click.as_ref().unchecked_ref()),
-            ("popstate", self.on_popstate.as_ref().unchecked_ref()),
             ("beforeunload", self.on_unload.as_ref().unchecked_ref()),
         ]
     }
@@ -133,6 +168,15 @@ impl LeaveGuard {
 
 impl Drop for LeaveGuard {
     fn drop(&mut self) {
+        let _ = self.steps.0.try_update_value(|run| {
+            // The next page may have taken it over already.
+            if run
+                .as_ref()
+                .is_some_and(|run| Rc::ptr_eq(run, &self.on_step))
+            {
+                *run = None;
+            }
+        });
         for (name, listener) in self.listeners() {
             let _ = self
                 .window

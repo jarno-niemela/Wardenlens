@@ -549,9 +549,9 @@ pub const fn tool(mark: Option<Mark>) -> Tool {
     match mark {
         Some(Mark::Added) => Tool {
             name: "added",
-            label: "Ignore movement here",
-            meaning: "For a tree, a flag or a washing line. Events with nothing but movement that stays in here are then hidden. In rare cases that can be a person who stays in here; who walks in or out is still shown.",
-            done: "movement is ignored here",
+            label: "Ignore swaying here",
+            meaning: "Only for things that sway in one place, like plants or cloth. Events with nothing but movement that stays in here are then hidden. This does not hide cars that drive through, or people who walk in or out. In rare cases a person who stays in here is hidden.",
+            done: "swaying is ignored here",
         },
         Some(Mark::Removed) => Tool {
             name: "removed",

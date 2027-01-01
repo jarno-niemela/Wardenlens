@@ -21,7 +21,7 @@ use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::cameras_page::{CamerasReady, cameras_page};
 use crate::filter_page::filter_page;
-use crate::leave_guard::KeptEdit;
+use crate::leave_guard::{KeptEdit, watch_steps};
 use crate::live::{LiveReady, live_page};
 use crate::own_password::MAYBE_CHANGED_AT_LOGIN;
 use crate::own_password_page::{first_password, own_password_page};
@@ -50,6 +50,7 @@ pub(crate) fn mount() {
 
 #[component]
 fn App() -> impl IntoView {
+    watch_steps();
     view! {
         <Router>
             <Root />

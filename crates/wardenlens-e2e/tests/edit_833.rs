@@ -38,12 +38,12 @@ fn cells(columns: std::ops::Range<u8>, rows: std::ops::Range<u8>) -> CellSet {
     .collect()
 }
 
-/// A tree that was learned, a road and a door.
+/// A tree that was learned, a hedge and a door.
 fn a_garden(mask: &mut SeededMask) {
     mask.learned_by_day = cells(2..7, 3..10);
-    let road = (12..24).map(|column| (AreaMark::Added, column, 4));
+    let hedge = (12..24).map(|column| (AreaMark::Added, column, 4));
     let door = (18..21).flat_map(|c| (12..18).map(move |r| (AreaMark::Locked, c, r)));
-    let marks: Vec<_> = road.chain(door).collect();
+    let marks: Vec<_> = hedge.chain(door).collect();
     mask.edit(&AreasEdit::new(marks, FilterSwitch::On).unwrap());
 }
 
@@ -55,6 +55,11 @@ fn stored_elsewhere(f: &Fixture, marks: &[(AreaMark, u32, u32)]) {
 
 async fn eval(f: &Fixture, script: &str) -> Value {
     f.page().evaluate(script).await.unwrap()
+}
+
+/// Runs a statement whose value does not matter.
+async fn act(f: &Fixture, script: &str) {
+    eval(f, &format!("(() => {{ {script}; return true; }})()")).await;
 }
 
 async fn wait(f: &Fixture, condition: &str) {
@@ -123,16 +128,15 @@ async fn stored(f: &Fixture) -> Value {
         .unwrap()
 }
 
-/// Brings `selector` to the middle of the window, where it stays, and clicks it.
+/// Brings `selector` to the middle of the window and clicks it.
 async fn press(f: &Fixture, selector: &str) {
     to_the_middle(f, selector).await;
     click(&f.page(), f.browser().layers(), selector).await;
 }
 
-/// A scroll that a finger has begun can still go on, so it waits until the place is the same in three looks.
 async fn to_the_middle(f: &Fixture, selector: &str) {
-    eval(f, "(() => { window.__at = [null, 0]; return true; })()").await;
-    wait(f, &format!("(() => {{ const e = document.querySelector({selector:?}); if (!e) return false; e.scrollIntoView({{ block: 'center' }}); const y = e.getBoundingClientRect().y; window.__at = window.__at[0] === y ? [y, window.__at[1] + 1] : [y, 0]; return window.__at[1] >= 3; }})()")).await;
+    wait(f, &format!("document.querySelector({selector:?}) !== null")).await;
+    eval(f, &format!("(() => {{ document.querySelector({selector:?}).scrollIntoView({{ block: 'center' }}); return true; }})()")).await;
 }
 
 async fn begin(f: &Fixture) {
@@ -208,7 +212,7 @@ async fn the_mouse_selects_marks_undoes_and_saves() {
     run(Role::Admin, None, async |f| {
         open(f, PAGE).await;
         begin(f).await;
-        assert_eq!(eval(f, FOCUSED).await, "filter-mask-surface");
+        wait(f, &format!("{FOCUSED} === 'filter-mask-surface'")).await;
         // The switch writes the same record, so it waits, and what is edited is always shown.
         assert_eq!(
             eval(f, "[document.getElementById('filter-switch').getAttribute('aria-disabled'), document.getElementById('filter-mask-switch')]").await,
@@ -218,7 +222,7 @@ async fn the_mouse_selects_marks_undoes_and_saves() {
         drag(f, &[[2, 2], [5, 5], [3, 3]]).await;
         wait(f, &format!("{PLACE} === 'Column 4 of 32, row 4 of 24, at the top left: No area, selected. 4 squares selected.'")).await;
         press(f, "[data-tool=\"added\"]").await;
-        wait(f, &format!("{NOTE} === '4 squares: movement is ignored here. Not saved yet.'")).await;
+        wait(f, &format!("{NOTE} === '4 squares: swaying is ignored here. Not saved yet.'")).await;
         drag(f, &[[3, 3]]).await;
         press(f, "[data-tool=\"locked\"]").await;
         wait(f, &format!("{NOTE}.startsWith('1 square: always watched')")).await;
@@ -302,6 +306,17 @@ async fn a_finger_hits_a_single_square_on_a_phone_and_the_page_still_scrolls() {
         touch(f, &up).await;
         wait(f, &format!("{scroll} > {before}")).await;
 
+        // The page glides on after the finger is gone. Nothing can be pressed meanwhile.
+        eval(f, "(() => { window.__at = [-1, 0]; return true; })()").await;
+        wait(f, "(() => { window.__at = window.__at[0] === scrollY ? [scrollY, window.__at[1] + 1] : [scrollY, 0]; return window.__at[1] >= 5; })()").await;
+
+        // The button opens the editor by touch and by click.
+        to_the_middle(f, "#filter-edit").await;
+        let (x, y) = common::centre(&f.page(), "#filter-edit").await;
+        touch(f, &[[x, y]]).await;
+        wait(f, IS_OPEN).await;
+        press(f, "#filter-editor-close").await;
+        wait(f, IS_CLOSED).await;
         begin(f).await;
         let before = eval(f, scroll).await;
         touch(f, &[middle(f, [8, 20]).await]).await;
@@ -435,7 +450,7 @@ async fn leaving_with_changes_asks_first() {
     const UNLOAD: &str = "(() => { const e = new Event('beforeunload', { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; })()";
     run(Role::Admin, None, async |f| {
         let stay = async |why: &str| {
-            wait(f, &format!("{ASKS} === true")).await;
+            wait(f, &format!("{ASKS} === true /* {why} */")).await;
             assert_eq!(
                 eval(f, &format!("[{PATH}, {FOCUSED}]")).await,
                 json!([PAGE, "filter-leave-stay"]),
@@ -461,25 +476,24 @@ async fn leaving_with_changes_asks_first() {
 
         press(f, ".filter-back a").await;
         stay("a link").await;
-        for _ in 0..2 {
-            eval(f, "(() => { history.back(); return true; })()").await;
-            stay("back").await;
+        for step in ["back", "back again"] {
+            act(f, "history.back()").await;
+            stay(step).await;
         }
-        eval(
-            f,
-            "(() => { document.getElementById('logout-button').click(); return true; })()",
-        )
-        .await;
+        act(f, "document.getElementById('logout-button').click()").await;
         stay("sign out").await;
         // A link within the page leaves nothing.
-        eval(
-            f,
-            "(() => { document.querySelector('a[href=\"#main\"]')?.click(); return true; })()",
-        )
-        .await;
+        act(f, "document.querySelector('a[href=\"#main\"]').click()").await;
         assert_eq!(eval(f, ASKS).await, false);
+        wait(f, "location.hash === '#main'").await;
+        act(f, "history.back()").await;
+        wait(f, "location.hash === ''").await;
+        assert_eq!(
+            eval(f, &format!("[{PATH}, {ASKS}, {DIRTY}]")).await,
+            json!([PAGE, false, "true"])
+        );
 
-        eval(f, "(() => { history.back(); return true; })()").await;
+        act(f, "history.back()").await;
         wait(f, &format!("{ASKS} === true")).await;
         click(&f.page(), f.browser().layers(), "#filter-leave-go").await;
         wait(

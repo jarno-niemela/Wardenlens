@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::event_filter::{Page, hooks};
-use crate::leave_guard::{LeaveGuard, Wish};
+use crate::leave_guard::{LeaveGuard, Steps, Wish};
 use crate::mask_areas::CellSet;
 use crate::mask_edit::{Editor, TOOLS, Tool, tool};
 use crate::mask_picture::{Place, cell_at, path};
@@ -393,18 +393,18 @@ fn Leave(page: RwSignal<Page>, here: String, has_left: StoredValue<bool>) -> imp
                 .is_some_and(|e| e.is_saving() || e.is_unconfirmed())
         })
     };
-    let guard = StoredValue::new_local(LeaveGuard::new(
-        here,
-        move || page.try_with_untracked(Page::has_unsaved_areas) == Some(true),
-        move |to| {
+    let guard = StoredValue::new_local(use_context::<Steps>().and_then(|steps| {
+        let has_unsaved = move || page.try_with_untracked(Page::has_unsaved_areas) == Some(true);
+        let ask = move |to| {
             let _ = wish.try_set_value(Some(to));
             if let Some(dialog) = node.try_get_untracked().flatten()
                 && !dialog.open()
             {
                 let _ = dialog.show_modal();
             }
-        },
-    ));
+        };
+        LeaveGuard::new(steps, here, has_unsaved, ask)
+    }));
     on_cleanup(move || {
         let _ = guard.try_update_value(|guard| *guard = None);
     });

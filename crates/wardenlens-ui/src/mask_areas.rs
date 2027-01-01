@@ -186,12 +186,27 @@ impl Marks {
         })
     }
 
-    fn map(&self, of: impl Fn(&CellSet) -> CellSet) -> Self {
+    /// Mark by mark with those of `other`. Everything that goes through all marks is made of this and of [`any`](Self::any).
+    fn zip(&self, other: &Self, of: impl Fn(&CellSet, &CellSet) -> CellSet) -> Self {
         Self {
-            added: of(&self.added),
-            removed: of(&self.removed),
-            locked: of(&self.locked),
+            added: of(&self.added, &other.added),
+            removed: of(&self.removed, &other.removed),
+            locked: of(&self.locked, &other.locked),
         }
+    }
+
+    fn map(&self, of: impl Fn(&CellSet) -> CellSet) -> Self {
+        self.zip(self, |set, _| of(set))
+    }
+
+    /// The cells with any mark.
+    fn any(&self) -> CellSet {
+        let Self {
+            added,
+            removed,
+            locked,
+        } = self;
+        added.union(removed).union(locked)
     }
 
     /// With `cells` marked like this, or not at all.
@@ -211,29 +226,17 @@ impl Marks {
     /// The cells with another mark than in `other`.
     #[must_use]
     pub fn changed(&self, other: &Self) -> CellSet {
-        let pairs = [
-            (&self.added, &other.added),
-            (&self.removed, &other.removed),
-            (&self.locked, &other.locked),
-        ];
-        pairs.iter().fold(CellSet::default(), |all, (a, b)| {
-            all.union(&a.difference(b)).union(&b.difference(a))
-        })
+        self.zip(other, |a, b| a.difference(b).union(&b.difference(a)))
+            .any()
     }
 
     /// `newer` with what was changed here since `base`.
     #[must_use]
     pub fn onto(&self, base: &Self, newer: &Self) -> Self {
         let mine = self.changed(base);
-        let (kept, mine) = (
-            newer.map(|set| set.difference(&mine)),
-            self.map(|set| set.intersection(&mine)),
-        );
-        Self {
-            added: kept.added.union(&mine.added),
-            removed: kept.removed.union(&mine.removed),
-            locked: kept.locked.union(&mine.locked),
-        }
+        self.zip(newer, |own, theirs| {
+            own.intersection(&mine).union(&theirs.difference(&mine))
+        })
     }
 }
 
@@ -438,7 +441,7 @@ impl Areas {
             removed,
             locked,
         } = self.marks;
-        let marked = added.union(&removed).union(&locked);
+        let marked = self.marks.any();
         let learned = self.learned(self.mode()).difference(&marked);
         match kind {
             Kind::Learned => learned,
@@ -455,13 +458,7 @@ impl Areas {
     /// The legend and the areas in words. What is not known, or is so in the other mode only, is never said to be nothing.
     #[must_use]
     pub fn words(&self) -> Words {
-        let sets = [
-            self.by_day,
-            self.in_infrared,
-            self.marks.added,
-            self.marks.removed,
-            self.marks.locked,
-        ];
+        let sets = [self.by_day, self.in_infrared, self.marks.any()];
         if self.are_marks_known && sets.iter().all(CellSet::is_empty) {
             return Words {
                 empty: "There are no areas yet: nothing is learned, and none was set by hand.",

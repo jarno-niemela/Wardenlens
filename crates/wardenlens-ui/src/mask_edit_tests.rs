@@ -558,11 +558,21 @@ fn each_tool_has_its_own_words() {
         let words: std::collections::BTreeSet<_> = TOOLS.map(|mark| of(tool(mark))).into();
         assert_eq!(words.len(), 4);
     }
-    assert!(
-        tool(Some(Mark::Added))
-            .meaning
-            .contains("a person who stays in here")
-    );
+    // A car on a road moves too far for an added area (ADR 0017, R0 and R2), so nobody may be told otherwise.
+    let added = tool(Some(Mark::Added));
+    for words in [
+        "sway in one place",
+        "does not hide cars that drive through",
+        "a person who stays in here",
+    ] {
+        assert!(added.meaning.contains(words), "{words}");
+    }
+    for words in [added.label, added.done] {
+        assert!(
+            words.contains("swaying") && !words.contains("movement"),
+            "{words}"
+        );
+    }
     assert!(
         tool(Some(Mark::Removed))
             .meaning
