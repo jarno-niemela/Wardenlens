@@ -33,6 +33,18 @@ pub(super) struct Way {
     parts: [[Range; 2]; WAY_PARTS],
 }
 
+/// The part that frame number `frame` is in.
+pub(super) fn part_of(frame: u64) -> u64 {
+    frame.checked_div(WAY_PART_FRAMES).unwrap_or(0)
+}
+
+/// The last frame in which the way of frame number `frame` still counts.
+pub(super) fn counts_until(frame: u64) -> u64 {
+    let parts = u64::try_from(WAY_PARTS).unwrap_or(u64::MAX);
+    let end = part_of(frame).saturating_add(parts);
+    end.saturating_mul(WAY_PART_FRAMES).saturating_sub(1)
+}
+
 impl Way {
     pub(super) const NONE: Self = Self {
         newest: 0,
@@ -59,7 +71,7 @@ impl Way {
     /// The centre is at `centre` in frame `frame`, which is not older than any
     /// before.
     pub(super) fn add(&mut self, frame: u64, centre: [u32; 2]) {
-        self.advance(frame.checked_div(WAY_PART_FRAMES).unwrap_or(0));
+        self.advance(part_of(frame));
         for newest in self.parts.iter_mut().take(1) {
             Self::widen(newest, centre.map(|at| Range(at, at)));
         }
@@ -108,6 +120,8 @@ mod tests {
             let mut way = seen(7, FAR);
             way.add((7 + skipped) * WAY_PART_FRAMES, HERE);
             assert_eq!(way.is_long(), skipped <= 2, "{skipped}");
+            let last = counts_until(7 * WAY_PART_FRAMES + skipped);
+            assert_eq!(last, 10 * WAY_PART_FRAMES - 1);
         }
     }
 

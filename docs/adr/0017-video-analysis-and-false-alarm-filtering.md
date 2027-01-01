@@ -262,9 +262,13 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
   Only the frames from the start of the event less 0.4 s count for this, not the look-back: a car that was gone before says nothing about an event in which nobody sees anything.
   Every doubt that does not come from cells stays one: missing frames, the warm-up, light steps, a late answer, and a wide change of over half the picture, for which the whole frame counts.
 - **Who reaches from there into `E` is doubt (R0).** After the cut, nothing would show that somebody in a hedge came from the road and how far he walked. So a frame in which one blob of the whole picture has a cell that is not watched and a cell of `E` makes the event `none`, as 3 cells outside do.
+  That holds however much moves: a frame with more than 115 cells has no blobs of its own, so they are made from its cells here. It counts as long as a way does, 10 to 15 s before the look-back of an event, because without the cut R0 would know the way for so long.
+  He need not be over the border in one frame. What moved on these cells in the last 10 to 15 s, and what came from there since, is remembered, and whatever moves in `E` within one cell of such a place came from there too: somebody in one step, in two pieces, unseen at the border for a while, or standing there until only his edges move.
+  If another method raises the events (ADR 0019), the same rule looks at what it and the running average see together, and finds `OnlyDetector`: doubt for the events of the analysis. Blobs that are too small for its sensitivity do not count.
   **The price:** a car that touches `E` is shown. `E` reaches one cell beyond what was learned, so this is every car on a road that is drawn up to a hedge. The page advises to leave a square between the two, or to draw the road over the edge of the hedge, which takes those cells out of `E`.
-  **Measured in the scenes of the judge** (`how_many_passing_cars_are_shown`), for 50 passing cars that stay on the road, from 0.5 to 8 cells per frame: beside a hedge that moves right at the road 20 are shown, all that touch it; with one free row, or a hedge at rest, none. If the camera reports a car 1 s after it came, 7 of the 50 are
-  shown, and after 2 s 17: the fast ones, which are gone by then.
+  **Measured in the scenes of the judge** (`how_many_passing_cars_are_shown`), for 60 passing cars that stay on the road, 2 to 24 cells long and from 0.5 to 8 cells per frame: beside a hedge that moves right at the road 30 are shown, all that touch it; with one free row, or a hedge at rest, none. If the camera reports a car 1 s after it came, 7 of the 60 are
+  shown, and after 2 s 19: the fast ones, which are gone by then.
+  **The wind after a car** (`how_many_cars_make_the_next_wind_an_event_that_is_shown`): if the hedge moves 4 s after one of 70 cars, 10 of which reach a row over the road, that event is shown after 40 of them beside a hedge right at the road, and after 10 with one free row. 9 s later it is 30 to 38 and 6 to 10, 18 s later none.
 - **They teach nothing** and do not count for the quarter of section 5. What was learned there before is kept but not used, and counts again when the mark is taken away. They hold by day and in infrared, over a restart and a start-over that keeps the areas; `learn-again` deletes them with the others.
 - **At least 77 cells, a tenth of the picture, must stay watched;** a `PUT` with fewer is 400, and the UI says so before. Above 384, half of the picture, it warns.
 - **A change of these cells is doubt** in the frame in which it happens: the events of that moment, and those that open in the next 3 s, are shown.
@@ -428,7 +432,7 @@ R4 and R5 wait.
 | 2 | `real` | a rule said real, or a user did | yes |
 | 3 | `filtered` | false alarm, with `filter_reason` 1 `usual_motion`, 2 `streak`, 3 `light_change`, 4 `marked` by an admin, 5 `not_watched` (#942) (append-only) | on request |
 
-**Allowed changes:** `pending` to any; `none` to `real`; `filtered` to `real`, and to `none` (doubt, or the analysis is lost), for a kept closed event too; of the reasons, only `not_watched` to `usual_motion` (#942), because the first says that nothing moved elsewhere. `real` is final.
+**Allowed changes:** `pending` to any; `none` to `real`; `filtered` to `real`, and to `none` (doubt, or the analysis is lost), for a kept closed event too; of the reasons, only `not_watched` to `usual_motion` (#942), because the first says that nothing moved elsewhere. A closed event whose last frame was not fresh keeps its reason all the same: it stays hidden, with the words of what was seen first. `real` is final.
 Everything else is ignored and counted. This is what the judge, the timers and a stop may do; section 12 has the rules for `marked`.
 
 **The engine stays the only writer.** Two new inputs; without them its output is what it is today:
@@ -826,7 +830,7 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
 11. **The offered cells can contain the way of a person** who was in the marked event too. Added, they filter only small motion that stays inside them (risk 2); entering, leaving and crossing are still shown.
 12. `learn-again`, and an import that changes the view, switch a filter or rule that was off on again: the id may stand for another camera, and the index cannot read the switches. Both must say so.
 13. **A person is not reported on cells that are not watched** (#942). That is their purpose, and nobody is told apart from a car there. A person beside them who is so faint that not 2 cells in 3 frames nor one of the doubts of R0 come together is hidden if something passes there during the event, where without the area the
-   event would have been shown because of the car. Somebody who comes from there into a learned or added area is shown, unless no frame shows him in both at once: at 5 frames per second he would have to jump over the border. A vehicle so near that over half of the picture moves is shown.
+   event would have been shown because of the car. Somebody who comes from there into a learned or added area is shown, also if no frame shows him in both at once. At 5 frames per second he would have to jump over more than a whole free row. The same holds if nobody saw him move within one cell of the border in the 10 to 15 s before, for example behind a wall along the whole border, or if he came more than 10 to 15 s before the event: then he is judged by what he does in the area, as a person is who has been there for long. A vehicle so near that over half of the picture moves is shown.
 
 ## Owner actions
 

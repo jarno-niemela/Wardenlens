@@ -80,6 +80,8 @@ mod adversary_917_r3_tests;
 #[cfg(test)]
 mod adversary_917_tests;
 #[cfg(test)]
+mod adversary_942_r2_tests;
+#[cfg(test)]
 mod adversary_942_tests;
 #[cfg(test)]
 mod adversary_r2_tests;
@@ -354,14 +356,23 @@ impl MotionJudge {
         if has_changed {
             self.evidence.doubt_areas();
         }
-        if self.watched.is_crossed(report, || mask.area(report.mode)) {
-            self.evidence.doubt_crossing();
+        let number = self.evidence.frame();
+        let area = || mask.area(report.mode);
+        if self.watched.is_crossed(number, report, area) {
+            self.evidence.doubt_crossing(Finding::SeenOutside);
         }
         self.evidence.see_not_watched(self.watched.moved(report));
         self.heed_areas(mask.areas());
-        if let Some((report, sensitivity)) = detector {
-            let report = self.watched.cut_detector(report);
-            self.evidence.observe_detector(&report, sensitivity, mask);
+        if let Some((seen, sensitivity)) = detector {
+            let both = (seen, sensitivity);
+            if self
+                .watched
+                .is_crossed_for_detector(number, report, both, area)
+            {
+                self.evidence.doubt_crossing(Finding::OnlyDetector);
+            }
+            let cut = self.watched.cut_detector(seen);
+            self.evidence.observe_detector(&cut, sensitivity, mask);
         }
         if self.arrivals.len() >= KEPT_ARRIVALS {
             self.arrivals.pop_front();

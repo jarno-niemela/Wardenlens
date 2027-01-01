@@ -13,7 +13,7 @@ use super::constants::{
 };
 use super::finding::{Finding, Findings};
 use super::latest::Latest;
-use super::way::Way;
+use super::way::{Way, counts_until};
 use super::{MaskUse, RaisedBy};
 
 /// Where the frames of an event begin.
@@ -249,9 +249,10 @@ impl Evidence {
         self.found(Finding::AreasChanged);
     }
 
-    /// In the last frame something reached from cells that are not watched into the mask.
-    pub(super) fn doubt_crossing(&mut self) {
-        self.found(Finding::SeenOutside);
+    /// In the last frame something came from cells that are not watched into the mask. If they were
+    /// watched its way would be known, so this counts as long as a way does.
+    pub(super) fn doubt_crossing(&mut self, finding: Finding) {
+        self.findings.add(finding, Some(counts_until(self.frame)));
     }
 
     /// In the last frame so many cells moved that are not watched.

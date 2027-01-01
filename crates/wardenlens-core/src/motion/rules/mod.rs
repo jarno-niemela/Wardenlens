@@ -37,7 +37,7 @@ mod stage;
 mod table_tests;
 
 pub use seen::Sensitivity;
-pub(super) use seen::{is_further_step, moving_blobs};
+pub(super) use seen::{is_further_step, moving_blobs, moving_cells};
 
 use super::activity::Report;
 use super::constants::LONGEST_STEP_MS;

@@ -36,13 +36,22 @@ pub(in crate::motion) fn moving_blobs(
     frame: &ValidFrame<'_>,
     sensitivity: Sensitivity,
 ) -> impl Iterator<Item = CellSet> {
-    let mut left = if frame.is_wide_change() {
+    let cells = if frame.is_wide_change() {
         CellSet::default()
     } else {
         *frame.cells()
     };
+    large_blobs(cells, sensitivity)
+}
+
+fn large_blobs(mut left: CellSet, sensitivity: Sensitivity) -> impl Iterator<Item = CellSet> {
     core::iter::from_fn(move || left.take_loose_blob())
         .filter(move |blob| blob.len() >= sensitivity.cells())
+}
+
+/// The cells of all blobs that are large enough, in a wide change too.
+pub(in crate::motion) fn moving_cells(frame: &ValidFrame<'_>, sensitivity: Sensitivity) -> CellSet {
+    large_blobs(*frame.cells(), sensitivity).fold(CellSet::EMPTY, |all, blob| all.union(&blob))
 }
 
 /// Whether the frame is a further light step: one while the picture still
