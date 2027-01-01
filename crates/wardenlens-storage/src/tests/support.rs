@@ -30,6 +30,8 @@ pub(crate) struct IdxFaults {
     pub(crate) get_hook: Option<Box<dyn FnOnce() + Send>>,
     pub(crate) gets: u32,
     pub(crate) set_tier: bool,
+    /// `set_tier` fails for this row only.
+    pub(crate) set_tier_of: Option<SegmentId>,
     pub(crate) get: bool,
     pub(crate) delete: bool,
     pub(crate) oldest: bool,
@@ -119,7 +121,7 @@ impl SegmentIndex for TestIndex {
         Ok(self.with(|i| i.list(camera, from, to, limit, cursor))?)
     }
     fn set_tier(&mut self, id: SegmentId, tier: Tier) -> Result<(), Self::Error> {
-        self.faulty(|f| f.set_tier)?;
+        self.faulty(|f| f.set_tier || f.set_tier_of == Some(id))?;
         Ok(self.with(|i| i.set_tier(id, tier))?)
     }
     fn delete(&mut self, id: SegmentId) -> Result<(), Self::Error> {

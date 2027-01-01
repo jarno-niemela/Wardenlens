@@ -250,10 +250,10 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 |---|---|
 | **locked** | never in `E`, whatever is learned or added; learning goes on unseen |
 | **removed** | what was learned there is reset at once, and nothing is learned there for 42 blocks (14 days). Then the mark disappears and learning starts from zero |
-| **added** | in `E` at once. Until one of its cells has been hit, their usual size `z` is half the cells of the connected added area, at least 3; after that see below |
+| **added** | in `E` at once. Until one of its cells has been hit, their usual size `z` is half the cells of the connected added area, at least 3; after that see below. What was measured counts for 90 blocks after the last hit of at least half that size |
 
-**Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last motion and the count of the running hour with 8 bits each: 25 bytes, so
-38,400 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switches of
+**Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last hour with motion, the count of the running hour with 4 bits, the blocks since `z` was renewed with 7 and the largest smaller hit since then with 4 bits, and whether the cell is learned: 26 bytes, so
+39,936 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. Version 1 did not know when `z` was renewed (25 bytes); it is still read (#917, below). User areas (two bitmaps, the block of removal per cell, the switches of
 sections 8 and 12, a revision, and a bitmap per mode of the learned cells that are *new since an admin last looked*) have a limit of 4 KiB and their own column. Saved at most once per
 slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses what came after the last save: at most one slot of something new, and up to an hour of counted quiet time. Damaged,
 oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere; so does a change of its address or stream (below).
@@ -266,11 +266,36 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
   `PUT` (one more bitmap beside the block of the cell), and a `PUT` drops those that had not ended in its `read_in_block`. A removal
   that the user makes after a page was read in a later block begins as usual (#831).
 - **Usual size,** for each mode by itself: a cell that was hit has what was measured there. The first hit ends the default for the whole connected area: its other cells have the largest size measured in
-  it, at least 3 and at most the default. A measured size stays over blocks and restarts, also where motion is too rare to be learned, until the area is removed or the learning starts over (section 12);
+  it, at least 3 and at most the default. A measured size stays over blocks and restarts, also where motion is too rare to be learned, for 90 whole blocks after the last hit of at least half that size (next point), until the area is removed or the learning starts over (section 12);
   without the mark it is forgotten at the end of the block. A locked cell has none, even if it is learned: it must not excuse somebody large beside it.
   **The cost:** a second, larger cloth in the same area is shown until a slot has trained it (5 minutes in which it moves in 4 windows of 10 s): with 4 cells measured, from 11 cells on. If it never
   moves that often, or has over 24 cells, it stays visible, unless it is drawn as an area of its own. **What is left:** in an area in which nothing was ever hit, somebody who stays inside and moves less
   than 4 cells is hidden up to twice the default (80 added cells: up to 80 cells), beside moving cloth too.
+- **A size is gone after 90 whole blocks without a hit of at least half of it (#917).** It may be that of somebody who worked there once. R2 allows a blob of `max(2z, z + 6)` cells, so until then it hides a later
+  person of up to 48 cells who stays inside, if it is the largest, 24. The area stays.
+  - **What renews it:** one slot with a hit of at least half the size. A smaller one lowers the size by up to a tenth, as before, and renews nothing: a leaf must not keep the size of a person.
+  - **What the cell has afterwards:** the size it would have if it had never been hit, or the largest of the smaller hits since the last renewal, or its own old size, whichever is least. The first of these is, if a size in the same connected area is not
+    too old, the largest of those; else the smallest old one; both at least 3 and at most the default. The smallest, because with the largest a worker's 20 cells would be back as soon as the small cloth that had replaced them rests for 90 blocks:
+    **time alone never raises a size.**
+  - **The next hit is not averaged with the old size.** It starts from nothing, as the first one did, or from the largest smaller hit if there was one: a leaf must not undo what cloth gave two blocks before. Such a value hides no more than
+    the size of a cell that was never hit, until a hit of at least half of it makes it a new size.
+    The largest smaller hit, at most 11 cells, is remembered for at most 127 blocks after the last renewal; then it is dropped, and the next hit starts from nothing. Until then small cloth can renew it: 11 cells and up to 125 blocks later 6 give a new size of 10.5,
+    so up to 21 cells are hidden for 90 blocks where the 6 alone would hide 12. It can never be more than 22.
+  - A **learned** cell keeps its size as before for as long as it is learned: until 90 blocks without an *hour* with motion.
+
+  | added cells, all hit in one slot by somebody of 24 cells | largest person hidden for 90 blocks | afterwards |
+  |---|---|---|
+  | 16 | 48 cells | 16 (size 8) |
+  | 16 or 44, and 4 cells move on one cell of it about every 90 blocks | 48 | 10 (size 4), from block 91 on. If each hit renewed the size: 16 only after about 1,456 blocks (16 months), and with 44 cells still 29 after 546 |
+  | 44, and cloth of 4 cells moves there often | 48 | 10 (size 4) |
+  | 80 (default 40) | 48 | **48: it does not fall**, since the default hides more |
+
+  **The cost:** cloth that for 30 days of video rests, or moves only with less than half its size, is shown again when it then moves with more than R2 allows for the new size, until a slot has trained it. Measured: cloth of 20 cells in an area of 20, with 1 to 5 slots of 6 cells between its storms. With a storm every 90 blocks or less 0 of 10 were shown, with one every 93, 120 or 180 blocks all 10,
+  so about one event a month at most. Without the light motion 0 of 10, since the default of 10 hides it; with 30 light slots between the storms it is shown at every distance, as before, because the size follows them. **Way out of a size that is too large** before the 90 blocks: save the area
+  as removed and then add it again, which gives it the default until the next hit, or lock it. With more than 48 cells the default hides more than any measured size: lock it, or add it again as smaller areas that do not touch.
+- **A part that is cut off** from an area by a lock, a removal or an edit, and has no hit of its own, has its own default again: half of its cells, at least 3. The hits on the other side no longer lower it.
+- **A stored value of version 1** does not say when a size was renewed. That counts as done in the running hour, if a slot of it hit the cell, else in its last hour with motion, else as long ago. So after the update a size that came from single
+  slots only is gone at once: in doubt an event is shown. A program from before #917 cannot read version 2 and learns again.
 - **New cells** are told only if they or a neighbour can be in `E`: not in the middle of a locked area, but as soon as it is unlocked. What is no longer learned is not new.
 - **After a restart** every mark is applied again to what was learned, so the areas are stored before the learned value.
 - The value has 3,572 bytes with name, version, check sum and revision; damaged, too long or of an unknown version is an error of its own and never "no areas". The switch `filter` is only kept there.
@@ -284,7 +309,7 @@ area or `seen` never makes an open page outdated. A stored value out of its boun
 main or sub path** of a camera changes, as an import can do: the id may then stand for another camera or another channel. The camera, its recordings and its events stay. Another
 name, login, model or Basic setting keeps the mask. **The cost:** a camera that only got a new address learns again, often for one to four days, and areas drawn by hand must be drawn
 again; the import says for which cameras (only `updated` if an earlier run was interrupted after it had dropped the mask). `import`, `camera remove` and `camera add` work beside a running service, so each of these changes also gives the camera a new random
-`registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. The host is only in the
+`registration` number, which every read and write of the mask must name: the service with the old view can neither save its mask back nor get the new one. Whether they keep working beside it is an open decision of the owner, to be made before #569 is built (ADR 0013, "Follow-up #569"); until then it holds. The host is only in the
 vault, so the import compares it and drops the mask **before** it writes the vault; a crash in between then loses a mask and never keeps a wrong one. It drops it **once more after**
 that, for a service that started in between with the old host (#827). It does so also when a vault write fails; if the index refuses the second drop twice, the import
 stops and names `camera learn-again`. A host in the vault that cannot be decrypted counts as another one, is replaced, and the import says so. Not covered: a host changed
@@ -729,6 +754,7 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
 |---|---|---|
 | #913: reason 4, `verdict_changes` (CHECK at least 0), `moved` (CHECK null, 0 or 96 bytes; a damaged one never fails a list), two partial indexes | next free index version at merge (ADR 0021 has a step waiting too) | refuses the index; the rollback restores the snapshot (ADR 0013). Marks made since are lost, **and so are locks and start-overs: an old mask filters again.** `docs/deploy.md` tells the admin to check the masks after it. A page that was loaded before the update does not know reason 4 and shows a marked event until it is loaded again |
 | #915: the switches | next version of the areas value, no index step | cannot read any areas value that was written since: filters nothing for that camera and shows every event |
+| #917: when a size was renewed | version 2 of the learned value, no index step | cannot read a learned value that was written since: logs it, learns again and replaces it. Areas stay |
 | #916 | none | reads null as "nothing learned" |
 
 ## Consequences
@@ -743,7 +769,10 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
 1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, the rests of section 1 make that rare, and
    `analysis.enabled = false` ends it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
-   whole event, is not larger than R2 allows and moves less than 4 cells. In an added area R2 allows as many cells as were added until something was hit there in this mode, then what was measured (section 4). Locking the area prevents it. **Somebody whose brightness is within 10 levels of the ground behind him is not
+   whole event, is not larger than R2 allows and moves less than 4 cells. In an added area R2 allows as many cells as were added until something was hit there in this mode, then `max(2z, z + 6)` cells for a measured size of `z` (section 4). **Somebody who worked in an added area for one slot leaves his size there, at most 24 cells, so a later person of up to 48
+   cells who stays inside is filtered:** until something smaller has moved there often, or until 90 blocks (30 days of video) without a hit of at least half that size. Smaller hits, say of a leaf, do not prolong this; a hit of at least half of what the size is by then does: 12 cells at first, fewer after each smaller hit (three hits of 11 lower it from 24 to 21.5, and the third renews it). After that `z` is at most the default (half the cells of the area, at least 3), so an area of 4 cells
+   still hides up to 9 cells and one of 16 up to 16. A smaller hit of those blocks, at most 11 cells, can be renewed until 127 blocks after the last hit that renewed the old size, and then hides up to 22 cells for 90 blocks more. An area of more than 48 cells keeps such a size, because its default allows more.
+   The way out is to save the area as removed and add it again (above 48 cells: as smaller areas that do not touch), or to lock it. A part cut off from an area without a hit of its own has the default again. Locking the area prevents all of this. **Somebody whose brightness is within 10 levels of the ground behind him is not
    seen at all**, whatever his size, so beside usual motion his event is filtered. This matters most at night; section 3 has the threshold.
 3. **A place where people move without passing can be learned**: somebody working on one spot, or **a stretch between two hidden places on which the centre moves less than 4
    cells**. That can be a gap, a row of such gaps if a post hides 5 cells or more, or hides somebody for over 3 s, and all persons are alike, or a row of slits of 1 cell with 3 hidden (there also different persons), or a full diagonal behind posts that show 3 cells and hide 4 (equal persons), or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with

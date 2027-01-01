@@ -7,7 +7,8 @@
 //!   handler sets `data-wl-ready` **at once** (the adversary's `rewait_order_lag` probe, M26), and against a
 //!   page that sets it two frames later, as the shell does.
 //! - A step that changes neither width nor theme does not hang (#469).
-//! - The in-flight set sees the page's own `Network` events and is empty once the page has settled.
+//! - The in-flight set sees the page's own `Network` events and is empty once the page has settled; a page that still
+//!   loads is in it until another one is shown (#931).
 //!
 //! Needs a Chrome, so every test is `#[ignore]`d and run by `scripts/gate-ui`.
 
@@ -24,8 +25,11 @@ use std::time::Duration;
 
 use common::{GUARD, evaluate_promise, fixture};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use wardenlens_e2e::error::Error;
-use wardenlens_e2e::{Theme, World};
+use wardenlens_e2e::{Session, Theme, World};
 
 /// A page that behaves as the shell must: `data-wl-ready` is set after the first data load, and again after
 /// every change of layout or colour scheme once the new layout has rendered. `MODE` decides when: `now` sets
@@ -284,6 +288,111 @@ async fn the_pages_own_requests_are_counted_and_none_is_left_once_it_has_settled
             layers.requests_in_flight()
         );
         f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A request that is open when its document is replaced has no end that Chrome tells (#908). Here its answer has come, and
+/// the page never reads the body. The next document does not wait for it.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_request_that_the_last_document_left_open_does_not_hold_up_the_next_one() {
+    tokio::time::timeout(GUARD, async {
+        let f = fixture(BODY, &shell_like("later")).await;
+        f.open("/").await.unwrap();
+        f.set_view(800, Theme::Light).await.unwrap();
+        let answered = "fetch('/api/v1/session?left-open').then((r) => { window.__left = r; return r.status; })";
+        assert_eq!(evaluate_promise(&f.page(), answered).await, json!(401));
+        let layers = f.browser().layers();
+        let open = layers.requests_in_flight();
+        assert!(open.len() == 1 && open[0].ends_with("?left-open"), "{open:?}");
+        f.open("/").await.unwrap();
+        f.set_view(900, Theme::Light).await.unwrap();
+        assert_eq!(layers.requests_in_flight(), [""; 0]);
+        f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// `/slow` starts a page whose body never ends, `/none` is a 204, everything else a short page.
+async fn answer_a_load(mut stream: TcpStream) {
+    let mut head = vec![0; 4096];
+    let n = stream.read(&mut head).await.unwrap_or(0);
+    let is = |path: &str| head[..n].starts_with(format!("GET {path} ").as_bytes());
+    let answer = if is("/none") {
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned()
+    } else {
+        let text = "<p>text</p>".repeat(400);
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<!doctype html>{text}"
+        )
+    };
+    // Chrome may have gone away already.
+    let _sent = stream.write_all(answer.as_bytes()).await;
+    if is("/slow") {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// `Page.navigate` without the wait for the page's load event.
+async fn go(page: &Session, url: &str) -> serde_json::Value {
+    let answer = page.send("Page.navigate", json!({ "url": url })).await;
+    answer.unwrap()
+}
+
+/// A page that is shown while its body still loads (#931): a later load that shows nothing leaves it in flight, and the
+/// next document that is shown, with or without a request of its own, ends it. Chrome tells no end of it then.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_page_that_still_loads_is_in_flight_until_another_one_is_shown() {
+    tokio::time::timeout(GUARD, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut loads = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                loads.spawn(answer_a_load(stream));
+            }
+        });
+        let f = fixture(BODY, &shell_like("later")).await;
+        f.open("/").await.unwrap();
+        let layers = f.browser().layers();
+        layers.allow_origin_port(port);
+        let page = f.page();
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        let mut shown = page.cdp().subscribe("Page.frameNavigated");
+        // The icon of a page is not a page.
+        let pages = || {
+            let mut open = layers.requests_in_flight();
+            open.retain(|url| !url.ends_with("/favicon.ico"));
+            open
+        };
+        for next in [at("/short"), "about:blank".to_owned()] {
+            go(&page, &at("/slow")).await;
+            assert_eq!(
+                shown.recv().await.unwrap().params["frame"]["url"],
+                json!(at("/slow"))
+            );
+            assert_eq!(
+                go(&page, &at("/none")).await["errorText"],
+                json!("net::ERR_ABORTED")
+            );
+            assert_eq!(pages(), [at("/slow")], "a 204 replaces nothing");
+            go(&page, &next).await;
+            assert_eq!(
+                shown.recv().await.unwrap().params["frame"]["url"],
+                json!(next)
+            );
+            assert!(
+                !pages().contains(&at("/slow")),
+                "{next} is shown: {:?}",
+                pages()
+            );
+        }
+        f.finish().await.unwrap();
+        server.abort();
     })
     .await
     .unwrap();

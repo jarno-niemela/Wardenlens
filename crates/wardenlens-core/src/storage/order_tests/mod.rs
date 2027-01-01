@@ -226,7 +226,7 @@ fn what_cannot_be_moved_stays_unless_the_archive_is_too_small() {
 }
 
 #[test]
-fn what_refused_before_is_deleted_first_with_the_fewest_failures_first() {
+fn what_refused_before_is_deleted_first_with_the_longest_ago_first() {
     let segs = archive_and_hot(0, 6);
     let carried = Carried {
         retried: [(1, 2), (3, 1), (4, 1)]

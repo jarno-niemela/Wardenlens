@@ -28,7 +28,7 @@ mod edit_tests;
 
 pub use bytes::{AREAS_BYTES, AreasBytesError};
 pub use edit::{AreaMark, AreasEdit, AreasEditError};
-pub(super) use sizes::AddedSizes;
+pub(super) use sizes::{AddedSizes, Measured};
 
 use super::constants::{COLUMNS, ROWS};
 use super::grid::{Cell, CellSet, PerCell};

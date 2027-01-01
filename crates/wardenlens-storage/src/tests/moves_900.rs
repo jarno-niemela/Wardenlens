@@ -1027,8 +1027,18 @@ fn no_quarantined_file_is_deleted_from_an_archive_that_went_away() {
 }
 
 mod adv;
+mod adv_906;
+mod adv_906_r2;
+mod adv_906_r3;
+mod adv_906_r4;
+mod adv_906_r5;
 mod adv_r2;
 mod adv_r3;
+mod leftovers;
+mod leftovers_r2;
+mod leftovers_r3;
+mod leftovers_r4;
+mod leftovers_r5;
 mod refusals;
 mod retries;
 mod rounds;

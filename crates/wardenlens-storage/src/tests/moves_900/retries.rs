@@ -11,6 +11,8 @@ enum Of {
     HotVideo,
     ArchiveVideo,
     HotQuarantine,
+    /// Beside video that would be enough without them.
+    HotQuarantineAndVideo,
     ArchiveQuarantine,
 }
 
@@ -36,20 +38,26 @@ fn names_below(dir: &std::path::Path) -> Vec<String> {
 /// A disk with 10 or 20 files, which are all needed for its floor.
 fn all_needed(of: Of, actions: usize) -> World {
     let env = Env::new();
-    let on_hot = matches!(of, Of::HotVideo | Of::HotQuarantine);
+    let beside_video = of == Of::HotQuarantineAndVideo;
+    let on_hot = beside_video || matches!(of, Of::HotVideo | Of::HotQuarantine);
     let video = matches!(of, Of::HotVideo | Of::ArchiveVideo);
     let (tier, root) = if on_hot {
         (Tier::Hot, env.hot.clone())
     } else {
         (Tier::Archive, env.arch.clone())
     };
-    let (floor, free) = if video { (25, 5_000) } else { (45, 4_040) };
-    if video {
+    let (floor, free) = match of {
+        _ if video => (25, 5_000),
+        Of::HotQuarantineAndVideo => (20, 4_040),
+        _ => (45, 4_040),
+    };
+    if video || beside_video {
         for n in 0..20 {
             env.add("cam-1", n, SEG, tier);
         }
-    } else {
-        quarantine(&root, 10);
+    }
+    if !video {
+        quarantine(&root, if beside_video { 4 } else { 10 });
     }
     let start = Start {
         hot_cap: 100_000,
@@ -68,6 +76,11 @@ fn all_needed(of: Of, actions: usize) -> World {
     World::over(env, &start, 20)
 }
 
+/// What is used of the main disk.
+fn cap_used(w: &World) -> u64 {
+    super::super::support::du(&w.env.hot)
+}
+
 /// Longest time from the last refusal until every needed file is gone: the wait of 16 ticks, the
 /// tick that begins the retry, one more where only every second tick probes, and the deletions
 /// themselves (half of the actions while the archive's video is given up).
@@ -81,6 +94,7 @@ fn every_file_that_a_floor_needs_is_tried_soon_after_the_last_refusal() {
         Of::HotVideo,
         Of::ArchiveVideo,
         Of::HotQuarantine,
+        Of::HotQuarantineAndVideo,
         Of::ArchiveQuarantine,
     ] {
         for number in 0..12_u64 {
@@ -88,7 +102,9 @@ fn every_file_that_a_floor_needs_is_tried_soon_after_the_last_refusal() {
             let actions = [1, 3, 8, 64][usize::try_from(number % 4).unwrap()];
             let mut w = all_needed(of, actions);
             let (tier, root) = match of {
-                Of::HotVideo | Of::HotQuarantine => (Tier::Hot, w.env.hot.clone()),
+                Of::HotVideo | Of::HotQuarantine | Of::HotQuarantineAndVideo => {
+                    (Tier::Hot, w.env.hot.clone())
+                }
                 _ => (Tier::Archive, w.env.arch.clone()),
             };
             let files = |w: &World| {
@@ -134,6 +150,15 @@ fn every_file_that_a_floor_needs_is_tried_soon_after_the_last_refusal() {
             let most = bound(left, actions);
             let took = (0..most).find(|_| {
                 files(&w).is_empty() || {
+                    if of == Of::HotQuarantineAndVideo {
+                        // New video, and other files take what the last tick freed.
+                        while w.env.index.bytes_by_tier().unwrap().hot.segments < 20 {
+                            w.env.add("cam-1", w.next, SEG, Tier::Hot);
+                            w.next += 1;
+                        }
+                        let used = cap_used(&w);
+                        resize(std::fs::metadata(&other).unwrap().len() + 95_960 - used);
+                    }
                     w.tick();
                     false
                 }
