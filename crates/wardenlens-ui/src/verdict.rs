@@ -92,9 +92,11 @@ impl Verdict {
     const fn rank(self) -> u8 {
         match self {
             Self::Pending => 0,
-            Self::Filtered(_) => 1,
-            Self::None => 2,
-            Self::Real => 3,
+            // It says that nothing moved anywhere else, so another reason is the later one.
+            Self::Filtered(FilterReason::NotWatched) => 1,
+            Self::Filtered(_) => 2,
+            Self::None => 3,
+            Self::Real => 4,
         }
     }
 }

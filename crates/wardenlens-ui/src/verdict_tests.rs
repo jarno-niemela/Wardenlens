@@ -80,10 +80,15 @@ fn only_a_known_false_alarm_is_filtered_and_everything_unclear_is_shown() {
 fn of_two_copies_the_later_verdict_stays_in_either_order() {
     let pending = event(Some("pending"), None);
     let filtered = event(Some("filtered"), Some("streak"));
+    let not_watched = event(Some("filtered"), Some("not_watched"));
+    let usual = event(Some("filtered"), Some("usual_motion"));
     let none = event(Some("none"), None);
     let real = event(Some("real"), None);
     for (earlier, later) in [
         (&pending, &filtered),
+        (&pending, &not_watched),
+        (&not_watched, &usual),
+        (&not_watched, &none),
         (&pending, &none),
         (&pending, &real),
         (&none, &real),

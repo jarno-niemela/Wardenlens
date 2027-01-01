@@ -62,8 +62,8 @@ async fn every_change_of_a_verdict_is_an_update_of_the_same_event_open_or_closed
             }
         }
     }
-    // Pending to 6, none to 1, each of the 4 filtered ones to 2; open and closed.
-    assert_eq!(id, (6 + 1 + 4 * 2) * 2);
+    // Pending to 6, none to 1, each of the 4 filtered ones to 2 and one of them to another; open and closed.
+    assert_eq!(id, (6 + 1 + 4 * 2 + 1) * 2);
     assert!(run.peer.pending().is_none());
 }
 

@@ -278,13 +278,17 @@ fn what_is_not_watched_is_told_with_what_follows_from_it() {
             ..mask()
         })
     };
-    for state in [MaskState::Active, MaskState::TooLarge, MaskState::Learning] {
+    for state in [MaskState::Active, MaskState::Learning] {
         assert_eq!(
             text(state, Some(2)).unwrap(),
             "2 squares of the picture are not watched. Who moves only there is not reported, people neither."
         );
         assert_eq!((text(state, Some(0)), text(state, None)), (None, None));
     }
+    assert_eq!(
+        text(MaskState::TooLarge, Some(2)).unwrap(),
+        "2 squares of the picture are not watched. That has no effect while the ignored areas are too large."
+    );
     let off = text(MaskState::Off, Some(1)).unwrap();
     assert!(off.starts_with("1 square of the picture is not watched. That has no effect"));
     for state in [

@@ -11,7 +11,8 @@ const REAL: Verdict = Verdict::Real;
 const USUAL: Verdict = Verdict::Filtered(FilterReason::UsualMotion);
 const STREAK: Verdict = Verdict::Filtered(FilterReason::Streak);
 const LIGHT: Verdict = Verdict::Filtered(FilterReason::LightChange);
-const ALL: [Verdict; 6] = [NONE, PENDING, REAL, USUAL, STREAK, LIGHT];
+const NOT_WATCHED: Verdict = Verdict::Filtered(FilterReason::NotWatched);
+const ALL: [Verdict; 7] = [NONE, PENDING, REAL, USUAL, STREAK, LIGHT, NOT_WATCHED];
 
 fn id(n: u64) -> EventId {
     EventId::new(n).unwrap()
@@ -419,6 +420,7 @@ fn every_path_follows_the_table_of_allowed_changes() {
                     PENDING => to != PENDING,
                     NONE => to == REAL,
                     REAL => false,
+                    NOT_WATCHED => matches!(to, NONE | REAL | USUAL),
                     Verdict::Filtered(_) => matches!(to, NONE | REAL),
                 };
                 let want = if ok { updated(1, to) } else { vec![] };
@@ -457,10 +459,10 @@ fn a_verdict_for_another_kind_changes_nothing_and_is_counted() {
         for v in ALL {
             assert_eq!(r.judge(1, v, 1), [], "{kind:?} {v:?}");
         }
-        assert_eq!(r.ignored(), (0, 6, 0), "{kind:?}");
+        assert_eq!(r.ignored(), (0, 7, 0), "{kind:?}");
         assert_eq!(r.feed(sig('a', kind, A, Op::Inactive), 2), closed(1, NONE));
         r.judge(1, REAL, 3);
-        assert_eq!(r.ignored(), (1, 6, 0), "{kind:?}");
+        assert_eq!(r.ignored(), (1, 7, 0), "{kind:?}");
         let keys = r.0.keys.values().flat_map(BTreeMap::values);
         assert_eq!(keys.map(|k| k.kept.len()).sum::<usize>(), 0, "not kept");
     }

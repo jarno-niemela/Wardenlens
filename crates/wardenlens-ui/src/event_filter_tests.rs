@@ -250,7 +250,11 @@ fn a_refused_change_leaves_the_switch_and_says_why() {
         ),
         (403, Some("csrf_failed"), refused),
         (403, None, refused),
-        (400, None, other),
+        (
+            400,
+            None,
+            "Not changed: the server did not accept the change. Reload the page and try again.",
+        ),
         (413, None, other),
         (499, None, other),
     ];

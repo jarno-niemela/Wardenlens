@@ -25,7 +25,8 @@ pub enum Finding {
     /// Doubt: more than 15 % of the picture changed at once.
     WideChange,
     /// Doubt: something was seen outside the mask, too little for
-    /// [`MovedOutside`](Self::MovedOutside).
+    /// [`MovedOutside`](Self::MovedOutside), or it reached from cells that are not watched into the
+    /// mask.
     SeenOutside,
     /// Doubt: something lately travelled inside the mask, as far as what never teaches the
     /// mask: 4 cells. Cloth and plants stay in their place.
@@ -120,11 +121,12 @@ impl Finding {
 /// these frames belongs to the event, so one number per finding answers for
 /// every event, whenever it began.
 #[derive(Debug, Clone)]
-pub(super) struct Findings([(Finding, Option<u64>); 14]);
+pub(super) struct Findings([(Finding, Option<u64>); 13]);
 
 impl Findings {
     /// In the order in which they decide: what is real, then any doubt, then what
-    /// may be hidden. (R3 and R5 of ADR 0017, for light changes and streaks, will
+    /// may be hidden. [`Finding::NotWatched`] comes after all of them and counts from a later
+    /// frame, so it is not among them. (R3 and R5 of ADR 0017, for light changes and streaks, will
     /// stand at the end. Until then both are doubt.)
     pub(super) const NONE: Self = Self([
         (Finding::MovedOutside, None),
@@ -140,7 +142,6 @@ impl Findings {
         (Finding::AreasChanged, None),
         (Finding::MaskTooLarge, None),
         (Finding::UsualMotion, None),
-        (Finding::NotWatched, None),
     ]);
 
     /// `finding` holds for every event that includes frame `from`; `None` changes

@@ -683,6 +683,10 @@ impl Change {
                 revision,
                 looks: 0,
             },
+            // The page can be older than the server, and then it does not know all that a change needs.
+            (ApiError::Status(400), _) => Self::Refused(
+                "Not changed: the server did not accept the change. Reload the page and try again.",
+            ),
             _ => Self::Refused("Not changed: the server did not accept the change."),
         }
     }

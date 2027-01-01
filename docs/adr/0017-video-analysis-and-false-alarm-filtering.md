@@ -259,7 +259,12 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 - **The judge cuts these cells out of every frame before any rule looks at it,** as if they had never moved. What is left of a blob is joined to blobs and tracks anew, so a car that
   drives on beyond the area is judged by its part outside, and a person beside the road is judged as if the road were empty. Without such cells every verdict is what it was before.
 - **An event is `filtered`, `not_watched`,** if in at least 3 of its frames at least 2 of these cells moved (1 cell for the events of ADR 0019 that need only one) **and** R0, R1, R2 and R4 found nothing in the rest. Motion nowhere at all stays `none`: it proves nothing.
+  Only the frames from the start of the event less 0.4 s count for this, not the look-back: a car that was gone before says nothing about an event in which nobody sees anything.
   Every doubt that does not come from cells stays one: missing frames, the warm-up, light steps, a late answer, and a wide change of over half the picture, for which the whole frame counts.
+- **Who reaches from there into `E` is doubt (R0).** After the cut, nothing would show that somebody in a hedge came from the road and how far he walked. So a frame in which one blob of the whole picture has a cell that is not watched and a cell of `E` makes the event `none`, as 3 cells outside do.
+  **The price:** a car that touches `E` is shown. `E` reaches one cell beyond what was learned, so this is every car on a road that is drawn up to a hedge. The page advises to leave a square between the two, or to draw the road over the edge of the hedge, which takes those cells out of `E`.
+  **Measured in the scenes of the judge** (`how_many_passing_cars_are_shown`), for 50 passing cars that stay on the road, from 0.5 to 8 cells per frame: beside a hedge that moves right at the road 20 are shown, all that touch it; with one free row, or a hedge at rest, none. If the camera reports a car 1 s after it came, 7 of the 50 are
+  shown, and after 2 s 17: the fast ones, which are gone by then.
 - **They teach nothing** and do not count for the quarter of section 5. What was learned there before is kept but not used, and counts again when the mark is taken away. They hold by day and in infrared, over a restart and a start-over that keeps the areas; `learn-again` deletes them with the others.
 - **At least 77 cells, a tenth of the picture, must stay watched;** a `PUT` with fewer is 400, and the UI says so before. Above 384, half of the picture, it warns.
 - **A change of these cells is doubt** in the frame in which it happens: the events of that moment, and those that open in the next 3 s, are shown.
@@ -371,7 +376,7 @@ older than its arrival). It runs at every frame, in this order. `E` is the effec
 A **streak** is an infrared track of at most 2 frames with at least 3 outside cells in one of them. While an infrared track of at most 2 frames with outside cells has not ended,
 R4 and R5 wait.
 
-**Not watched (#942).** The rules see only the cells that are watched. If none of them has a result, an event in which cells that are not watched moved is **filtered**, `not_watched` (section 4); like R4 this counts only until 10 s after the open. R4 goes first: with both, the reason is `usual_motion`.
+**Not watched (#942).** The rules see only the cells that are watched. If none of them has a result, an event in which cells that are not watched moved is **filtered**, `not_watched` (section 4); like R4 this counts only until 10 s after the open. R4 goes first: with both, the reason is `usual_motion`, also if the car came first and the event was hidden as `not_watched` before, however late that is.
 
 **R0, doubt**, holds from the look-back until the judge is done, also after the event has closed, so it also turns a `filtered` event into `none`:
 
@@ -423,7 +428,7 @@ R4 and R5 wait.
 | 2 | `real` | a rule said real, or a user did | yes |
 | 3 | `filtered` | false alarm, with `filter_reason` 1 `usual_motion`, 2 `streak`, 3 `light_change`, 4 `marked` by an admin, 5 `not_watched` (#942) (append-only) | on request |
 
-**Allowed changes:** `pending` to any; `none` to `real`; `filtered` to `real`, and to `none` (doubt, or the analysis is lost), for a kept closed event too. `real` is final.
+**Allowed changes:** `pending` to any; `none` to `real`; `filtered` to `real`, and to `none` (doubt, or the analysis is lost), for a kept closed event too; of the reasons, only `not_watched` to `usual_motion` (#942), because the first says that nothing moved elsewhere. `real` is final.
 Everything else is ignored and counted. This is what the judge, the timers and a stop may do; section 12 has the rules for `marked`.
 
 **The engine stays the only writer.** Two new inputs; without them its output is what it is today:
@@ -551,7 +556,7 @@ for a deleted event.
 | `POST /api/v1/cameras/{id}/motion-mask/seen` | admin | sent by the mask page with the new cells it has drawn (at most 16 KiB); only these stop being new |
 
 - **One state is told where several hold,** the first of: `loading`, `areas_unreadable`, not analysed, `off`, `too_large`, `learning`, `active`. So `active` means that usual motion is filtered now, and
-  `learning` that the mask is empty and every cell is watched: nothing is learned or added, or all of it is removed or locked. In `too_large` the cells that are not watched still hide what moves only there. `filter` is told beside the state, so a page also knows of a switch that is off while nothing is analysed.
+  `learning` that the mask is empty and every cell is watched: nothing is learned or added, or all of it is removed or locked. In `too_large` the cells that are not watched hide nothing either (section 5), and the page says so. `filter` is told beside the state, so a page also knows of a switch that is off while nothing is analysed.
 - **Two kinds of 503** for the writes. `unavailable`: refused or failed for certain, nothing has changed. `not_known_yet`: the write has begun and has no result after 5 s; the change may still come, and the page says so and reads again.
   A write that has not begun by then is dropped and is `unavailable`. For a verdict (#841) a failed commit is `not_known_yet` too, and the engine is told all the same; over 16 verdicts of users at once the next is `unavailable`.
   A mask write and a start-over wait for the index (2.5 s), not for the turn of a save (section 4): they are one short transaction that somebody waits for.
@@ -820,8 +825,8 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
    filter page counts them, and the log says who did it. There is no limit per user: an admin is trusted.
 11. **The offered cells can contain the way of a person** who was in the marked event too. Added, they filter only small motion that stays inside them (risk 2); entering, leaving and crossing are still shown.
 12. `learn-again`, and an import that changes the view, switch a filter or rule that was off on again: the id may stand for another camera, and the index cannot read the switches. Both must say so.
-13. **A person is not reported on cells that are not watched** (#942). That is their purpose, and nobody is told apart from a car there. A person beside them who is so faint that not 2 cells in 3 frames nor one of the doubts of R0 come together is hidden while something passes there, where without the area the
-   event would have been shown because of the car. A vehicle so near that over half of the picture moves is shown.
+13. **A person is not reported on cells that are not watched** (#942). That is their purpose, and nobody is told apart from a car there. A person beside them who is so faint that not 2 cells in 3 frames nor one of the doubts of R0 come together is hidden if something passes there during the event, where without the area the
+   event would have been shown because of the car. Somebody who comes from there into a learned or added area is shown, unless no frame shows him in both at once: at 5 frames per second he would have to jump over the border. A vehicle so near that over half of the picture moves is shown.
 
 ## Owner actions
 

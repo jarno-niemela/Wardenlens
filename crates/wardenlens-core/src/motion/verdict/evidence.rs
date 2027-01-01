@@ -16,6 +16,15 @@ use super::latest::Latest;
 use super::way::Way;
 use super::{MaskUse, RaisedBy};
 
+/// Where the frames of an event begin.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Frames {
+    /// With the look-back.
+    pub(super) first: u64,
+    /// Without it.
+    pub(super) own: u64,
+}
+
 /// The cells of a track in one frame, as sums.
 #[derive(Debug, Clone, Copy, Default)]
 struct Current {
@@ -203,20 +212,30 @@ impl Evidence {
         next.saturating_sub(first.max(clean)) >= COMPLETE_FRAMES
     }
 
-    /// What decides an event of these sources whose frames begin with `first`. What is missing
-    /// before `resumed` is no doubt.
-    pub(super) fn since(&self, first: u64, resumed: u64, raised_by: RaisedBy) -> Option<Finding> {
+    /// What decides an event of these sources. What is missing before `resumed` is no doubt.
+    pub(super) fn since(
+        &self,
+        frames: Frames,
+        resumed: u64,
+        raised_by: RaisedBy,
+    ) -> Option<Finding> {
+        let Frames { first, own } = frames;
         // What may be hidden comes after everything else that can be found.
         let found = self.findings.since(first, resumed, raised_by.is_ours());
-        if found.is_some() || raised_by.inside_cells() >= INSIDE_CELLS {
+        if found.is_some() {
             return found;
         }
-        if self.any_usual >= Some(first) {
-            Some(Finding::UsualMotion)
-        } else {
-            let is_not_watched = self.any_not_watched.oldest() >= Some(first);
-            is_not_watched.then_some(Finding::NotWatched)
+        let is_one_enough = raised_by.inside_cells() < INSIDE_CELLS;
+        if is_one_enough && self.any_usual >= Some(first) {
+            return Some(Finding::UsualMotion);
         }
+        let not_watched = if is_one_enough {
+            &self.any_not_watched
+        } else {
+            &self.not_watched
+        };
+        // What passed before the event says nothing about it.
+        (not_watched.oldest() >= Some(own)).then_some(Finding::NotWatched)
     }
 
     /// Other cells are watched from the frame on that [`observe`](Self::observe) gets next, so no
@@ -230,6 +249,11 @@ impl Evidence {
         self.found(Finding::AreasChanged);
     }
 
+    /// In the last frame something reached from cells that are not watched into the mask.
+    pub(super) fn doubt_crossing(&mut self) {
+        self.found(Finding::SeenOutside);
+    }
+
     /// In the last frame so many cells moved that are not watched.
     pub(super) fn see_not_watched(&mut self, cells: u32) {
         if cells > 0 {
@@ -237,8 +261,6 @@ impl Evidence {
         }
         if cells >= INSIDE_CELLS {
             self.not_watched.add(self.frame);
-            self.findings
-                .add(Finding::NotWatched, self.not_watched.oldest());
         }
     }
 

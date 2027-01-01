@@ -63,7 +63,7 @@ fn the_allowed_changes_are_exactly_those_of_the_adr() {
         (USUAL, [Y, N, Y, N, N, N, N]),
         (STREAK, [Y, N, Y, N, N, N, N]),
         (LIGHT, [Y, N, Y, N, N, N, N]),
-        (NOT_WATCHED, [Y, N, Y, N, N, N, N]),
+        (NOT_WATCHED, [Y, N, Y, Y, N, N, N]),
     ] {
         for (to, want) in to.into_iter().zip(row) {
             assert_eq!(from.may_become(to), want, "{from:?} to {to:?}");

@@ -404,10 +404,11 @@ pub(crate) const UPSERT_EVENT: &str = "INSERT INTO events \
 
 /// A late verdict on a closed row. ?1 id, ?2 verdict code, ?3 filter reason code or NULL. Only the
 /// two verdict columns change, and only as core's `Verdict::may_become` allows (a test compares
-/// them): 1 to any other, 0 to 2, 3 to 2 or 0.
+/// them): 1 to any other, 0 to 2, 3 to 2 or 0, and reason 5 (`not_watched`) to 1 (`usual_motion`).
 pub(crate) const LATE_VERDICT: &str = "UPDATE events SET verdict = ?2, filter_reason = ?3 \
     WHERE id = ?1 AND ended_at_ms IS NOT NULL AND ((verdict = 1 AND ?2 <> 1) \
-    OR (verdict = 0 AND ?2 = 2) OR (verdict = 3 AND ?2 IN (0, 2)))";
+    OR (verdict = 0 AND ?2 = 2) OR (verdict = 3 AND ?2 IN (0, 2)) \
+    OR (verdict = 3 AND filter_reason = 5 AND ?2 = 3 AND ?3 = 1))";
 
 /// A user says that an event is no false alarm. ?1 id. Every verdict may become 2 (`real`), of an open and
 /// of a closed row; only `motion` (kind 1) has one.

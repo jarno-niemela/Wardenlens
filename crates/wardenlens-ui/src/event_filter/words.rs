@@ -129,9 +129,10 @@ pub fn not_watched_text(mask: &MotionMaskDto) -> Option<String> {
         count => format!("{count} squares of the picture are"),
     };
     let follows = match mask.state {
-        MaskState::Active | MaskState::TooLarge | MaskState::Learning => {
+        MaskState::Active | MaskState::Learning => {
             "Who moves only there is not reported, people neither."
         }
+        MaskState::TooLarge => "That has no effect while the ignored areas are too large.",
         MaskState::Off => "That has no effect while the filter is switched off.",
         MaskState::NotAnalysed | MaskState::Loading | MaskState::AreasUnreadable => {
             "That has no effect while the video is not being checked."

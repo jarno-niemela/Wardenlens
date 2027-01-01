@@ -495,7 +495,6 @@ fn a_refused_save_keeps_the_changes_and_says_why() {
         (403, Some("forbidden"), "only an administrator"),
         (403, Some("csrf_failed"), "Save again."),
         (503, Some("unavailable"), "in a moment"),
-        (400, None, "did not accept"),
         (413, None, "did not accept"),
     ] {
         let (mut e, _) = saving();
@@ -766,6 +765,19 @@ fn both_warnings_are_told() {
     e.mark(Some(Mark::Added));
     let warning = e.warning().unwrap();
     assert!(warning.contains("More than half") && warning.contains("Too large: By day and"));
+    assert!(warning.contains("squares that are not watched have no effect"));
+}
+
+/// An old page cannot say all that the server asks for, and only a new one helps. What that costs is told.
+#[test]
+fn a_change_that_the_server_does_not_understand_needs_a_new_page() {
+    let (mut e, _) = saving();
+    e.save_failed(&failure(ApiError::Status(400), None));
+    assert!(e.can_save() && e.has_failed() && e.is_dirty());
+    assert_eq!(
+        e.note(),
+        "Not saved: the server did not accept the change. Your changes are still here. Reload the page and try again. Reloading loses them."
+    );
 }
 
 #[test]
@@ -804,7 +816,13 @@ fn each_tool_has_its_own_words() {
     assert_eq!(TOOLS[0], Some(Mark::NotWatched));
     let not_watched = tool(Some(Mark::NotWatched));
     assert_eq!(not_watched.label, "Do not watch here");
-    for words in ["people neither", "Recording goes on", "one square larger"] {
+    for words in [
+        "people neither",
+        "Recording goes on",
+        "one square larger",
+        "very faint movement can be missed then",
+        "Leave at least one square between it and a hedge",
+    ] {
         assert!(not_watched.meaning.contains(words), "{words}");
     }
     // A car on a road moves too far for an added area (ADR 0017, R0 and R2), so nobody may be told otherwise.

@@ -83,6 +83,24 @@ impl Watched {
         }
     }
 
+    /// Whether one blob of the whole picture reaches from the cells that are not watched into
+    /// `area`. After the cut nothing would show that somebody in there came from outside. The
+    /// light is doubt as it is.
+    pub(super) fn is_crossed(&self, report: &Report<'_>, area: impl FnOnce() -> CellSet) -> bool {
+        let Activity::Valid(frame) = report.activity else {
+            return false;
+        };
+        if self.excluded.is_empty() {
+            return false;
+        }
+        let area = area();
+        let mut blobs = frame.blobs().iter();
+        blobs.any(|blob| {
+            let cells = blob.cells();
+            cells.count_in(&self.excluded) > 0 && cells.count_in(&area) > 0
+        })
+    }
+
     /// How many cells moved that are not watched. None in a frame that shows a change of the
     /// light: what moved is not known then.
     pub(super) fn moved(&self, report: &Report<'_>) -> u32 {

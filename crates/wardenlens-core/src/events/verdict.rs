@@ -104,7 +104,8 @@ impl Verdict {
     /// that decides it (SEC-10), for the judge, the engine's timers, a stop and a user alike.
     ///
     /// `Pending` may become anything, `None` only `Real`, `Filtered` only `Real` or `None`, and
-    /// `Real` nothing. The same verdict again is no change, so it is `false` too.
+    /// `Real` nothing. The same verdict again is no change, so it is `false` too. Of the reasons only
+    /// `NotWatched` may become another one, `UsualMotion`: it says that nothing moved anywhere else.
     ///
     /// One exception, which needs more than the two verdicts: the engine also refuses a late `Filtered`
     /// for a closed event unless the newest valid frame was at most 2 s old at the close.
@@ -116,7 +117,11 @@ impl Verdict {
         match (self, to) {
             (Self::Pending, Self::None | Self::Real | Self::Filtered(_))
             | (Self::None, Self::Real)
-            | (Self::Filtered(_), Self::Real | Self::None) => true,
+            | (Self::Filtered(_), Self::Real | Self::None)
+            | (
+                Self::Filtered(FilterReason::NotWatched),
+                Self::Filtered(FilterReason::UsualMotion),
+            ) => true,
             (Self::Real | Self::None | Self::Filtered(_), _) | (Self::Pending, Self::Pending) => {
                 false
             }

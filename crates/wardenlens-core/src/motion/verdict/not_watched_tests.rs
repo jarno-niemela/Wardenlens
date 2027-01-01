@@ -417,6 +417,159 @@ fn what_only_the_detector_sees_on_the_road_is_no_doubt() {
     }
 }
 
+/// An added area and the cells that are not watched.
+struct Border<'a>(&'a CellSet, &'a CellSet);
+
+impl Border<'_> {
+    /// Whether a frame has cells in both, without which no blob can reach from one into the other.
+    fn can_cross(&self, cells: &CellSet) -> bool {
+        let area = self.0.grown().difference(self.1);
+        cells.count_in(&area) > 0 && cells.count_in(self.1) > 0
+    }
+}
+
+/// A frame in which one blob reaches from the road into the mask is doubt, in the look-back too. Two blobs side by side are not,
+/// and a mode in which nothing is learned has no mask to reach into.
+#[test]
+fn what_reaches_from_the_road_into_the_mask_is_doubt() {
+    let car = block(10, 15, 6, 4);
+    let over = block(6, 13, 1, 2); // one cell in each
+    let apart = union(&[block(6, 12, 2, 1), block(6, 14, 2, 1)]);
+    for (name, frame, day, infrared) in [
+        ("over the border", over, NONE, HIDDEN),
+        ("two things", apart, HIDDEN, HIDDEN),
+        ("beside the mask", block(20, 13, 1, 2), HIDDEN, HIDDEN),
+    ] {
+        for (mode, expected) in [(Mode::Day, day), (Mode::Infrared, infrared)] {
+            for (before, is_seen) in [(0, true), (14, true), (15, false)] {
+                let mut stage = Stage::ready(mask());
+                stage.mode = mode;
+                stage.play(&[QUIET; 40]);
+                stage.play(&[frame]);
+                stage.play(&vec![QUIET; before]);
+                stage.open(1);
+                stage.play(&[car; 5]);
+                let expected = if is_seen { expected } else { HIDDEN };
+                assert_eq!(stage.verdict(1), expected, "{name}, {mode:?}, {before}");
+                if expected == NONE {
+                    assert_eq!(stage.last(1), Some(Finding::SeenOutside));
+                }
+            }
+        }
+    }
+    // Without the area nothing is crossed: it is judged by its cells alone.
+    let mut stage = Stage::ready(plant_mask());
+    stage.open(1);
+    stage.play(&[over]);
+    assert_eq!(stage.last(1), None);
+}
+
+/// The frames that hide an event begin 0.4 s before its start, for every kind of event.
+#[test]
+fn a_car_counts_from_the_start_of_the_event() {
+    let car = block(10, 15, 6, 4);
+    for raised_by in [CAMERA, analysis(Sensitivity::High)] {
+        // The last of 2 frames before the start, and one in the event.
+        for (late_ms, expected) in [(0, HIDDEN), (1, NONE)] {
+            let mut stage = Stage::ready(mask());
+            stage.play(&[car; 20]);
+            let start = stage.now + late_ms;
+            stage.judge.open(
+                id(1),
+                at_once(MonoMs::from_millis(start)),
+                raised_by,
+                &mut stage.out,
+            );
+            stage.play(&[car; 1]);
+            stage.play(&[QUIET; 60]);
+            assert_eq!(stage.verdict(1), expected, "{raised_by:?}, {late_ms} ms");
+        }
+    }
+}
+
+/// "Only where nobody watches" is not true any more once the plant moves too, however late.
+#[test]
+fn a_hidden_event_gets_the_other_reason_when_something_moves_in_the_mask() {
+    for (wait, is_hidden_before) in [(0, true), (70, true), (70, false)] {
+        let mut stage = Stage::ready(mask());
+        stage.open(1);
+        if is_hidden_before {
+            stage.play(&[block(10, 15, 6, 4); 5]);
+            assert_eq!(stage.last(1), Some(Finding::NotWatched));
+        }
+        stage.play(&vec![QUIET; wait]);
+        stage.play(&plant(10));
+        let expected = if is_hidden_before {
+            Finding::UsualMotion
+        } else {
+            Finding::NoEvidence
+        };
+        assert_eq!(stage.last(1), Some(expected), "after {wait} frames");
+        let said = stage.out.len();
+        stage.play(&[block(10, 15, 6, 4); 5]);
+        assert_eq!(stage.out.len(), said, "and keeps it");
+    }
+}
+
+/// What the two rules above cost: how many of 60 passing cars are shown, by where the hedge ends and how late the camera reports.
+/// Ten of them reach a row over the road, so they are shown in any case.
+#[test]
+fn how_many_passing_cars_are_shown() {
+    let hedge = |gap: u8| {
+        let mut mask = MotionMask::new();
+        let cells = block(8, 8 - gap, 12, 5); // with its border it ends `gap` rows above the road
+        edit(&mut mask, &[(NotWatched, road()), (Added, cells)]);
+        mask
+    };
+    let swaying = |gap: u8| {
+        move |k: f64| {
+            let row = f64::from(8 - gap) + 3.0; // down to its border
+            area(10.0 + (k / 2.0).floor() % 2.0, row, 3, 3)
+        }
+    };
+    let shown = |mask: &MotionMask, late: usize, extra: &dyn Fn(f64) -> CellSet| {
+        let mut count = 0;
+        for speed in [0.5, 1.0, 2.0, 4.0, 8.0] {
+            for (width, top, height) in [
+                (3, 16.0, 2),
+                (6, 15.0, 4),
+                (10, 15.0, 4),
+                (6, 14.0, 4),
+                (8, 13.0, 6),
+                (16, 14.0, 6),
+            ] {
+                for start in [0.0, 0.5] {
+                    let frames = clip(90, |k| {
+                        area(speed * (k + start) - f64::from(width), top, width, height)
+                    });
+                    let frames = with(&frames, extra);
+                    let mut stage = Stage::ready(mask.clone());
+                    stage.play(&frames[..late]);
+                    stage.open(1);
+                    stage.play(&frames[late..]);
+                    stage.play(&[QUIET; 25]);
+                    stage.close(1);
+                    stage.play(&[QUIET; 3]);
+                    count += usize::from(stage.verdict(1).filter_reason().is_none());
+                }
+            }
+        }
+        count
+    };
+    let none = |_: f64| QUIET;
+    let table: Vec<_> = [0, 1, 2]
+        .map(|gap| {
+            let mask = hedge(gap);
+            [0, 5, 10].map(|late| [shown(&mask, late, &none), shown(&mask, late, &swaying(gap))])
+        })
+        .into();
+    // For an event that opens as the car comes, 1 s later and 2 s later: with the hedge at rest, and while it sways. It hides a
+    // car that is gone as usual motion.
+    let apart = [[10, 10], [17, 10], [27, 10]];
+    let touching = [[10, 30], [17, 30], [27, 30]];
+    assert_eq!(table, [touching, apart, apart]);
+}
+
 /// One thing that moves for a while.
 fn mover() -> impl Strategy<Value = (usize, usize, [u8; 4], [i8; 2])> {
     let size = (0_u8..30, 0_u8..22, 1_u8..9, 1_u8..8).prop_map(|(c, r, w, h)| [c, r, w, h]);
@@ -462,7 +615,14 @@ proptest! {
         let whole = judge(&[(NotWatched, cut), (Added, added)], &frames);
         let without: Clip = frames.iter().map(|cells| cells.difference(&cut)).collect();
         let reference = judge(&[(Added, added)], &without);
-        if whole == Finding::NotWatched {
+        let e = Border(&added, &cut);
+        if whole == Finding::SeenOutside && reference != whole {
+            prop_assert!(frames.iter().any(|cells| e.can_cross(cells)));
+            prop_assert!(
+                !matches!(reference, Finding::MovedOutside | Finding::MuchLarger | Finding::MissingFrames),
+                "{reference:?}"
+            );
+        } else if whole == Finding::NotWatched {
             let moved = frames.iter().filter(|cells| cells.count_in(&cut) > 0).count();
             prop_assert!(moved >= 3);
             prop_assert!(matches!(reference, Finding::NoEvidence | Finding::UsualMotion), "{reference:?}");

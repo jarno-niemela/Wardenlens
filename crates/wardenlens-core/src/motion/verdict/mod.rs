@@ -20,6 +20,8 @@
 //!   is one.
 //! * Cells that the user does not watch are cut out of every frame before any rule sees it
 //!   ([`AreaMark::NotWatched`]). The rules then judge what is left as if nothing else had moved.
+//!   But what reaches from there into the mask is doubt, and only what moves there during the
+//!   event hides it.
 //!
 //! The judge is pure: the times are inputs, and the same inputs give the same
 //! judgements. It needs about 300 KB, allocated when it is made. The history is
@@ -78,6 +80,8 @@ mod adversary_917_r3_tests;
 #[cfg(test)]
 mod adversary_917_tests;
 #[cfg(test)]
+mod adversary_942_tests;
+#[cfg(test)]
 mod adversary_r2_tests;
 #[cfg(test)]
 mod adversary_tests;
@@ -123,7 +127,7 @@ use crate::time::{DurationMs, MonoMs};
 use constants::{
     INSIDE_CELLS, KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS, MOST_SETTLED,
 };
-use evidence::Evidence;
+use evidence::{Evidence, Frames};
 use watched::Watched;
 
 const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
@@ -251,8 +255,8 @@ struct JudgedEvent {
     times: OpenTimes,
     raised_by: RaisedBy,
     closed: Option<MonoMs>,
-    /// The first frame that belongs to it, once there are frames up to the open.
-    first: Option<u64>,
+    /// The frames that belong to it, once there are frames up to the open.
+    frames: Option<Frames>,
     /// Frames missing before this one are the video that was lost with complete evidence.
     resumed: u64,
     /// The evidence was complete when video was lost, and no frame since then could be
@@ -349,6 +353,9 @@ impl MotionJudge {
         self.evidence.observe(&self.watched.cut(report), mask);
         if has_changed {
             self.evidence.doubt_areas();
+        }
+        if self.watched.is_crossed(report, || mask.area(report.mode)) {
+            self.evidence.doubt_crossing();
         }
         self.evidence.see_not_watched(self.watched.moved(report));
         self.heed_areas(mask.areas());
@@ -461,7 +468,7 @@ impl MotionJudge {
             times,
             raised_by,
             closed: None,
-            first: None,
+            frames: None,
             resumed: 0,
             is_complete: false,
             is_named: false,
@@ -539,15 +546,15 @@ impl JudgedEvent {
 
     /// Whether the user did not want filtering at a frame of it.
     fn is_filter_off(&self, evidence: &Evidence) -> bool {
-        self.first
-            .is_some_and(|first| evidence.is_filter_off_since(first))
+        self.frames
+            .is_some_and(|frames| evidence.is_filter_off_since(frames.first))
     }
 
     /// Whether it is filtered, only the analysis raised it, and the last 25 of its frames
     /// show nothing against it. A filtered event has no doubt of its own.
     fn has_complete(&self, evidence: &Evidence) -> bool {
         let is_filtered = self.verdict.filter_reason().is_some();
-        let first = self.first.map(|first| first.max(self.resumed));
+        let first = self.frames.map(|frames| frames.first.max(self.resumed));
         is_filtered
             && !self.is_filter_off(evidence)
             && self.raised_by.is_only_ours()
@@ -581,18 +588,21 @@ impl JudgedEvent {
         if newest.saturating_add(DELAY) < opened {
             return None; // what happened at the open is not analysed yet
         }
-        let first = *self
-            .first
-            .get_or_insert_with(|| first_frame(started, evidence.frame(), arrivals));
+        let frames = *self
+            .frames
+            .get_or_insert_with(|| frames_of(started, evidence.frame(), arrivals));
 
         let deadline = opened.saturating_add(DurationMs::from_millis(PENDING_MS));
         let is_late = newest >= deadline;
         let is_last = self.is_over(newest);
         // What comes too late for an event that still waits is no evidence, wanted or not.
         let is_off = self.is_filter_off(evidence) && !(is_late && self.verdict == Verdict::Pending);
-        let found = evidence.since(first, self.resumed, self.raised_by);
+        let found = evidence.since(frames, self.resumed, self.raised_by);
         let finding = match found.map(|finding| finding.heeding(is_off)) {
-            None | Some(Finding::UsualMotion | Finding::NotWatched) if is_late => {
+            // One that is hidden can still get another reason.
+            None | Some(Finding::UsualMotion | Finding::NotWatched)
+                if is_late && self.verdict.filter_reason().is_none() =>
+            {
                 Finding::NoEvidence
             }
             None if is_last => Finding::NoEvidence,
@@ -618,18 +628,24 @@ impl JudgedEvent {
         if self.verdict.filter_reason().is_none() && !self.is_only_filter_off {
             return None;
         }
-        let found = evidence.since(self.first?, self.resumed, self.raised_by);
+        let found = evidence.since(self.frames?, self.resumed, self.raised_by);
         let finding = found.unwrap_or(Finding::NoEvidence);
         let finding = finding.heeding(self.is_filter_off(evidence));
         self.may_become(finding).then(|| self.found(finding))
     }
 }
 
-/// The first frame of an event: 15 frames before the first that arrived at its
-/// start or later, or before the next one if there is none yet.
-fn first_frame(started: MonoMs, newest: u64, arrivals: &VecDeque<MonoMs>) -> u64 {
-    let since = arrivals.iter().rev().take_while(|at| **at >= started);
-    let since = u64::try_from(since.count()).unwrap_or(u64::MAX);
-    let next = newest.saturating_add(1);
-    next.saturating_sub(since).saturating_sub(LOOK_BACK_FRAMES)
+/// The frames of an event: the first is 15 before the first that arrived at its start or later,
+/// or before the next one if there is none yet. Its own begin 0.4 s before its start, since the
+/// times of the camera and of a frame agree no better than that.
+fn frames_of(started: MonoMs, newest: u64, arrivals: &VecDeque<MonoMs>) -> Frames {
+    let from = |is_since: &dyn Fn(MonoMs) -> bool| {
+        let since = arrivals.iter().rev().take_while(|at| is_since(**at));
+        let since = u64::try_from(since.count()).unwrap_or(u64::MAX);
+        newest.saturating_add(1).saturating_sub(since)
+    };
+    Frames {
+        first: from(&|at| at >= started).saturating_sub(LOOK_BACK_FRAMES),
+        own: from(&|at| at.saturating_add(DELAY) >= started),
+    }
 }

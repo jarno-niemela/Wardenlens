@@ -393,6 +393,12 @@ impl Editor {
                 | ApiError::TooLarge,
                 _,
             ) => self.wait(),
+            // The page can be older than the server, and then it does not know all that a change needs.
+            (ApiError::Status(400), _) => {
+                self.refused("the server did not accept the change.");
+                self.note
+                    .push_str(" Reload the page and try again. Reloading loses them.");
+            }
             _ => self.refused("the server did not accept the change."),
         }
     }
@@ -595,7 +601,7 @@ impl Editor {
             _ => "By day and in infrared",
         };
         Some(format!(
-            "Too large: {when} more than a quarter of the picture would be ignored. The filter does not use areas as large as that, because a person could be missed there. Then no event is hidden as usual movement. Choose smaller areas; you can save these all the same."
+            "Too large: {when} more than a quarter of the picture would be ignored. The filter does not use areas as large as that, because a person could be missed there. Then no event is hidden as usual movement, and squares that are not watched have no effect. Choose smaller areas; you can save these all the same."
         ))
     }
 }
@@ -629,7 +635,7 @@ pub const fn tool(mark: Option<Mark>) -> Tool {
         Some(Mark::NotWatched) => Tool {
             name: "not_watched",
             label: "Do not watch here",
-            meaning: "For a street or other ground that is not yours. Who or what moves only in here is not reported, people neither. Recording goes on. Movement outside is reported as always, also while something moves in here. Draw it one square larger than the street: what passes at its edge reaches over it. Light that falls from there onto the rest of the picture is still reported.",
+            meaning: "For a street or other ground that is not yours. Who or what moves only in here is not reported, people neither. Recording goes on. Movement outside is still reported, also while something moves in here, but very faint movement can be missed then. Draw it one square larger than the street: what passes at its edge reaches over it. Leave at least one square between it and a hedge or tree that is ignored, or draw it over the edge of the hedge: a car that touches ignored squares is reported. Light that falls from there onto the rest of the picture is still reported.",
             done: "not watched",
         },
         Some(Mark::Added) => Tool {
