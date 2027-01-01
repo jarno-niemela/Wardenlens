@@ -202,7 +202,7 @@ A status 200 does not prove that the camera stands (note 7.10). Each check belon
 | the proof | 542 with `ptzRunning` 0 that arrived **after the answer** to the stop, or two reads of 433 with the same position, the first one asked for after the answer. Without an answer only the two reads count, the first one asked for at least 1 s after the last stop |
 | it still moves: 542 says 1, or the reads differ | stop again, 3 answered stops in all, 2 s apart; then **not confirmed**. Without this limit a patrol, tracking or another app would keep us sending |
 | a read without an answer | read again; after 3 in a row, or 15 s for the whole check (S), not confirmed |
-| the camera refuses 433 with a status, and no 542 brings the proof | it cannot tell: not confirmed |
+| the camera refuses 433 with a status | it cannot tell: not confirmed, also if it pushes 542, until #956 has seen such a camera |
 
 - **With proof** the row is deleted. A failed delete is tried again, for its own number only.
 - **After "not confirmed"** no more stops are sent until a person presses Stop or the next login. The reads of section 6 go on. As soon as they show that the camera stands, the row and the notice go.
