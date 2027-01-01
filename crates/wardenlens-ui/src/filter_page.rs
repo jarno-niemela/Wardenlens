@@ -18,19 +18,21 @@ use serde::de::DeserializeOwned;
 use crate::api::client::{ApiError, CallFailure, TransportError};
 use crate::api::ops::{GET_CAMERA, GET_MOTION_MASK, Op, PUT_MOTION_MASK};
 use crate::api::types::{CameraDto, MotionMaskDto};
+use crate::app::Leaving;
 use crate::cameras_page::CamerasReady;
 use crate::event_filter::{
     ANSWER_TIMEOUT_MS, CAMERA_RETRY_MS, LOOK_MS, NAME, Next, POLL_MS, Page, ReadFailure, StateText,
     also_off, count_facts, hooks, may_switch, progress_lines, since_text, state_text,
 };
-use crate::mask_areas::View;
+use crate::leave_guard::{Kept, KeptEdit};
+use crate::mask_editor::{keep_focus, leave};
 use crate::mask_overlay::{self, mask_picture};
 use crate::mask_picture::SubStream;
-use crate::routes::Section;
+use crate::routes::{Section, filter_path};
 use crate::session::{SessionState, authed_client_abortable};
 use crate::settings::Fact;
 use crate::tiles::{Load, flag};
-use crate::web::{VisibilityWatch, focus_on_page, now_ms, page_visible, sleep_ms};
+use crate::web::{VisibilityWatch, now_ms, page_visible, sleep_ms};
 
 /// The camera of the page and what is known of its filter. All signals, so the struct is `Copy`.
 #[derive(Clone, Copy)]
@@ -98,9 +100,10 @@ impl Ctx {
             move |result: Result<MotionMaskDto, _>| {
                 let result = result.map_err(|failure| ReadFailure::from(&failure.error));
                 let now = now_ms();
-                let counts = self
-                    .page
-                    .try_update(|page| page.read_ended(ticket, result, now));
+                let counts = keep_focus(|| {
+                    self.page
+                        .try_update(|page| page.read_ended(ticket, result, now))
+                });
                 if counts == Some(true) {
                     self.go_on();
                 }
@@ -115,6 +118,18 @@ impl Ctx {
         self.call(&PUT_MOTION_MASK, Some(request), move |result| {
             let now = now_ms();
             let _ = self.page.try_update(|page| page.press_ended(result, now));
+            self.go_on();
+        });
+    }
+
+    /// Saves the areas as they were edited.
+    fn save_areas(self) {
+        let Some(Some(request)) = self.page.try_update(Page::save_areas) else {
+            return;
+        };
+        self.call(&PUT_MOTION_MASK, Some(request), move |result| {
+            let now = now_ms();
+            keep_focus(|| self.page.try_update(|page| page.areas_ended(result, now)));
             self.go_on();
         });
     }
@@ -195,6 +210,49 @@ impl Ctx {
     }
 }
 
+/// Goes on with the changes that an earlier page of the same user and camera had to leave behind, and keeps those of this page
+/// if it goes away without an answer of the user (`has_left`): the sign-in has ended, or was asked for anew.
+fn keep_edit(ctx: Ctx, has_left: StoredValue<bool>) {
+    let Some(KeptEdit(kept)) = use_context::<KeptEdit>() else {
+        return;
+    };
+    let camera = ctx.camera.get_value();
+    let (user, may_edit) = ctx.session.with_untracked(|session| match session {
+        SessionState::Active(info) => (info.user.clone(), may_switch(&info.role)),
+        _ => (String::new(), false),
+    });
+    // Of another camera or user it is of no use any more, nor for who may not save it.
+    let earlier = kept.try_update_untracked(Option::take).flatten();
+    if let Some(earlier) = earlier.filter(|e| may_edit && e.user == user && e.camera == camera) {
+        ctx.page
+            .update_untracked(|page| page.resume_editor(earlier.editor));
+    }
+    // The answer was to go by signing out, and that has failed: the page stays, and its changes count again. After one that has
+    // worked there is no session any more.
+    if let Some(Leaving(leaving)) = use_context::<Leaving>() {
+        Effect::new(move |_| {
+            let is_active = |session: &SessionState| matches!(session, SessionState::Active(_));
+            if !leaving.get() && ctx.session.with_untracked(is_active) {
+                has_left.set_value(false);
+            }
+        });
+    }
+    on_cleanup(move || {
+        let editor = ctx.page.try_update_untracked(Page::keep_editor).flatten();
+        if let Some(editor) = editor
+            && has_left.try_get_value() == Some(false)
+        {
+            let _ = kept.try_update_untracked(|kept| {
+                *kept = Some(Kept {
+                    user,
+                    camera,
+                    editor,
+                });
+            });
+        }
+    });
+}
+
 /// The page of `camera`, for the router.
 pub(crate) fn filter_page(session: RwSignal<SessionState>, camera: String) -> impl IntoView {
     view! { <FilterPage session camera /> }
@@ -211,6 +269,8 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
     };
     let page = ctx.page;
     let (name, name_load) = (RwSignal::new(None), RwSignal::new(Load::Loading));
+    let has_left = StoredValue::new(false);
+    keep_edit(ctx, has_left);
     ctx.read();
     ctx.read_camera(name, name_load);
     ctx.keep_up();
@@ -245,31 +305,17 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
     on_cleanup(move || {
         let _ = watch.try_update_value(|watch| *watch = None);
     });
-    // The retry button goes when a read succeeds, also one of the page itself, and the keyboard's place with it: then it goes
-    // on at the heading.
-    let heading = NodeRef::<leptos::html::H1>::new();
-    let was_at_retry = StoredValue::new(false);
     let retry = move |_| {
-        was_at_retry.set_value(true);
         page.update(Page::retry);
         ctx.read();
     };
-    Effect::new(move |_| {
-        if !can_retry.get()
-            && was_at_retry.try_update_value(std::mem::take) == Some(true)
-            && focus_on_page()
-            && let Some(heading) = heading.get_untracked()
-        {
-            let _ = heading.focus();
-        }
-    });
     let has_mask = Memo::new(move |_| page.with(|p| p.mask().is_some()));
     view! {
         <section class="filter" id=hooks::PAGE data-camera-id=camera>
             <p class="filter-back">
                 <A href=Section::Cameras.path()>"All cameras"</A>
             </p>
-            <h1 node_ref=heading tabindex="-1">{NAME} ": " {title}</h1>
+            <h1 tabindex="-1">{NAME} ": " {title}</h1>
             // Always present, so that a screen reader hears it change.
             <p
                 id=hooks::NOTICE
@@ -288,7 +334,6 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
                                 id=hooks::RETRY
                                 type="button"
                                 on:click=retry
-                                on:focus=move |_| was_at_retry.set_value(true)
                             >
                                 "Try again"
                             </button>
@@ -296,6 +341,7 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
                     })
             }}
             {move || has_mask.get().then(|| view! { <Known ctx /> })}
+            {leave(page, filter_path(&camera).unwrap_or_default(), has_left)}
         </section>
     }
 }
@@ -316,17 +362,17 @@ fn Known(ctx: Ctx) -> impl IntoView {
                 .map(|m| (since_text(&m.counts), count_facts(&m.counts)))
         })
     });
-    let areas = Memo::new(move |_| page.with(|p| p.mask().map(|m| (View::of(m), m.state))));
-    let picture = mask_overlay::Known {
-        sub: ctx.sub,
-        mask: areas,
-        read_at: Memo::new(move |_| page.with(Page::read_at)),
-        has_picture: ctx.has_picture,
-    };
     let is_admin = Memo::new(move |_| {
         ctx.session
             .with(|s| matches!(s, SessionState::Active(user) if may_switch(&user.role)))
     });
+    let picture = mask_overlay::Known {
+        sub: ctx.sub,
+        page,
+        is_admin,
+        save: Callback::new(move |()| ctx.save_areas()),
+        has_picture: ctx.has_picture,
+    };
     view! {
         <div class="filter-part" id=hooks::STATE data-state=of_state(|s| s.name)>
             <h2>"What it does now"</h2>
@@ -344,7 +390,6 @@ fn Known(ctx: Ctx) -> impl IntoView {
             }}
             <p class="filter-hint">"Recording goes on whether the filter is on or off."</p>
         </div>
-        // Its editing (#833) comes here.
         {mask_picture(ctx.session, ctx.camera.get_value(), picture)}
         <div class="filter-part" id=hooks::PROGRESS>
             <h2>"What it has learned"</h2>
@@ -375,7 +420,10 @@ fn Known(ctx: Ctx) -> impl IntoView {
                     })
             }}
         </div>
-        <p class="filter-hint">{move || page.with(Page::as_of)}</p>
+        <p class="filter-hint">{move || {
+            let has_picture = ctx.has_picture.get();
+            page.with(|page| page.as_of(has_picture))
+        }}</p>
     }
 }
 
@@ -387,6 +435,7 @@ fn Switch(ctx: Ctx) -> impl IntoView {
     let is_known = Memo::new(move |_| is_on.get().is_some());
     let checked = move || is_on.get() == Some(true);
     let change = Memo::new(move |_| page.with(Page::change_text));
+    let is_editing = Memo::new(move |_| page.with(|page| page.editor().is_some()));
     view! {
         {move || {
             is_known
@@ -410,6 +459,17 @@ fn Switch(ctx: Ctx) -> impl IntoView {
                                 {move || if checked() { "On" } else { "Off" }}
                             </span>
                         </button>
+                    }
+                })
+        }}
+        {move || {
+            is_editing
+                .get()
+                .then(|| {
+                    view! {
+                        <p class="filter-hint">
+                            "The switch works again when you have saved or closed the areas that you edit below."
+                        </p>
                     }
                 })
         }}

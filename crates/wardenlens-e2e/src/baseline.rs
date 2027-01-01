@@ -45,6 +45,7 @@ pub const BASELINE_PAGES: &[&str] = &[
     "filter-learned",
     "filter-mask",
     "filter-mask-still",
+    "filter-edit",
     "settings",
     "settings-storage",
     "settings-end",

@@ -6,14 +6,14 @@
 //! ```
 //!
 //! Which cells and which words: [`crate::mask_areas`]. Where on the picture: [`crate::mask_picture`]. This file only draws them,
-//! and holds the live request while the part is on a page that is shown. It changes nothing; the editor is #833.
+//! and holds the live request while the part is on a page that is shown. What an admin edits comes from [`crate::mask_editor`].
 
 use leptos::prelude::*;
 
-use crate::api::types::MaskState;
-use crate::event_filter::hooks;
+use crate::event_filter::{Page, hooks};
 use crate::layout::Viewport;
 use crate::mask_areas::{Areas, Kind, View, Words, use_text};
+use crate::mask_editor::{editing, surface};
 use crate::mask_picture::{Picture, Place, SubStream, path, pattern_scale, place_in};
 use crate::player::TileStream;
 use crate::session::SessionState;
@@ -145,10 +145,12 @@ fn Live(
 pub(crate) struct Known {
     /// Which picture the filter watches.
     pub(crate) sub: RwSignal<SubStream>,
-    /// What can be shown, and what the filter does.
-    pub(crate) mask: Memo<Option<(View, MaskState)>>,
-    /// When that was read.
-    pub(crate) read_at: Memo<i64>,
+    /// What can be shown, what the filter does, and what an admin edits.
+    pub(crate) page: RwSignal<Page>,
+    /// Whether the user may edit.
+    pub(crate) is_admin: Memo<bool>,
+    /// Saves what was edited.
+    pub(crate) save: Callback<()>,
     /// Becomes whether there is a picture.
     pub(crate) has_picture: RwSignal<bool>,
 }
@@ -166,10 +168,14 @@ pub(crate) fn mask_picture(
 fn MaskPicture(session: RwSignal<SessionState>, camera: String, known: Known) -> impl IntoView {
     let Known {
         sub,
-        mask,
-        read_at,
+        page,
+        is_admin,
+        save,
         has_picture,
     } = known;
+    let mask = Memo::new(move |_| page.with(Page::areas));
+    let read_at = Memo::new(move |_| page.with(Page::read_at));
+    let is_edited = Memo::new(move |_| mask.get().is_some_and(|(_, _, is_edited)| is_edited));
     let status = RwSignal::new(Status::Stopped);
     let size = RwSignal::new([0, 0]);
     let outer = RwSignal::new(Viewport::new(0, 0));
@@ -183,12 +189,18 @@ fn MaskPicture(session: RwSignal<SessionState>, camera: String, known: Known) ->
     Effect::new(move |_| has_picture.set(picture.get() == Picture::Shown));
     let is_on = RwSignal::new(true);
     let areas = Memo::new(move |_| match mask.get() {
-        Some((View::Areas(areas), _)) => Some(*areas),
+        Some((View::Areas(areas), ..)) => Some(*areas),
         _ => None,
     });
     let has_areas = Memo::new(move |_| areas.with(Option::is_some));
-    let problem = move || mask.get().map_or("", |(view, _)| view.text());
-    let used = move || mask.get().map_or("", |(_, state)| use_text(state));
+    let problem = move || mask.get().map_or("", |(view, ..)| view.text());
+    let used = move || match mask.get() {
+        Some((_, _, true)) => "You are editing the areas. Nothing changes until you save.",
+        Some((_, state, false)) => use_text(state),
+        None => "",
+    };
+    // What is edited is always shown.
+    let is_drawn = Memo::new(move |_| has_areas.get() && (is_on.get() || is_edited.get()));
 
     let box_ref = NodeRef::<leptos::html::Div>::new();
     let observer = StoredValue::new_local(None::<SizeObserver>);
@@ -217,8 +229,13 @@ fn MaskPicture(session: RwSignal<SessionState>, camera: String, known: Known) ->
             >
                 <Live session camera sub status size />
                 {move || {
-                    (is_on.get() && has_areas.get())
+                    is_drawn
+                        .get()
                         .then(|| view! { <Grid areas place /> })
+                }}
+                {move || {
+                    (is_edited.get() && is_admin.get())
+                        .then(|| surface(page, place))
                 }}
             </div>
             <p
@@ -228,7 +245,12 @@ fn MaskPicture(session: RwSignal<SessionState>, camera: String, known: Known) ->
             >
                 {move || picture.get().text()}
             </p>
-            {move || has_areas.get().then(|| view! { <Switch is_on /> })}
+            {move || {
+                (has_areas.get() && !is_edited.get()).then(|| view! { <Switch is_on /> })
+            }}
+            {move || {
+                (has_areas.get() && is_admin.get()).then(|| editing(page, save))
+            }}
             {move || areas.get().map(|areas| view! { <InWords areas read_at /> })}
         </div>
     }

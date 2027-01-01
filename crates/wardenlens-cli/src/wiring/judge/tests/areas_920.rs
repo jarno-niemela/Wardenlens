@@ -265,7 +265,8 @@ async fn after_learn_again_every_page_is_refused_until_it_reads_again() {
     let of = base.registration("cam-a").await;
     let world = base.start(of.clone()).await;
     world.known().await;
-    let page = user(&world.look().await.unwrap()).revision.clone();
+    let first = user(&world.look().await.unwrap()).clone();
+    let page = first.revision.clone();
     let _ = world.change_from(&page, &[], Off).await.unwrap();
     let outdated = world.change_from(&page, &[], On).await;
     assert_eq!(
@@ -273,7 +274,10 @@ async fn after_learn_again_every_page_is_refused_until_it_reads_again() {
         Err(MaskError::Outdated),
         "another edit came first"
     );
-    let page = user(&world.look().await.unwrap()).revision.clone();
+    let second = user(&world.look().await.unwrap()).clone();
+    assert_eq!(first.view, second.view, "an edit is no other view");
+    assert_ne!(first.view, "");
+    let page = second.revision;
     let forget = base.index.write(|i| i.forget_view(&cam("cam-a")).unwrap());
     forget.await.unwrap();
     assert_eq!(world.look().await, Err(MaskError::OtherView));
@@ -287,6 +291,7 @@ async fn after_learn_again_every_page_is_refused_until_it_reads_again() {
     let _ = world.change(&[], Off).await.unwrap();
     let view = world.look().await.unwrap();
     assert_eq!(user(&view).areas.revision(), 1);
+    assert_ne!(user(&view).view, first.view, "a page can tell why");
     assert!(page.ends_with("-1") && user(&view).revision.ends_with("-1"));
     let refused = world.change_from(&page, &[], On).await;
     assert_eq!(refused, Err(MaskError::Outdated));

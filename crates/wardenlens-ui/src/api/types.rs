@@ -1014,6 +1014,8 @@ api_type! {
         learned: LearnedDto,
         /// What a change must send back.
         revision: Option<String>,
+        /// The view of the camera for which the areas are.
+        view: Option<String>,
         /// The same.
         read_in_block: Option<u32>,
         /// The switch.
