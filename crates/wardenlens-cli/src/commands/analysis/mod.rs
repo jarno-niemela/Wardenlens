@@ -10,6 +10,7 @@
 //! Recordings are only read, without the index and without a lock.
 
 mod account;
+mod areas_file;
 // What a caller outside needs to have one event judged: `event::judge`, `player::Player` and `input::Segment`.
 pub(crate) mod event;
 mod feed;
@@ -36,6 +37,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use wardenlens_core::motion::{MaskBytesError, MotionMask};
 use wardenlens_decode::{DecoderCommand, Ended, RelativePath};
 
+use self::areas_file::AreasFileError;
 use self::input::{CameraFiles, InputError};
 use self::mask_file::MaskFileError;
 use self::measure::Measures;
@@ -49,6 +51,8 @@ pub(crate) enum RunError {
     Input(#[from] InputError),
     #[error(transparent)]
     MaskFile(#[from] MaskFileError),
+    #[error(transparent)]
+    AreasFile(#[from] AreasFileError),
     #[error("the learned mask cannot be used")]
     Mask(#[from] MaskBytesError),
     #[error("the decoder: {0}")]

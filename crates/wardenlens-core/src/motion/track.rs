@@ -76,8 +76,7 @@ pub struct EndedTrack {
 }
 
 /// Puts the blobs of each frame into tracks. Its memory is fixed.
-#[derive(Debug)]
-#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, Clone)]
 pub(super) struct Tracker {
     /// Blobs of the current frame, then of the ones before it.
     frames: [Vec<Blob>; KEPT_FRAMES],

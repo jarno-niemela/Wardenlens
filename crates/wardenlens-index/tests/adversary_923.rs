@@ -546,7 +546,7 @@ fn going_back_to_9_and_forward_again_keeps_users_logins_and_the_ids_that_are_use
         drop(raw);
         assert_eq!(version(&path), 9);
         idx = Index::open(&path).unwrap();
-        assert_eq!(version(&path), 10);
+        assert_eq!(version(&path), 11);
         let mut want = marked;
         for p in want.users.values_mut() {
             assert_eq!(p.must, p.name == "vic", "round {round}");
@@ -611,14 +611,14 @@ fn a_step_to_10_that_is_cut_off_anywhere_is_finished_by_the_next_start() {
         let probe = tempfile::tempdir().unwrap();
         match version(&copy_cut(&path, probe.path(), cut)) {
             9 => old += 1,
-            10 => new += 1,
+            10 | 11 => new += 1,
             v => panic!("version {v} at {cut}"),
         }
         let db = copy_cut(&path, dir.path(), cut);
         let mut idx = Index::open(&db).unwrap_or_else(|e| panic!("cut at {cut} of {len}: {e:?}"));
         let raw = Connection::open(&db).unwrap();
         assert_eq!(stored(&idx, &raw), want, "cut at {cut} of {len}");
-        assert_eq!(version(&db), 10);
+        assert_eq!(version(&db), 11);
         let ann = UserRef::Name(name("ann"));
         idx.change_user(&HOST, &ann, &UserChange::Disable, at(T0))
             .unwrap();

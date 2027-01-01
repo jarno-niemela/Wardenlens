@@ -15,14 +15,17 @@ pub enum FilterReason {
     Streak,
     /// The light changed and nothing moved.
     LightChange,
+    /// Everything that moved was where the user does not watch (#942).
+    NotWatched,
 }
 
 impl FilterReason {
     /// Every reason with its wire name.
-    pub const ALL: [(&'static str, Self); 3] = [
+    pub const ALL: [(&'static str, Self); 4] = [
         ("usual_motion", Self::UsualMotion),
         ("streak", Self::Streak),
         ("light_change", Self::LightChange),
+        ("not_watched", Self::NotWatched),
     ];
 
     /// The reason in words, for a card.
@@ -31,6 +34,7 @@ impl FilterReason {
             Self::UsualMotion => "movement that is usual here",
             Self::Streak => "probably an insect or rain close to the camera",
             Self::LightChange => "only the light changed",
+            Self::NotWatched => "only in an area you do not watch",
         }
     }
 }

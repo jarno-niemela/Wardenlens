@@ -18,7 +18,7 @@ use super::{START, recording, write};
 async fn verdict(dir: &Path, files: &[Segment], event: EventTime) -> Result<Finding, Unjudged> {
     let stop = Arc::new(AtomicBool::new(false));
     let mut player = Player::new(pictures(dir, ""), stop);
-    let found = judge(&mut player, learned(), "door", files, event).await;
+    let found = judge(&mut player, learned(), None, "door", files, event).await;
     found.unwrap().map(|judged| judged.finding)
 }
 

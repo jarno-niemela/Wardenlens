@@ -187,9 +187,11 @@ async fn the_kinds_have_their_own_patterns_and_the_words_tell_size_and_place() {
             kinds
         );
         let shapes = eval(f, "new Set([...document.querySelectorAll('#filter-mask .mask-pattern')].map((p) => p.querySelector('.mask-line').getAttribute('d'))).size").await;
-        assert_eq!(shapes, 5, "each kind has lines of its own");
+        assert_eq!(shapes, 6, "each kind has lines of its own");
         let filled = eval(f, "[...document.querySelectorAll('#filter-mask-grid path')].map((p) => [p.dataset.kind, document.querySelector(p.getAttribute('fill').slice(4, -1))?.dataset.kind, p.getAttribute('d').length > 0])").await;
-        let expected: Vec<_> = kinds.as_array().unwrap().iter().map(|k| json!([k, k, true])).collect();
+        let mut expected: Vec<_> = kinds.as_array().unwrap().iter().map(|k| json!([k, k, true])).collect();
+        // There are none of these here.
+        expected.insert(0, json!(["not_watched", "not_watched", false]));
         assert_eq!(filled, json!(expected), "each path is filled with the pattern of its kind");
         let summary = eval(f, "[...document.querySelectorAll('.mask-summary li')].map((li) => li.textContent)").await;
         assert_eq!(

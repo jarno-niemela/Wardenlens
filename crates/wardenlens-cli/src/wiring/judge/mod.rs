@@ -222,7 +222,7 @@ impl Service {
             abort.abort();
         }
         for kept in masks {
-            kept.finish(deadline).await;
+            Box::pin(kept.finish(deadline)).await; // large: it holds the mask and the areas
         }
         on_time
     }

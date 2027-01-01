@@ -20,11 +20,14 @@ fn minute(n: u64) -> i64 {
     T0.saturating_add(i64::try_from(n).unwrap().saturating_mul(MIN))
 }
 
-/// Ids 1 to 6 are closed `motion` events of cam-a, one per row of [`VERDICTS`]; 7 is an open
+/// The ids of the rows of [`VERDICTS`].
+const IDS: [u64; 7] = [1, 2, 3, 4, 5, 6, 10];
+
+/// Ids 1 to 6 and 10 are closed `motion` events of cam-a, one per row of [`VERDICTS`]; 7 is an open
 /// filtered one and 8 an open pending one of cam-b, 9 an open `person` of cam-a.
 fn seeded() -> FakeEvents {
     let events = FakeEvents::new();
-    for (id, (verdict, ..)) in (1..).zip(VERDICTS) {
+    for (id, (verdict, ..)) in IDS.into_iter().zip(VERDICTS) {
         let start = minute(id);
         let e = event(
             id,
@@ -49,7 +52,7 @@ async fn show_selects_shown_filtered_or_all_events_and_defaults_to_shown() {
     let events = seeded();
     let (app, auth) = app(Some(&events));
     let shown: &[u64] = &[9, 8, 3, 2, 1];
-    let filtered: &[u64] = &[7, 6, 5, 4];
+    let filtered: &[u64] = &[10, 7, 6, 5, 4];
     let motion = format!("kind=motion&{RANGE}");
     let rows: &[(String, EventShow, &[u64])] = &[
         (String::new(), EventShow::Shown, shown),
@@ -58,7 +61,7 @@ async fn show_selects_shown_filtered_or_all_events_and_defaults_to_shown() {
         (
             "show=all".into(),
             EventShow::All,
-            &[9, 8, 7, 6, 5, 4, 3, 2, 1],
+            &[10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
         ),
         // Together with the other filters.
         ("camera=cam-b".into(), EventShow::Shown, &[8]),
@@ -137,7 +140,7 @@ async fn every_verdict_is_listed_under_its_name_with_the_reason_only_when_filter
     let (_, body) = get(&app, &auth, "?camera=cam-a&show=all").await;
     let page: Value = serde_json::from_str(&body).unwrap();
     let listed = page["events"].as_array().unwrap();
-    for (id, (_, verdict, reason)) in (1_u64..).zip(VERDICTS) {
+    for (id, (_, verdict, reason)) in IDS.into_iter().zip(VERDICTS) {
         let e = listed.iter().find(|e| e["id"] == id).unwrap();
         assert_eq!(e["verdict"], verdict, "{e}");
         assert_eq!(e["filter_reason"], Value::from(reason), "{e}");

@@ -95,3 +95,18 @@ fn a_failure_is_forgotten_once_the_event_is_real() {
         assert_eq!((state.shown(true), state.shown(false)), (state, state));
     }
 }
+
+/// Saying that it is no false alarm changes nothing for the next one if an area is the cause.
+#[test]
+fn an_event_hidden_by_an_area_of_the_user_tells_the_area_as_the_cause() {
+    let event = |reason| event(Some("filtered"), Some(reason));
+    let (text, link) = cause_text(&event("not_watched")).unwrap();
+    assert!(
+        text.contains("not watched") && text.contains("The next event like this is hidden too")
+    );
+    assert_eq!(link, "Change the area");
+    assert!(is_offered("admin", &event("not_watched")));
+    for other in ["usual_motion", "streak", "light_change", "x"] {
+        assert_eq!(cause_text(&event(other)), None, "{other}");
+    }
+}

@@ -88,7 +88,7 @@ const END_REASON_NAMES: [&str; 5] = [
 /// The verdicts an event carries (ADR 0017 section 6).
 const VERDICT_NAMES: [&str; 4] = ["none", "pending", "real", "filtered"];
 /// The reasons a filtered event carries.
-const FILTER_REASON_NAMES: [&str; 3] = ["usual_motion", "streak", "light_change"];
+const FILTER_REASON_NAMES: [&str; 4] = ["usual_motion", "streak", "light_change", "not_watched"];
 
 fn kind_schema() -> RefOr<Schema> {
     ObjectBuilder::new()

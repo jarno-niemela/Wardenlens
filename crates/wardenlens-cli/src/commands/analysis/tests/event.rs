@@ -100,7 +100,7 @@ async fn result(
     event: EventTime,
 ) -> Result<Finding, Unjudged> {
     let mut player = Player::new(decoder, Arc::new(AtomicBool::new(false)));
-    let result = judge(&mut player, learned(), "door", files, event).await;
+    let result = judge(&mut player, learned(), None, "door", files, event).await;
     result.unwrap().map(|judged| judged.finding)
 }
 
@@ -666,13 +666,13 @@ async fn a_stopped_run_and_a_damaged_mask_give_no_verdict() {
     let dir = tempfile::tempdir().unwrap();
     let decoder = launcher(dir.path(), "exit 3");
     let mut player = Player::new(decoder.clone(), Arc::new(AtomicBool::new(true)));
-    let stopped = judge(&mut player, learned(), "door", &[], event(15, 16)).await;
+    let stopped = judge(&mut player, learned(), None, "door", &[], event(15, 16)).await;
     assert_eq!(stopped.unwrap(), Err(Unjudged::Stopped));
     let mut player = Player::new(decoder, Arc::new(AtomicBool::new(false)));
     let mask = &learned()[1..];
-    let damaged = judge(&mut player, mask, "door", &[], event(15, 16)).await;
+    let damaged = judge(&mut player, mask, None, "door", &[], event(15, 16)).await;
     assert!(matches!(damaged, Err(RunError::Mask(_))), "{damaged:?}");
-    let nothing = judge(&mut player, learned(), "door", &[], event(15, 16)).await;
+    let nothing = judge(&mut player, learned(), None, "door", &[], event(15, 16)).await;
     assert_eq!(nothing.unwrap(), Err(Unjudged::NoVideo));
 }
 
@@ -682,5 +682,5 @@ fn the_service_can_call_it() {
     fn assert_send<T: Send>(_: &T) {}
     let decoder = DecoderCommand::new("/launcher", "/decoder").unwrap();
     let mut player = Player::new(decoder, Arc::new(AtomicBool::new(false)));
-    assert_send(&judge(&mut player, &[], "door", &[], event(15, 16)));
+    assert_send(&judge(&mut player, &[], None, "door", &[], event(15, 16)));
 }

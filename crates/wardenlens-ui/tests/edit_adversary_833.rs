@@ -25,6 +25,7 @@ fn view(revision: u32, marks: &Marks) -> MotionMaskDto {
         added: Some(marks.added.list()),
         removed: Some(marks.removed.list()),
         locked: Some(marks.locked.list()),
+        not_watched: Some(marks.not_watched.list()),
         columns: 32,
         rows: 24,
         state: MaskState::Active,
@@ -41,6 +42,7 @@ fn view(revision: u32, marks: &Marks) -> MotionMaskDto {
                 usual_motion: 0,
                 streak: 0,
                 light_change: 0,
+                not_watched: 0,
             },
         },
         progress: None,
@@ -68,6 +70,7 @@ fn of(request: &MotionMaskRequest) -> Marks {
         added: CellSet::of(&request.added).unwrap(),
         removed: CellSet::of(&request.removed).unwrap(),
         locked: CellSet::of(&request.locked).unwrap(),
+        not_watched: CellSet::of(&request.not_watched).unwrap(),
     }
 }
 

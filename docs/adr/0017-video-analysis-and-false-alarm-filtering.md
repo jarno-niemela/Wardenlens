@@ -10,6 +10,7 @@
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
 - Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
 - Amended by #911 (2026-12-30): section 12 (an admin marks a false alarm, switches rules off, starts the learning over), with the sentences of sections 4 to 9 that it changes
+- Amended by #942 (2027-01-01): a fourth kind of area, "not watched" (section 4, "Cells that are not watched"), and the filter reason `not_watched` (section 6), with the sentences of sections 5 to 10 and of the residual risks that they change
 
 Cameras are never named. Results on real video are counts only. Each number comes from a command in Appendix A or from the source named beside it.
 
@@ -244,13 +245,26 @@ visible. The rules were not measured on the labelled evening; there chains made 
 
 Tracks that touch the edge of the picture may train: leaving them out costs 28 of 47 filtered events, because the cloth hangs at the edge.
 
-**Effective mask.** `E = grow(learned + added) - removed - locked`; `grow` adds the 8 neighbours inside the picture. The mask of the current mode is used.
+**Effective mask.** `E = grow((learned - not watched) + added) - removed - locked - not watched`; `grow` adds the 8 neighbours inside the picture. The mask of the current mode is used.
 
 | user area | effect |
 |---|---|
 | **locked** | never in `E`, whatever is learned or added; learning goes on unseen |
 | **removed** | what was learned there is reset at once, and nothing is learned there for 42 blocks (14 days). Then the mark disappears and learning starts from zero |
 | **added** | in `E` at once. Until one of its cells has been hit, their usual size `z` is half the cells of the connected added area, at least 3; after that see below. What was measured counts for 90 blocks after the last hit of at least half that size |
+| **not watched** (#942) | never in `E`, and no rule sees what moves there: next paragraph |
+
+**Cells that are not watched (#942).** A road with cars, or ground of a neighbour. The other areas cannot do this: who crosses an added area moves too far (R0) or leaves it (R1).
+
+- **The judge cuts these cells out of every frame before any rule looks at it,** as if they had never moved. What is left of a blob is joined to blobs and tracks anew, so a car that
+  drives on beyond the area is judged by its part outside, and a person beside the road is judged as if the road were empty. Without such cells every verdict is what it was before.
+- **An event is `filtered`, `not_watched`,** if in at least 3 of its frames at least 2 of these cells moved (1 cell for the events of ADR 0019 that need only one) **and** R0, R1, R2 and R4 found nothing in the rest. Motion nowhere at all stays `none`: it proves nothing.
+  Every doubt that does not come from cells stays one: missing frames, the warm-up, light steps, a late answer, and a wide change of over half the picture, for which the whole frame counts.
+- **They teach nothing** and do not count for the quarter of section 5. What was learned there before is kept but not used, and counts again when the mark is taken away. They hold by day and in infrared, over a restart and a start-over that keeps the areas; `learn-again` deletes them with the others.
+- **At least 77 cells, a tenth of the picture, must stay watched;** a `PUT` with fewer is 400, and the UI says so before. Above 384, half of the picture, it warns.
+- **A change of these cells is doubt** in the frame in which it happens: the events of that moment, and those that open in the next 3 s, are shown.
+- **The edge.** What passes at the edge reaches over it. In the scenes of the judge 2 cells beyond the area in 3 frames show the event, and single cells, or 2 cells in 2 frames, do not. The area is not grown for this, because nobody would know where it ends: the page advises to draw it one square
+  larger than the road. **The light of headlights** on the watched part is motion there and is shown.
 
 **Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last hour with motion, the count of the running hour with 4 bits, the blocks since `z` was renewed with 7 and the largest smaller hit since then with 4 bits, and whether the cell is learned: 26 bytes, so
 39,936 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. Version 1 did not know when `z` was renewed (25 bytes); it is still read (#917, below). User areas (two bitmaps, the block of removal per cell, the switches of
@@ -298,6 +312,7 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
   slots only is gone at once: in doubt an event is shown. A program from before #917 cannot read version 2 and learns again.
 - **New cells** are told only if they or a neighbour can be in `E`: not in the middle of a locked area, but as soon as it is unlocked. What is no longer learned is not new.
 - **After a restart** every mark is applied again to what was learned, so the areas are stored before the learned value.
+- **Version 2 (#942)** has one more bitmap, 3,668 bytes, and is written only if a cell is not watched; else version 1 is, as before.
 - The value has 3,572 bytes with name, version, check sum and revision; damaged, too long or of an unknown version is an error of its own and never "no areas". The switch `filter` is only kept there.
 
 **In the index (#826).** Table `motion_masks`, one row per camera: the learned value and the areas, each with its limit, and a write counter for the areas. The format version is
@@ -356,6 +371,8 @@ older than its arrival). It runs at every frame, in this order. `E` is the effec
 A **streak** is an infrared track of at most 2 frames with at least 3 outside cells in one of them. While an infrared track of at most 2 frames with outside cells has not ended,
 R4 and R5 wait.
 
+**Not watched (#942).** The rules see only the cells that are watched. If none of them has a result, an event in which cells that are not watched moved is **filtered**, `not_watched` (section 4); like R4 this counts only until 10 s after the open. R4 goes first: with both, the reason is `usual_motion`.
+
 **R0, doubt**, holds from the look-back until the judge is done, also after the event has closed, so it also turns a `filtered` event into `none`:
 
 - an outside track that is no streak has at least 3 outside cells in one frame;
@@ -404,7 +421,7 @@ R4 and R5 wait.
 | 0 | `none` | no judgement: other kind, old row, no analysis, no evidence in time, doubt | yes |
 | 1 | `pending` | being judged | yes (section 7) |
 | 2 | `real` | a rule said real, or a user did | yes |
-| 3 | `filtered` | false alarm, with `filter_reason` 1 `usual_motion`, 2 `streak`, 3 `light_change`, 4 `marked` by an admin (append-only) | on request |
+| 3 | `filtered` | false alarm, with `filter_reason` 1 `usual_motion`, 2 `streak`, 3 `light_change`, 4 `marked` by an admin, 5 `not_watched` (#942) (append-only) | on request |
 
 **Allowed changes:** `pending` to any; `none` to `real`; `filtered` to `real`, and to `none` (doubt, or the analysis is lost), for a kept closed event too. `real` is final.
 Everything else is ignored and counted. This is what the judge, the timers and a stop may do; section 12 has the rules for `marked`.
@@ -474,7 +491,7 @@ last reset marks it finished in its own transaction. A start that finds an unfin
 window past the first crash. A finished one opens no window. It only counts as one more stored time, so that repeated starts without newer recordings do not go back through
 older and older events. A damaged row, or an unfinished time later than the start, shows every filtered event. Not covered: a run that records but cannot write even this row.
 
-**Retention, rule 0 of ADR 0007 section 8.** Per camera, closed events filtered **by a rule** (reasons 1 to 3; for `marked` see section 12) beyond the 20 newest by `(started_at_ms, id)` are deleted: same writer, same 300 s timer, at most
+**Retention, rule 0 of ADR 0007 section 8.** Per camera, closed events filtered **by a rule** (reasons 1 to 3 and 5; for `marked` see section 12) beyond the 20 newest by `(started_at_ms, id)` are deleted: same writer, same 300 s timer, at most
 250 rows per statement, before rules 1 to 3. **Overshoot between two runs:** 20 kept, plus what was filtered since: events opened in the last 330 s (a pending one can be 30 s old
 at the earlier run), at most 10 + 33 by the open limit, plus one that was open before. So at most **64** such rows per camera. Open events and segments are never
 touched. `event_counts` counts filtered rows like others.
@@ -518,7 +535,7 @@ run and the number of these changes in it. If a snapshot has another value than 
 where the area can be locked or removed. A viewer sees the text without the link. The notice never delays or blocks the filtering; with `filter` off there is none.
 
 **Seeing and reversing a wrong decision.** "Show filtered" gives the 20 latest per camera with their video, and the marked ones (section 12). "Not a false alarm" on a card makes the event `real`; only an admin's mark can hide it again. To
-change future decisions, the card links to the mask, where the area can be removed or locked, or filtering switched off for the camera. The video is recorded in any case, also
+change future decisions, the card links to the mask, where the area can be removed or locked, or filtering switched off for the camera. For an event with the reason `not_watched` the card says that an area is the cause and that the next such event is hidden too, and links to it. The video is recorded in any case, also
 for a deleted event.
 
 ## 8. API, roles and accessibility
@@ -528,13 +545,13 @@ for a deleted event.
 | `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (a new cursor version for `shown` and `filtered`; `all` keeps the old one, #819); a cursor of another choice is 400 |
 | `GET /api/v1/events/ws` | viewer, admin | `verdict` and `filter_reason` (or null) in every event, with #913 also `verdict_changes` (section 12; the list has it too). A change is `updated`, also for a closed event: `ended_at` tells. The snapshot holds the open events with their current verdict, filtered ones too, so a `resync` needs nothing new |
 | `POST /api/v1/events/{id}/verdict` | admin | body at most 1 KiB, `{"verdict":"real"}` or, with #913, `{"verdict":"filtered"}`, anything else is 400; first in the store, then through the engine to the sockets (section 12). A repeat for an event that is `real` already is not sent to the sockets, unless the engine still holds another verdict. 404 if unknown, 409 `not_motion` for a kind other than `motion`; for `filtered` also 409 `event_open` and `being_judged`. No revision: the last click wins, the same again changes nothing. The answer is the event and `moved` (section 12), once it is stored; 503 below |
-| `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `too_large` when the mask covers over a quarter of the picture and so filters nothing (section 5), `off`, or not analysed with cause; before all of these `loading` and `areas_unreadable`, both with `revision` null and without areas and switches; order below); counts since start of real, none and filtered by reason, and `since`, when that was, in UTC Unix milliseconds; with #913 `marked`; `revision`, a text of the `registration` and the count of edits; `view`, a text of the `registration` alone (#833): a page that edits areas sees by it that the camera shows another view than when the editing began, and offers only to load the areas of now, because those that were drawn do not fit; null where `revision` is; `read_in_block`, the block of analysed time of this answer; with #915 `rules`, one switch per reason; `progress` or null (section 12) |
-| `PUT /api/v1/cameras/{id}/motion-mask` | admin | replaces the user areas and the switch `filter` (`true` or `false`); the body has `revision` and `read_in_block` as they were read, and the lists `added`, `removed` and `locked` of cells as `[column, row]`; every field is required, an unknown one is 400; body at most 16 KiB; a cell outside the grid, listed twice or with two marks is 400; an old revision is 409 `outdated`; 409 `loading`, `areas_unreadable` and `other_view` as below. Works on the next frame, without a restart. With `filter` off no event is filtered; learning goes on. With #915 also `rules`: all three switches, or left out and then unchanged; an unknown or missing name in it is 400 |
+| `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed, locked and not watched cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `too_large` when the mask covers over a quarter of the picture and so filters nothing (section 5), `off`, or not analysed with cause; before all of these `loading` and `areas_unreadable`, both with `revision` null and without areas and switches; order below); counts since start of real, none and filtered by reason, and `since`, when that was, in UTC Unix milliseconds; with #913 `marked`; `revision`, a text of the `registration` and the count of edits; `view`, a text of the `registration` alone (#833): a page that edits areas sees by it that the camera shows another view than when the editing began, and offers only to load the areas of now, because those that were drawn do not fit; null where `revision` is; `read_in_block`, the block of analysed time of this answer; with #915 `rules`, one switch per reason; `progress` or null (section 12) |
+| `PUT /api/v1/cameras/{id}/motion-mask` | admin | replaces the user areas and the switch `filter` (`true` or `false`); the body has `revision` and `read_in_block` as they were read, and the lists `added`, `removed`, `locked` and `not_watched` of cells as `[column, row]`; every field is required, an unknown one is 400; body at most 16 KiB; a cell outside the grid, listed twice or with two marks is 400, and so are fewer than 77 watched cells; an old revision is 409 `outdated`; 409 `loading`, `areas_unreadable` and `other_view` as below. Works on the next frame, without a restart. With `filter` off no event is filtered; learning goes on. With #915 also `rules`: all three switches, or left out and then unchanged; an unknown or missing name in it is 400 |
 | `POST /api/v1/cameras/{id}/motion-mask/reset` | admin | body at most 1 KiB, `{"keep_areas":true,"revision":"..."}`, both required, else 400; an old revision is 409 `outdated`. With `loading` or `areas_unreadable` only `keep_areas` false and `revision` null are accepted, else 409 with that name. 409 `other_view`: the camera was removed, changed or told to `learn-again` since the service started, which must be restarted. If only a start-over of this service came in between, a write is `outdated` instead, and a `GET` reads again. The answer is that of the `GET` |
 | `POST /api/v1/cameras/{id}/motion-mask/seen` | admin | sent by the mask page with the new cells it has drawn (at most 16 KiB); only these stop being new |
 
 - **One state is told where several hold,** the first of: `loading`, `areas_unreadable`, not analysed, `off`, `too_large`, `learning`, `active`. So `active` means that usual motion is filtered now, and
-  `learning` that the mask is empty: nothing is learned or added, or all of it is removed or locked. `filter` is told beside the state, so a page also knows of a switch that is off while nothing is analysed.
+  `learning` that the mask is empty and every cell is watched: nothing is learned or added, or all of it is removed or locked. In `too_large` the cells that are not watched still hide what moves only there. `filter` is told beside the state, so a page also knows of a switch that is off while nothing is analysed.
 - **Two kinds of 503** for the writes. `unavailable`: refused or failed for certain, nothing has changed. `not_known_yet`: the write has begun and has no result after 5 s; the change may still come, and the page says so and reads again.
   A write that has not begun by then is dropped and is `unavailable`. For a verdict (#841) a failed commit is `not_known_yet` too, and the engine is told all the same; over 16 verdicts of users at once the next is `unavailable`.
   A mask write and a start-over wait for the index (2.5 s), not for the turn of a save (section 4): they are one short transaction that somebody waits for.
@@ -582,6 +599,7 @@ camera id and cause once per change, never an address; a new reason for the same
 4. Report by label and reason, as counts. A constant changed after looking at the result needs new video for the next claim.
 
 The replay command is `wardenlens analysis replay` in `cli`: it uses the product's own crates and opens its input read-only.
+With `--areas` it learns and judges with areas from a file (#942), as if they had been drawn before, and counts the events that such an area hides.
 What is learned from continuous video, and what keeps places from being learned, is measured without labels by `wardenlens analysis measure` (#866).
 
 **How `replay` keeps the protocol (#825).**
@@ -753,6 +771,8 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
 | change | version | the older program |
 |---|---|---|
 | #913: reason 4, `verdict_changes` (CHECK at least 0), `moved` (CHECK null, 0 or 96 bytes; a damaged one never fails a list), two partial indexes | next free index version at merge (ADR 0021 has a step waiting too) | refuses the index; the rollback restores the snapshot (ADR 0013). Marks made since are lost, **and so are locks and start-overs: an old mask filters again.** `docs/deploy.md` tells the admin to check the masks after it. A page that was loaded before the update does not know reason 4 and shows a marked event until it is loaded again |
+| #942: reason 5 | index version 11, without a change of a table | refuses the index, so it loses no area and no event without a word; `docs/deploy.md` has the way back. A page that was loaded before the update shows events with reason 5 |
+| #942: cells that are not watched | version 2 of the areas value, only where there are any | cannot read it: filters nothing for that camera and shows every event |
 | #915: the switches | next version of the areas value, no index step | cannot read any areas value that was written since: filters nothing for that camera and shows every event |
 | #917: when a size was renewed | version 2 of the learned value, no index step | cannot read a learned value that was written since: logs it, learns again and replaces it. Areas stay |
 | #916 | none | reads null as "nothing learned" |
@@ -800,6 +820,8 @@ analysed video, not of the clock. `active` only means that `E` is not empty.
    filter page counts them, and the log says who did it. There is no limit per user: an admin is trusted.
 11. **The offered cells can contain the way of a person** who was in the marked event too. Added, they filter only small motion that stays inside them (risk 2); entering, leaving and crossing are still shown.
 12. `learn-again`, and an import that changes the view, switch a filter or rule that was off on again: the id may stand for another camera, and the index cannot read the switches. Both must say so.
+13. **A person is not reported on cells that are not watched** (#942). That is their purpose, and nobody is told apart from a car there. A person beside them who is so faint that not 2 cells in 3 frames nor one of the doubts of R0 come together is hidden while something passes there, where without the area the
+   event would have been shown because of the car. A vehicle so near that over half of the picture moves is shown.
 
 ## Owner actions
 

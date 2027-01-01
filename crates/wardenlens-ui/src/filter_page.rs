@@ -22,7 +22,8 @@ use crate::app::Leaving;
 use crate::cameras_page::CamerasReady;
 use crate::event_filter::{
     ANSWER_TIMEOUT_MS, CAMERA_RETRY_MS, LOOK_MS, NAME, Next, POLL_MS, Page, ReadFailure, StateText,
-    also_off, count_facts, hooks, may_switch, progress_lines, since_text, state_text,
+    also_off, count_facts, hooks, may_switch, not_watched_text, progress_lines, since_text,
+    state_text,
 };
 use crate::leave_guard::{Kept, KeptEdit};
 use crate::mask_editor::{keep_focus, leave};
@@ -353,6 +354,7 @@ fn Known(ctx: Ctx) -> impl IntoView {
     let state = Memo::new(move |_| page.with(|p| p.mask().map(state_text)));
     let of_state = move |of: fn(StateText) -> &'static str| move || state.get().map(of);
     let also_off = Memo::new(move |_| page.with(|p| p.mask().and_then(also_off)));
+    let not_watched = Memo::new(move |_| page.with(|p| p.mask().and_then(not_watched_text)));
     let long_loading = Memo::new(move |_| page.with(Page::long_loading));
     let progress =
         Memo::new(move |_| page.with(|p| p.mask().map(|m| progress_lines(m.progress.as_ref()))));
@@ -380,6 +382,11 @@ fn Known(ctx: Ctx) -> impl IntoView {
                 <p class="filter-title">{of_state(|s| s.title)}</p>
                 <p>{of_state(|s| s.text)}</p>
                 {move || also_off.get().map(|text| view! { <p>{text}</p> })}
+                {move || {
+                    not_watched
+                        .get()
+                        .map(|text| view! { <p data-hook="not-watched">{text}</p> })
+                }}
                 {move || long_loading.get().map(|text| view! { <p>{text}</p> })}
             </div>
             {move || if is_admin.get() {

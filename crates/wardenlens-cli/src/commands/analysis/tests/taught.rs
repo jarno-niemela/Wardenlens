@@ -1,6 +1,6 @@
 //! The rule of ADR 0017 section 10: no event is judged with a mask that saw its slot.
 
-use wardenlens_core::motion::{Mode, MotionMask};
+use wardenlens_core::motion::{AreaMark, AreasEdit, FilterSwitch, Mode, MotionMask};
 
 use super::super::event::EventTime;
 use super::super::taught::{Lessons, Ranges, Taught};
@@ -72,7 +72,7 @@ fn every_event_has_a_mask_that_did_not_see_it() {
             })
             .collect();
         let with_all = case % 2 == 0;
-        let mut lessons = Lessons::new(&events, with_all);
+        let mut lessons = Lessons::new(&events, with_all, None);
         assert_eq!(lessons.is_empty(), count == 0 && !with_all);
         let mut shown = Vec::new();
         let mut at = START - 1000;
@@ -125,7 +125,7 @@ fn the_hour_of_an_event_does_not_teach_the_mask_that_judges_it() {
         start,
         close: start + 7000,
     };
-    let (mut lessons, mut at) = (Lessons::new(&[event], true), START);
+    let (mut lessons, mut at) = (Lessons::new(&[event], true, None), START);
     a_day(&ENOUGH, |report| {
         lessons.observe(report, at);
         at += 200;
@@ -145,4 +145,19 @@ fn the_hour_of_an_event_does_not_teach_the_mask_that_judges_it() {
     // 17.4 s that the event needs, twice 301 s, and the steps to the frames beside them.
     let held_out = all.0 - half.0;
     assert!((619_400..=619_800).contains(&held_out), "{held_out}");
+}
+
+/// The cloth moves in columns and rows 10 and 11. With areas that are given, it is learned only where it is watched.
+#[test]
+fn a_mask_learns_with_the_areas_that_are_given() {
+    let road = (0..32).map(|column| (AreaMark::NotWatched, column, 11));
+    let areas = AreasEdit::new(road, FilterSwitch::On).unwrap();
+    let (mut lessons, mut at) = (Lessons::new(&[], true, Some(&areas)), START);
+    a_day(&ENOUGH, |report| {
+        lessons.observe(report, at);
+        at += 200;
+    });
+    let bytes = lessons.into_masks()[0].to_keep().0;
+    let mask = MotionMask::from_bytes(&bytes).unwrap();
+    assert_eq!(mask.learned(Mode::Infrared).len(), 2);
 }

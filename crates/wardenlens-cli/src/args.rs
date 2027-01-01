@@ -170,6 +170,11 @@ pub(crate) struct ReplayArgs {
         conflicts_with = "save_masks"
     )]
     pub(crate) masks: Option<PathBuf>,
+    /// Learn and judge with these areas, as if they had been drawn in the web UI: a JSON object
+    /// `{"CAMERA": {"not_watched": [[column, row], ...], "added": [], "removed": [], "locked": []}}` with the lists that a camera has.
+    /// Columns are 0 to 31 and rows 0 to 23. The report counts the events that only moved where nobody watches as `not_watched`.
+    #[arg(long, value_name = "JSON")]
+    pub(crate) areas: Option<PathBuf>,
     /// Write what was learned to this new file: a mask that saw everything, and with `--labels` those of the two halves. Each is stored
     /// with the time it saw. Not among the recordings.
     #[arg(long, value_name = "FILE")]

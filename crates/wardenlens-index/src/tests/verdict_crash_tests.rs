@@ -146,7 +146,7 @@ fn start_up_resets_open_and_pending_verdicts_and_keeps_the_rest() {
         idx.apply_event(&tr(judged(closed(id + 10, "cam1", end - 5, end), v)))
             .unwrap();
     }
-    assert_eq!(idx.recover_open_events(ms(STARTED)).unwrap(), 6);
+    assert_eq!(idx.recover_open_events(ms(STARTED)).unwrap(), 7);
     for (id, v) in (1u64..).zip(verdicts()) {
         let was_open = idx.get_event(eid(id)).unwrap().unwrap();
         assert_eq!(was_open.end_reason(), Some(EndReason::Restart));
@@ -175,7 +175,7 @@ fn the_step_that_closes_an_open_row_settles_its_verdict() {
         idx.apply_event(&tr(judged(open(id, "cam1", T), v)))
             .unwrap();
     }
-    assert_eq!(idx.recover_open_step().unwrap(), 6);
+    assert_eq!(idx.recover_open_step().unwrap(), 7);
     for (id, v) in (1u64..).zip(verdicts()) {
         let want = if v == Verdict::Real { v } else { Verdict::None };
         assert_eq!(verdict_of(&idx, id), want, "{v:?}");

@@ -21,7 +21,9 @@ use crate::recent::start_text;
 
 mod words;
 
-pub use words::{StateText, also_off, count_facts, progress_lines, since_text, state_text};
+pub use words::{
+    StateText, also_off, count_facts, not_watched_text, progress_lines, since_text, state_text,
+};
 
 /// Element ids of the page that browser tests drive. A rename is a breaking change for those tests.
 pub mod hooks {
@@ -505,6 +507,7 @@ impl Page {
             added: mask.added.clone()?,
             removed: mask.removed.clone()?,
             locked: mask.locked.clone()?,
+            not_watched: mask.not_watched.clone()?,
         })
     }
 

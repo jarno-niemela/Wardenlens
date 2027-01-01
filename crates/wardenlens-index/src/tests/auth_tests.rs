@@ -264,11 +264,11 @@ fn a_token_role_outside_1_and_2_is_refused_by_the_schema_and_a_stored_one_is_cor
 }
 
 #[test]
-fn a_newer_version_than_10_is_refused_and_the_file_is_untouched() {
+fn a_newer_version_than_11_is_refused_and_the_file_is_untouched() {
     let f = fixture();
     drop(Index::open(&f.path).unwrap());
     raw(&f.path)
-        .execute_batch("PRAGMA user_version = 11;")
+        .execute_batch("PRAGMA user_version = 12;")
         .unwrap();
     let before = snapshot(f.dir.path());
     let err = Index::open(&f.path).unwrap_err();
@@ -276,8 +276,8 @@ fn a_newer_version_than_10_is_refused_and_the_file_is_untouched() {
         matches!(
             err,
             IndexError::SchemaTooNew {
-                found: 11,
-                supported: 10
+                found: 12,
+                supported: 11
             }
         ),
         "{err:?}"

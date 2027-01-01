@@ -167,13 +167,14 @@ pub(super) struct Change {
 impl Change {
     /// A large area can blind a camera, so everybody who draws one is named.
     pub(super) fn log(&self) {
-        let [added, removed, locked] = self.cells();
+        let [added, removed, locked, not_watched] = self.cells();
         tracing::info!(
             camera = %self.camera,
             by = self.by,
             added,
             removed,
             locked,
+            not_watched,
             filter = self.is_filter_on(),
             "the motion mask was changed"
         );
@@ -181,13 +182,14 @@ impl Change {
 
     /// It may be stored all the same, and the service may stop before it knows. So this line says all that the other would.
     pub(super) fn has_no_answer(&self, error: &StoreError) {
-        let [added, removed, locked] = self.cells();
+        let [added, removed, locked, not_watched] = self.cells();
         tracing::warn!(
             camera = %self.camera,
             by = self.by,
             added,
             removed,
             locked,
+            not_watched,
             filter = self.is_filter_on(),
             error = %error,
             "no answer of the store says that a change of the motion mask is stored"
@@ -203,10 +205,15 @@ impl Change {
         );
     }
 
-    /// How many are added, removed and locked.
-    fn cells(&self) -> [u32; 3] {
-        [AreaMark::Added, AreaMark::Removed, AreaMark::Locked]
-            .map(|mark| self.areas.cells(mark).len())
+    /// How many are added, removed, locked and not watched.
+    fn cells(&self) -> [u32; 4] {
+        [
+            AreaMark::Added,
+            AreaMark::Removed,
+            AreaMark::Locked,
+            AreaMark::NotWatched,
+        ]
+        .map(|mark| self.areas.cells(mark).len())
     }
 
     fn is_filter_on(&self) -> bool {

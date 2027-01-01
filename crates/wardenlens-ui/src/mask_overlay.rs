@@ -31,6 +31,7 @@ const fn pattern(kind: Kind) -> (&'static str, &'static str) {
         Kind::Removed => ("6", "M1.75 3H4.25"),
         // Two lines cover more of the picture than one, so they are further apart.
         Kind::Locked => ("8", "M0 0L8 8M0 8L8 0"),
+        Kind::NotWatched => ("6", "M-1 3H7"),
     }
 }
 

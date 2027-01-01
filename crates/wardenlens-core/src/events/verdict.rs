@@ -19,29 +19,39 @@ pub enum FilterReason {
     Streak,
     /// Code 3: the light changed and nothing moved.
     LightChange,
+    /// Code 5: only motion where the user does not watch. (ADR 0017 section 6 keeps 4 for an event
+    /// that a user marked.)
+    NotWatched,
 }
 
 impl FilterReason {
     /// Every reason, in code order.
-    pub const ALL: [Self; 3] = [Self::UsualMotion, Self::Streak, Self::LightChange];
+    pub const ALL: [Self; 4] = [
+        Self::UsualMotion,
+        Self::Streak,
+        Self::LightChange,
+        Self::NotWatched,
+    ];
 
-    /// The stored code, 1 to 3.
+    /// The stored code: 1 to 3 or 5.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
             Self::UsualMotion => 1,
             Self::Streak => 2,
             Self::LightChange => 3,
+            Self::NotWatched => 5,
         }
     }
 
-    /// The reason stored under `code`; `None` for 0 and 4 and above.
+    /// The reason stored under `code`; `None` for every other number.
     #[must_use]
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::UsualMotion),
             2 => Some(Self::Streak),
             3 => Some(Self::LightChange),
+            5 => Some(Self::NotWatched),
             _ => None,
         }
     }
@@ -53,6 +63,7 @@ impl FilterReason {
             Self::UsualMotion => "usual_motion",
             Self::Streak => "streak",
             Self::LightChange => "light_change",
+            Self::NotWatched => "not_watched",
         }
     }
 }

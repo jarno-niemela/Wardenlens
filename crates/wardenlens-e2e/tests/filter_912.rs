@@ -40,7 +40,7 @@ fn make_active(mask: &mut SeededMask) {
     mask.counts = VerdictCounts {
         real: 1_204,
         none: 31,
-        filtered: [87, 12, 3],
+        filtered: [87, 12, 3, 0],
     };
     mask.progress = Some(LearningProgress {
         blocks: 3,

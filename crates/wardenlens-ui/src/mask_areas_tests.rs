@@ -41,6 +41,7 @@ fn answer() -> MotionMaskDto {
         added: Some(list(&[[10, 10]])),
         removed: Some(list(&[[11, 10]])),
         locked: Some(list(&[[9, 9], [3, 2]])),
+        not_watched: Some(Vec::new()),
         columns: 32,
         rows: 24,
         state: MaskState::Active,
@@ -57,6 +58,7 @@ fn answer() -> MotionMaskDto {
                 usual_motion: 0,
                 streak: 0,
                 light_change: 0,
+                not_watched: 0,
             },
         },
         progress: None,
@@ -132,6 +134,38 @@ fn the_marks_of_the_user_win_over_what_is_learned() {
     assert_eq!(sum, distinct, "no cell has two kinds");
 }
 
+/// The formula of the ADR: what is not watched is never ignored, and what was learned there does not grow into what is watched.
+/// An added area does, up to it.
+#[test]
+fn what_is_not_watched_is_a_kind_of_its_own() {
+    let road = block(0..32, 1..4);
+    let mut mask = MotionMaskDto {
+        added: Some(list(&[[10, 4]])),
+        removed: Some(Vec::new()),
+        locked: Some(Vec::new()),
+        not_watched: Some(list(&road)),
+        ..answer()
+    };
+    mask.learned.day.truncate(1); // at [2, 2] and [3, 2], in the road
+    let areas = areas(&mask);
+    assert_eq!(areas.cells(Kind::NotWatched), set(&road));
+    assert_eq!(areas.cells(Kind::Learned), CellSet::default());
+    assert_eq!(areas.ignored(MaskMode::Day), set(&block(9..12, 4..6)));
+    assert_eq!(areas.kind_at([2, 2]), Some(Kind::NotWatched));
+    assert_eq!(areas.marks().watched(), 768 - 96);
+    let (kind, line) = areas.words().legend.remove(0);
+    assert_eq!(
+        (kind, line.as_str()),
+        (
+            Kind::NotWatched,
+            "96 squares, at the top left, at the top and at the top right"
+        )
+    );
+    assert!(kind.meaning().contains("people neither") && kind.meaning().contains("Recording"));
+    mask.not_watched = Some(list(&[[32, 1]]));
+    assert_eq!(View::of(&mask), View::CannotBeShown);
+}
+
 #[test]
 fn the_learned_cells_of_the_mode_in_use_are_shown() {
     let learned = |mode| {
@@ -202,6 +236,7 @@ fn what_is_not_known_is_said_and_unreadable_marks_leave_what_is_learned() {
         added: None,
         removed: None,
         locked: None,
+        not_watched: None,
         ..answer()
     };
     let shown = areas(&unreadable);
@@ -377,14 +412,18 @@ fn the_nine_parts_of_the_picture_have_their_names() {
 
 #[test]
 fn the_legend_names_the_kinds_that_there_are() {
-    let shown = areas(&answer());
+    let shown = areas(&MotionMaskDto {
+        not_watched: Some(list(&[[31, 23]])),
+        ..answer()
+    });
     let lines = Kind::ALL.map(|kind| shown.line(kind).unwrap());
-    assert_eq!(lines[0], "2 squares, at the top left and on the left");
-    assert_eq!(lines[2], "1 square, on the left");
-    assert_eq!(lines[4], "2 squares, at the top left and on the left");
+    assert_eq!(lines[0], "1 square, at the bottom right");
+    assert_eq!(lines[1], "2 squares, at the top left and on the left");
+    assert_eq!(lines[3], "1 square, on the left");
+    assert_eq!(lines[5], "2 squares, at the top left and on the left");
     for of in [Kind::name, Kind::label, Kind::meaning] {
         let words: std::collections::BTreeSet<_> = Kind::ALL.map(of).into();
-        assert_eq!(words.len(), 5);
+        assert_eq!(words.len(), 6);
     }
     let empty = learned(&[]);
     assert!(Kind::ALL.iter().all(|kind| empty.line(*kind).is_none()));
@@ -395,7 +434,7 @@ fn the_legend_names_the_kinds_that_there_are() {
 fn nothing_is_said_to_be_missing_that_is_there_or_not_known() {
     const NOTHING: &str = "There are no areas yet: nothing is learned, and none was set by hand.";
     let modes = [None, Some(MaskMode::Day), Some(MaskMode::Infrared)];
-    for case in 0..144_usize {
+    for case in 0..192_usize {
         let which = case / 48;
         let [day, night, marked, unreadable] = [1, 2, 4, 8].map(|bit| case & bit != 0);
         let mode = modes[(case >> 4) % 3];
@@ -416,6 +455,7 @@ fn nothing_is_said_to_be_missing_that_is_there_or_not_known() {
             added: marks(marked && which == 0),
             removed: marks(marked && which == 1),
             locked: marks(marked && which == 2),
+            not_watched: marks(marked && which == 3),
             ..answer()
         })
         .words();
@@ -464,6 +504,7 @@ fn an_unreadable_mask_is_not_called_too_large() {
         added: None,
         removed: None,
         locked: None,
+        not_watched: None,
         state: MaskState::AreasUnreadable,
         ..answer()
     };

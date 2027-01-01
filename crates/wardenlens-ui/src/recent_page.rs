@@ -49,7 +49,7 @@ use crate::recent::{
     Query, REPEAT_REQUERY_MS, Range, Requeries, RequeryEnd, Rereads, Show, card_href,
     duration_text, kind_label, recent_data_ready, requery_end, start_text, unsettled,
 };
-use crate::review::{self, Correction, is_offered, mask_link};
+use crate::review::{self, Correction, cause_text, is_offered, mask_link};
 use crate::session::{
     SessionState, authed_client, end_session_from, recheck_session, session_token,
 };
@@ -907,6 +907,10 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
             _ => false,
         })
     });
+    // Stays when the event is no false alarm any more: the user has to know it then above all.
+    let cause = Memo::new(move |was: Option<&Option<_>>| {
+        now.with(cause_text).or_else(|| was.copied().flatten())
+    });
     let button_ref = NodeRef::<leptos::html::Button>::new();
     let had_focus = StoredValue::new(false);
     // The button goes when the event is no false alarm any more, maybe before the answer: the socket can be faster. If it had the
@@ -932,6 +936,10 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
         had_focus.set_value(has);
         is_offered.then(|| {
             let (id, camera) = now.with_untracked(|e| (e.id, e.camera.clone()));
+            // An event with a cause has its link there.
+            let usual = cause
+                .with_untracked(Option::is_none)
+                .then(|| mask_link(&camera));
             view! {
                 <button
                     type="button"
@@ -944,7 +952,8 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
                 >
                     {review::LABEL}
                 </button>
-                {mask_link(&camera)
+                {usual
+                    .flatten()
                     .map(|href| {
                         view! {
                             <a class="event-mask" href=href aria-describedby=text_id(id)>
@@ -979,6 +988,27 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
                     >
                         {move || shown.get().text()}
                     </p>
+                    {move || {
+                        cause
+                            .get()
+                            .map(|(text, link)| {
+                                let (id, camera) = now
+                                    .with_untracked(|e| (e.id, e.camera.clone()));
+                                view! {
+                                    <p class="event-review-cause" data-hook="event-cause">
+                                        {text} " "
+                                        {mask_link(&camera)
+                                            .map(|href| {
+                                                view! {
+                                                    <a class="event-mask" href=href aria-describedby=text_id(id)>
+                                                        {link}
+                                                    </a>
+                                                }
+                                            })}
+                                    </p>
+                                }
+                            })
+                    }}
                 </div>
             }
         })

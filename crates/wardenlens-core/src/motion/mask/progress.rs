@@ -38,7 +38,7 @@ pub struct LearningProgress {
 pub struct ModeProgress {
     /// The learned cells.
     pub learned_cells: u32,
-    /// The cells that are neither learned nor removed nor locked and had an hour with
+    /// The cells that are neither learned nor marked as removed, locked or not watched, and had an hour with
     /// motion in the last 42 blocks.
     pub moved_cells: u32,
     /// The most of these hours that one of them had; 0 if there is none.
@@ -73,6 +73,7 @@ impl MotionMask {
         let learned = self.learned(mode);
         // Of a removed cell no hour is kept.
         let left_out = learned.union(self.areas.cells(AreaMark::Locked));
+        let left_out = left_out.union(self.areas.cells(AreaMark::NotWatched));
         let hours = self.history.mode(mode).hours_of_cells();
         let moved = hours.filter(|(cell, hours)| *hours > 0 && !left_out.contains(*cell));
         let mut progress = ModeProgress {

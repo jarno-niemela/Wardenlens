@@ -577,7 +577,7 @@ async fn orchestrate<S, E>(
 /// and nobody knows).
 fn log_verdicts(hub: &Hub, engine: Option<EngineCounters>) {
     for (camera, counts) in hub.verdict_counts() {
-        let [usual_motion, streak, light_change] = counts.filtered;
+        let [usual_motion, streak, light_change, not_watched] = counts.filtered;
         tracing::info!(
             camera = %camera,
             real = counts.real,
@@ -585,6 +585,7 @@ fn log_verdicts(hub: &Hub, engine: Option<EngineCounters>) {
             usual_motion,
             streak,
             light_change,
+            not_watched,
             "motion events since the start, by verdict"
         );
     }

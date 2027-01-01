@@ -3,7 +3,7 @@
 //! | bytes | content |
 //! |---|---|
 //! | 0..3 | `WMA` |
-//! | 3 | version, 1 |
+//! | 3 | version, 1 or 2 |
 //! | 4..8 | FNV-1a check sum of all other bytes |
 //! | 8 | 1 when the filter is off, else 0 |
 //! | 9..12 | zero |
@@ -13,24 +13,34 @@
 //! | 212..308 | cells that are new by day |
 //! | 308..404 | cells that are new in infrared |
 //! | 404..500 | cells whose removal has ended since the last edit |
-//! | 500.. | 4 bytes per cell in reading order: 0, or 1 more than the block in which it was removed |
+//! | 500..3572 | 4 bytes per cell in reading order: 0, or 1 more than the block in which it was removed |
+//! | 3572..3668 | only in version 2: cells that are not watched, at least one |
 //!
 //! A set of cells has 4 bytes per row, and bit `n` is column `n`. All numbers are little
-//! endian. Another version keeps the first 8 bytes and gets its own function beside
-//! `read_version_1`; the store takes at most 4 KiB.
+//! endian. Another version keeps the first 8 bytes; the store takes at most 4 KiB.
+//!
+//! Version 2 is written only if a cell is not watched. So a program from before it still reads
+//! what it can obey. One that meets version 2 reports an unknown version, and then it filters
+//! nothing and lets nobody change the areas: they are neither lost nor forgotten in silence.
 
 use thiserror::Error;
 
 use super::super::check_sum::check_sum;
 use super::super::grid::{CELL_SET_BYTES, Cell, CellSet};
-use super::edit::has_two_marks;
+use super::edit::{has_too_few_watched, has_two_marks};
 use super::{FilterSwitch, UserAreas, at};
 
-/// The length of the stored form in bytes.
+/// The length of the stored form in bytes, if every cell is watched.
 pub const AREAS_BYTES: usize = 3_572;
+/// Its length if there are cells that are not watched.
+pub const AREAS_BYTES_NOT_WATCHED: usize = 3_668;
+
+/// The blocks of the removals: 4 bytes for each of the 768 cells.
+const BLOCKS_BYTES: usize = 3_072;
 
 const NAME: [u8; 3] = *b"WMA";
-const VERSION: u8 = 1;
+const ALL_WATCHED: u8 = 1;
+const WITH_NOT_WATCHED: u8 = 2;
 
 /// Why bytes are not stored areas. **Each of them can hide a lock**, so it is not the
 /// same as no areas.
@@ -43,9 +53,14 @@ pub enum AreasBytesError {
     /// The areas were stored by another version of the program.
     #[error("stored mask areas have unknown version {0}")]
     UnknownVersion(u8),
-    /// The length is not [`AREAS_BYTES`].
-    #[error("stored mask areas have {0} bytes instead of {AREAS_BYTES}")]
-    WrongLength(usize),
+    /// The length is not that of the version, [`AREAS_BYTES`] or [`AREAS_BYTES_NOT_WATCHED`].
+    #[error("stored mask areas have {found} bytes instead of {expected}")]
+    WrongLength {
+        /// The length of the bytes.
+        found: usize,
+        /// That of the version they name.
+        expected: usize,
+    },
     /// The check sum does not match.
     #[error("stored mask areas are damaged: wrong check sum")]
     WrongCheckSum,
@@ -58,7 +73,7 @@ impl UserAreas {
     /// The stored form.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut body = Vec::with_capacity(AREAS_BYTES);
+        let mut body = Vec::with_capacity(AREAS_BYTES_NOT_WATCHED);
         body.extend([u8::from(self.filter == FilterSwitch::Off), 0, 0, 0]);
         body.extend(self.revision.to_le_bytes());
         for cells in [
@@ -75,9 +90,15 @@ impl UserAreas {
             let block = at(&self.removed_in, cell).saturating_add(u32::from(is_dated));
             body.extend(block.to_le_bytes());
         }
+        let version = if self.not_watched.is_empty() {
+            ALL_WATCHED
+        } else {
+            body.extend(self.not_watched.to_bytes());
+            WITH_NOT_WATCHED
+        };
         let [a, b, c] = NAME;
-        let head = [a, b, c, VERSION];
-        let mut bytes = Vec::with_capacity(AREAS_BYTES);
+        let head = [a, b, c, version];
+        let mut bytes = Vec::with_capacity(AREAS_BYTES_NOT_WATCHED);
         bytes.extend(head);
         bytes.extend(check_sum(&head, &body).to_le_bytes());
         bytes.extend(body);
@@ -99,15 +120,21 @@ impl UserAreas {
             return Err(AreasBytesError::NotAreas);
         }
         match version {
-            VERSION => read_version_1(bytes),
+            ALL_WATCHED => read(bytes, AREAS_BYTES),
+            WITH_NOT_WATCHED => read(bytes, AREAS_BYTES_NOT_WATCHED),
             _ => Err(AreasBytesError::UnknownVersion(version)),
         }
     }
 }
 
-fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
-    let wrong_length = AreasBytesError::WrongLength(bytes.len());
-    if bytes.len() != AREAS_BYTES {
+/// Reads either version, of `expected` bytes. What follows the blocks in the longer one are the
+/// cells that are not watched.
+fn read(bytes: &[u8], expected: usize) -> Result<UserAreas, AreasBytesError> {
+    let wrong_length = AreasBytesError::WrongLength {
+        found: bytes.len(),
+        expected,
+    };
+    if bytes.len() != expected {
         return Err(wrong_length);
     }
     let (head, rest) = bytes.split_first_chunk::<4>().ok_or(wrong_length)?;
@@ -123,7 +150,11 @@ fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
     let (by_day, body) = body.split_first_chunk().ok_or(wrong_length)?;
     let (in_infrared, body) = body.split_first_chunk().ok_or(wrong_length)?;
     let (ended, body) = body.split_first_chunk().ok_or(wrong_length)?;
-    let (blocks, _) = body.as_chunks();
+    let (blocks, body) = body
+        .split_first_chunk::<BLOCKS_BYTES>()
+        .ok_or(wrong_length)?;
+    let (blocks, _) = blocks.as_chunks();
+    let not_watched = body.first_chunk();
     let set = |bytes: &[u8; CELL_SET_BYTES]| CellSet::from_bytes(bytes);
 
     let mut areas = UserAreas {
@@ -135,6 +166,7 @@ fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
         revision: u64::from_le_bytes(*revision),
         added: set(added),
         locked: set(locked),
+        not_watched: not_watched.map_or(CellSet::EMPTY, set),
         new_by_day: set(by_day),
         new_in_infrared: set(in_infrared),
         ..UserAreas::default()
@@ -149,7 +181,16 @@ fn read_version_1(bytes: &[u8]) -> Result<UserAreas, AreasBytesError> {
     if areas.ended != all_ended {
         return Err(AreasBytesError::ImpossibleValue); // one without a block
     }
-    if has_two_marks([&areas.added, &areas.removed, &areas.locked]) {
+    let is_wrong_version = not_watched.is_some() == areas.not_watched.is_empty();
+    if is_wrong_version
+        || has_too_few_watched(&areas.not_watched)
+        || has_two_marks([
+            &areas.added,
+            &areas.removed,
+            &areas.locked,
+            &areas.not_watched,
+        ])
+    {
         return Err(AreasBytesError::ImpossibleValue);
     }
     Ok(areas)

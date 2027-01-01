@@ -1,11 +1,12 @@
-//! What a user says about the mask: areas that are added, removed or locked (ADR 0017
-//! section 4, "Effective mask").
+//! What a user says about the mask: areas that are not watched, added, removed or locked
+//! (ADR 0017 section 4, "Effective mask").
 //!
 //! | mark | effect |
 //! |---|---|
 //! | locked | never ignored, whatever is learned or added there |
 //! | removed | what was learned is forgotten at once, and nothing is learned for 42 blocks (14 days), the one of the removal included. Then the mark is gone |
 //! | added | ignored at once like a learned area, so only its usual motion |
+//! | not watched | nothing that moves there counts, whoever or whatever it is: the judge and the learning do not see it |
 //!
 //! A cell has at most one mark, which holds by day and in infrared. The marks are kept
 //! by the [`MotionMask`](super::MotionMask) they belong to, and its
@@ -26,7 +27,7 @@ mod bytes_tests;
 #[cfg(test)]
 mod edit_tests;
 
-pub use bytes::{AREAS_BYTES, AreasBytesError};
+pub use bytes::{AREAS_BYTES, AREAS_BYTES_NOT_WATCHED, AreasBytesError};
 pub use edit::{AreaMark, AreasEdit, AreasEditError};
 pub(super) use sizes::{AddedSizes, Measured};
 
@@ -63,6 +64,7 @@ pub struct UserAreas {
     added: CellSet,
     locked: CellSet,
     removed: CellSet,
+    not_watched: CellSet,
     /// The block in which a cell was removed; 0 for one that never was.
     removed_in: Box<PerCell<u32>>,
     /// The removals whose time ended since the last edit, with their blocks in
@@ -81,6 +83,7 @@ impl UserAreas {
             AreaMark::Added => &self.added,
             AreaMark::Removed => &self.removed,
             AreaMark::Locked => &self.locked,
+            AreaMark::NotWatched => &self.not_watched,
         }
     }
 
@@ -97,10 +100,13 @@ impl UserAreas {
         self.revision
     }
 
-    /// `E = grow(learned + added) - removed - locked`.
+    /// `E = grow((learned - not watched) + added) - removed - locked - not watched`. What was
+    /// learned in a cell before it was not watched says nothing about its neighbours.
     pub(super) fn effective(&self, learned: &CellSet) -> CellSet {
+        let learned = learned.difference(&self.not_watched);
         let ignored = learned.union(&self.added).grown();
-        ignored.difference(&self.removed).difference(&self.locked)
+        let ignored = ignored.difference(&self.removed).difference(&self.locked);
+        ignored.difference(&self.not_watched)
     }
 
     /// Replaces all marks and the switch in block `block`. A cell that stays removed
@@ -119,6 +125,7 @@ impl UserAreas {
         }));
         self.added = edit.added;
         self.locked = edit.locked;
+        self.not_watched = edit.not_watched;
         self.filter = edit.filter;
         self.revision = self.revision.saturating_add(1);
     }
@@ -172,8 +179,10 @@ impl UserAreas {
             Mode::Day => &self.new_by_day,
             Mode::Infrared => &self.new_in_infrared,
         };
-        let open = CellSet::FULL.difference(&self.removed);
-        new.intersection(&open.difference(&self.locked).grown())
+        let open = CellSet::FULL.difference(&self.not_watched);
+        let new = new.intersection(&open);
+        let open = open.difference(&self.removed).difference(&self.locked);
+        new.intersection(&open.grown())
     }
 
     const fn new_mut(&mut self, mode: Mode) -> &mut CellSet {

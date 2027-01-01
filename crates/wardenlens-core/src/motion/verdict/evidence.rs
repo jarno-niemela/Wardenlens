@@ -136,6 +136,11 @@ pub(super) struct Evidence {
     /// [`Finding::UsualMotion`] if one cell is enough. Not one of the findings,
     /// because it does not hold for every event.
     any_usual: Option<u64>,
+    /// Frames in which something moved where nobody watches, of any track: a fast car can be
+    /// another one in every frame.
+    not_watched: Latest<TRACK_FRAMES>,
+    /// The same if one cell is enough.
+    any_not_watched: Latest<TRACK_FRAMES>,
     /// The newest frame at which the user did not want filtering.
     filter_off: Option<u64>,
 }
@@ -153,6 +158,8 @@ impl Evidence {
             is_blind: false,
             is_only_warming_up: false,
             any_usual: None,
+            not_watched: Latest::NONE,
+            any_not_watched: Latest::NONE,
             filter_off: None,
         }
     }
@@ -199,10 +206,40 @@ impl Evidence {
     /// What decides an event of these sources whose frames begin with `first`. What is missing
     /// before `resumed` is no doubt.
     pub(super) fn since(&self, first: u64, resumed: u64, raised_by: RaisedBy) -> Option<Finding> {
-        let is_usual = raised_by.inside_cells() < INSIDE_CELLS && self.any_usual >= Some(first);
-        // The usual motion comes after everything else that can be found.
+        // What may be hidden comes after everything else that can be found.
         let found = self.findings.since(first, resumed, raised_by.is_ours());
-        found.or_else(|| is_usual.then_some(Finding::UsualMotion))
+        if found.is_some() || raised_by.inside_cells() >= INSIDE_CELLS {
+            return found;
+        }
+        if self.any_usual >= Some(first) {
+            Some(Finding::UsualMotion)
+        } else {
+            let is_not_watched = self.any_not_watched.oldest() >= Some(first);
+            is_not_watched.then_some(Finding::NotWatched)
+        }
+    }
+
+    /// Other cells are watched from the frame on that [`observe`](Self::observe) gets next, so no
+    /// track goes on.
+    pub(super) fn end_tracks(&mut self) {
+        self.tracks.clear();
+    }
+
+    /// Other cells are watched since the last frame.
+    pub(super) fn doubt_areas(&mut self) {
+        self.found(Finding::AreasChanged);
+    }
+
+    /// In the last frame so many cells moved that are not watched.
+    pub(super) fn see_not_watched(&mut self, cells: u32) {
+        if cells > 0 {
+            self.any_not_watched.add(self.frame);
+        }
+        if cells >= INSIDE_CELLS {
+            self.not_watched.add(self.frame);
+            self.findings
+                .add(Finding::NotWatched, self.not_watched.oldest());
+        }
     }
 
     /// Looks at what the raising method says about the frame that

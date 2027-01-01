@@ -94,13 +94,14 @@ async fn a_put_is_stored_by_the_whole_service_and_is_there_after_a_restart() {
             let edit = json!({
                 "revision": page["revision"], "read_in_block": page["read_in_block"], "filter": false,
                 "added": [[31, 23]], "removed": [[0, 0]], "locked": [[5, 6], [6, 6]],
+                "not_watched": [[9, 20], [10, 20]],
             });
             let (status, _) = ask(&svc, &svc.token, "PUT", &edit).await;
             assert_eq!(status, 403, "a viewer");
             assert_eq!(known(&svc, &admin).await["revision"], page["revision"]);
             let (status, view) = ask(&svc, &admin, "PUT", &edit).await;
             assert_eq!(status, 200, "{view}");
-            for field in ["filter", "added", "removed", "locked"] {
+            for field in ["filter", "added", "removed", "locked", "not_watched"] {
                 assert_eq!(view[field], edit[field], "{field}");
             }
             assert_ne!(view["revision"], page["revision"]);
@@ -108,7 +109,14 @@ async fn a_put_is_stored_by_the_whole_service_and_is_there_after_a_restart() {
             assert_eq!(status, 409, "{error}");
             stored = view;
         } else {
-            for field in ["filter", "added", "removed", "locked", "revision"] {
+            for field in [
+                "filter",
+                "added",
+                "removed",
+                "locked",
+                "not_watched",
+                "revision",
+            ] {
                 assert_eq!(page[field], stored[field], "{field}");
             }
         }

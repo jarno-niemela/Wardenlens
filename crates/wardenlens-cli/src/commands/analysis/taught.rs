@@ -1,6 +1,6 @@
 //! Masks that know what they learned from. ADR 0017 section 10: "No event is judged with a mask that saw its slot."
 
-use wardenlens_core::motion::{Mode, MotionMask, Report};
+use wardenlens_core::motion::{AreasEdit, Mode, MotionMask, Report};
 
 use super::event::EventTime;
 use super::reader::LONGEST_STEP_MS;
@@ -72,13 +72,18 @@ impl Taught {
         }
     }
 
+    /// As if the user had just drawn these areas.
+    pub(super) fn draw(&mut self, areas: &AreasEdit) {
+        self.mask.edit_areas(areas);
+    }
+
     pub(super) fn observe(&mut self, report: &Report<'_>, at: i64) {
         self.seen.add(at);
         // What is new or worth saving is of interest to the service only.
         let _ = self.mask.observe(report);
     }
 
-    /// The mask in its stored form, if it saw nothing within 5 minutes of what is needed to judge the event.
+    /// The mask in its stored form, without areas, if it saw nothing within 5 minutes of what is needed to judge the event.
     pub(super) fn to_judge(&self, event: EventTime) -> Option<Vec<u8>> {
         (!self.seen.come_near(event.needs())).then(|| self.mask.to_bytes())
     }
@@ -100,8 +105,8 @@ pub(super) struct Lessons(Vec<(Option<(i64, i64)>, Taught)>);
 
 impl Lessons {
     /// One mask for each half of the events, which does not see that half. They come in the order of time. `with_all` puts one before them
-    /// that sees everything.
-    pub(super) fn new(events: &[EventTime], with_all: bool) -> Self {
+    /// that sees everything. All learn with `areas`.
+    pub(super) fn new(events: &[EventTime], with_all: bool, areas: Option<&AreasEdit>) -> Self {
         let (early, late) = events.split_at(events.len().div_ceil(2));
         let held_out = [early, late].map(|half| {
             let needs = half.iter().map(|event| event.needs());
@@ -114,7 +119,14 @@ impl Lessons {
         let halves = held_out.into_iter().flatten().map(Some);
         let all = with_all.then_some(None);
         let lessons = all.into_iter().chain(halves);
-        Self(lessons.map(|kept| (kept, Taught::default())).collect())
+        let taught = || {
+            let mut taught = Taught::default();
+            if let Some(areas) = areas {
+                taught.draw(areas);
+            }
+            taught
+        };
+        Self(lessons.map(|kept| (kept, taught())).collect())
     }
 
     /// Shows a frame to each mask that may see it. For the others it is a missing report, so their running slot starts again.

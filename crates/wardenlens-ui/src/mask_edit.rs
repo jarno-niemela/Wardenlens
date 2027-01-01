@@ -15,7 +15,9 @@
 
 use crate::api::client::{ApiError, CallFailure};
 use crate::api::types::{MaskMode, MotionMaskDto, MotionMaskRequest};
-use crate::mask_areas::{Areas, COLUMNS, CellSet, Kind, Mark, Marks, ROWS, View, place_of};
+use crate::mask_areas::{
+    Areas, COLUMNS, CellSet, Kind, LEAST_WATCHED, Mark, Marks, ROWS, View, place_of,
+};
 
 /// After an unanswered save, so many reads must show the old state before it counts as not saved: together they take longer than
 /// the 5 s in which the server begins a change or drops it.
@@ -42,6 +44,7 @@ impl Base {
             mask.added.as_ref()?,
             mask.removed.as_ref()?,
             mask.locked.as_ref()?,
+            mask.not_watched.as_ref()?,
         );
         Some(Self {
             revision: mask.revision.clone()?,
@@ -337,10 +340,10 @@ impl Editor {
 
     // Saving.
 
-    /// Whether there is something to save, and nothing under way.
+    /// Whether there is something to save that the server takes, and nothing under way.
     #[must_use]
     pub fn can_save(&self) -> bool {
-        self.can_edit() && self.is_dirty()
+        self.can_edit() && self.is_dirty() && self.areas.marks().watched() >= LEAST_WATCHED
     }
 
     /// What to send; `None` if there is nothing to save. The switch of the filter stays as it was.
@@ -360,6 +363,7 @@ impl Editor {
             added: marks.added.list(),
             removed: marks.removed.list(),
             locked: marks.locked.list(),
+            not_watched: marks.not_watched.list(),
         })
     }
 
@@ -423,7 +427,7 @@ impl Editor {
         let View::Areas(now) = View::of(mask) else {
             return false; // it is not known what is stored, so wait on
         };
-        let marks = *self.areas.marks();
+        let (marks, is_dirty) = (*self.areas.marks(), self.is_dirty());
         let found = Base::of(mask, &now);
         self.areas = now.with_known_marks(marks);
         let is_waiting = !matches!(self.save, Save::Idle | Save::Saving);
@@ -441,6 +445,11 @@ impl Editor {
         let (is_unconfirmed, had_conflict) = (self.is_unconfirmed(), self.can_go_on());
         match &mut self.save {
             Save::Saving => return false,
+            // Nothing is lost, so there is nothing to decide.
+            _ if found.view != self.base.view && !is_dirty => {
+                self.take_over(found);
+                "This camera shows another view now.".clone_into(&mut self.note);
+            }
             // Before all else: nothing that was drawn for one view may get onto another, and equal marks say nothing.
             _ if found.view != self.base.view => {
                 (self.save, self.has_failed) = (Save::OtherView(Box::new(found)), false);
@@ -473,16 +482,22 @@ impl Editor {
         false
     }
 
+    /// Begins again with what is stored.
+    fn take_over(&mut self, stored: Base) {
+        (self.save, self.has_failed) = (Save::Idle, false);
+        self.areas = self.areas.with_marks(stored.marks);
+        (self.base, self.selection) = (stored, CellSet::default());
+        self.end_selecting();
+        self.steps.clear();
+    }
+
     /// After a conflict: the newer areas, without the own changes.
     pub fn load_newer(&mut self) {
         let (Save::Conflict(newer) | Save::OtherView(newer)) = &self.save else {
             return;
         };
         let newer = newer.clone();
-        self.save = Save::Idle;
-        self.areas = self.areas.with_marks(newer.marks);
-        (self.base, self.selection) = (*newer, CellSet::default());
-        self.steps.clear();
+        self.take_over(*newer);
         "These are the newer areas. Your changes are gone.".clone_into(&mut self.note);
     }
 
@@ -549,9 +564,30 @@ impl Editor {
         )
     }
 
-    /// What it means that too much of the picture would be ignored; `None` if it is not so.
+    /// What it means that too much of the picture would be ignored or not watched; `None` if it is not so.
     #[must_use]
     pub fn warning(&self) -> Option<String> {
+        let warnings = [self.not_watched_warning(), self.too_large_warning()];
+        let warnings: Vec<_> = warnings.into_iter().flatten().collect();
+        (!warnings.is_empty()).then(|| warnings.join(" "))
+    }
+
+    fn not_watched_warning(&self) -> Option<String> {
+        let marks = self.areas.marks();
+        let watched = marks.watched();
+        if watched < LEAST_WATCHED {
+            Some(format!(
+                "This cannot be saved: only {} would still be watched, and at least {LEAST_WATCHED} must be, a tenth of the picture.",
+                squares(watched)
+            ))
+        } else if marks.is_mostly_not_watched() {
+            Some("More than half of the picture would not be watched. Nobody is reported there, people neither. You can save this all the same.".to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn too_large_warning(&self) -> Option<String> {
         let when = match self.areas.too_large().as_slice() {
             [] => return None,
             [MaskMode::Day] => "By day",
@@ -578,7 +614,8 @@ pub struct Tool {
 }
 
 /// All of them in the order of the page.
-pub const TOOLS: [Option<Mark>; 4] = [
+pub const TOOLS: [Option<Mark>; 5] = [
+    Some(Mark::NotWatched),
     Some(Mark::Added),
     Some(Mark::Removed),
     Some(Mark::Locked),
@@ -589,6 +626,12 @@ pub const TOOLS: [Option<Mark>; 4] = [
 #[must_use]
 pub const fn tool(mark: Option<Mark>) -> Tool {
     match mark {
+        Some(Mark::NotWatched) => Tool {
+            name: "not_watched",
+            label: "Do not watch here",
+            meaning: "For a street or other ground that is not yours. Who or what moves only in here is not reported, people neither. Recording goes on. Movement outside is reported as always, also while something moves in here. Draw it one square larger than the street: what passes at its edge reaches over it. Light that falls from there onto the rest of the picture is still reported.",
+            done: "not watched",
+        },
         Some(Mark::Added) => Tool {
             name: "added",
             label: "Ignore swaying here",

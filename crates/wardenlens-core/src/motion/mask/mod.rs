@@ -54,6 +54,8 @@ mod cause_oracle_tests;
 #[cfg(test)]
 mod cause_tests;
 #[cfg(test)]
+mod not_watched_tests;
+#[cfg(test)]
 mod people_tests;
 #[cfg(test)]
 mod plant_tests;
@@ -190,7 +192,8 @@ impl MotionMask {
         };
         if let Some(frame) = &frame {
             let window = self.frames / WINDOW_FRAMES;
-            self.slot.observe(report.frame, frame, window);
+            let not_watched = self.areas.cells(AreaMark::NotWatched);
+            self.slot.observe(report.frame, frame, window, not_watched);
             self.frames = self.frames.saturating_add(1);
         }
         self.slot.end_tracks(report.ended, report.frame);
@@ -211,10 +214,13 @@ impl MotionMask {
             blocked,
         } = *finished;
         let removed = self.areas.cells(AreaMark::Removed);
+        let not_watched = self.areas.cells(AreaMark::NotWatched);
         let mut is_removed = false;
         for (cell, peak) in Cell::all().zip(hits.as_flattened_mut()) {
             if removed.contains(cell) {
                 is_removed |= core::mem::take(peak) > 0;
+            } else if not_watched.contains(cell) {
+                *peak = 0; // from before the user said so in this slot
             }
         }
         let hits_seen = hits.as_flattened().iter().filter(|&&peak| peak > 0);
@@ -354,20 +360,22 @@ impl MotionMask {
     }
 
     /// The effective mask, the cells in which usual motion is ignored in this mode: the
-    /// learned and the added ones and their neighbours, but none that is removed or
-    /// locked.
+    /// learned and the added ones and their neighbours, but none that is removed, locked or
+    /// not watched.
     pub fn area(&self, mode: Mode) -> CellSet {
         self.areas.effective(self.learned(mode))
     }
 
     /// How large the blobs that move on a learned cell usually are, in cells.
-    /// `None` for a cell that is neither learned nor added, and for a locked one. In an
+    /// `None` for a cell that is neither learned nor added, and for one that is locked or not
+    /// watched. In an
     /// added cell in which nothing moved yet it is half of the connected added area, at
     /// least 3, and no more than the largest size measured in that area, if there is one.
     /// What was measured there counts for 90 whole blocks after the last hit of at least half
     /// that size; from then on it can only lower the size the cell would have without it.
     pub fn usual_size(&self, mode: Mode, cell: Cell) -> Option<f32> {
-        if self.areas.cells(AreaMark::Locked).contains(cell) {
+        let excuses_nobody = |mark| self.areas.cells(mark).contains(cell);
+        if excuses_nobody(AreaMark::Locked) || excuses_nobody(AreaMark::NotWatched) {
             return None; // else it would excuse somebody large beside it
         }
         let history = self.history.mode(mode);

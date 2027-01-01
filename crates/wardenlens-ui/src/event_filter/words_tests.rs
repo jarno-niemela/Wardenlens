@@ -245,6 +245,7 @@ fn the_counts_name_what_was_shown_and_why_the_others_were_hidden() {
             "4",
         ),
         ("Hidden: only the light changed", "5"),
+        ("Hidden: only in an area you do not watch", "6"),
         ("Shown: not judged, or in doubt", "2,345"),
     ];
     assert_eq!(facts, expected.map(|(label, n)| (label, n.to_owned())));
@@ -264,4 +265,34 @@ fn the_counts_name_what_was_shown_and_why_the_others_were_hidden() {
         since_text(&counts),
         "Since the service started. An event is counted when it has ended."
     );
+}
+
+/// The page says it in every state, and never that it works when it does not.
+#[test]
+fn what_is_not_watched_is_told_with_what_follows_from_it() {
+    use crate::api::types::Cell;
+    let text = |state, cells: Option<u32>| {
+        not_watched_text(&MotionMaskDto {
+            state,
+            not_watched: cells.map(|count| (0..count).map(|row| Cell([0, row])).collect()),
+            ..mask()
+        })
+    };
+    for state in [MaskState::Active, MaskState::TooLarge, MaskState::Learning] {
+        assert_eq!(
+            text(state, Some(2)).unwrap(),
+            "2 squares of the picture are not watched. Who moves only there is not reported, people neither."
+        );
+        assert_eq!((text(state, Some(0)), text(state, None)), (None, None));
+    }
+    let off = text(MaskState::Off, Some(1)).unwrap();
+    assert!(off.starts_with("1 square of the picture is not watched. That has no effect"));
+    for state in [
+        MaskState::NotAnalysed,
+        MaskState::Loading,
+        MaskState::AreasUnreadable,
+    ] {
+        let text = text(state, Some(3)).unwrap();
+        assert!(text.contains("no effect while the video is not being checked"));
+    }
 }

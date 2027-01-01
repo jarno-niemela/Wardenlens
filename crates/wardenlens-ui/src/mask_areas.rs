@@ -2,7 +2,7 @@
 //! which of them are ignored, and the words for that. Where they lie on the picture is in [`crate::mask_picture`].
 //!
 //! ```text
-//! ignored = grow(learned + added) - removed - locked        grow: with the 8 neighbours
+//! ignored = grow((learned - not watched) + added) - removed - locked - not watched     grow: with the 8 neighbours
 //! ```
 //!
 //! A cell is shown as one kind: the mark of the user first, then learned, then "around", the neighbours that are ignored too.
@@ -17,6 +17,11 @@ pub const ROWS: u32 = 24;
 const ROW_COUNT: usize = 24;
 /// Above this nothing is ignored (ADR 0017 section 5): a quarter of the picture.
 const MOST_IGNORED: u32 = 192;
+
+/// So many squares must stay watched: a tenth of the picture (ADR 0017 section 4). The server refuses less.
+pub const LEAST_WATCHED: u32 = 77;
+/// Above this more than half of the picture is not watched, and the page warns.
+const HALF: u32 = 384;
 
 /// A set of cells: a bit for each column of each row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,6 +167,8 @@ pub enum Mark {
     Removed,
     /// Never ignored.
     Locked,
+    /// Nobody is reported there.
+    NotWatched,
 }
 
 /// All that users have said about the cells. A cell has one mark at most.
@@ -173,6 +180,8 @@ pub struct Marks {
     pub removed: CellSet,
     /// Those of [`Mark::Locked`].
     pub locked: CellSet,
+    /// Those of [`Mark::NotWatched`].
+    pub not_watched: CellSet,
 }
 
 impl Marks {
@@ -183,6 +192,7 @@ impl Marks {
             added: set(&mask.added)?,
             removed: set(&mask.removed)?,
             locked: set(&mask.locked)?,
+            not_watched: set(&mask.not_watched)?,
         })
     }
 
@@ -192,6 +202,7 @@ impl Marks {
             added: of(&self.added, &other.added),
             removed: of(&self.removed, &other.removed),
             locked: of(&self.locked, &other.locked),
+            not_watched: of(&self.not_watched, &other.not_watched),
         }
     }
 
@@ -205,8 +216,9 @@ impl Marks {
             added,
             removed,
             locked,
+            not_watched,
         } = self;
-        added.union(removed).union(locked)
+        added.union(removed).union(locked).union(not_watched)
     }
 
     /// With `cells` marked like this, or not at all.
@@ -218,9 +230,24 @@ impl Marks {
             Some(Mark::Added) => &mut marks.added,
             Some(Mark::Removed) => &mut marks.removed,
             Some(Mark::Locked) => &mut marks.locked,
+            Some(Mark::NotWatched) => &mut marks.not_watched,
         };
         *set = set.union(cells);
         marks
+    }
+
+    /// How many squares are watched.
+    #[must_use]
+    pub fn watched(&self) -> u32 {
+        COLUMNS
+            .saturating_mul(ROWS)
+            .saturating_sub(self.not_watched.len())
+    }
+
+    /// Whether more than half of the picture is not watched.
+    #[must_use]
+    pub fn is_mostly_not_watched(&self) -> bool {
+        self.not_watched.len() > HALF
     }
 
     /// The cells with another mark than in `other`.
@@ -253,11 +280,14 @@ pub enum Kind {
     Removed,
     /// The user wants it never ignored.
     Locked,
+    /// The user wants nobody reported there.
+    NotWatched,
 }
 
 impl Kind {
     /// In the order of the legend.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::NotWatched,
         Self::Learned,
         Self::Around,
         Self::Added,
@@ -274,6 +304,7 @@ impl Kind {
             Self::Added => "added",
             Self::Removed => "removed",
             Self::Locked => "locked",
+            Self::NotWatched => "not_watched",
         }
     }
 
@@ -286,6 +317,7 @@ impl Kind {
             Self::Added => "Added",
             Self::Removed => "Removed",
             Self::Locked => "Locked",
+            Self::NotWatched => "Not watched",
         }
     }
 
@@ -302,6 +334,9 @@ impl Kind {
                 "Not ignored. What was learned here is forgotten, and nothing is learned here for 14 days of video."
             }
             Self::Locked => "Never ignored, whatever is learned.",
+            Self::NotWatched => {
+                "Who moves only in here is not reported, people neither. Recording goes on."
+            }
         }
     }
 }
@@ -427,10 +462,12 @@ impl Areas {
     /// The cells in which usual movement is ignored in this mode, if the filter works.
     #[must_use]
     pub fn ignored(&self, mode: MaskMode) -> CellSet {
-        let grown = self.learned(mode).union(&self.marks.added).grown();
+        let learned = self.learned(mode).difference(&self.marks.not_watched);
+        let grown = learned.union(&self.marks.added).grown();
         grown
             .difference(&self.marks.removed)
             .difference(&self.marks.locked)
+            .difference(&self.marks.not_watched)
     }
 
     /// The cells that are shown as `kind`. Each cell is of one kind at most.
@@ -440,6 +477,7 @@ impl Areas {
             added,
             removed,
             locked,
+            not_watched,
         } = self.marks;
         let marked = self.marks.any();
         let learned = self.learned(self.mode()).difference(&marked);
@@ -452,6 +490,7 @@ impl Areas {
             Kind::Added => added,
             Kind::Removed => removed,
             Kind::Locked => locked,
+            Kind::NotWatched => not_watched,
         }
     }
 

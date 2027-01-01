@@ -308,7 +308,7 @@ fn one_of_each() -> (Fixture, Index) {
         let start = T + n(id);
         idx.apply_event(&tr(judged(closed(id, "cam1", start, start + 5), v)))
             .unwrap();
-        idx.apply_event(&tr(judged(open(id + 6, "cam2", start + 6), v)))
+        idx.apply_event(&tr(judged(open(id + 7, "cam2", start + 7), v)))
             .unwrap();
     }
     (f, idx)
@@ -319,13 +319,16 @@ fn the_listing_has_all_events_or_leaves_out_or_selects_the_filtered_ones() {
     let (_f, idx) = one_of_each();
     assert_eq!(
         listed(&idx, EventShow::All),
-        (1..=12).rev().collect::<Vec<_>>()
+        (1..=14).rev().collect::<Vec<_>>()
     );
-    assert_eq!(listed(&idx, EventShow::Shown), [9, 8, 7, 3, 2, 1]);
-    assert_eq!(listed(&idx, EventShow::Filtered), [12, 11, 10, 6, 5, 4]);
+    assert_eq!(listed(&idx, EventShow::Shown), [10, 9, 8, 3, 2, 1]);
+    assert_eq!(
+        listed(&idx, EventShow::Filtered),
+        [14, 13, 12, 11, 7, 6, 5, 4]
+    );
     for (camera, shown, filtered) in [
-        ("cam1", [3, 2, 1], [6, 5, 4]),
-        ("cam2", [9, 8, 7], [12, 11, 10]),
+        ("cam1", [3, 2, 1], [7, 6, 5, 4]),
+        ("cam2", [10, 9, 8], [14, 13, 12, 11]),
     ] {
         let f = EventFilter::new(Some(cam(camera)), &[], None, None).unwrap();
         let ids = |show| page(&idx, &f.clone().with_show(show), 10, None).0;

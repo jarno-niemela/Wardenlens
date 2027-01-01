@@ -2,8 +2,13 @@
 
 use thiserror::Error;
 
+use super::super::constants::CELLS;
 use super::super::grid::{Cell, CellSet};
 use super::FilterSwitch;
+
+/// The fewest cells that are still watched: a tenth of the picture, rounded up (ADR 0017
+/// section 4, "not watched"). A camera that is not to be watched at all has a switch for that.
+const LEAST_WATCHED: u32 = 77;
 
 /// What a user can say about a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,6 +19,8 @@ pub enum AreaMark {
     Removed,
     /// It is never ignored.
     Locked,
+    /// Nothing that moves there counts, a person neither.
+    NotWatched,
 }
 
 /// Why marks are refused. Rows and columns count from 0.
@@ -44,6 +51,12 @@ pub enum AreasEditError {
         /// Its row.
         row: u32,
     },
+    /// Hardly anything of the picture is watched any more.
+    #[error("only {watched} cells are watched, and at least {LEAST_WATCHED} have to be")]
+    TooFewWatched {
+        /// The cells without the mark [`AreaMark::NotWatched`].
+        watched: u32,
+    },
 }
 
 /// The marks and the switch that replace those of a camera. A cell has at most one mark.
@@ -68,6 +81,7 @@ pub struct AreasEdit {
     pub(super) added: CellSet,
     pub(super) removed: CellSet,
     pub(super) locked: CellSet,
+    pub(super) not_watched: CellSet,
     pub(super) filter: FilterSwitch,
     /// See [`read_in`](Self::read_in).
     pub(super) read_in: Option<u32>,
@@ -79,7 +93,8 @@ impl AreasEdit {
     ///
     /// # Errors
     ///
-    /// [`AreasEditError`] for the first cell that is outside the grid or was there before.
+    /// [`AreasEditError`] for the first cell that is outside the grid or was there before, or
+    /// when fewer than 77 cells are left that are watched.
     pub fn new(
         marks: impl IntoIterator<Item = (AreaMark, u32, u32)>,
         filter: FilterSwitch,
@@ -88,6 +103,7 @@ impl AreasEdit {
             added: CellSet::EMPTY,
             removed: CellSet::EMPTY,
             locked: CellSet::EMPTY,
+            not_watched: CellSet::EMPTY,
             filter,
             read_in: None,
         };
@@ -100,16 +116,32 @@ impl AreasEdit {
                 AreaMark::Added => &mut edit.added,
                 AreaMark::Removed => &mut edit.removed,
                 AreaMark::Locked => &mut edit.locked,
+                AreaMark::NotWatched => &mut edit.not_watched,
             };
             if own.contains(cell) {
                 return Err(AreasEditError::ListedTwice { column, row });
             }
             own.add(&CellSet::from_iter([cell]));
-            if has_two_marks([&edit.added, &edit.removed, &edit.locked]) {
+            if has_two_marks([&edit.added, &edit.removed, &edit.locked, &edit.not_watched]) {
                 return Err(AreasEditError::TwoMarks { column, row });
             }
         }
+        if has_too_few_watched(&edit.not_watched) {
+            let watched = watched_cells(&edit.not_watched);
+            return Err(AreasEditError::TooFewWatched { watched });
+        }
         Ok(edit)
+    }
+
+    /// The cells with this mark.
+    #[must_use]
+    pub const fn cells(&self, mark: AreaMark) -> &CellSet {
+        match mark {
+            AreaMark::Added => &self.added,
+            AreaMark::Removed => &self.removed,
+            AreaMark::Locked => &self.locked,
+            AreaMark::NotWatched => &self.not_watched,
+        }
     }
 
     /// The user saw the areas in this block of analysed time
@@ -124,6 +156,20 @@ impl AreasEdit {
 }
 
 /// Whether a cell is in more than one of the sets. Stored marks are checked with it too.
-pub(super) fn has_two_marks([a, b, c]: [&CellSet; 3]) -> bool {
-    a.intersects(b) || a.intersects(c) || b.intersects(c)
+pub(super) fn has_two_marks(sets: [&CellSet; 4]) -> bool {
+    let mut marked = CellSet::EMPTY;
+    sets.into_iter().any(|set| {
+        let is_marked = marked.intersects(set);
+        marked.add(set);
+        is_marked
+    })
+}
+
+fn watched_cells(not_watched: &CellSet) -> u32 {
+    CELLS.saturating_sub(not_watched.len())
+}
+
+/// Whether the camera would be as good as blind. Stored marks are checked with it too.
+pub(super) fn has_too_few_watched(not_watched: &CellSet) -> bool {
+    watched_cells(not_watched) < LEAST_WATCHED
 }

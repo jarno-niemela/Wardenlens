@@ -4,7 +4,8 @@
 //! One [`MotionJudge`] per camera follows the reports of its analyser and the
 //! events the engine opens. For each event it gives [`Judgement`]s: `Real` when
 //! something moved outside the mask or was much larger than usual,
-//! `Filtered` when only the usual motion was seen, and `None` in any doubt. Only
+//! `Filtered` when only the usual motion was seen, or only motion where the user does not
+//! watch, and `None` in any doubt. Only
 //! `Filtered` hides an event, so every rule here errs towards the other two.
 //!
 //! * A judgement can change: `Filtered` becomes `Real` or `None` when a later
@@ -17,9 +18,11 @@
 //!   or as damaged must restart the analyser
 //!   ([`MotionAnalyser::restart`](super::MotionAnalyser::restart)), and then it
 //!   is one.
+//! * Cells that the user does not watch are cut out of every frame before any rule sees it
+//!   ([`AreaMark::NotWatched`]). The rules then judge what is left as if nothing else had moved.
 //!
 //! The judge is pure: the times are inputs, and the same inputs give the same
-//! judgements. It needs about 160 KB, allocated when it is made. The history is
+//! judgements. It needs about 300 KB, allocated when it is made. The history is
 //! not kept but reduced to the newest frame from which on each finding holds, so
 //! an event of an hour costs no more than one of a second.
 //!
@@ -57,6 +60,7 @@ mod constants;
 mod evidence;
 mod finding;
 mod latest;
+mod watched;
 mod way;
 
 #[cfg(test)]
@@ -92,6 +96,8 @@ mod naive_tests;
 #[cfg(test)]
 mod not_known_tests;
 #[cfg(test)]
+mod not_watched_tests;
+#[cfg(test)]
 mod people_tests;
 #[cfg(test)]
 mod rule_tests;
@@ -104,7 +110,7 @@ pub use finding::Finding;
 use std::collections::VecDeque;
 
 use super::activity::Report;
-use super::areas::{FilterSwitch, UserAreas};
+use super::areas::{AreaMark, FilterSwitch, UserAreas};
 use super::mask::MotionMask;
 use super::picture::Mode;
 use super::rules::Sensitivity;
@@ -118,6 +124,7 @@ use constants::{
     INSIDE_CELLS, KEPT_ARRIVALS, LARGEST_AREA_CELLS, LOOK_BACK_FRAMES, MOST_EVENTS, MOST_SETTLED,
 };
 use evidence::Evidence;
+use watched::Watched;
 
 const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
 
@@ -125,9 +132,10 @@ const DELAY: DurationMs = DurationMs::from_millis(ANALYSIS_DELAY_MS);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MaskUse {
-    /// The mask is empty, so nothing is filtered. Mostly because nothing is learned yet.
+    /// The mask is empty and every cell is watched, so nothing is filtered. Mostly because nothing
+    /// is learned yet.
     Learning,
-    /// Usual motion inside the mask is filtered.
+    /// Usual motion inside the mask is filtered, and all motion where nobody watches.
     Active,
     /// The mask covers more than a quarter of the picture, which no cloth or
     /// plant explains. Nothing is filtered, or the camera would be blind.
@@ -140,8 +148,8 @@ impl MaskUse {
     #[must_use]
     pub fn of(mask: &MotionMask, mode: Mode) -> Self {
         match mask.area(mode).len() {
-            0 => Self::Learning,
-            1..=LARGEST_AREA_CELLS => Self::Active,
+            0 if mask.areas().cells(AreaMark::NotWatched).is_empty() => Self::Learning,
+            0..=LARGEST_AREA_CELLS => Self::Active,
             _ => Self::TooLarge,
         }
     }
@@ -253,6 +261,8 @@ struct JudgedEvent {
     /// The engine was told so, and only frames of the video before the loss came since then.
     is_named: bool,
     verdict: Verdict,
+    /// Why it has this verdict; `None` while it is pending.
+    finding: Option<Finding>,
     /// The last finding was [`Finding::FilterOff`].
     is_only_filter_off: bool,
 }
@@ -260,14 +270,15 @@ struct JudgedEvent {
 /// Judges the motion events of one camera.
 #[derive(Debug, Clone)]
 pub struct MotionJudge {
+    watched: Watched,
     evidence: Evidence,
     /// When the last frames arrived, oldest first.
     arrivals: VecDeque<MonoMs>,
     events: Vec<JudgedEvent>,
-    /// Filtered events that were judged to their end with complete evidence, and when they
+    /// Filtered events that were judged to their end with complete evidence, why, and when they
     /// closed, oldest first. While the engine keeps them it would show them when video is
     /// lost, unless it is told.
-    settled: VecDeque<(EventId, MonoMs)>,
+    settled: VecDeque<(EventId, Finding, MonoMs)>,
 }
 
 impl Default for MotionJudge {
@@ -281,6 +292,7 @@ impl MotionJudge {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            watched: Watched::new(),
             evidence: Evidence::new(),
             arrivals: VecDeque::with_capacity(KEPT_ARRIVALS),
             events: Vec::with_capacity(MOST_EVENTS),
@@ -330,10 +342,19 @@ impl MotionJudge {
         mask: &MotionMask,
         out: &mut Vec<Judgement>,
     ) {
-        self.evidence.observe(report, mask);
+        let has_changed = self.watched.set(mask.areas().cells(AreaMark::NotWatched));
+        if has_changed {
+            self.evidence.end_tracks();
+        }
+        self.evidence.observe(&self.watched.cut(report), mask);
+        if has_changed {
+            self.evidence.doubt_areas();
+        }
+        self.evidence.see_not_watched(self.watched.moved(report));
         self.heed_areas(mask.areas());
         if let Some((report, sensitivity)) = detector {
-            self.evidence.observe_detector(report, sensitivity, mask);
+            let report = self.watched.cut_detector(report);
+            self.evidence.observe_detector(&report, sensitivity, mask);
         }
         if self.arrivals.len() >= KEPT_ARRIVALS {
             self.arrivals.pop_front();
@@ -346,11 +367,12 @@ impl MotionJudge {
         }
         for event in self.events.extract_if(.., |event| event.is_over(at)) {
             let is_complete = event.is_complete || event.has_complete(&self.evidence);
-            if let Some(closed) = event.closed.filter(|_| is_complete) {
+            let ended = event.finding.zip(event.closed);
+            if let Some((finding, closed)) = ended.filter(|_| is_complete) {
                 if self.settled.len() >= MOST_SETTLED {
                     self.settled.pop_front();
                 }
-                self.settled.push_back((event.id, closed));
+                self.settled.push_back((event.id, finding, closed));
             }
         }
     }
@@ -359,7 +381,7 @@ impl MotionJudge {
     pub fn pass_time(&mut self, now: MonoMs) {
         let kept = DurationMs::from_millis(KEEP_MS);
         self.settled
-            .retain(|(_, closed)| now < closed.saturating_add(kept));
+            .retain(|(.., closed)| now < closed.saturating_add(kept));
     }
 
     /// Video is lost: no frame comes after the last one that was observed. Appends to `out`
@@ -378,14 +400,15 @@ impl MotionJudge {
             event.is_complete = is_complete && !event.is_filter_off(&self.evidence);
         }
         let open = self.events.iter_mut().filter(|event| event.is_complete);
-        let open = open.map(|event| {
+        let open = open.filter_map(|event| {
             event.is_named = true;
-            event.id
+            Some((event.id, event.finding?))
         });
-        let ids = self.settled.iter().map(|(id, _)| *id).chain(open);
-        out.extend(ids.map(|event| Judgement {
+        let settled = self.settled.iter();
+        let all = settled.map(|(id, finding, _)| (*id, *finding)).chain(open);
+        out.extend(all.map(|(event, finding)| Judgement {
             event,
-            finding: Finding::UsualMotion,
+            finding,
             is_complete: true,
         }));
     }
@@ -403,7 +426,7 @@ impl MotionJudge {
     /// Some video before or after the loss was not seen. What [`lose_video`](Self::lose_video) named is
     /// in doubt, also if it has closed.
     pub fn doubt_loss(&mut self, out: &mut Vec<Judgement>) {
-        out.extend(self.settled.drain(..).map(|(event, _)| Judgement {
+        out.extend(self.settled.drain(..).map(|(event, ..)| Judgement {
             event,
             finding: Finding::MissingFrames,
             is_complete: false,
@@ -443,6 +466,7 @@ impl MotionJudge {
             is_complete: false,
             is_named: false,
             verdict: Verdict::Pending,
+            finding: None,
             is_only_filter_off: false,
         };
         // Without a frame from before the start it is not known what is missing.
@@ -497,7 +521,7 @@ impl MotionJudge {
 
 impl JudgedEvent {
     fn found(&mut self, finding: Finding) -> Judgement {
-        self.verdict = finding.verdict();
+        (self.verdict, self.finding) = (finding.verdict(), Some(finding));
         // The engine hears the new verdict, and nothing that is shown is complete.
         (self.is_complete, self.is_named) = (false, false);
         self.is_only_filter_off = finding == Finding::FilterOff;
@@ -568,7 +592,9 @@ impl JudgedEvent {
         let is_off = self.is_filter_off(evidence) && !(is_late && self.verdict == Verdict::Pending);
         let found = evidence.since(first, self.resumed, self.raised_by);
         let finding = match found.map(|finding| finding.heeding(is_off)) {
-            None | Some(Finding::UsualMotion) if is_late => Finding::NoEvidence,
+            None | Some(Finding::UsualMotion | Finding::NotWatched) if is_late => {
+                Finding::NoEvidence
+            }
             None if is_last => Finding::NoEvidence,
             finding => finding?,
         };

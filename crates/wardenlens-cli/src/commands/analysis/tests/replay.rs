@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
-use wardenlens_core::motion::MotionMask;
+use wardenlens_core::motion::{AreasEditError, MotionMask};
 use wardenlens_decode::DecoderCommand;
 
 use super::super::RunError;
+use super::super::areas_file::AreasFileError;
 use super::super::input::{InputError, Segment, file_list};
 use super::super::mask_file::{MaskFileError, append, create, load};
 use super::super::replay::{Plan, replay};
@@ -32,6 +33,7 @@ fn args(
         labels,
         masks,
         save_masks,
+        areas: None,
     }
 }
 
@@ -226,6 +228,100 @@ async fn learned_masks_are_kept_with_what_they_saw() {
     ];
     assert_eq!(saw.collect::<Vec<_>>(), expected);
     assert_eq!(door["masks"].as_array().unwrap().len(), 3);
+}
+
+/// The controller draws an area over the recordings and reads how many events it hides. Only the camera it is for has it.
+#[tokio::test]
+async fn events_that_moved_only_where_nobody_watches_are_counted_as_such() {
+    let (dir, away) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let one = windy(dir.path()).path.display().to_string();
+    let list = format!("door {START} {one}\nyard {START} {one}\ngate {START} {one}\n");
+    let masks = away.path().join("masks");
+    let mut out = create(&masks, &[]).unwrap();
+    let day = 86_400_000;
+    for name in ["door", "yard", "gate"] {
+        let mask = MotionMask::from_bytes(learned()).unwrap();
+        let taught = Taught::restored(mask, Ranges(vec![(START - 2 * day, START - day)]));
+        append(&mut out, name, &[taught]).unwrap();
+    }
+    let labels = ["door", "yard", "gate"].map(|name| entry(name, 1, 12, "wind"));
+    let labels = write_json(away.path().join("labels"), &json!(labels));
+    // The cloth moves in columns and rows 10 to 12.
+    let place = |columns: std::ops::Range<u32>| -> Vec<[u32; 2]> {
+        columns.flat_map(|c| (9..14).map(move |r| [c, r])).collect()
+    };
+    let areas = json!({
+        "door": {"not_watched": place(9..14), "locked": [[0, 0]]},
+        "gate": {"locked": place(9..14)},
+    });
+    let mut args = args(Some(labels), Some(masks), None);
+    args.areas = Some(write_json(away.path().join("areas"), &areas));
+    let decoder = pictures(away.path(), "");
+    let report = run(&args, &list, decoder).await.unwrap();
+    let [door, yard, gate] = [0, 1, 2].map(|n| &report["cameras"][n]);
+    let why = |camera: &Value| {
+        let event = &camera["each_event"][0];
+        (event["result"].clone(), event["why"].clone())
+    };
+    assert_eq!(why(door), (json!("filtered"), json!("not_watched")));
+    assert_eq!(why(yard), (json!("filtered"), json!("usual_motion")));
+    assert_eq!(why(gate), (json!("shown"), json!("moved_outside")));
+    let cells = json!({"not_watched": 25, "added": 0, "removed": 0, "locked": 1});
+    assert_eq!(door["areas"], cells);
+    assert_eq!(yard.get("areas"), None);
+    // The size is that of what the mask still ignores.
+    assert_eq!(door["masks"][0]["cells_in_infrared"], 0);
+    let total = &report["events_in_total"]["by_label"]["wind"];
+    let filtered = json!({"not_watched": 1, "usual_motion": 1});
+    assert_eq!(total["filtered"], filtered);
+}
+
+#[test]
+fn areas_that_cannot_be_used_end_the_run_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("areas");
+    let error = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let mut args = args(None, None, Some(dir.path().join("masks")));
+        args.areas = Some(path.clone());
+        let list = file_list(format!("door {START} x\n").as_bytes()).unwrap();
+        let error = Plan::new(&args, list).err().unwrap();
+        assert!(!dir.path().join("masks").exists());
+        match error {
+            RunError::AreasFile(error) => error,
+            other => panic!("{other:?}"),
+        }
+    };
+    for text in [
+        "",
+        "[]",
+        r#"{"door": []}"#,
+        r#"{"door": {"added": [[1]]}}"#,
+        r#"{"door": {"added": [[1, -1]]}}"#,
+    ] {
+        assert!(matches!(error(text), AreasFileError::Format(_)), "{text}");
+    }
+    let unknown = error(r#"{"door": {"ignored": []}}"#);
+    assert!(matches!(unknown, AreasFileError::UnknownList));
+    for (name, shown) in [("dor", "dor"), ("/a secret path", "?")] {
+        let text = json!({name: {"added": [[1, 1]]}}).to_string();
+        let error = error(&text);
+        assert!(matches!(&error, AreasFileError::UnknownCamera(name) if name == shown));
+        assert!(!error.to_string().contains("secret"));
+    }
+    let twice = error(r#"{"door": {"added": [[1, 1]], "not_watched": [[1, 1]]}}"#);
+    let two_marks = AreasEditError::TwoMarks { column: 1, row: 1 };
+    assert!(matches!(
+        twice,
+        AreasFileError::Areas { camera, source } if camera == "door" && source == two_marks
+    ));
+    let mut missing = args(None, None, Some(dir.path().join("masks")));
+    missing.areas = Some(dir.path().join("none"));
+    let error = Plan::new(&missing, Vec::new()).err().unwrap();
+    assert!(matches!(
+        error,
+        RunError::AreasFile(AreasFileError::Read(InputError::Read { .. }))
+    ));
 }
 
 #[tokio::test]

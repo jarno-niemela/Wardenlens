@@ -28,7 +28,7 @@
         "end_reason": { "description": "Null while open.", "enum": [null, "stopped", "max_duration", "source_lost", "restart", "abandoned"] },
         "truncated": { "description": "True when ended_at is not the end of the activity (any reason but stopped).", "type": "boolean" },
         "verdict": { "description": "What the video analysis, or a user, thinks of the event: none (not judged, or in doubt), pending (being judged), real or filtered (a false alarm). It can change, also after the event has closed.", "enum": ["none", "pending", "real", "filtered"] },
-        "filter_reason": { "description": "Why it is a false alarm; null unless verdict is filtered.", "enum": [null, "usual_motion", "streak", "light_change"] }
+        "filter_reason": { "description": "Why it is a false alarm; null unless verdict is filtered.", "enum": [null, "usual_motion", "streak", "light_change", "not_watched"] }
       }
     },
     "snapshot": {

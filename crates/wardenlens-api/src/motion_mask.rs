@@ -32,7 +32,7 @@ use crate::sessions::{is_json, read_failure, unavailable};
 /// The longest body that is read, in bytes. All 768 cells need less than half of it.
 const MAX_BODY: usize = 16 * 1024;
 
-/// What the mask does with the events of the camera now. Only `active` filters usual motion. Where several hold, the first in this
+/// What the mask does with the events of the camera now. Only `active` filters events. Where several hold, the first in this
 /// order is told: `loading`, `areas_unreadable`, `not_analysed`, `off`, `too_large`, `learning`, `active`. `filter` is told
 /// beside it, so a filter that is off is known while nothing is analysed too.
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
@@ -48,9 +48,9 @@ enum MaskStateDto {
     Off,
     /// The mask covers over a quarter of the picture.
     TooLarge,
-    /// The mask is empty: nothing is learned or added, or all of it is removed or locked.
+    /// The mask is empty: nothing is learned or added, or all of it is removed or locked. And every cell is watched.
     Learning,
-    /// Usual motion inside the mask is filtered.
+    /// Usual motion inside the mask is filtered, and all motion in cells that are not watched.
     Active,
 }
 
@@ -102,6 +102,8 @@ struct FilteredDto {
     usual_motion: u64,
     streak: u64,
     light_change: u64,
+    /// Something moved only where the user does not watch.
+    not_watched: u64,
 }
 
 /// The closed `motion` events of the camera since the service started, each once, by the verdict of the analysis.
@@ -120,7 +122,7 @@ struct CountsDto {
 #[derive(Debug, Serialize, ToSchema)]
 struct ModeProgressDto {
     learned_cells: u32,
-    /// Cells that are neither learned nor removed nor locked and had an hour with motion in the last 14 days of video.
+    /// Cells that are neither learned nor removed, locked or not watched and had an hour with motion in the last 14 days of video.
     moved_cells: u32,
     /// The most such hours of one of them. A cell needs 6, the first about a day of video before the last.
     most_hours: u16,
@@ -172,13 +174,16 @@ struct MotionMaskDto {
     /// Never ignored.
     #[schema(required = true)]
     locked: Option<Vec<CellDto>>,
+    /// Whatever moves only here filters its event, a person too. It is not learned from, and recording goes on.
+    #[schema(required = true)]
+    not_watched: Option<Vec<CellDto>>,
     counts: CountsDto,
     /// Null if it is not known.
     #[schema(required = true)]
     progress: Option<ProgressDto>,
 }
 
-/// The areas and the switch that replace those of the camera. A cell can be listed once in all three lists.
+/// The areas and the switch that replace those of the camera. A cell can be listed once in all four lists.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 struct MotionMaskRequest {
@@ -191,6 +196,8 @@ struct MotionMaskRequest {
     added: Vec<CellDto>,
     removed: Vec<CellDto>,
     locked: Vec<CellDto>,
+    /// At least 77 of the 768 cells have to stay watched.
+    not_watched: Vec<CellDto>,
 }
 
 fn cells(set: &CellSet) -> Vec<CellDto> {
@@ -223,7 +230,7 @@ impl From<NotAnalysed> for NotAnalysedDto {
 
 impl CountsDto {
     fn new(counts: VerdictCounts, since: Option<Timestamp>) -> Self {
-        let [usual_motion, streak, light_change] = counts.filtered;
+        let [usual_motion, streak, light_change, not_watched] = counts.filtered;
         Self {
             since: since.map(Timestamp::as_unix_millis),
             real: counts.real,
@@ -232,6 +239,7 @@ impl CountsDto {
                 usual_motion,
                 streak,
                 light_change,
+                not_watched,
             },
         }
     }
@@ -296,6 +304,7 @@ impl From<MaskView> for MotionMaskDto {
             added: marked(AreaMark::Added),
             removed: marked(AreaMark::Removed),
             locked: marked(AreaMark::Locked),
+            not_watched: marked(AreaMark::NotWatched),
             counts: CountsDto::new(view.counts, view.counts_since),
             progress: view.progress.map(Into::into),
         }
@@ -364,6 +373,7 @@ fn parse_body(body: &[u8], by: String) -> Option<MaskEdit> {
         (AreaMark::Added, &request.added),
         (AreaMark::Removed, &request.removed),
         (AreaMark::Locked, &request.locked),
+        (AreaMark::NotWatched, &request.not_watched),
     ];
     let marks = lists.into_iter().flat_map(|(mark, cells)| {
         cells
@@ -418,7 +428,7 @@ async fn get_motion_mask(masks: Option<Extension<Masks>>, Path(id): Path<String>
     request_body(content = MotionMaskRequest, content_type = "application/json"),
     responses(
         (status = 200, description = "Stored; the mask as it is now", body = MotionMaskDto),
-        (status = 400, description = "A malformed id or body, or a cell that is outside the grid, listed twice or in two lists", body = ErrorBody),
+        (status = 400, description = "A malformed id or body, a cell that is outside the grid, listed twice or in two lists, or fewer than 77 cells that are watched", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
         (status = 403, description = "`forbidden` (not an admin), `csrf_failed` or `origin_not_allowed`; or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 404, description = "No such camera", body = ErrorBody),

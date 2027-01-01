@@ -1597,7 +1597,7 @@ fn a_shorter_server_window_changes_which_tiles_hold_a_recap_slot() {
 mod verdicts {
     use super::*;
 
-    const REASONS: [&str; 3] = ["usual_motion", "streak", "light_change"];
+    const REASONS: [&str; 4] = ["usual_motion", "streak", "light_change", "not_watched"];
 
     /// An event of camera `a`, open or closed as `stopped`.
     fn ev(id: u64, started: i64, ended: Option<i64>, verdict: Option<&str>) -> EventDto {

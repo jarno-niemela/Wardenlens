@@ -132,6 +132,39 @@ async fn a_change_goes_from_the_write_to_the_verdict_and_survives_a_restart() {
     world.stop().await;
 }
 
+/// A user does not watch the place of the plant: whatever moves only there is filtered with that reason, on the socket, in the
+/// store and in the counts, also after a restart. The person far from it is still real.
+#[tokio::test(start_paused = true)]
+async fn what_moves_only_where_nobody_watches_is_filtered_for_that_reason() {
+    const NOT_WATCHED: &str = "filtered not_watched";
+    let log = ThreadLog::start();
+    let base = Base::new();
+    let of = base.registration("cam-a").await;
+    let mut world = base.start(of.clone()).await;
+    let marks = [(AreaMark::NotWatched, at_the_plant())];
+    let view = world.change(&marks, On).await.unwrap();
+    assert_eq!(effect(&view), MaskEffect::Active);
+    world.play(&quiet(20)).await; // the change itself is a doubt for 3 s
+    assert_eq!(world.of_the_plant().await, NOT_WATCHED);
+    let row = world.stored(1).await;
+    assert_eq!(row.verdict().as_str(), "filtered");
+    assert_eq!(row.verdict().filter_reason().unwrap().code(), 5);
+    assert_eq!(world.look().await.unwrap().counts.filtered, [0, 0, 0, 1]);
+    let lines = log.matching(&["motion event judged", "reason=\"not_watched\""]);
+    assert_eq!(lines.len(), 1, "{}", log.text());
+    world.stop().await;
+
+    let mut world = base.start(of).await;
+    assert_eq!(*world.first_motion(20).await.last().unwrap(), NOT_WATCHED);
+    world.stops();
+    world.play(&quiet(30)).await;
+    let _ = world.told().await;
+    world.starts();
+    world.play(&plant_and_person(20)).await;
+    assert_eq!(world.told().await.pop().unwrap().2, "real");
+    world.stop().await;
+}
+
 /// The change is used by the first frame after the answer: an event that is filtered then is shown with it.
 #[tokio::test(start_paused = true)]
 async fn the_filter_that_is_switched_off_shows_the_event_of_that_moment() {
@@ -657,6 +690,7 @@ async fn a_change_has_one_line_and_a_refused_one_has_none() {
         (AreaMark::Added, area(0, 0, 3, 1)),
         (AreaMark::Removed, area(5, 5, 2, 1)),
         (AreaMark::Locked, area(9, 9, 1, 1)),
+        (AreaMark::NotWatched, area(0, 20, 32, 2)),
     ];
     let _ = world.change(&marks, Off).await.unwrap();
     let refused = world.change_from("1-1", &marks, On).await;
@@ -670,6 +704,7 @@ async fn a_change_has_one_line_and_a_refused_one_has_none() {
         "added=3 ",
         "removed=2 ",
         "locked=1 ",
+        "not_watched=64 ",
         "filter=false",
     ] {
         assert!(lines[0].contains(part), "{part}: {}", lines[0]);

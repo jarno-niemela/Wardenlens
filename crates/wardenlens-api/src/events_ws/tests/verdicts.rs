@@ -62,8 +62,8 @@ async fn every_change_of_a_verdict_is_an_update_of_the_same_event_open_or_closed
             }
         }
     }
-    // Pending to 5, none to 1, each of the 3 filtered ones to 2; open and closed.
-    assert_eq!(id, (5 + 1 + 3 * 2) * 2);
+    // Pending to 6, none to 1, each of the 4 filtered ones to 2; open and closed.
+    assert_eq!(id, (6 + 1 + 4 * 2) * 2);
     assert!(run.peer.pending().is_none());
 }
 
@@ -119,7 +119,7 @@ async fn a_reconnecting_client_gets_the_current_verdict_in_the_snapshot() {
     let mut second = start_with(camera_rig(), Some(&events), None);
     let snapshot = second.connected_with_events().await;
     let now = verdicts_of(&snapshot);
-    assert_eq!(now.len(), 6);
+    assert_eq!(now.len(), 7);
     assert_eq!(now[1], json!([2, "filtered", "streak"]));
     assert_eq!(now[3], json!([4, "real", null]));
     // The next change follows the snapshot; what it holds already is not repeated.

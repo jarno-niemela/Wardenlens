@@ -33,6 +33,9 @@ pub enum Finding {
     /// Doubt: from this frame on nobody knows whether the mask is what the user wants
     /// ([`MotionJudge::doubt_mask`](super::MotionJudge::doubt_mask)).
     MaskNotKnown,
+    /// Doubt: the user has changed which cells are watched, so the frames before and after do not
+    /// say the same.
+    AreasChanged,
     /// Doubt: the mask covers too much of the picture
     /// ([`MaskUse::TooLarge`](super::MaskUse::TooLarge)).
     MaskTooLarge,
@@ -43,6 +46,9 @@ pub enum Finding {
     /// R4: something moved inside the mask as it usually does, and there was no
     /// doubt.
     UsualMotion,
+    /// Something moved in at least 3 frames where the user does not watch, and what is watched
+    /// showed nothing (ADR 0017 section 4, "not watched").
+    NotWatched,
     /// Nothing to judge by was seen in time.
     NoEvidence,
 }
@@ -59,6 +65,7 @@ impl Finding {
         match self {
             Self::MovedOutside | Self::MuchLarger => Verdict::Real,
             Self::UsualMotion => Verdict::Filtered(FilterReason::UsualMotion),
+            Self::NotWatched => Verdict::Filtered(FilterReason::NotWatched),
             Self::MissingFrames
             | Self::LightSeries
             | Self::OnlyDetector
@@ -67,6 +74,7 @@ impl Finding {
             | Self::SeenOutside
             | Self::Travelled
             | Self::MaskNotKnown
+            | Self::AreasChanged
             | Self::MaskTooLarge
             | Self::FilterOff
             | Self::NoEvidence => Verdict::None,
@@ -96,9 +104,11 @@ impl Finding {
             Self::SeenOutside => "seen_outside",
             Self::Travelled => "travelled",
             Self::MaskNotKnown => "mask_not_known",
+            Self::AreasChanged => "areas_changed",
             Self::MaskTooLarge => "mask_too_large",
             Self::FilterOff => "filter_off",
             Self::UsualMotion => "usual_motion",
+            Self::NotWatched => "not_watched",
             Self::NoEvidence => "no_evidence",
         }
     }
@@ -110,7 +120,7 @@ impl Finding {
 /// these frames belongs to the event, so one number per finding answers for
 /// every event, whenever it began.
 #[derive(Debug, Clone)]
-pub(super) struct Findings([(Finding, Option<u64>); 12]);
+pub(super) struct Findings([(Finding, Option<u64>); 14]);
 
 impl Findings {
     /// In the order in which they decide: what is real, then any doubt, then what
@@ -127,8 +137,10 @@ impl Findings {
         (Finding::SeenOutside, None),
         (Finding::Travelled, None),
         (Finding::MaskNotKnown, None),
+        (Finding::AreasChanged, None),
         (Finding::MaskTooLarge, None),
         (Finding::UsualMotion, None),
+        (Finding::NotWatched, None),
     ]);
 
     /// `finding` holds for every event that includes frame `from`; `None` changes

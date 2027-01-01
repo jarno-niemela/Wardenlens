@@ -21,6 +21,7 @@ fn marks(added: &[[u32; 2]], removed: &[[u32; 2]], locked: &[[u32; 2]]) -> Marks
         added: set(added),
         removed: set(removed),
         locked: set(locked),
+        not_watched: CellSet::default(),
     }
 }
 
@@ -38,6 +39,7 @@ fn stored(revision: &str, marks: &Marks) -> MotionMaskDto {
         added: Some(marks.added.list()),
         removed: Some(marks.removed.list()),
         locked: Some(marks.locked.list()),
+        not_watched: Some(marks.not_watched.list()),
         columns: COLUMNS,
         rows: ROWS,
         state: MaskState::Active,
@@ -54,6 +56,7 @@ fn stored(revision: &str, marks: &Marks) -> MotionMaskDto {
                 usual_motion: 0,
                 streak: 0,
                 light_change: 0,
+                not_watched: 0,
             },
         },
         progress: None,
@@ -70,6 +73,7 @@ fn without_marks(state: MaskState) -> MotionMaskDto {
         added: None,
         removed: None,
         locked: None,
+        not_watched: None,
         ..stored("", &Marks::default())
     }
 }
@@ -337,9 +341,34 @@ fn changes_for_another_view_of_the_camera_cannot_be_kept() {
         e.mark(Some(Mark::Added));
         assert_eq!(e.save().unwrap().revision, "2-0", "{why}");
     }
-    // An edit without changes is not carried over either.
-    let mut idle = editor();
-    assert!(!idle.see(&other(&Marks::default())) && idle.has_conflict());
+}
+
+/// Without changes there is nothing to lose and nothing to decide (#942): the editing goes on with the present areas.
+#[test]
+fn without_changes_another_view_is_taken_over_at_once() {
+    let theirs = marks(&[[20, 20]], &[], &[[5, 5]]);
+    let other = MotionMaskDto {
+        view: Some("2".to_owned()),
+        ..stored("2-3", &theirs)
+    };
+    let mut undone = added(&[[11, 10]]);
+    undone.undo();
+    let mut selecting = editor();
+    selecting.press([4, 4], false);
+    for mut e in [editor(), undone, selecting] {
+        assert!(!e.see(&other));
+        assert_eq!(e.note(), "This camera shows another view now.");
+        assert!(!e.has_conflict() && !e.has_failed() && !e.is_dirty() && !e.can_undo());
+        assert!(e.can_edit() && e.selection().is_empty() && !e.is_dragging());
+        assert_eq!(*e.areas().marks(), theirs);
+        e.toggle();
+        e.mark(Some(Mark::NotWatched));
+        assert_eq!(e.save().unwrap().revision, "2-3");
+    }
+    // Of the same view nothing is taken over without a word: the save says it then.
+    let mut same = editor();
+    assert!(!same.see(&stored("1-9", &theirs)));
+    assert_eq!((*same.areas().marks(), same.note()), (old(), ""));
 }
 
 #[test]
@@ -424,6 +453,7 @@ fn a_save_names_the_state_from_which_the_editing_began() {
             added: set(&[[10, 10], [11, 10], [20, 20]]).list(),
             removed: Vec::new(),
             locked: set(&[[30, 3]]).list(),
+            not_watched: Vec::new(),
         }
     );
     assert!(e.is_saving() && e.save().is_none());
@@ -693,6 +723,50 @@ fn too_much_is_warned_of_with_the_mode() {
     );
 }
 
+/// More than half is warned of, and a tenth is the least that the server takes.
+#[test]
+fn what_is_not_watched_has_two_limits() {
+    let with = |last: [u32; 2], more: u32| {
+        let mut e = Editor::new(&stored("1-4", &Marks::default()), CellSet::default()).unwrap();
+        e.selection = CellSet::rectangle([0, 0], last);
+        if more > 0 {
+            let rest = CellSet::rectangle([0, last[1] + 1], [more - 1, last[1] + 1]);
+            e.selection = e.selection.union(&rest);
+        }
+        e.mark(Some(Mark::NotWatched));
+        (e.warning(), e.can_save(), e)
+    };
+    let (half, can_save, _) = with([31, 11], 0); // 384 squares
+    assert_eq!((half, can_save), (None, true));
+    let (more, can_save, _) = with([31, 11], 1);
+    let more = more.unwrap();
+    assert!(more.contains("More than half") && more.contains("people neither"));
+    assert!(can_save, "it is allowed");
+    let (_, can_save, mut most) = with([31, 20], 19); // 691 squares
+    assert!(can_save);
+    assert_eq!(most.save().unwrap().not_watched.len(), 691);
+    let (too_few, can_save, mut e) = with([31, 20], 20);
+    let too_few = too_few.unwrap();
+    assert!(
+        too_few.contains("cannot be saved: only 76 squares") && too_few.contains("at least 77"),
+        "{too_few}"
+    );
+    assert!(!can_save && e.can_undo());
+    assert_eq!(e.save(), None);
+}
+
+/// One warning does not hide the other.
+#[test]
+fn both_warnings_are_told() {
+    let mut e = Editor::new(&stored("1-4", &Marks::default()), CellSet::default()).unwrap();
+    e.selection = CellSet::rectangle([0, 0], [31, 12]);
+    e.mark(Some(Mark::NotWatched));
+    e.selection = CellSet::rectangle([0, 14], [31, 22]);
+    e.mark(Some(Mark::Added));
+    let warning = e.warning().unwrap();
+    assert!(warning.contains("More than half") && warning.contains("Too large: By day and"));
+}
+
 #[test]
 fn the_frame_is_told_in_words() {
     let mut e = editor();
@@ -724,7 +798,13 @@ fn each_tool_has_its_own_words() {
         |t: Tool| t.done,
     ] {
         let words: std::collections::BTreeSet<_> = TOOLS.map(|mark| of(tool(mark))).into();
-        assert_eq!(words.len(), 4);
+        assert_eq!(words.len(), 5);
+    }
+    assert_eq!(TOOLS[0], Some(Mark::NotWatched));
+    let not_watched = tool(Some(Mark::NotWatched));
+    assert_eq!(not_watched.label, "Do not watch here");
+    for words in ["people neither", "Recording goes on", "one square larger"] {
+        assert!(not_watched.meaning.contains(words), "{words}");
     }
     // A car on a road moves too far for an added area (ADR 0017, R0 and R2), so nobody may be told otherwise.
     let added = tool(Some(Mark::Added));
@@ -760,6 +840,7 @@ fn any_marks() -> impl Strategy<Value = Marks> {
         Some(Mark::Added),
         Some(Mark::Removed),
         Some(Mark::Locked),
+        Some(Mark::NotWatched),
     ]);
     prop::collection::vec((0..4_u32, 0..3_u32, mark), 0..12).prop_map(|cells| {
         let cells = cells.into_iter();
@@ -779,6 +860,7 @@ proptest! {
             marks.added.contains(cell),
             marks.removed.contains(cell),
             marks.locked.contains(cell),
+            marks.not_watched.contains(cell),
         ];
         let after = mine.onto(&old, &newer);
         for column in 0..4 {

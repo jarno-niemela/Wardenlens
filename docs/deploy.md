@@ -107,7 +107,7 @@ the learning since the last save**: up to 5 minutes of something new, and up to 
 | `what was learned since the last save is lost` | nothing; `reason` says why: the stop had no time left for it, or it was not known which areas are stored. The learning goes on from the last save |
 
 **Who changed the mask** is in the log: one line `the motion mask was changed` for each change that is stored, with the camera, `by` (the user or the API key), the
-number of cells that are `added`, `removed` and `locked` after it, and whether the `filter` is on. A large added area can hide much, so look here if a camera shows too little.
+number of cells that are `added`, `removed`, `locked` and `not_watched` after it, and whether the `filter` is on. A large added area, and above all one that is `not_watched`, can hide much, so look here if a camera shows too little.
 
 **After a camera was turned** or moved to another place, what it learned belongs to the old view and could hide events in the new one for up to 30 days
 of analysed video. A restart does not clear it. Delete it, then restart the service, because the running one filters with it until then:
@@ -474,8 +474,8 @@ Before, a login ended after 12 h without use and after 7 days at the latest.
 
 ### Going back a version
 
-**The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings (schema version 9) and the one with the mark "must change the
-password" (schema version 10) do. An older version then stops with `index schema version 10 is newer than the supported 9` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
+**The index comes first.** An update can change the index so that older versions do not take it any more, as the one with the motion settings (schema version 9), the one with the mark "must change the
+password" (schema version 10) and the one with the areas that are not watched (schema version 11) do. An older version then stops with `index schema version 11 is newer than the supported 10` and changes nothing. Going back from there needs the copy of the state directory from before the update: stop the service, put the
 copy in place, and read "After restoring an old index" before the start. Do not delete the index. Without such a change, the index can stay as it is, with three exceptions.
 
 **Events of our own motion detection.** Once the index has an event that Wardenlens' own analysis raised (source `analysis`), a version from before that source cannot read it, although the
@@ -492,6 +492,18 @@ them. It logs `the areas drawn by hand cannot be read` and hides **nothing** for
 
 Without a copy, the index can be turned back one version at a time. `sqlite3 index.db 'PRAGMA user_version'` prints the version it has; use only the block for that version. Do it with the service
 stopped, as the owner of the file, and **with `-bail`**: without it `sqlite3` goes on after an error and can store the wrong version, and then no version opens the index.
+
+**From 11 to 10.** Events that were hidden because they moved only in an area that is not watched are shown again, and no longer deleted after the 20 newest. The older version cannot read the areas
+of a camera that has such an area: it logs `the areas drawn by hand cannot be read` and hides nothing for it, until you update again or use `camera learn-again`. The areas stay stored.
+
+```sh
+sqlite3 -bail index.db <<'SQL'
+BEGIN;
+UPDATE events SET verdict = 0, filter_reason = NULL WHERE filter_reason = 5;
+PRAGMA user_version = 10;
+COMMIT;
+SQL
+```
 
 **From 10 to 9.** Users, passwords, roles and logins stay. Only the mark is lost: a user with a generated password no longer has to change it, and who has seen that password can go on using it.
 

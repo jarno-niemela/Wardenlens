@@ -446,11 +446,11 @@ async fn the_counts_follow_a_correction_while_the_event_is_remembered() {
     assert_eq!((real, none + filtered.iter().sum::<u64>()), (0, 1));
     r.click(100).await.unwrap();
     settle().await;
-    assert_eq!(counts(&r), (1, 0, [0; 3]));
+    assert_eq!(counts(&r), (1, 0, [0; 4]));
     // One from before the start was never counted.
     r.click(7).await.unwrap();
     settle().await;
-    assert_eq!(counts(&r), (1, 0, [0; 3]));
+    assert_eq!(counts(&r), (1, 0, [0; 4]));
 }
 
 /// Only the writes of this event count, queued or under way, and the limit is for the wait and the statement together.

@@ -4,11 +4,13 @@
 
 /// Frames before the start of an event that belong to it (3 s). "The judge sees".
 pub(super) const LOOK_BACK_FRAMES: u64 = 15;
-/// Frames of a track that must show the same for R1, R2 and R4.
+/// Frames of a track that must show the same for R1, R2 and R4, and frames with motion where
+/// nobody watches.
 pub(super) const TRACK_FRAMES: usize = 3;
 /// Cells of a track outside the mask that count for R1.
 pub(super) const OUTSIDE_CELLS: u32 = 2;
-/// Cells of a track inside the mask that count for R4. Fewer for an event that only
+/// Cells of a track inside the mask that count for R4, and cells that are not watched and count
+/// for that. Fewer for an event that only
 /// the analysis raised, if it is that sensitive (ADR 0019 section 4).
 pub(super) const INSIDE_CELLS: u32 = 2;
 /// A blob is much larger than usual (R2) above this many times the usual size,

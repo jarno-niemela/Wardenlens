@@ -2,9 +2,9 @@
 //!
 //! One pass over all files of a camera teaches a mask for each half of its labelled events, which does not see that half.
 //! Then each event is judged with a mask that saw nothing near it, by [`event::judge`]. Masks can be written to a
-//! file and read back, so that learning and judging can be two runs.
+//! file and read back, so that learning and judging can be two runs. Areas like those of a user can be given for both (#942).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use serde_json::{Map, Value, json};
+use wardenlens_core::motion::{AreaMark, AreasEdit};
 use wardenlens_decode::DecoderCommand;
 
 use super::RunError;
+use super::areas_file::{self, AreasFileError};
 use super::event::{self, EventTime, Unjudged};
 use super::input::{CameraFiles, Segment, read};
 use super::labels::{self, Label, Labelled};
@@ -31,6 +33,8 @@ pub(super) struct Plan {
     labels: Option<Vec<Labelled>>,
     /// The masks to judge with; without them they are learned.
     given: Option<Vec<(String, Taught)>>,
+    /// The areas of the cameras that have any.
+    areas: BTreeMap<String, AreasEdit>,
     out: Option<NewFile>,
 }
 
@@ -73,6 +77,13 @@ impl Plan {
         let labels = labels.transpose()?;
         let given = args.masks.as_ref();
         let given = given.map(|path| mask_file::load(path)).transpose()?;
+        let areas = match &args.areas {
+            Some(path) => {
+                let bytes = read(path, "the areas").map_err(AreasFileError::from)?;
+                areas_file::areas(&bytes, &cameras)?
+            }
+            None => BTreeMap::new(),
+        };
         let out = args.save_masks.as_ref();
         let out = out
             .map(|path| NewFile::create(path, &cameras))
@@ -95,6 +106,7 @@ impl Plan {
             cameras,
             labels,
             given,
+            areas,
             out,
         })
     }
@@ -160,12 +172,15 @@ pub(super) async fn replay(
         let mut report = Map::new();
         report.insert("camera".to_owned(), camera.name.as_str().into());
         report.insert("files".to_owned(), camera.segments.len().into());
+        let areas = plan.areas.get(&camera.name);
+        if let Some(areas) = areas {
+            report.insert("areas".to_owned(), drawn(areas));
+        }
         let masks: Vec<_> = if let Some(given) = &plan.given {
-            let own = given.iter().filter(|(name, _)| *name == camera.name);
-            own.map(|(_, taught)| taught.clone()).collect()
+            own_masks(given, &camera.name, areas)
         } else {
             let times: Vec<_> = events.iter().map(|event| event.time).collect();
-            let mut lessons = Lessons::new(&times, plan.out.is_some());
+            let mut lessons = Lessons::new(&times, plan.out.is_some(), areas);
             if !lessons.is_empty() {
                 let files = camera.segments.clone();
                 let lesson = player.play(&camera.name, files, None, |shown| {
@@ -188,7 +203,7 @@ pub(super) async fn replay(
             mask_file::append(&mut out.file, &camera.name, &masks)?;
         }
         for event in events {
-            let (fate, mask_cells) = fate(&mut player, camera, &masks, event.time).await?;
+            let (fate, mask_cells) = fate(&mut player, camera, (&masks, areas), event.time).await?;
             outcomes.push(Outcome {
                 id: event.id,
                 label: event.label,
@@ -228,11 +243,24 @@ pub(super) async fn replay(
     Ok(report.into())
 }
 
+/// The masks of this camera from a file, with the areas that are given.
+fn own_masks(given: &[(String, Taught)], camera: &str, areas: Option<&AreasEdit>) -> Vec<Taught> {
+    let own = given.iter().filter(|(name, _)| name == camera);
+    let own = own.map(|(_, taught)| {
+        let mut taught = taught.clone();
+        if let Some(areas) = areas {
+            taught.draw(areas);
+        }
+        taught
+    });
+    own.collect()
+}
+
 /// Judges an event with the first mask that did not see it, and tells how many cells that one has.
 async fn fate(
     player: &mut Player,
     camera: &CameraFiles,
-    masks: &[Taught],
+    (masks, areas): (&[Taught], Option<&AreasEdit>),
     time: EventTime,
 ) -> Result<(Fate, Option<u32>), RunError> {
     if camera.segments.is_empty() {
@@ -245,9 +273,20 @@ async fn fate(
         return Ok((Fate::Unjudged("mask_saw_the_event"), None));
     };
     let files = &camera.segments;
-    let result = event::judge(player, &mask, &camera.name, files, time).await?;
+    let result = event::judge(player, &mask, areas, &camera.name, files, time).await?;
     let cells = result.ok().map(|judged| judged.cells);
     Ok((result.map(|judged| judged.finding).into(), cells))
+}
+
+/// How many cells have each mark.
+fn drawn(areas: &AreasEdit) -> Value {
+    let cells = |mark| areas.cells(mark).len();
+    json!({
+        "not_watched": cells(AreaMark::NotWatched),
+        "added": cells(AreaMark::Added),
+        "removed": cells(AreaMark::Removed),
+        "locked": cells(AreaMark::Locked),
+    })
 }
 
 fn size(taught: &Taught) -> Value {

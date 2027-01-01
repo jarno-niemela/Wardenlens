@@ -352,7 +352,13 @@ fn Controls(page: RwSignal<Page>, save: Callback<()>) -> impl IntoView {
                     .get()
                     .then(|| {
                         view! {
-                            <div class="mask-choice" role="group" aria-label="Changed somewhere else">
+                            <div class="mask-choice" role="group" aria-label=move || {
+                                if can_go_on.get() {
+                                    "Changed somewhere else"
+                                } else {
+                                    "Another view of the camera"
+                                }
+                            }>
                                 {button(
                                     hooks::NEWER,
                                     "Load the newer areas and lose my changes",

@@ -554,7 +554,7 @@ fn crowd(slot: &mut Slot, count: usize, first: u64) {
     let frame = ValidFrame::for_test(CellSet::EMPTY, false, &blobs, &[]);
     for number in 0..200 {
         let window = u16::try_from(number / 50).unwrap();
-        slot.observe(first + number, &frame, window);
+        slot.observe(first + number, &frame, window, &QUIET);
     }
     let ended: Vec<_> = (0..blobs.len())
         .map(|id| EndedTrack {

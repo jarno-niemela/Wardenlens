@@ -26,7 +26,7 @@ fn only_a_known_false_alarm_is_filtered_and_everything_unclear_is_shown() {
         Verdict,
         Option<&'static str>,
     );
-    let table: [Row; 14] = [
+    let table: [Row; 15] = [
         (None, None, Verdict::None, None),
         (None, Some("streak"), Verdict::None, None),
         (Some("none"), None, Verdict::None, None),
@@ -50,6 +50,12 @@ fn only_a_known_false_alarm_is_filtered_and_everything_unclear_is_shown() {
             Some("light_change"),
             Verdict::Filtered(FilterReason::LightChange),
             Some("Filtered: only the light changed"),
+        ),
+        (
+            Some("filtered"),
+            Some("not_watched"),
+            Verdict::Filtered(FilterReason::NotWatched),
+            Some("Filtered: only in an area you do not watch"),
         ),
         (Some("filtered"), None, Verdict::None, None),
         (Some("filtered"), Some("other"), Verdict::None, None),

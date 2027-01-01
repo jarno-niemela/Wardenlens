@@ -2056,8 +2056,8 @@ fn event_dtos() -> Vec<EventDto> {
             }
         }
     }
-    // 7 kinds with no verdict and `motion` with 6; 6 ends; 2 source sets.
-    assert_eq!(out.len(), (7 + 6) * 6 * 2);
+    // 7 kinds with no verdict and `motion` with 7; 6 ends; 2 source sets.
+    assert_eq!(out.len(), (7 + 7) * 6 * 2);
     out
 }
 

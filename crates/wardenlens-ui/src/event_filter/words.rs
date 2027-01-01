@@ -119,6 +119,27 @@ pub fn also_off(mask: &MotionMaskDto) -> Option<&'static str> {
         .then_some("The filter is also switched off.")
 }
 
+/// That a part of the picture is not watched, and what follows from it; `None` if all of it is, or if it is not known.
+#[must_use]
+pub fn not_watched_text(mask: &MotionMaskDto) -> Option<String> {
+    let count = mask.not_watched.as_ref()?.len();
+    let squares = match count {
+        0 => return None,
+        1 => "1 square of the picture is".to_owned(),
+        count => format!("{count} squares of the picture are"),
+    };
+    let follows = match mask.state {
+        MaskState::Active | MaskState::TooLarge | MaskState::Learning => {
+            "Who moves only there is not reported, people neither."
+        }
+        MaskState::Off => "That has no effect while the filter is switched off.",
+        MaskState::NotAnalysed | MaskState::Loading | MaskState::AreasUnreadable => {
+            "That has no effect while the video is not being checked."
+        }
+    };
+    Some(format!("{squares} not watched. {follows}"))
+}
+
 /// `1 hour`, `2 hours`.
 fn counted(count: u64, one: &str, more: &str) -> String {
     let word = if count == 1 { one } else { more };
@@ -191,6 +212,7 @@ pub fn count_facts(counts: &CountsDto) -> Vec<Fact> {
         hidden(FilterReason::UsualMotion, counts.filtered.usual_motion),
         hidden(FilterReason::Streak, counts.filtered.streak),
         hidden(FilterReason::LightChange, counts.filtered.light_change),
+        hidden(FilterReason::NotWatched, counts.filtered.not_watched),
         fact("Shown: not judged, or in doubt", counts.none),
     ]
 }
@@ -200,6 +222,7 @@ const fn hidden_label(reason: FilterReason) -> &'static str {
         FilterReason::UsualMotion => "Hidden: movement that is usual here",
         FilterReason::Streak => "Hidden: probably an insect or rain close to the camera",
         FilterReason::LightChange => "Hidden: only the light changed",
+        FilterReason::NotWatched => "Hidden: only in an area you do not watch",
     }
 }
 

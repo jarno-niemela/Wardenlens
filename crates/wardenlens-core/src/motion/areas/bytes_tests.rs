@@ -55,6 +55,91 @@ fn the_layout_is_the_documented_one() {
     const { assert!(AREAS_BYTES <= 4 * 1024, "the limit of the store") };
 }
 
+/// Version 2 is version 1 and one more set of cells at the end.
+#[test]
+fn cells_that_are_not_watched_make_it_version_2_and_only_they_do() {
+    let mut areas = full_areas();
+    let first = areas.to_bytes();
+    areas.not_watched = CellSet::from_iter(Cell::new(9, 23));
+    let mut expected = first.clone();
+    expected[3] = 2;
+    expected.resize(3_572 + 96, 0);
+    expected[3_572 + 92 + 1] = 2; // column 9, row 23
+    seal(&mut expected);
+    assert_eq!(areas.to_bytes(), expected);
+    assert_eq!(expected.len(), AREAS_BYTES_NOT_WATCHED);
+    const {
+        assert!(
+            AREAS_BYTES_NOT_WATCHED <= 4 * 1024,
+            "the limit of the store"
+        );
+    };
+    assert_eq!(UserAreas::from_bytes(&expected), Ok(areas.clone()));
+    areas.not_watched = CellSet::EMPTY;
+    assert_eq!(
+        areas.to_bytes(),
+        first,
+        "a program from before reads it again"
+    );
+
+    for length in (4..expected.len()).step_by(7).chain([3_572, 3_669]) {
+        let mut other = expected.clone();
+        other.resize(length, 0);
+        let wrong = AreasBytesError::WrongLength {
+            found: length,
+            expected: 3_668,
+        };
+        assert_eq!(UserAreas::from_bytes(&other), Err(wrong));
+    }
+    for at in 4..expected.len() {
+        let mut damaged = expected.clone();
+        damaged[at] ^= 0x10;
+        let read = UserAreas::from_bytes(&damaged);
+        assert_eq!(read, Err(AreasBytesError::WrongCheckSum), "byte {at}");
+    }
+}
+
+#[test]
+fn impossible_cells_that_are_not_watched_are_refused() {
+    let (added, locked, removed, not_watched) = (20, 116, 500, 3_572);
+    let with = |changes: &[(usize, u8)]| {
+        let mut areas = UserAreas {
+            not_watched: block(5, 5, 1, 1),
+            ..UserAreas::default()
+        };
+        let mut bytes = areas.to_bytes();
+        areas.not_watched = CellSet::EMPTY;
+        bytes[not_watched + 5 * 4] = 0;
+        for (at, value) in changes {
+            bytes[*at] = *value;
+        }
+        seal(&mut bytes);
+        UserAreas::from_bytes(&bytes)
+    };
+    let all: Vec<_> = (not_watched..not_watched + 96)
+        .map(|at| (at, 255))
+        .collect();
+    // 76 cells are watched: 9 bytes and 4 bits.
+    let mut too_many = all.clone();
+    too_many.truncate(96 - 9);
+    too_many[0].1 = 0x0f;
+    let mut enough = too_many.clone();
+    enough[0].1 = 0x07;
+    assert_eq!(with(&enough).unwrap().not_watched.len(), 768 - 77);
+    let table: [(&str, &[(usize, u8)]); 6] = [
+        ("version 2 without a cell", &[]),
+        ("and added", &[(not_watched, 1), (added, 1)]),
+        ("and locked", &[(not_watched, 1), (locked, 1)]),
+        ("and removed", &[(not_watched, 1), (removed, 1)]),
+        ("76 cells are watched", &too_many),
+        ("none is watched", &all),
+    ];
+    for (name, changes) in table {
+        let refused = Err(AreasBytesError::ImpossibleValue);
+        assert_eq!(with(changes), refused, "{name}");
+    }
+}
+
 #[test]
 fn a_removal_in_block_0_is_kept() {
     let mut areas = UserAreas::default();
@@ -71,7 +156,7 @@ fn each_kind_of_damage_has_its_error() {
     for bytes in [&[][..], b"WMA", b"WMM\x01", &[0; AREAS_BYTES], &[0; 5000]] {
         assert_eq!(read(bytes), AreasBytesError::NotAreas);
     }
-    for version in [0, 2, 255] {
+    for version in [0, 3, 255] {
         let mut other = good.clone();
         other[3] = version;
         // A later version may be longer or shorter.
@@ -79,13 +164,17 @@ fn each_kind_of_damage_has_its_error() {
             assert_eq!(read(bytes), AreasBytesError::UnknownVersion(version));
         }
     }
+    let wrong = |found| AreasBytesError::WrongLength {
+        found,
+        expected: AREAS_BYTES,
+    };
     let mut long = good.clone();
     long.push(0);
-    assert_eq!(read(&long), AreasBytesError::WrongLength(3573));
+    assert_eq!(read(&long), wrong(3573));
     long.resize(1 << 20, 0);
-    assert_eq!(read(&long), AreasBytesError::WrongLength(1 << 20));
+    assert_eq!(read(&long), wrong(1 << 20));
     for length in 4..good.len() {
-        assert_eq!(read(&good[..length]), AreasBytesError::WrongLength(length));
+        assert_eq!(read(&good[..length]), wrong(length));
     }
     for at in 4..good.len() {
         let mut damaged = good.clone();
@@ -125,7 +214,13 @@ fn an_error_names_its_cause() {
     let table = [
         (AreasBytesError::NotAreas, "not stored mask areas"),
         (AreasBytesError::UnknownVersion(9), "unknown version 9"),
-        (AreasBytesError::WrongLength(7), "7 bytes instead of 3572"),
+        (
+            AreasBytesError::WrongLength {
+                found: 7,
+                expected: 3668,
+            },
+            "7 bytes instead of 3668",
+        ),
         (AreasBytesError::WrongCheckSum, "check sum"),
         (AreasBytesError::ImpossibleValue, "impossible values"),
     ];
@@ -147,7 +242,7 @@ proptest! {
 
     #[test]
     fn areas_survive_storing(
-        marks in proptest::collection::vec(0_u8..4, 768),
+        marks in proptest::collection::vec(0_u8..5, 768),
         first in 0..u32::MAX - 768,
         (by_day, in_infrared) in (cells(), cells()),
         revision: u64,
@@ -162,6 +257,7 @@ proptest! {
             revision,
             added: of(1).collect(),
             locked: of(2).collect(),
+            not_watched: of(4).collect(),
             new_by_day: by_day,
             new_in_infrared: in_infrared,
             ..UserAreas::default()

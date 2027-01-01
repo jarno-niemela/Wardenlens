@@ -414,21 +414,21 @@ fn the_counts_follow_late_verdicts() {
     };
     assert_eq!(hub.verdict_counts(), []);
     let steps = [
-        (opened(1, 1), USUAL, counts(0, 0, [0; 3])),
-        (closed(2, 1), USUAL, counts(0, 0, [1, 0, 0])),
-        (late(3, 1), Verdict::None, counts(0, 1, [0; 3])),
-        (late(4, 1), Verdict::Real, counts(1, 0, [0; 3])),
+        (opened(1, 1), USUAL, counts(0, 0, [0; 4])),
+        (closed(2, 1), USUAL, counts(0, 0, [1, 0, 0, 0])),
+        (late(3, 1), Verdict::None, counts(0, 1, [0; 4])),
+        (late(4, 1), Verdict::Real, counts(1, 0, [0; 4])),
         // Pending is no result yet.
-        (closed(5, 2), Verdict::Pending, counts(1, 0, [0; 3])),
+        (closed(5, 2), Verdict::Pending, counts(1, 0, [0; 4])),
         (
             closed(6, 3),
             filtered(FilterReason::Streak),
-            counts(1, 0, [0, 1, 0]),
+            counts(1, 0, [0, 1, 0, 0]),
         ),
         (
             late(7, 2),
             filtered(FilterReason::LightChange),
-            counts(1, 0, [0, 1, 1]),
+            counts(1, 0, [0, 1, 1, 0]),
         ),
     ];
     for (t, verdict, expected) in steps {
@@ -459,7 +459,7 @@ fn the_counts_know_every_event_that_can_still_change() {
     let counts = hub.verdict_counts();
     let of = |name: &str| counts.iter().find(|(c, _)| c.as_str() == name).map(|c| c.1);
     let a = of("cam-a").unwrap();
-    assert_eq!((a.real, a.none, a.filtered), (87, 0, [13, 0, 0]));
+    assert_eq!((a.real, a.none, a.filtered), (87, 0, [13, 0, 0, 0]));
     assert_eq!(of("cam-b"), None);
     assert_eq!(of("cam-c").unwrap().none, 1);
 }

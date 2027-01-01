@@ -922,6 +922,8 @@ api_type! {
         streak: u64,
         /// Only the light changed.
         light_change: u64,
+        /// It moved only where the user does not watch.
+        not_watched: u64,
     }
 }
 
@@ -1026,6 +1028,8 @@ api_type! {
         removed: Option<Vec<Cell>>,
         /// The same.
         locked: Option<Vec<Cell>>,
+        /// The same: nobody is reported there.
+        not_watched: Option<Vec<Cell>>,
         /// The events so far.
         counts: CountsDto,
         /// How far the learning is.
@@ -1048,6 +1052,8 @@ api_type! {
         removed: Vec<Cell>,
         /// The same.
         locked: Vec<Cell>,
+        /// The same: nobody is reported there.
+        not_watched: Vec<Cell>,
     }
 }
 

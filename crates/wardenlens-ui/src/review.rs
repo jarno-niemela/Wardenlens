@@ -3,7 +3,7 @@
 
 use crate::api::client::ApiError;
 use crate::api::types::EventDto;
-use crate::verdict::Verdict;
+use crate::verdict::{FilterReason, Verdict};
 
 /// The button's words.
 pub const LABEL: &str = "Not a false alarm";
@@ -65,6 +65,15 @@ impl Correction {
 /// Whether a user of `role` can say of `event` that it is no false alarm. The server decides again.
 pub fn is_offered(role: &str, event: &EventDto) -> bool {
     role == "admin" && Verdict::of(event).is_filtered()
+}
+
+/// Why saying so does not help for the next event like this one, and the words of the link to what does: for an event that was
+/// hidden because of an area the user has drawn.
+pub fn cause_text(event: &EventDto) -> Option<(&'static str, &'static str)> {
+    (Verdict::of(event) == Verdict::Filtered(FilterReason::NotWatched)).then_some((
+        "It was hidden because it moved only in an area that is set as not watched. The next event like this is hidden too, until that area is changed.",
+        "Change the area",
+    ))
 }
 
 /// Why it was not stored, as far as the user can do something about it.

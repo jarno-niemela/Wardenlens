@@ -37,6 +37,7 @@ fn mask(is_loading: bool, revision: u32, is_on: bool) -> MotionMaskDto {
         added: known.then(Vec::new),
         removed: known.then(Vec::new),
         locked: known.then(Vec::new),
+        not_watched: known.then(Vec::new),
         counts: CountsDto {
             since: Some(NOW),
             real: 0,
@@ -45,6 +46,7 @@ fn mask(is_loading: bool, revision: u32, is_on: bool) -> MotionMaskDto {
                 usual_motion: 0,
                 streak: 0,
                 light_change: 0,
+                not_watched: 0,
             },
         },
         progress: None,

@@ -1,8 +1,9 @@
 //! What a user may send, and what an edit does to the marks.
 
 use super::super::grid::{Cell, CellSet};
-use super::super::scene::union;
-use super::AreaMark::{Added, Locked, Removed};
+use super::super::picture::Mode;
+use super::super::scene::{block, union};
+use super::AreaMark::{Added, Locked, NotWatched, Removed};
 use super::*;
 
 fn cell(column: u8, row: u8) -> CellSet {
@@ -22,12 +23,18 @@ fn edit(marks: &[(AreaMark, CellSet)]) -> AreasEdit {
 
 #[test]
 fn cells_are_accepted_up_to_the_edges_and_each_mark_goes_to_its_own() {
-    let marks = [(Added, 0, 0), (Removed, 31, 0), (Locked, 31, 23)];
+    let marks = [
+        (Added, 0, 0),
+        (Removed, 31, 0),
+        (Locked, 31, 23),
+        (NotWatched, 0, 23),
+    ];
     let edit = AreasEdit::new(marks, FilterSwitch::Off).unwrap();
     let expected = AreasEdit {
         added: cell(0, 0),
         removed: cell(31, 0),
         locked: cell(31, 23),
+        not_watched: cell(0, 23),
         filter: FilterSwitch::Off,
         read_in: None,
     };
@@ -39,7 +46,7 @@ fn cells_are_accepted_up_to_the_edges_and_each_mark_goes_to_its_own() {
 #[test]
 fn a_cell_outside_the_grid_is_refused_by_its_numbers() {
     for (column, row) in [(32, 0), (0, 24), (256, 0), (0, 256), (u32::MAX, u32::MAX)] {
-        for mark in [Added, Removed, Locked] {
+        for mark in [Added, Removed, Locked, NotWatched] {
             let refused = AreasEdit::new([(Added, 1, 1), (mark, column, row)], FilterSwitch::On);
             let error = AreasEditError::OutsideGrid { column, row };
             assert_eq!(refused, Err(error));
@@ -52,8 +59,9 @@ fn a_cell_outside_the_grid_is_refused_by_its_numbers() {
 #[test]
 fn a_cell_that_comes_again_is_refused_and_told_apart() {
     let (column, row) = (31, 23);
-    for first in [Added, Removed, Locked] {
-        for second in [Added, Removed, Locked] {
+    let all = [Added, Removed, Locked, NotWatched];
+    for first in all {
+        for second in all {
             let marks = [(first, column, row), (first, 30, 23), (second, column, row)];
             let error = AreasEdit::new(marks, FilterSwitch::On).unwrap_err();
             let (expected, text) = if first == second {
@@ -92,6 +100,7 @@ fn an_edit_replaces_all_marks_and_counts() {
             (Added, cell(1, 1)),
             (Removed, cell(2, 2)),
             (Locked, cell(3, 3)),
+            (NotWatched, cell(4, 4)),
         ]),
         0,
     );
@@ -99,12 +108,14 @@ fn an_edit_replaces_all_marks_and_counts() {
         (Added, cell(3, 3)),
         (Removed, cell(1, 1)),
         (Locked, cell(2, 2)),
+        (NotWatched, cell(5, 5)),
     ]);
     second.filter = FilterSwitch::Off;
     areas.edit(&second, 0);
     assert_eq!(*areas.cells(Added), cell(3, 3));
     assert_eq!(*areas.cells(Removed), cell(1, 1));
     assert_eq!(*areas.cells(Locked), cell(2, 2));
+    assert_eq!(*areas.cells(NotWatched), cell(5, 5));
     assert_eq!((areas.revision(), areas.filter()), (2, FilterSwitch::Off));
 }
 
@@ -137,4 +148,47 @@ fn a_removal_later_than_now_counts_from_now() {
     assert_eq!(*areas.cells(Removed), cell(5, 5));
     areas.pass_to(45);
     assert!(areas.cells(Removed).is_empty());
+}
+
+/// A tenth of the 768 cells, rounded up, has to stay.
+#[test]
+fn at_least_77_cells_stay_watched() {
+    let first = |cells: u32| (0..cells).map(|n| (NotWatched, n % 32, n / 32));
+    let edit = AreasEdit::new(first(691), FilterSwitch::On).unwrap();
+    assert_eq!(edit.not_watched.len(), 691);
+    for (cells, watched) in [(692, 76), (768, 0)] {
+        let refused = AreasEdit::new(first(cells), FilterSwitch::On);
+        let error = AreasEditError::TooFewWatched { watched };
+        assert_eq!(refused, Err(error));
+        let text = format!("only {watched} cells are watched, and at least 77 have to be");
+        assert_eq!(error.to_string(), text);
+    }
+}
+
+/// `E = grow((learned - not watched) + added) - removed - locked - not watched`.
+#[test]
+fn what_was_learned_where_nobody_watches_ignores_nothing() {
+    let mut areas = UserAreas::default();
+    let learned = block(10, 10, 2, 1);
+    areas.add_new(Mode::Day, &learned);
+    assert_eq!(areas.effective(&learned), block(9, 9, 4, 3));
+    areas.edit(&edit(&[(NotWatched, block(11, 8, 9, 9))]), 0);
+    assert_eq!(
+        areas.effective(&learned),
+        block(9, 9, 2, 3),
+        "only of 10, 10"
+    );
+    assert_eq!(areas.new_cells(Mode::Day), cell(10, 10));
+    areas.edit(&edit(&[(NotWatched, learned)]), 0);
+    assert!(areas.effective(&learned).is_empty());
+    assert!(areas.new_cells(Mode::Day).is_empty());
+    areas.edit(&edit(&[(NotWatched, learned), (Added, cell(12, 10))]), 0);
+    let beside = block(11, 9, 3, 3).difference(&cell(11, 10));
+    assert_eq!(
+        areas.effective(&learned),
+        beside,
+        "an added area still grows"
+    );
+    areas.edit(&edit(&[]), 0);
+    assert_eq!(areas.effective(&learned), block(9, 9, 4, 3), "as before");
 }

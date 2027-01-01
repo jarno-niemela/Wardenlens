@@ -79,7 +79,7 @@ pub(in crate::motion) fn hits(frames: &[CellSet]) -> Vec<Hits> {
         tracker.observe(number, cells);
         let frame = ValidFrame::for_test(*cells, false, tracker.blobs(), tracker.joined());
         let at = u16::try_from(number % u64::from(SLOT_FRAMES)).unwrap();
-        slot.observe(number, &frame, at / 50);
+        slot.observe(number, &frame, at / 50, &QUIET);
         slot.end_tracks(tracker.ended(), number);
         if at + 1 == SLOT_FRAMES {
             slots.push(slot.finish().hits);

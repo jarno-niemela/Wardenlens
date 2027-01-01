@@ -55,7 +55,7 @@ pub(crate) fn judged(e: Event, verdict: Verdict) -> Event {
 }
 
 /// Every verdict, with the two fields of its JSON.
-pub(crate) const VERDICTS: [(Verdict, &str, Option<&str>); 6] = [
+pub(crate) const VERDICTS: [(Verdict, &str, Option<&str>); 7] = [
     (Verdict::None, "none", None),
     (Verdict::Pending, "pending", None),
     (Verdict::Real, "real", None),
@@ -73,6 +73,11 @@ pub(crate) const VERDICTS: [(Verdict, &str, Option<&str>); 6] = [
         Verdict::Filtered(FilterReason::LightChange),
         "filtered",
         Some("light_change"),
+    ),
+    (
+        Verdict::Filtered(FilterReason::NotWatched),
+        "filtered",
+        Some("not_watched"),
     ),
 ];
 

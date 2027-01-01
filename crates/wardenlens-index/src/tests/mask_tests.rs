@@ -118,7 +118,7 @@ fn a_build_of_an_older_version_refuses_a_version_9_index_and_leaves_it_alone() {
     for older in [7, 8] {
         let err = Index::open_with(&f.path, &MIGRATIONS[..older], || {}).unwrap_err();
         assert!(
-            matches!(err, IndexError::SchemaTooNew { found: 10, supported }
+            matches!(err, IndexError::SchemaTooNew { found: 11, supported }
                 if usize::try_from(supported) == Ok(older)),
             "{err:?}"
         );

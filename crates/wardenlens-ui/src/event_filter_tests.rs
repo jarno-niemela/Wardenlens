@@ -36,6 +36,7 @@ pub(super) fn mask() -> MotionMaskDto {
         added: Some(vec![Cell([0, 0]), Cell([31, 23])]),
         removed: Some(vec![Cell([5, 6])]),
         locked: Some(vec![Cell([7, 8])]),
+        not_watched: Some(vec![Cell([9, 20]), Cell([10, 20])]),
         counts: CountsDto {
             since: Some(NOW),
             real: 1,
@@ -44,6 +45,7 @@ pub(super) fn mask() -> MotionMaskDto {
                 usual_motion: 3,
                 streak: 4,
                 light_change: 5,
+                not_watched: 6,
             },
         },
         progress: Some(ProgressDto {
@@ -76,6 +78,7 @@ fn unknown(state: MaskState) -> MotionMaskDto {
         added: None,
         removed: None,
         locked: None,
+        not_watched: None,
         progress: None,
         ..mask()
     }
@@ -178,11 +181,12 @@ fn a_press_sends_the_other_position_and_everything_else_as_it_was_read() {
         added: vec![Cell([0, 0]), Cell([31, 23])],
         removed: vec![Cell([5, 6])],
         locked: vec![Cell([7, 8])],
+        not_watched: vec![Cell([9, 20]), Cell([10, 20])],
     };
     assert_eq!(page.press(), Some(expected.clone()));
     assert_eq!(
         serde_json::to_string(&expected).unwrap(),
-        r#"{"revision":"4-7","read_in_block":3,"filter":false,"added":[[0,0],[31,23]],"removed":[[5,6]],"locked":[[7,8]]}"#
+        r#"{"revision":"4-7","read_in_block":3,"filter":false,"added":[[0,0],[31,23]],"removed":[[5,6]],"locked":[[7,8]],"not_watched":[[9,20],[10,20]]}"#
     );
     // On its way: the switch has not moved, and neither a press nor a read comes in between.
     assert_eq!((page.change_name(), page.is_on()), ("saving", Some(true)));
@@ -212,13 +216,14 @@ fn a_press_sends_the_other_position_and_everything_else_as_it_was_read() {
 
 #[test]
 fn a_switch_that_is_not_known_cannot_be_pressed() {
-    let missing: [fn(&mut MotionMaskDto); 6] = [
+    let missing: [fn(&mut MotionMaskDto); 7] = [
         |m| m.revision = None,
         |m| m.read_in_block = None,
         |m| m.filter = None,
         |m| m.added = None,
         |m| m.removed = None,
         |m| m.locked = None,
+        |m| m.not_watched = None,
     ];
     for forget in missing {
         let mut answer = mask();

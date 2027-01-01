@@ -104,7 +104,8 @@ mod track_tests;
 pub use activity::{Activity, KeptReport, LightStep, Report, StepCause, ValidFrame};
 pub use analyser::{Analyser, Detector, MotionAnalyser, Pending};
 pub use areas::{
-    AREAS_BYTES, AreaMark, AreasBytesError, AreasEdit, AreasEditError, FilterSwitch, UserAreas,
+    AREAS_BYTES, AREAS_BYTES_NOT_WATCHED, AreaMark, AreasBytesError, AreasEdit, AreasEditError,
+    FilterSwitch, UserAreas,
 };
 pub use average::Average;
 pub use census::Census;

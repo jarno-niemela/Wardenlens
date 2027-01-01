@@ -102,6 +102,7 @@ async fn the_switch_of_the_page_needs_an_admin_the_token_and_the_newest_revision
     let edit = json!({
         "revision": page["revision"], "read_in_block": page["read_in_block"], "filter": false,
         "added": page["added"], "removed": page["removed"], "locked": page["locked"],
+        "not_watched": page["not_watched"],
     });
     let refusals = [
         (viewer.write(Some(&viewer.csrf), &edit).await, "forbidden"),

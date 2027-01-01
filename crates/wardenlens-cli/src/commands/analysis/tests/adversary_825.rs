@@ -53,6 +53,7 @@ async fn results(labels: &Value) -> Vec<(String, String)> {
         labels: Some(write(dir.path(), "labels", labels.to_string().as_bytes())),
         masks: Some(masks),
         save_masks: None,
+        areas: None,
     };
     let list = format!("door {START} {}\n", file.path.display());
     let plan = Plan::new(&args, file_list(list.as_bytes()).unwrap()).unwrap();
@@ -119,7 +120,7 @@ async fn an_event_whose_time_two_files_show_is_not_filtered() {
     let stop = Arc::new(AtomicBool::new(false));
     let mut player = Player::new(pictures(dir.path(), ""), stop);
     let files = [before, after];
-    let found = judge(&mut player, learned(), "door", &files, event(60, 62)).await;
+    let found = judge(&mut player, learned(), None, "door", &files, event(60, 62)).await;
     assert_eq!(found.unwrap(), Err(Unjudged::Lost(Cause::Overlap)));
 }
 
@@ -173,14 +174,14 @@ async fn a_missing_file_before_a_damaged_one_is_not_the_cause() {
         let stop = Arc::new(AtomicBool::new(false));
         let mut player = Player::new(pictures(dir.path(), ""), stop);
         let files = [damaged.clone(), last.clone()];
-        let found = judge(&mut player, learned(), "door", &files, event(20, 22)).await;
+        let found = judge(&mut player, learned(), None, "door", &files, event(20, 22)).await;
         found.unwrap()
     };
     assert!(matches!(alone, Err(Unjudged::Lost(_))), "{alone:?}");
     let stop = Arc::new(AtomicBool::new(false));
     let mut player = Player::new(pictures(dir.path(), ""), stop);
     let files = [missing, damaged, last];
-    let found = judge(&mut player, learned(), "door", &files, event(20, 22)).await;
+    let found = judge(&mut player, learned(), None, "door", &files, event(20, 22)).await;
     assert_eq!(found.unwrap(), alone);
 }
 
@@ -245,7 +246,7 @@ fn a_kept_mask_may_judge_exactly_what_the_learned_one_may() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("masks");
     let events = [event(2000, 2002), event(9000, 9100), event(9050, 9051)];
-    let mut lessons = Lessons::new(&events, true);
+    let mut lessons = Lessons::new(&events, true, None);
     for frame in 0..60_000 {
         let at = START + i64::try_from(frame).unwrap() * 200;
         lessons.observe(&report(frame, &[]), at);

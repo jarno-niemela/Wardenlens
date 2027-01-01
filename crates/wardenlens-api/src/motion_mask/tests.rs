@@ -24,7 +24,7 @@ use crate::token::Token;
 use crate::with_motion_masks;
 
 const PATH: &str = "/api/v1/cameras/cam-a/motion-mask";
-pub(crate) const OK_BODY: &str = r#"{"revision":"4-7","read_in_block":90,"filter":false,"added":[[0,0],[31,23]],"removed":[[5,6]],"locked":[[7,8]]}"#;
+pub(crate) const OK_BODY: &str = r#"{"revision":"4-7","read_in_block":90,"filter":false,"added":[[0,0],[31,23]],"removed":[[5,6]],"locked":[[7,8]],"not_watched":[[9,20],[10,20]]}"#;
 
 /// Answers with `answer` and remembers what it was asked.
 #[derive(Clone)]
@@ -80,6 +80,8 @@ fn marks() -> AreasEdit {
         (AreaMark::Added, 31, 23),
         (AreaMark::Removed, 5, 6),
         (AreaMark::Locked, 7, 8),
+        (AreaMark::NotWatched, 9, 20),
+        (AreaMark::NotWatched, 10, 20),
     ];
     AreasEdit::new(marks, FilterSwitch::Off).unwrap()
 }
@@ -110,7 +112,7 @@ pub(crate) fn view() -> MaskView {
         counts: VerdictCounts {
             real: 1,
             none: 2,
-            filtered: [3, 4, 5],
+            filtered: [3, 4, 5, 6],
         },
         counts_since: Some(Timestamp::from_unix_millis(1_768_478_400_123)),
         progress: Some(LearningProgress {
@@ -194,8 +196,8 @@ async fn a_viewer_reads_the_whole_mask() {
             "infrared": [{"cells": [[3, 4]], "new": false}],
         },
         "revision": "4-8", "view": "4", "read_in_block": 91, "filter": false,
-        "added": [[0, 0], [31, 23]], "removed": [[5, 6]], "locked": [[7, 8]],
-        "counts": {"since": 1_768_478_400_123_i64, "real": 1, "none": 2, "filtered": {"usual_motion": 3, "streak": 4, "light_change": 5}},
+        "added": [[0, 0], [31, 23]], "removed": [[5, 6]], "locked": [[7, 8]], "not_watched": [[9, 20], [10, 20]],
+        "counts": {"since": 1_768_478_400_123_i64, "real": 1, "none": 2, "filtered": {"usual_motion": 3, "streak": 4, "light_change": 5, "not_watched": 6}},
         "progress": {
             "blocks": 91, "hours": 7, "slots": 11,
             "day": {"learned_cells": 3, "moved_cells": 12, "most_hours": 336},
@@ -288,8 +290,7 @@ async fn an_admin_replaces_the_areas_and_gets_the_mask_as_it_is_then() {
     };
     assert_eq!(masks.edits(), [("cam-a".to_owned(), expected)]);
 
-    let on =
-        r#"{"revision":"4-0","read_in_block":0,"filter":true,"added":[],"removed":[],"locked":[]}"#;
+    let on = r#"{"revision":"4-0","read_in_block":0,"filter":true,"added":[],"removed":[],"locked":[],"not_watched":[]}"#;
     assert_eq!(put(&app, &admin, on).await.0, StatusCode::OK);
     let none = AreasEdit::new([], FilterSwitch::On).unwrap().read_in(0);
     assert_eq!(masks.edits()[1].1.areas, none);
@@ -341,6 +342,7 @@ async fn every_other_body_is_400_and_changes_nothing() {
         "added",
         "removed",
         "locked",
+        "not_watched",
     ] {
         bodies.push(with(field, None));
         bodies.push(with(field, Some(Value::Null)));
@@ -367,6 +369,11 @@ async fn every_other_body_is_400_and_changes_nothing() {
         ("added", json!([[7, 8]])),
         ("removed", json!([[7, 8]])),
         ("added", json!([[5, 6]])),
+        ("not_watched", json!([[32, 0]])),
+        ("not_watched", json!([[1, 1], [1, 1]])),
+        ("not_watched", json!([[7, 8]])),
+        // 76 cells are left that are watched.
+        ("not_watched", json!(after(76))),
     ];
     bodies.extend(wrong.map(|(field, value)| with(field, Some(value))));
     for body in bodies {
@@ -375,6 +382,27 @@ async fn every_other_body_is_400_and_changes_nothing() {
         assert_eq!(got, expected, "{body}");
     }
     assert_eq!(masks.edits(), []);
+}
+
+/// All cells but the first `watched`.
+fn after(watched: usize) -> Vec<[u32; 2]> {
+    let all = (0..24).flat_map(|row| (0..32).map(move |column| [column, row]));
+    all.skip(watched).collect()
+}
+
+/// A tenth of the picture is the least that has to stay.
+#[tokio::test]
+async fn all_but_77_cells_can_be_not_watched() {
+    let masks = FakeMasks::new(Ok(view()));
+    let (app, admin, _) = app(Some(&masks));
+    let most = json!({
+        "revision": "4-7", "read_in_block": 90, "filter": true,
+        "added": [], "removed": [], "locked": [], "not_watched": after(77),
+    });
+    let got = put(&app, &admin, most.to_string()).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.2);
+    let edits = masks.edits();
+    assert_eq!(edits[0].1.areas.cells(AreaMark::NotWatched).len(), 691);
 }
 
 #[tokio::test]
@@ -386,7 +414,7 @@ async fn a_body_may_be_16_kib_and_every_cell_fits() {
         .flat_map(|row| (0..32).map(move |column| [column, row]))
         .collect();
     let mut body = with("added", Some(json!(all)));
-    for field in ["removed", "locked"] {
+    for field in ["removed", "locked", "not_watched"] {
         let mut value: Value = serde_json::from_str(&body).unwrap();
         value[field] = json!([]);
         body = value.to_string();

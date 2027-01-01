@@ -638,6 +638,7 @@ async fn changes_for_an_earlier_view_of_the_camera_cannot_be_saved() {
             eval(f, "['filter-editor-newer', 'filter-editor-go-on'].map((id) => document.getElementById(id) !== null)").await,
             json!([true, false])
         );
+        assert_eq!(eval(f, "document.getElementById('filter-editor-newer').closest('[role=group]').getAttribute('aria-label')").await, "Another view of the camera");
         assert_eq!(eval(f, "document.getElementById('filter-editor-save').getAttribute('aria-disabled')").await, "true");
         press(f, "#filter-editor-newer").await;
         wait(f, &format!("{DIRTY} === 'false' && {FOCUSED} === 'filter-mask-surface'")).await;

@@ -588,6 +588,7 @@ a.event-link:hover { background: var(--bg); }
 .event-review[hidden] { display: none; }
 .event-review-text { margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
 .event-review button[aria-disabled="true"] { opacity: 0.6; cursor: progress; }
+.event-review-cause { flex-basis: 100%; margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
 .event-mask { display: inline-flex; align-items: center; min-height: 2.75rem; color: inherit; }
 .recent-sentinel { height: 1px; }
 .recent-tail { display: flex; flex-direction: column; align-items: center; gap: 0.5rem; }
@@ -890,6 +891,7 @@ a.event-link:hover { background: var(--bg); }
 .mask-pattern[data-kind="added"] { color: #5ce1ff; }
 .mask-pattern[data-kind="removed"] { color: #fff; }
 .mask-pattern[data-kind="locked"] { color: #ff8ad8; }
+.mask-pattern[data-kind="not_watched"] { color: #b9a9ff; }
 .mask-pattern rect { fill: currentColor; fill-opacity: 0.12; }
 .mask-pattern path { fill: none; stroke-linecap: round; }
 .mask-line-edge { stroke: #000; stroke-width: 2; stroke-opacity: 0.5; }

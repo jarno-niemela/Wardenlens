@@ -100,14 +100,17 @@ impl SeededMask {
             Mode::Day => self.learned_by_day,
             Mode::Infrared => self.learned_in_infrared,
         };
+        let not_watched = areas.cells(AreaMark::NotWatched);
         let ignored = learned
+            .difference(not_watched)
             .union(areas.cells(AreaMark::Added))
             .grown()
             .difference(areas.cells(AreaMark::Removed))
-            .difference(areas.cells(AreaMark::Locked));
+            .difference(areas.cells(AreaMark::Locked))
+            .difference(not_watched);
         match ignored.len() {
-            0 => MaskEffect::Learning,
-            1..=192 => MaskEffect::Active,
+            0 if not_watched.is_empty() => MaskEffect::Learning,
+            0..=192 => MaskEffect::Active,
             _ => MaskEffect::TooLarge,
         }
     }

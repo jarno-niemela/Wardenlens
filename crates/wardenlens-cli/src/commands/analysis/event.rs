@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use wardenlens_core::events::{EventId, EventSource, EventSources, OpenTimes, Verdict};
 use wardenlens_core::motion::{
-    ANALYSIS_DELAY_MS, Activity, Finding, Judgement, MotionJudge, MotionMask, RaisedBy, Report,
-    Sensitivity,
+    ANALYSIS_DELAY_MS, Activity, AreasEdit, Finding, Judgement, MotionJudge, MotionMask, RaisedBy,
+    Report, Sensitivity,
 };
 
 use super::RunError;
@@ -79,7 +79,7 @@ impl Unjudged {
     }
 }
 
-/// Judges one event. `mask` is a learned mask as the index stores it, `files` are those of the camera in the order of time,
+/// Judges one event. `mask` is a learned mask as the index stores it, `areas` are what the user has drawn, if he has, `files` are those of the camera in the order of time,
 /// and `name` is for the log. Only the files around the event are read. If two of them show the same time, nobody knows which one the
 /// event was in, and it is not judged.
 ///
@@ -87,7 +87,7 @@ impl Unjudged {
 ///
 /// **What the service does and this does not** (#897 has to see to it):
 ///
-/// - The areas that the user has drawn are not known here. While a camera has any that cannot be applied, the service filters nothing.
+/// - While a camera has areas that cannot be read, the service filters nothing. Whoever calls this must not either.
 /// - The mask of the service has learned from the sub stream. A recording is the main stream, which can show another part of the scene and
 ///   has other noise.
 /// - Each frame is analysed on the task that calls this, so it needs a thread of its own, not one that serves requests.
@@ -99,11 +99,15 @@ impl Unjudged {
 pub(crate) async fn judge(
     player: &mut Player,
     mask: &[u8],
+    areas: Option<&AreasEdit>,
     name: &str,
     files: &[Segment],
     event: EventTime,
 ) -> Result<Result<Judged, Unjudged>, RunError> {
-    let mask = MotionMask::from_bytes(mask)?;
+    let mut mask = MotionMask::from_bytes(mask)?;
+    if let Some(areas) = areas {
+        mask.edit_areas(areas);
+    }
     let window = Window {
         from: event.start.saturating_sub(LEAD_IN_MS),
         until: event.needs().1.saturating_add(TAIL_MS),

@@ -373,7 +373,8 @@
               null,
               "usual_motion",
               "streak",
-              "light_change"
+              "light_change",
+              "not_watched"
             ],
             "type": [
               "string",
@@ -501,6 +502,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "not_watched": {
+            "description": "Something moved only where the user does not watch.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "streak": {
             "format": "int64",
             "minimum": 0,
@@ -515,7 +522,8 @@
         "required": [
           "usual_motion",
           "streak",
-          "light_change"
+          "light_change",
+          "not_watched"
         ],
         "type": "object"
       },
@@ -814,7 +822,7 @@
         "type": "object"
       },
       "MaskStateDto": {
-        "description": "What the mask does with the events of the camera now. Only `active` filters usual motion. Where several hold, the first in this\norder is told: `loading`, `areas_unreadable`, `not_analysed`, `off`, `too_large`, `learning`, `active`. `filter` is told\nbeside it, so a filter that is off is known while nothing is analysed too.",
+        "description": "What the mask does with the events of the camera now. Only `active` filters events. Where several hold, the first in this\norder is told: `loading`, `areas_unreadable`, `not_analysed`, `off`, `too_large`, `learning`, `active`. `filter` is told\nbeside it, so a filter that is off is known while nothing is analysed too.",
         "enum": [
           "loading",
           "areas_unreadable",
@@ -849,7 +857,7 @@
             "type": "integer"
           },
           "moved_cells": {
-            "description": "Cells that are neither learned nor removed nor locked and had an hour with motion in the last 14 days of video.",
+            "description": "Cells that are neither learned nor removed, locked or not watched and had an hour with motion in the last 14 days of video.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -941,6 +949,16 @@
               }
             ]
           },
+          "not_watched": {
+            "description": "Whatever moves only here filters its event, a person too. It is not learned from, and recording goes on.",
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "progress": {
             "oneOf": [
               {
@@ -1009,6 +1027,7 @@
           "added",
           "removed",
           "locked",
+          "not_watched",
           "counts",
           "progress"
         ],
@@ -1016,7 +1035,7 @@
       },
       "MotionMaskRequest": {
         "additionalProperties": false,
-        "description": "The areas and the switch that replace those of the camera. A cell can be listed once in all three lists.",
+        "description": "The areas and the switch that replace those of the camera. A cell can be listed once in all four lists.",
         "properties": {
           "added": {
             "items": {
@@ -1029,6 +1048,13 @@
             "type": "boolean"
           },
           "locked": {
+            "items": {
+              "$ref": "#/components/schemas/CellDto"
+            },
+            "type": "array"
+          },
+          "not_watched": {
+            "description": "At least 77 of the 768 cells have to stay watched.",
             "items": {
               "$ref": "#/components/schemas/CellDto"
             },
@@ -1057,7 +1083,8 @@
           "filter",
           "added",
           "removed",
-          "locked"
+          "locked",
+          "not_watched"
         ],
         "type": "object"
       },
@@ -2403,7 +2430,7 @@
                 }
               }
             },
-            "description": "A malformed id or body, or a cell that is outside the grid, listed twice or in two lists"
+            "description": "A malformed id or body, a cell that is outside the grid, listed twice or in two lists, or fewer than 77 cells that are watched"
           },
           "401": {
             "content": {

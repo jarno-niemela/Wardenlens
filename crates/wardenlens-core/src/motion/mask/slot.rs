@@ -239,8 +239,16 @@ impl Slot {
         *self.blockers = Blockers::NONE;
     }
 
-    /// Adds a frame that lies in window number `window`.
-    pub(super) fn observe(&mut self, number: u64, frame: &ValidFrame<'_>, window: u16) {
+    /// Adds a frame that lies in window number `window`. Cells that are `not_watched` are not
+    /// hit, and what hits the others is as large as its watched part. But whether something only
+    /// passes is seen on all of it.
+    pub(super) fn observe(
+        &mut self,
+        number: u64,
+        frame: &ValidFrame<'_>,
+        window: u16,
+        not_watched: &CellSet,
+    ) {
         for join in frame.joined() {
             self.join(*join);
         }
@@ -264,7 +272,9 @@ impl Slot {
                 track.cells.add(blob.cells());
                 if !frame.is_settling() {
                     let window = 1_u32.checked_shl(u32::from(window)).unwrap_or(0);
-                    for cell in blob.cells().iter() {
+                    let watched = blob.cells().difference(not_watched);
+                    let size = u8::try_from(watched.len()).unwrap_or(u8::MAX);
+                    for cell in watched.iter() {
                         track.marks.mark(cell, window, size);
                     }
                 }
