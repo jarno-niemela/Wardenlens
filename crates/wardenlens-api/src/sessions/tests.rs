@@ -26,6 +26,9 @@ use wardenlens_core::session::{
 };
 use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
+use wardenlens_core::user_change::{
+    Actor, OwnPassword, UserChange, UserChangeError, UserChangeOutcome, UserRef,
+};
 
 use super::{SessionConfig, SessionService, routes_shared};
 use crate::password::{Cost, PasswordCodec};
@@ -64,10 +67,46 @@ struct Db {
     find_session_error: Option<AuthStoreError>,
     /// `UserStore::find` fails with this.
     find_user_error: Option<AuthStoreError>,
+    /// `UserStore::list` calls: the share of callers who are not known yet.
+    plain_lists: u32,
     /// `SessionStore::find` calls, and `find_authenticated` calls (#490: a re-validation asks
     /// through the authenticated share).
     plain_finds: u32,
     authenticated_finds: u32,
+    /// `SessionStore::count_active` fails.
+    fail_count: bool,
+    /// `UserAdmin::add` and `UserAdmin::change` of an admin fail with this.
+    add_error: Option<AddUserError>,
+    change_error: Option<UserChangeError>,
+    /// When set, both wait for it.
+    change_latch: Option<Arc<Notify>>,
+}
+
+impl Db {
+    /// The admin whose live session `actor` is.
+    fn acting_admin(&self, actor: &Actor, now: UnixMs) -> Option<UserId> {
+        let Actor::Session(digest) = actor else {
+            return None;
+        };
+        let alive = |s: &&SessionRecord| s.digest.ct_eq(digest) && !s.has_ended(now);
+        let id = self.sessions.iter().find(alive)?.user_id;
+        let admin = |u: &UserRecord| u.id == id && !u.disabled && u.role == Role::Admin;
+        self.users.iter().any(admin).then_some(id)
+    }
+}
+
+/// A new password as the index stores it.
+trait SetPassword {
+    fn set_password(&mut self, hash: &PasswordHash, must_change: bool, now: UnixMs);
+}
+
+impl SetPassword for UserRecord {
+    fn set_password(&mut self, hash: &PasswordHash, must_change: bool, now: UnixMs) {
+        self.password_hash = hash.clone();
+        self.must_change_password = must_change;
+        let next = UnixMs::new(self.password_changed_at.as_i64().saturating_add(1)).unwrap();
+        self.password_changed_at = now.max(next);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -97,6 +136,7 @@ impl Fake {
                 disabled: false,
                 created_at: UnixMs::new(T0).unwrap(),
                 password_changed_at: UnixMs::new(T0).unwrap(),
+                must_change_password: false,
                 preferences: UiPreferences::default(),
             });
         });
@@ -106,6 +146,13 @@ impl Fake {
             return Err(e);
         }
         Ok(self.with(|db| db.sessions.iter().find(|s| s.digest.ct_eq(d)).cloned()))
+    }
+    async fn wait_for_change_latch(&self) {
+        let latch = self.with(|d| d.change_latch.clone());
+        if let Some(latch) = latch {
+            self.reached.notify_one();
+            latch.notified().await;
+        }
     }
     fn sessions(&self) -> usize {
         self.with(|d| d.sessions.len())
@@ -118,6 +165,10 @@ impl Fake {
 )]
 impl UserStore for Fake {
     async fn list(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
+        self.with(|d| d.plain_lists = d.plain_lists.saturating_add(1));
+        self.list_authenticated().await
+    }
+    async fn list_authenticated(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
         if let Some(latch) = &self.list_latch {
             self.reached.notify_one();
             latch.notified().await;
@@ -139,9 +190,16 @@ impl UserStore for Fake {
     }
     async fn set_preferences(
         &self,
+        by: &SessionDigest,
         id: UserId,
         p: &UiPreferences,
+        now: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
+        // The store's own rule: the live session of this user.
+        let is_own = |s: &SessionRecord| s.digest.ct_eq(by) && s.user_id == id && !s.has_ended(now);
+        if !self.with(|d| d.sessions.iter().any(is_own)) {
+            return Ok(ChangeOutcome::NotFound);
+        }
         Ok(
             self.with(|d| match d.users.iter_mut().find(|u| u.id == id) {
                 Some(u) => {
@@ -159,16 +217,109 @@ impl UserStore for Fake {
     reason = "an in-memory fake of an async port"
 )]
 impl UserAdmin for Fake {
-    async fn add(&self, _: &NewUser) -> Result<wardenlens_core::user::UserId, AddUserError> {
-        Err(AddUserError::Full)
+    async fn add(&self, actor: &Actor, user: &NewUser) -> Result<UserId, AddUserError> {
+        self.wait_for_change_latch().await;
+        self.with(|d| {
+            d.acting_admin(actor, user.now)
+                .ok_or(AddUserError::ActorRefused)?;
+            if let Some(e) = d.add_error {
+                return Err(e);
+            }
+            if d.users.iter().any(|u| u.name == user.name) {
+                return Err(AddUserError::NameTaken);
+            }
+            let id = UserId::new(i64::try_from(d.users.len().saturating_add(1)).unwrap()).unwrap();
+            d.users.push(UserRecord {
+                id,
+                name: user.name.clone(),
+                role: user.role,
+                password_hash: user.password_hash.clone(),
+                disabled: false,
+                created_at: user.now,
+                password_changed_at: user.now,
+                must_change_password: user.password_origin.must_change(),
+                preferences: UiPreferences::default(),
+            });
+            Ok(id)
+        })
     }
-    async fn set_password(
+    /// Like the index, but for the last admin, which only [`Db::change_error`] refuses.
+    async fn change(
         &self,
-        _: &Username,
-        _: &PasswordHash,
-        _: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
+        actor: &Actor,
+        user: &UserRef,
+        change: &UserChange,
+        now: UnixMs,
+    ) -> Result<UserChangeOutcome, UserChangeError> {
+        self.wait_for_change_latch().await;
+        self.with(|d| {
+            let by = d
+                .acting_admin(actor, now)
+                .ok_or(UserChangeError::ActorRefused)?;
+            if let Some(e) = d.change_error {
+                return Err(e);
+            }
+            let at = d.users.iter().position(|u| match user {
+                UserRef::Id(id) => u.id == *id,
+                UserRef::Name(name) => u.name == *name,
+            });
+            let Some(at) = at else {
+                return Ok(UserChangeOutcome::NotFound);
+            };
+            let id = d.users[at].id;
+            if id == by {
+                return Err(UserChangeError::OwnAccount);
+            }
+            let u = &mut d.users[at];
+            let same = match change {
+                UserChange::Role(role) => std::mem::replace(&mut u.role, *role) == *role,
+                UserChange::Enable => !std::mem::replace(&mut u.disabled, false),
+                UserChange::Disable => std::mem::replace(&mut u.disabled, true),
+                UserChange::Delete => {
+                    d.users.remove(at);
+                    false
+                }
+                UserChange::Password { hash, origin } => {
+                    u.set_password(hash, origin.must_change(), now);
+                    false
+                }
+            };
+            if same {
+                return Ok(UserChangeOutcome::Same);
+            }
+            if !matches!(change, UserChange::Enable) {
+                d.sessions.retain(|s| s.user_id != id);
+            }
+            Ok(UserChangeOutcome::Changed)
+        })
+    }
+    async fn change_own_password(
+        &self,
+        session: &SessionDigest,
+        new: &OwnPassword,
+        now: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        self.with(|d| {
+            if d.fail_insert {
+                return Err(AuthStoreError::Busy);
+            }
+            let id = new.session.user_id;
+            let own =
+                |s: &SessionRecord| s.digest.ct_eq(session) && s.user_id == id && !s.has_ended(now);
+            let alive = d.sessions.iter().any(own);
+            let user = d.users.iter_mut().find(|u| {
+                u.id == id
+                    && !u.disabled
+                    && u.password_changed_at == new.expected_password_changed_at
+            });
+            let (true, Some(u)) = (alive, user) else {
+                return Ok(InsertOutcome::UserChanged);
+            };
+            u.set_password(&new.hash, false, now);
+            d.sessions.retain(|s| s.user_id != id);
+            d.sessions.push(new.session.clone());
+            Ok(InsertOutcome::Inserted)
+        })
     }
     /// Like the index: only while the stored hash is `old`; the timestamp and sessions are kept.
     async fn rehash_password(
@@ -197,15 +348,6 @@ impl UserAdmin for Fake {
                 None => ChangeOutcome::NotFound,
             }
         }))
-    }
-    async fn set_role(&self, _: &Username, _: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn disable(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn delete(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
     }
 }
 
@@ -280,6 +422,19 @@ impl SessionStore for Fake {
             }
         });
         Ok(())
+    }
+    async fn count_active(&self, now: UnixMs) -> Result<Vec<(UserId, u32)>, AuthStoreError> {
+        if self.with(|d| d.fail_count) {
+            return Err(AuthStoreError::Busy);
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        self.with(|d| {
+            for s in d.sessions.iter().filter(|s| !s.has_ended(now)) {
+                let n: &mut u32 = counts.entry(s.user_id).or_default();
+                *n = n.saturating_add(1);
+            }
+        });
+        Ok(counts.into_iter().collect())
     }
     async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
@@ -490,6 +645,7 @@ mod admission;
 mod adv_919_r1;
 mod adversary_446;
 mod capabilities_570;
+mod confirm_879;
 mod early_refusals_919;
 mod lasting_877;
 mod layer_293;
@@ -497,6 +653,7 @@ mod layer_293_adv_r2;
 mod live_301;
 mod mask_831;
 mod revalidate_490;
+mod users_879;
 mod verdict_841;
 
 #[tokio::test]
@@ -623,6 +780,7 @@ async fn every_login_failure_cause_runs_exactly_one_verification() {
             disabled: false,
             created_at: UnixMs::new(T0).unwrap(),
             password_changed_at: UnixMs::new(T0).unwrap(),
+            must_change_password: false,
             preferences: UiPreferences::default(),
         });
     });
@@ -1483,7 +1641,7 @@ async fn get_session_without_a_usable_credential_is_the_bare_401_and_clears_noth
 const CLEARING: &str = "__Host-wl_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0";
 
 #[tokio::test]
-async fn an_ended_session_is_a_401_that_clears_the_cookie() {
+async fn an_ended_session_is_a_401_that_keeps_the_cookie() {
     let h = harness();
     let l = log_in(&h, "alice").await;
     let get = |l: &Login| with_session(req(Method::GET, "/api/v1/session"), l);
@@ -1493,7 +1651,7 @@ async fn an_ended_session_is_a_401_that_clears_the_cookie() {
     h.clock.0.store(T0 + 43_200_000 * 2, Ordering::SeqCst);
     let resp = send(&h, get(&l)).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(set_cookies(&resp), vec![CLEARING]);
+    assert_eq!(set_cookies(&resp), Vec::<String>::new());
     // An unknown (revoked) session is the same.
     let ghost = Login {
         cookie_value: SessionId::from_bytes([1; 32]).expose_cookie_value(),
@@ -1501,7 +1659,7 @@ async fn an_ended_session_is_a_401_that_clears_the_cookie() {
     };
     let resp = send(&h, get(&ghost)).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(set_cookies(&resp), vec![CLEARING]);
+    assert_eq!(set_cookies(&resp), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1531,7 +1689,7 @@ async fn a_disabled_user_loses_the_session_at_once() {
     h.fake.with(|d| d.users[0].disabled = true);
     let resp = send(&h, with_session(req(Method::GET, "/api/v1/session"), &l)).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(set_cookies(&resp), vec![CLEARING]);
+    assert_eq!(set_cookies(&resp), Vec::<String>::new());
 }
 
 #[tokio::test]

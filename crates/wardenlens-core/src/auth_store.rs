@@ -9,6 +9,9 @@ use crate::preferences::UiPreferences;
 use crate::session::{InsertOutcome, LoginInsert, SessionDigest, SessionRecord, SessionUse};
 use crate::time::UnixMs;
 use crate::user::{MAX_USERS, PasswordHash, Role, UserId, UserRecord, Username};
+use crate::user_change::{
+    Actor, OwnPassword, PasswordOrigin, UserChange, UserChangeError, UserChangeOutcome, UserRef,
+};
 
 /// A stored row could not be turned into a value. The row is not used and no default is
 /// substituted.
@@ -66,6 +69,9 @@ impl std::error::Error for AuthStoreError {}
 /// Why [`UserAdmin::add`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddUserError {
+    /// The session is over, its user is disabled or no admin any more, or the actor is a token;
+    /// nothing was written.
+    ActorRefused,
     /// A user with this name exists; nothing was written.
     NameTaken,
     /// The store holds [`MAX_USERS`] users; nothing was written.
@@ -77,6 +83,7 @@ pub enum AddUserError {
 impl fmt::Display for AddUserError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ActorRefused => f.write_str("the caller may not add users (any more)"),
             Self::NameTaken => f.write_str("a user with this name already exists"),
             Self::Full => write!(f, "the store holds {MAX_USERS} users"),
             Self::Store(e) => e.fmt(f),
@@ -86,7 +93,7 @@ impl fmt::Display for AddUserError {
 
 impl std::error::Error for AddUserError {}
 
-/// What a change to an existing user found.
+/// What a rehash or a change of the preferences found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeOutcome {
     /// The user existed and was changed.
@@ -104,6 +111,8 @@ pub struct NewUser {
     pub role: Role,
     /// The PHC string.
     pub password_hash: PasswordHash,
+    /// Whether the user has to change the password at the first login.
+    pub password_origin: PasswordOrigin,
     /// Creation time (also the first `password_changed_at`).
     pub now: UnixMs,
 }
@@ -116,6 +125,18 @@ pub trait UserStore {
     /// [`AuthStoreError`] when the store fails or a row is corrupt.
     fn list(&self) -> impl Future<Output = Result<Vec<UserRecord>, AuthStoreError>> + Send;
 
+    /// [`list`](Self::list) for a caller who **has already authenticated** (the list of users of an
+    /// admin). The default is `list`; an adapter that limits lookups by who asks **must** override
+    /// it, or a flood of logins takes the places of the admin.
+    ///
+    /// # Errors
+    /// [`AuthStoreError`] when the store fails or a row is corrupt.
+    fn list_authenticated(
+        &self,
+    ) -> impl Future<Output = Result<Vec<UserRecord>, AuthStoreError>> + Send {
+        self.list()
+    }
+
     /// One user by id; `Ok(None)` when absent.
     ///
     /// # Errors
@@ -125,42 +146,64 @@ pub trait UserStore {
         id: UserId,
     ) -> impl Future<Output = Result<Option<UserRecord>, AuthStoreError>> + Send;
 
-    /// Replaces the user's own preferences. Changes neither the role, nor the password
-    /// timestamp, nor `disabled`.
+    /// Replaces the own preferences of the user `id`. Changes neither the role, nor the password
+    /// timestamp, nor `disabled`. [`ChangeOutcome::NotFound`] also means that `session` is over at
+    /// `now` or is not one of this user, or that the user is disabled.
     ///
     /// # Errors
     /// [`AuthStoreError`] when the store fails.
     fn set_preferences(
         &self,
+        session: &SessionDigest,
         id: UserId,
         preferences: &UiPreferences,
+        now: UnixMs,
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
 }
 
-/// User management, for the CLI on the host only (ADR 0009 section 2.6). Every change that ends
-/// a user's access (`set_password`, `disable`, `delete`) or what they may do (`set_role`) deletes
-/// that user's sessions in the same transaction.
+/// User management, by an admin's session or on the host (ADR 0020 section 4). The store checks the
+/// actor, the last active admin and the change itself in one write transaction.
 pub trait UserAdmin {
     /// Creates a user.
     ///
     /// # Errors
-    /// [`AddUserError::NameTaken`], [`AddUserError::Full`], [`AddUserError::Store`].
-    fn add(&self, user: &NewUser) -> impl Future<Output = Result<UserId, AddUserError>> + Send;
+    /// [`AddUserError::ActorRefused`], [`AddUserError::NameTaken`], [`AddUserError::Full`],
+    /// [`AddUserError::Store`].
+    fn add(
+        &self,
+        actor: &Actor,
+        user: &NewUser,
+    ) -> impl Future<Output = Result<UserId, AddUserError>> + Send;
 
-    /// Replaces the hash and sets `password_changed_at = max(now, old + 1)` (strictly greater,
-    /// so a change in the same millisecond is still seen, ADR 0009 section 5.2).
+    /// Changes `user`, and ends their logins as [`UserChange`] says.
+    ///
+    /// # Errors
+    /// [`UserChangeError`]; nothing was written.
+    fn change(
+        &self,
+        actor: &Actor,
+        user: &UserRef,
+        change: &UserChange,
+        now: UnixMs,
+    ) -> impl Future<Output = Result<UserChangeOutcome, UserChangeError>> + Send;
+
+    /// Sets the own password of the user of `session` and starts their new session.
+    /// [`InsertOutcome::UserChanged`]: the session is over, its user is disabled or another one, or
+    /// the password was changed since [`OwnPassword::expected_password_changed_at`] was read;
+    /// nothing was written.
     ///
     /// # Errors
     /// [`AuthStoreError`] when the store fails.
-    fn set_password(
+    fn change_own_password(
         &self,
-        name: &Username,
-        hash: &PasswordHash,
+        session: &SessionDigest,
+        new: &OwnPassword,
         now: UnixMs,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
+    ) -> impl Future<Output = Result<InsertOutcome, AuthStoreError>> + Send;
 
     /// Replaces the hash with a re-computation of the same password (a rehash after a parameter
-    /// change, ADR 0009 sections 2.4 and 5.2), only while the stored hash is still `old`.
+    /// change, ADR 0009 sections 2.4 and 5.2), only while the stored hash is still `old`. It has no
+    /// actor: the login that just verified the password does it.
     /// Leaves `password_changed_at` and every session untouched, so a login's own guarded
     /// session insert (and every other device's session) still stands. `Changed` means the row
     /// was rewritten; `NotFound` means nothing matched (no such user, or the stored hash is no
@@ -173,35 +216,6 @@ pub trait UserAdmin {
         name: &Username,
         old: &PasswordHash,
         new: &PasswordHash,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
-
-    /// Changes the role; a change to another role ends the user's sessions (ADR 0020 section 2),
-    /// the same role again ends none.
-    ///
-    /// # Errors
-    /// [`AuthStoreError`] when the store fails.
-    fn set_role(
-        &self,
-        name: &Username,
-        role: Role,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
-
-    /// Disables the user. There is no re-enable command.
-    ///
-    /// # Errors
-    /// [`AuthStoreError`] when the store fails.
-    fn disable(
-        &self,
-        name: &Username,
-    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
-
-    /// Deletes the row (ids are never reused).
-    ///
-    /// # Errors
-    /// [`AuthStoreError`] when the store fails.
-    fn delete(
-        &self,
-        name: &Username,
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
 }
 
@@ -266,6 +280,15 @@ pub trait SessionStore {
         &self,
         seen: &[SessionUse],
     ) -> impl Future<Output = Result<(), AuthStoreError>> + Send;
+
+    /// How many sessions have not ended at `now`, for each user who has any.
+    ///
+    /// # Errors
+    /// [`AuthStoreError`] when the store fails or a row is corrupt.
+    fn count_active(
+        &self,
+        now: UnixMs,
+    ) -> impl Future<Output = Result<Vec<(UserId, u32)>, AuthStoreError>> + Send;
 
     /// Deletes every session that has ended at `now`; returns how many.
     ///

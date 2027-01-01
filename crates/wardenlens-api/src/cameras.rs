@@ -215,6 +215,7 @@ pub(crate) fn camera_dto(camera: &Camera, status: Option<LinkStatus>) -> CameraD
     responses(
         (status = 200, description = "All cameras", body = CameraList),
         (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 403, description = "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`", body = ErrorBody),
         (status = 503, description = "The token store did not answer within the request's deadline; `Retry-After: 5`", body = ErrorBody),
         (status = 500, description = "The camera directory is unavailable", body = ErrorBody)
     )
@@ -248,6 +249,7 @@ where
         (status = 200, description = "The camera", body = CameraDto),
         (status = 400, description = "The id is not a valid camera id", body = ErrorBody),
         (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 403, description = "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`", body = ErrorBody),
         (status = 503, description = "The token store did not answer within the request's deadline; `Retry-After: 5`", body = ErrorBody),
         (status = 404, description = "No such camera", body = ErrorBody),
         (status = 500, description = "The camera directory is unavailable", body = ErrorBody)

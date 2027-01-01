@@ -54,6 +54,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 9,
         sql: include_str!("../migrations/009_motion_settings.sql"),
     },
+    Migration {
+        version: 10,
+        sql: include_str!("../migrations/010_must_change_password.sql"),
+    },
 ];
 
 /// The newest version `migrations` reaches.

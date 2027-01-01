@@ -29,7 +29,11 @@ use wardenlens_core::session::{
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{MAX_USERS, PasswordHash, Role, UserId, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
 use wardenlens_index::{Index, IndexError, TokenIndex};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 const T0: i64 = 1_700_000_000_000;
 const HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g";
@@ -64,6 +68,7 @@ fn new_user(name: &str, now: i64) -> NewUser {
         role: Role::Viewer,
         password_hash: PasswordHash::new(HASH).unwrap(),
         now: at(now),
+        password_origin: PasswordOrigin::Chosen,
     }
 }
 
@@ -114,12 +119,16 @@ fn set_password_never_writes_a_time_its_own_reader_refuses() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
     let max = UnixMs::MAX.as_i64();
-    let id = idx.add_user(&new_user("edge", max)).unwrap();
-    idx.add_user(&new_user("bystander", T0)).unwrap();
+    let id = idx.add_user(&HOST, &new_user("edge", max)).unwrap();
+    idx.add_user(&HOST, &new_user("bystander", T0)).unwrap();
     // Refusing the change is acceptable; writing an unreadable row is not.
-    let _ = idx.set_user_password(
-        &uname("edge"),
-        &PasswordHash::new(HASH).unwrap(),
+    let _ = idx.change_user(
+        &HOST,
+        &UserRef::Name(uname("edge")),
+        &UserChange::Password {
+            hash: PasswordHash::new(HASH).unwrap(),
+            origin: PasswordOrigin::Chosen,
+        },
         UnixMs::MAX,
     );
     assert!(
@@ -142,7 +151,7 @@ fn set_password_never_writes_a_time_its_own_reader_refuses() {
 fn eviction_after_logging_out_the_newest_still_removes_the_oldest() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("alice", T0)).unwrap();
+    let u = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
     let per = MAX_SESSIONS_PER_USER as u16;
     for d in 1..=per {
         sign_in(&mut idx, u, d, T0 + i64::from(d), T0, None);
@@ -163,7 +172,7 @@ fn eviction_after_logging_out_the_newest_still_removes_the_oldest() {
 fn a_login_at_the_cap_presenting_an_own_session_evicts_nothing_else() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("alice", T0)).unwrap();
+    let u = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
     let per = MAX_SESSIONS_PER_USER as u16;
     for d in 1..=per {
         sign_in(&mut idx, u, d, T0 + i64::from(d), T0, None);
@@ -184,7 +193,7 @@ fn a_login_at_the_cap_presenting_an_own_session_evicts_nothing_else() {
 fn the_prune_runs_before_the_eviction_so_no_live_session_is_lost() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("alice", T0)).unwrap();
+    let u = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
     let per = MAX_SESSIONS_PER_USER as u16;
     let idle = i64::try_from(SessionLimits::DEFAULT.idle().as_millis()).unwrap();
     for d in 1..=per {
@@ -220,7 +229,10 @@ fn a_full_store_evicts_only_the_logging_in_users_oldest() {
     let per = MAX_SESSIONS_PER_USER as u16;
     let mut users = Vec::new();
     for i in 0..MAX_USERS {
-        users.push(idx.add_user(&new_user(&format!("u{i}"), T0)).unwrap());
+        users.push(
+            idx.add_user(&HOST, &new_user(&format!("u{i}"), T0))
+                .unwrap(),
+        );
     }
     let mut d = 1u16;
     for u in &users {
@@ -263,7 +275,7 @@ fn concurrent_adds_respect_the_cap_and_the_unique_name() {
                 } else {
                     format!("t{t}x{i}")
                 };
-                match ready(s.add(&new_user(&name, T0))) {
+                match ready(s.add(&HOST, &new_user(&name, T0))) {
                     Ok(_) => ok += 1,
                     Err(AddUserError::Full | AddUserError::NameTaken) => {}
                     Err(e) => panic!("unexpected {e:?}"),
@@ -288,7 +300,7 @@ fn concurrent_adds_respect_the_cap_and_the_unique_name() {
 fn a_busy_login_insert_writes_nothing() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("alice", T0)).unwrap();
+    let u = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
     sign_in(&mut idx, u, 1, T0, T0, None);
     let gen_before = count(&f.path, "SELECT n FROM auth_generation");
     let holder = raw(&f.path);
@@ -315,8 +327,8 @@ fn a_busy_login_insert_writes_nothing() {
 fn a_duplicate_digest_login_rolls_back_the_revoke() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let alice = idx.add_user(&new_user("alice", T0)).unwrap();
-    let bob = idx.add_user(&new_user("bob", T0)).unwrap();
+    let alice = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
+    let bob = idx.add_user(&HOST, &new_user("bob", T0)).unwrap();
     sign_in(&mut idx, alice, 1, T0, T0, None);
     sign_in(&mut idx, bob, 2, T0, T0, None);
     let r = idx.insert_session_for_login(&login(alice, 2, T0 + 5, T0, Some(1)), at(T0 + 5));
@@ -334,7 +346,7 @@ fn a_duplicate_digest_login_rolls_back_the_revoke() {
 fn a_cascaded_session_delete_moves_the_generation() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("alice", T0)).unwrap();
+    let u = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
     sign_in(&mut idx, u, 1, T0, T0, None);
     drop(idx);
     let c = raw(&f.path);
@@ -442,7 +454,7 @@ fn the_read_only_handle_opens_a_version_6_file_with_auth_rows() {
     let f = fixture();
     {
         let mut idx = Index::open(&f.path).unwrap();
-        let u = idx.add_user(&new_user("alice", T0)).unwrap();
+        let u = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
         sign_in(&mut idx, u, 1, T0, T0, None);
     }
     let ro = Index::open_read_only(&f.path);
@@ -455,11 +467,21 @@ fn the_read_only_handle_opens_a_version_6_file_with_auth_rows() {
 fn a_password_change_does_not_re_enable_a_disabled_user() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let u = idx.add_user(&new_user("alice", T0)).unwrap();
-    idx.disable_user(&uname("alice")).unwrap();
-    idx.set_user_password(
-        &uname("alice"),
-        &PasswordHash::new(HASH).unwrap(),
+    let u = idx.add_user(&HOST, &new_user("alice", T0)).unwrap();
+    idx.change_user(
+        &HOST,
+        &UserRef::Name(uname("alice")),
+        &UserChange::Disable,
+        at(T0),
+    )
+    .unwrap();
+    idx.change_user(
+        &HOST,
+        &UserRef::Name(uname("alice")),
+        &UserChange::Password {
+            hash: PasswordHash::new(HASH).unwrap(),
+            origin: PasswordOrigin::Chosen,
+        },
         at(T0 + 5),
     )
     .unwrap();

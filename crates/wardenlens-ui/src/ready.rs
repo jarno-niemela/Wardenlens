@@ -70,7 +70,8 @@ pub struct PageReady {
     pub recent: bool,
     /// The Cameras page's camera list: ready once it has answered, well or not (the page then shows its notice).
     pub cameras: Load,
-    /// `settings::page_load` of the Settings page.
+    /// `settings::page_load` of the Settings page; the pages under it and the form for a password that must be changed say here
+    /// when they have their first data.
     pub settings: Load,
 }
 
@@ -105,8 +106,10 @@ pub fn ready_value(
         SessionState::Unavailable => Some("signin-unavailable"),
         SessionState::Failed => Some("session-failed"),
         SessionState::Anonymous => (route == Route::Login).then_some("login"),
-        SessionState::Active(_) => match route {
+        SessionState::Active(info) => match route {
             Route::Login => None,
+            // The form for the own password is all there is, at every address.
+            _ if info.must_change_password => (settings != Load::Loading).then_some("own-password"),
             Route::NotFound => Some("not-found"),
             Route::Section(Section::Live) => live_ready.then_some(Section::Live.root()),
             Route::Section(Section::Archive) => archive_ready.then_some(Section::Archive.root()),
@@ -127,6 +130,14 @@ mod tests {
     use crate::api::types::{Bootstrap, BootstrapUser, Secret};
 
     fn active() -> SessionState {
+        signed_in(None)
+    }
+
+    fn must_change() -> SessionState {
+        signed_in(Some(true))
+    }
+
+    fn signed_in(must_change_password: Option<bool>) -> SessionState {
         SessionState::from_bootstrap(Ok(Bootstrap {
             user: BootstrapUser {
                 name: "ann".into(),
@@ -137,6 +148,8 @@ mod tests {
             idle_expires_at_ms: 1,
             absolute_expires_at_ms: 2,
             ui_bundle: None,
+            must_change_password,
+            fresh: None,
         }))
     }
 
@@ -420,5 +433,40 @@ mod tests {
     #[test]
     fn two_frames_are_what_the_resize_observer_and_its_render_need() {
         assert_eq!(SETTLE_FRAMES, 2);
+    }
+
+    /// A password that must be changed: the form stands at every address, and is ready when it has its data.
+    #[test]
+    fn the_form_for_a_generated_password_is_ready_at_every_address() {
+        let session = must_change();
+        let mut routes = vec![Route::NotFound];
+        routes.extend(Section::ALL.map(Route::Section));
+        for route in routes {
+            for (settings, want) in [
+                (Load::Loading, None),
+                (Load::Ready, Some("own-password")),
+                (Load::Failed, Some("own-password")),
+            ] {
+                // The other pages are not there, whatever their flags say.
+                let pages = PageReady {
+                    live: true,
+                    archive: true,
+                    recent: true,
+                    cameras: Load::Ready,
+                    settings,
+                };
+                assert_eq!(
+                    ready_value(&session, route, pages, false),
+                    want,
+                    "{route:?}"
+                );
+                assert_eq!(ready_value(&session, route, pages, true), None);
+            }
+        }
+        let pages = PageReady {
+            settings: Load::Ready,
+            ..PageReady::default()
+        };
+        assert_eq!(ready_value(&session, Route::Login, pages, false), None);
     }
 }

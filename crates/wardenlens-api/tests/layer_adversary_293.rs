@@ -130,6 +130,7 @@ impl Fake {
                 disabled,
                 created_at: UnixMs::new(T0).unwrap(),
                 password_changed_at: UnixMs::new(T0).unwrap(),
+                must_change_password: false,
                 preferences: UiPreferences::default(),
             });
         });
@@ -152,8 +153,10 @@ impl UserStore for Fake {
     }
     async fn set_preferences(
         &self,
+        _: &SessionDigest,
         id: UserId,
         p: &UiPreferences,
+        _: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         Ok(
             self.with(|d| match d.users.iter_mut().find(|u| u.id == id) {
@@ -172,16 +175,32 @@ impl UserStore for Fake {
     reason = "an in-memory fake of an async port"
 )]
 impl UserAdmin for Fake {
-    async fn add(&self, _: &NewUser) -> Result<UserId, AddUserError> {
+    async fn add(
+        &self,
+        _: &wardenlens_core::user_change::Actor,
+        _: &NewUser,
+    ) -> Result<UserId, AddUserError> {
         Err(AddUserError::Full)
     }
-    async fn set_password(
+    async fn change(
         &self,
-        _: &Username,
-        _: &PasswordHash,
+        _: &wardenlens_core::user_change::Actor,
+        _: &wardenlens_core::user_change::UserRef,
+        _: &wardenlens_core::user_change::UserChange,
         _: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
+    ) -> Result<
+        wardenlens_core::user_change::UserChangeOutcome,
+        wardenlens_core::user_change::UserChangeError,
+    > {
+        Ok(wardenlens_core::user_change::UserChangeOutcome::NotFound)
+    }
+    async fn change_own_password(
+        &self,
+        _: &SessionDigest,
+        _: &wardenlens_core::user_change::OwnPassword,
+        _: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        Ok(InsertOutcome::UserChanged)
     }
     async fn rehash_password(
         &self,
@@ -200,15 +219,6 @@ impl UserAdmin for Fake {
                 None => ChangeOutcome::NotFound,
             }
         }))
-    }
-    async fn set_role(&self, _: &Username, _: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn disable(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn delete(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
     }
 }
 
@@ -264,6 +274,12 @@ impl SessionStore for Fake {
             }
         });
         Ok(())
+    }
+    async fn count_active(
+        &self,
+        _: UnixMs,
+    ) -> Result<Vec<(wardenlens_core::user::UserId, u32)>, AuthStoreError> {
+        Ok(Vec::new())
     }
     async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
@@ -622,7 +638,7 @@ async fn shape(resp: Response<Body>) -> (StatusCode, Vec<(String, String)>, Stri
 /// Without a credential, a listed route, an unknown path, a listed path with an unlisted method
 /// and a `HEAD` all answer the same bytes: nothing tells a caller without a credential which
 /// routes exist (ADR 0004, ADR 0009 section 6.1). Also with a malformed cookie, a malformed
-/// bearer, and an ended session (where the same `401` additionally clears the cookie).
+/// bearer, and an ended session (the same `401`, which keeps the cookie, ADR 0020 section 2).
 #[tokio::test]
 async fn every_unauthenticated_refusal_has_one_shape_whatever_the_path_or_method() {
     let a = app();
@@ -751,7 +767,7 @@ async fn an_unauthenticated_401_never_carries_an_allow_header() {
 
 // ---- revoked-session reuse --------------------------------------------------------------------
 
-/// After logout the old cookie is `401` and clears itself on every route and method, a replayed
+/// After logout the old cookie is `401` on every route and method, a replayed
 /// logout included, and the old CSRF token does not work with a fresh session.
 #[tokio::test]
 async fn a_logged_out_session_is_dead_on_every_route_and_method() {
@@ -785,7 +801,7 @@ async fn a_logged_out_session_is_dead_on_every_route_and_method() {
         let label = format!("{} {}", r.method, r.uri);
         let resp = send(&a, r).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{label}");
-        assert!(clears(resp.headers()), "{label} must clear the cookie");
+        assert!(!clears(resp.headers()), "{label} must keep the cookie");
     }
     assert_eq!(a.grid_max_of(1), 8);
     // A fresh login of the same user: the old CSRF token is not its token.
@@ -799,7 +815,7 @@ async fn a_logged_out_session_is_dead_on_every_route_and_method() {
     assert_eq!(a.grid_max_of(1), 8);
 }
 
-/// A user disabled mid-session: the next request is `401` and clears the cookie, also on an
+/// A user disabled mid-session: the next request is `401`, also on an
 /// unsafe request with every header right.
 #[tokio::test]
 async fn a_disabled_users_session_ends_on_the_next_request() {
@@ -812,7 +828,7 @@ async fn a_disabled_users_session_ends_on_the_next_request() {
     ] {
         let resp = send(&a, r).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert!(clears(resp.headers()));
+        assert!(!clears(resp.headers()));
     }
     assert_eq!(a.grid_max_of(1), 8);
 }
@@ -849,7 +865,7 @@ async fn the_absolute_limit_ends_an_active_session_at_the_exact_millisecond() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "at the limit");
-    assert!(clears(resp.headers()));
+    assert!(!clears(resp.headers()));
     let mut put = good_put(&s);
     put.body = br#"{"grid_max":4}"#.to_vec();
     let resp = send(&a, put).await;
@@ -889,7 +905,7 @@ async fn a_session_used_every_59_seconds_survives_many_idle_periods_and_then_idl
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert!(clears(resp.headers()));
+    assert!(!clears(resp.headers()));
 }
 
 // ---- credential confusion ----------------------------------------------------------------------

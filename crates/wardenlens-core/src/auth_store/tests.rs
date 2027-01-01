@@ -33,6 +33,7 @@ fn every_error_variant_has_its_own_message() {
         seen.push(m);
     }
     let add = [
+        (AddUserError::ActorRefused, "may not add users"),
         (AddUserError::NameTaken, "already exists"),
         (AddUserError::Full, "64 users"),
         (AddUserError::Store(AuthStoreError::Busy), "busy"),
@@ -49,6 +50,7 @@ fn new_user_debug_hides_the_hash() {
         role: Role::Viewer,
         password_hash: PasswordHash::new("$argon2id$SECRETSECRET").unwrap(),
         now: UnixMs::new(1_700_000_000_000).unwrap(),
+        password_origin: crate::user_change::PasswordOrigin::Chosen,
     };
     assert!(!format!("{u:?}").contains("SECRET"));
 }
@@ -75,6 +77,12 @@ impl SessionStore for Fake {
     async fn flush_last_seen(&self, _: &[SessionUse]) -> Result<(), AuthStoreError> {
         Ok(())
     }
+    async fn count_active(
+        &self,
+        _: UnixMs,
+    ) -> Result<Vec<(crate::user::UserId, u32)>, AuthStoreError> {
+        Ok(Vec::new())
+    }
     async fn prune_expired(&self, _: UnixMs) -> Result<u64, AuthStoreError> {
         Ok(0)
     }
@@ -92,8 +100,10 @@ impl UserStore for Fake {
     }
     async fn set_preferences(
         &self,
+        _: &SessionDigest,
         _: UserId,
         _: &UiPreferences,
+        _: UnixMs,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         Ok(ChangeOutcome::NotFound)
     }
@@ -103,16 +113,29 @@ impl UserStore for Fake {
     reason = "an in-memory fake of an async port"
 )]
 impl UserAdmin for Fake {
-    async fn add(&self, _: &NewUser) -> Result<UserId, AddUserError> {
+    async fn add(
+        &self,
+        _: &crate::user_change::Actor,
+        _: &NewUser,
+    ) -> Result<UserId, AddUserError> {
         Err(AddUserError::Full)
     }
-    async fn set_password(
+    async fn change(
         &self,
-        _: &Username,
-        _: &PasswordHash,
+        _: &crate::user_change::Actor,
+        _: &crate::user_change::UserRef,
+        _: &crate::user_change::UserChange,
         _: UnixMs,
-    ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
+    ) -> Result<crate::user_change::UserChangeOutcome, crate::user_change::UserChangeError> {
+        Ok(crate::user_change::UserChangeOutcome::NotFound)
+    }
+    async fn change_own_password(
+        &self,
+        _: &SessionDigest,
+        _: &crate::user_change::OwnPassword,
+        _: UnixMs,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        Ok(InsertOutcome::UserChanged)
     }
     async fn rehash_password(
         &self,
@@ -120,15 +143,6 @@ impl UserAdmin for Fake {
         _: &PasswordHash,
         _: &PasswordHash,
     ) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn set_role(&self, _: &Username, _: Role) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn disable(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
-        Ok(ChangeOutcome::NotFound)
-    }
-    async fn delete(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
         Ok(ChangeOutcome::NotFound)
     }
 }
@@ -141,5 +155,6 @@ fn ports_are_implementable_by_a_fake() {
     let f = Fake;
     assert_send(&SessionStore::find(&f, &SessionDigest::from_bytes([0; 32])));
     assert_send(&UserStore::list(&f));
-    assert_send(&UserAdmin::delete(&f, &Username::parse("a").unwrap()));
+    let hash = PasswordHash::new("$x").unwrap();
+    assert_send(&f.rehash_password(&Username::parse("a").unwrap(), &hash, &hash));
 }

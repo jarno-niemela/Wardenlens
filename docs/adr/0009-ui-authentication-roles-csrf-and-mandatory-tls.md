@@ -115,7 +115,7 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    secret the service must replay, which is what the vault of ADR 0006 is for. A copy of the index does not yield passwords, only
    a 64 MiB-per-guess cracking job. (The Tapo cloud password of ADR 0012 is a replayed secret and goes to the vault.)
 2. **Username** (core, `Username::parse`): 1 to 32 bytes of `[a-z0-9._-]`, first character `[a-z0-9]`. Uppercase is **refused at
-   creation** (never silently lowered); the login route trims (white space) and then lowercases (ASCII) the submitted name before parsing and treats a name
+   creation** (never silently lowered; `POST /api/v1/users` trims white space like the login, #879); the login route trims (white space) and then lowercases (ASCII) the submitted name before parsing and treats a name
    that does not parse as an unknown user (it still pays the dummy verification, section 2.5). At most **64 users**.
 3. **Password rules** (checked at `user add` and `user passwd`, not at login): 12 to 256 bytes of UTF-8, no NUL, not equal to the
    username. There are no composition rules. A common-password list is **not built** (open risk 6).
@@ -233,8 +233,8 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    (health, login) **ignore credentials entirely**: an expired, revoked or malformed cookie on a login is never a `401` and never
    clears anything. **At most 8 sessions per user** (the least recently used is deleted when a ninth is created, ADR 0020 section 1) and 512 in total.
 6. **End of a session:** `DELETE /api/v1/session` (logout; deletes the row, answers `204` and the same cookie with `Max-Age=0`);
-   the other events of ADR 0020 section 2; expiry. An expired or revoked session presented on a request gets `401` **and**
-   the clearing `Set-Cookie` (until #879, which removes the clearing: ADR 0020 section 2). Expired rows are pruned by an explicit `prune_expired(now)`: **once an hour as a step of the flusher's closure** (section 7; no timer of its own) and inside the login's insert transaction (5.2).
+   the other events of ADR 0020 section 2; expiry. An expired or revoked session presented on a request gets `401`, which does not
+   clear the cookie (ADR 0020 section 2). Expired rows are pruned by an explicit `prune_expired(now)`: **once an hour as a step of the flusher's closure** (section 7; no timer of its own) and inside the login's insert transaction (5.2).
 7. **Cache-Control and logging.** Every `/api/` response is `no-store` (ADR 0010). The request-side
    `SetSensitiveRequestHeadersLayer` already marks `Authorization`, `Cookie` and `Proxy-Authorization` (`lib.rs`, #118). #293
    adds `X-Wardenlens-Csrf` to that list and a **response-side** `SetSensitiveResponseHeadersLayer` for `Set-Cookie`, **inside**
@@ -689,7 +689,7 @@ lookup, the `Origin` check, the CSRF compare or the cookie-or-bearer exclusivity
 | status | code | when | extra |
 |---|---|---|---|
 | 400 | `bad_request` | malformed body, wrong `Content-Type` shape, a login `Content-Length` missing or not a number (before admission) | |
-| 401 | `unauthorized` | no, bad, expired, revoked or disabled credential; every login failure | `WWW-Authenticate: Bearer`; an invalid session also clears the cookie (until #879, ADR 0020 section 2) |
+| 401 | `unauthorized` | no, bad, expired, revoked or disabled credential; every login failure | `WWW-Authenticate: Bearer`; never clears the cookie (ADR 0020 section 2) |
 | 403 | `forbidden` | role too low; matched path with no table row at all; session-only route with a token | |
 | 404 | `not_found` | path under `/api/` the router did not match, after authentication | |
 | 405 | `method_not_allowed` | matched path with rows for other methods, this one unlisted; `HEAD` on the four media rows (before any permit) | `Allow` (the table's methods; only this answer carries it) |

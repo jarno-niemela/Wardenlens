@@ -387,6 +387,7 @@ fn parse_body(body: &[u8], by: String) -> Option<MaskEdit> {
         (status = 200, description = "The mask", body = MotionMaskDto),
         (status = 400, description = "The id is not a valid camera id", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
+        (status = 403, description = "With a session: `password_change_required` (the session's user must change a generated password first), `origin_not_allowed` or `csrf_failed`", body = ErrorBody),
         (status = 404, description = "No such camera", body = ErrorBody),
         (status = 409, description = "`other_view`: the camera was changed since the service started, which must be started again", body = ErrorBody),
         (status = 503, description = "The mask cannot be read for now; `Retry-After: 5`", body = ErrorBody)
@@ -414,7 +415,7 @@ async fn get_motion_mask(masks: Option<Extension<Masks>>, Path(id): Path<String>
         (status = 200, description = "Stored; the mask as it is now", body = MotionMaskDto),
         (status = 400, description = "A malformed id or body, or a cell that is outside the grid, listed twice or in two lists", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
-        (status = 403, description = "`forbidden` (not an admin), `csrf_failed` or `origin_not_allowed`", body = ErrorBody),
+        (status = 403, description = "`forbidden` (not an admin), `csrf_failed` or `origin_not_allowed`; or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 404, description = "No such camera", body = ErrorBody),
         (status = 409, description = "Nothing has changed. `outdated`: the areas were changed since they were read; `loading`: what is stored is not known yet; `areas_unreadable`: the stored areas cannot be read; `other_view`: the camera was changed since the service started, which must be started again", body = ErrorBody),
         (status = 413, description = "The body is over 16 KiB", body = ErrorBody),

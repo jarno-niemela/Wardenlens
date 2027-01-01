@@ -27,6 +27,8 @@ pub mod hooks {
     pub const LOGIN_SUBMIT: &str = "login-submit";
     /// The error paragraph of the login form (`role="alert"`), present only while there is an error.
     pub const LOGIN_ERROR: &str = "login-error";
+    /// Says at the login that an own password change may have been made (#881), present only then.
+    pub const LOGIN_NOTICE: &str = "login-notice";
     /// The line that says why a signed-in user is asked again, present only then.
     pub const LOGIN_ENDED: &str = "login-ended";
     /// The "sign-in unavailable" notice (the permanent 503 stand-in of ADR 0009 #447).
@@ -54,6 +56,7 @@ pub mod hooks {
         LOGIN_REVEAL,
         LOGIN_SUBMIT,
         LOGIN_ERROR,
+        LOGIN_NOTICE,
         LOGIN_ENDED,
         SIGNIN_UNAVAILABLE,
         SESSION_FAILED,
@@ -116,6 +119,11 @@ pub struct SessionInfo {
     /// The id of the UI bundle the server serves, when it says one. After an update of the server it can be newer than the
     /// bundle this page runs, until the page is reloaded.
     pub ui_bundle: Option<String>,
+    /// An admin generated the password: the user chooses their own before anything else.
+    pub must_change_password: bool,
+    /// The token of the last fresh check (ADR 0020 section 5), only here and only as long as the page has this session. The
+    /// server says when it is too old.
+    fresh: Option<Secret>,
     /// The CSRF token; redacted from `Debug`.
     csrf: Secret,
 }
@@ -128,8 +136,15 @@ impl SessionInfo {
             user: body.user.name,
             role: body.user.role,
             ui_bundle: body.ui_bundle,
+            must_change_password: body.must_change_password.unwrap_or(false),
+            fresh: body.fresh.map(|check| check.fresh_token),
             csrf: body.csrf_token,
         }
+    }
+
+    /// Whether the user is an admin. It only decides what the page offers; the server decides what is allowed.
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
     }
 
     /// The CSRF token to hand to `Client::with_csrf`.
@@ -159,7 +174,17 @@ pub enum ViewKey {
         role: String,
         /// The deployment.
         environment: Environment,
+        /// The user sees only the form for their own password.
+        must_change_password: bool,
     },
+}
+
+impl ViewKey {
+    /// Whether the page does not know yet if somebody is signed in.
+    #[must_use]
+    pub const fn is_undecided(&self) -> bool {
+        matches!(self, Self::Loading | Self::Failed)
+    }
 }
 
 /// What the login page says to a user who was signed in a moment ago and did not ask to leave.
@@ -229,8 +254,8 @@ impl SessionState {
     }
 
     /// The key of the view this state builds: equal keys mean "keep the view", different keys mean "rebuild it". A
-    /// signed-in state's key is its user, role and environment, so a new token for the same identity keeps the view
-    /// and another identity rebuilds it.
+    /// signed-in state's key is its user, role, environment and whether the password must be changed, so a new token for the
+    /// same identity keeps the view and another identity rebuilds it.
     pub fn view_key(&self) -> ViewKey {
         match self {
             Self::Loading => ViewKey::Loading,
@@ -241,6 +266,7 @@ impl SessionState {
                 user: info.user.clone(),
                 role: info.role.clone(),
                 environment: info.environment,
+                must_change_password: info.must_change_password,
             },
         }
     }
@@ -287,6 +313,29 @@ impl SessionState {
                 self.after_refresh(refetched)
             }
             _ => self.clone(),
+        }
+    }
+
+    /// The state after a fresh check that began while the session's token was `captured` (`Some`: its token), or after the
+    /// server refused the token of the last one (`None`). Another session than that one keeps what it has.
+    #[must_use]
+    pub fn after_check(&self, captured: Option<&str>, fresh: Option<Secret>) -> Self {
+        match self {
+            Self::Active(info) if captured == Some(info.csrf.expose()) => {
+                Self::Active(SessionInfo {
+                    fresh,
+                    ..info.clone()
+                })
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// The token of the last fresh check of this session.
+    pub fn fresh_token(&self) -> Option<Secret> {
+        match self {
+            Self::Active(info) => info.fresh.clone(),
+            _ => None,
         }
     }
 
@@ -403,6 +452,34 @@ pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<Str
     }
 }
 
+/// The token of the session that a `401` just ended, if the page has to ask the server once whether there is a session
+/// before it shows the login; `None`: no question. `last` is the token the page was signed in with until now. After a
+/// logout that the server confirmed (`signed_out`) there is nothing to ask.
+///
+/// A `401` can answer a request that was sent with the cookie of an older session, while a login in another tab has
+/// already brought a new one. The server then leaves the cookie alone (ADR 0020 section 2), so the question finds it.
+pub fn ask_before_login(
+    last: Option<&str>,
+    now: &SessionState,
+    signed_out: bool,
+) -> Option<String> {
+    match now {
+        SessionState::Anonymous if !signed_out => last.map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// The state after the question of [`ask_before_login`] was answered. The session that was refused does not come back: a
+/// server that says `401` to its requests and still knows it would send the page round for ever.
+#[must_use]
+pub fn after_question(refused: &str, answer: SessionState) -> SessionState {
+    if answer.csrf_token().as_deref() == Some(refused) {
+        SessionState::Anonymous
+    } else {
+        answer
+    }
+}
+
 /// Where a page's session lives: a signal in the browser, a plain cell in the native tests. The one thing the API entry
 /// needs from it (`SessionLink`, below).
 pub trait StateCell: Clone + 'static {
@@ -470,6 +547,25 @@ pub(crate) fn authed_client_abortable(
         crate::web::AbortableFetchTransport::new(signal),
         session,
     )
+}
+
+/// How long a page waits for an answer, milliseconds (#880, #881). Longer than the server works on a request (30 s), so that
+/// its own answer comes first when there is one.
+#[cfg(target_arch = "wasm32")]
+const ANSWER_LIMIT_MS: i32 = 35_000;
+
+/// For [`authed_client_abortable`]: ends its calls [`ANSWER_LIMIT_MS`] from now at the latest, as requests that did not
+/// complete. Make a new one for each call.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn answer_limit() -> Option<web_sys::AbortSignal> {
+    let controller = web_sys::AbortController::new().ok()?;
+    let signal = controller.signal();
+    leptos::task::spawn_local(async move {
+        crate::web::sleep_ms(ANSWER_LIMIT_MS).await;
+        // Nothing happens to a call that has its answer.
+        controller.abort();
+    });
+    Some(signal)
 }
 
 /// The CSRF token of the session as it is now (`None`: not signed in, or the signal's owner is gone): the identity a
@@ -544,6 +640,8 @@ mod tests {
             idle_expires_at_ms: 1,
             absolute_expires_at_ms: 2,
             ui_bundle: None,
+            must_change_password: None,
+            fresh: None,
         }
     }
 
@@ -603,6 +701,42 @@ mod tests {
 
     fn active() -> SessionState {
         SessionState::from_bootstrap(Ok(body("production")))
+    }
+
+    #[test]
+    fn a_401_is_asked_about_once_before_the_login() {
+        let token = active().csrf_token();
+        let last = token.as_deref();
+        let gone = SessionState::Anonymous;
+        assert_eq!(ask_before_login(last, &gone, false), token);
+        // Not after a confirmed logout, not at the start of the page, and only when the session is gone.
+        assert_eq!(ask_before_login(last, &gone, true), None);
+        assert_eq!(ask_before_login(None, &gone, false), None);
+        for state in [
+            SessionState::Loading,
+            SessionState::Unavailable,
+            SessionState::Failed,
+            active(),
+        ] {
+            assert_eq!(ask_before_login(last, &state, false), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_answer_counts_unless_it_is_the_session_that_was_refused() {
+        // A login in another tab has another token.
+        assert_eq!(after_question("OTHER-SESSION-TOKEN", active()), active());
+        assert_eq!(
+            after_question("CSRF-TOKEN-VALUE", active()),
+            SessionState::Anonymous
+        );
+        for state in [
+            SessionState::Anonymous,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            assert_eq!(after_question("CSRF-TOKEN-VALUE", state.clone()), state);
+        }
     }
 
     #[test]
@@ -678,6 +812,12 @@ mod tests {
         assert_ne!(key(&base), key(&role));
         let env = body("staging");
         assert_ne!(key(&base), key(&env));
+        // The form for a generated password, and the application after it.
+        let mut must_change = base.clone();
+        must_change.must_change_password = Some(true);
+        assert_ne!(key(&base), key(&must_change));
+        must_change.must_change_password = Some(false);
+        assert_eq!(key(&base), key(&must_change), "a missing field is a no");
         // Every state has its own key, and none equals a signed-in one.
         let keys = [
             SessionState::Loading.view_key(),
@@ -1072,6 +1212,9 @@ mod tests {
         assert!(!sign_in_ended(Some(&was), &ViewKey::Anonymous, true));
         assert!(!sign_in_ended(Some(&was), &was, false));
         assert!(!sign_in_ended(None, &ViewKey::Anonymous, false));
+        let undecided = others.each_ref().map(ViewKey::is_undecided);
+        assert_eq!(undecided, [true, false, true]);
+        assert!(!was.is_undecided() && !ViewKey::Anonymous.is_undecided());
         for other in &others {
             assert!(!sign_in_ended(Some(other), &ViewKey::Anonymous, false));
             assert!(!sign_in_ended(Some(&was), other, false));
@@ -1199,5 +1342,46 @@ mod tests {
         ];
         let set: std::collections::BTreeSet<_> = names.iter().collect();
         assert_eq!(set.len(), names.len());
+    }
+
+    /// The token of a check: of the session it was made in only, never in a `Debug` text, and gone when the session is read
+    /// again.
+    #[test]
+    fn a_fresh_check_belongs_to_its_session() {
+        let secret = |text: &str| Some(Secret::new(text.to_owned()));
+        let mut boot = body("production");
+        boot.csrf_token = Secret::new("T".to_owned());
+        let state = SessionState::from_bootstrap(Ok(boot.clone()));
+        assert_eq!(state.fresh_token(), None);
+        let checked = state.after_check(Some("T"), secret("FRESH-1"));
+        assert_eq!(checked.fresh_token(), secret("FRESH-1"));
+        assert!(!format!("{checked:?}").contains("FRESH-1"));
+        // The answer of another session changes nothing, and neither does its refusal.
+        for captured in [None, Some("OLD")] {
+            assert_eq!(checked.after_check(captured, None), checked);
+            assert_eq!(state.after_check(captured, secret("X")), state);
+        }
+        assert_eq!(checked.after_check(Some("T"), None), state);
+        assert_eq!(SessionState::from_bootstrap(Ok(boot)).fresh_token(), None);
+        for ended in [SessionState::Anonymous, SessionState::Loading] {
+            assert_eq!(ended.after_check(None, secret("X")).fresh_token(), None);
+        }
+    }
+
+    #[test]
+    fn only_the_role_admin_is_an_admin() {
+        for (role, want) in [
+            ("admin", true),
+            ("viewer", false),
+            ("Admin", false),
+            ("", false),
+        ] {
+            let mut boot = body("production");
+            boot.user.role = role.to_owned();
+            let SessionState::Active(info) = SessionState::from_bootstrap(Ok(boot)) else {
+                panic!("signed in");
+            };
+            assert_eq!(info.is_admin(), want, "{role:?}");
+        }
     }
 }

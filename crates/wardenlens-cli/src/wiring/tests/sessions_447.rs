@@ -7,6 +7,10 @@ use super::*;
 use std::fmt::Write as _;
 use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::user::{PasswordHash, Role, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
+
+/// The command line with `--force`: these tests are not about the last admin.
+const HOST: Actor = Actor::CommandLine(LastAdmin::MayGo);
 
 /// Serialises the tests that read the log (see `ui_289::LOGS`).
 static LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -15,28 +19,32 @@ pub(super) const PASSWORD: &str = "synthetic-pass-12";
 /// The Argon2id hash of [`PASSWORD`] at the current cost (m=64 MiB, t=3, p=1), salt of seven bytes.
 const PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$BwcHBwcHBwcHBwcHBwcHBw$C8a9U7dUMjWJSgCT2jkM0bCjecMhqTa0YLU4Spo/eWI";
 
-/// Adds the synthetic user `alice` to the site's index (the service is not running).
+/// Adds the synthetic admin `alice` to the site's index (the service is not running).
 fn add_alice(site: &Site) {
     add_user(site, "alice", Role::Admin);
 }
 
-/// Adds a user with [`PASSWORD`].
+/// Adds a synthetic user with [`PASSWORD`] to the site's index.
 pub(super) fn add_user(site: &Site, name: &str, role: Role) {
     let mut index = Index::open(site.config.database_path()).unwrap();
     index
-        .add_user(&NewUser {
-            name: Username::parse(name).unwrap(),
-            role,
-            password_hash: PasswordHash::new(PHC).unwrap(),
-            now: UnixMs::new(1_700_000_000_000).unwrap(),
-        })
+        .add_user(
+            &HOST,
+            &NewUser {
+                name: Username::parse(name).unwrap(),
+                role,
+                password_hash: PasswordHash::new(PHC).unwrap(),
+                now: UnixMs::new(1_700_000_000_000).unwrap(),
+                password_origin: PasswordOrigin::Chosen,
+            },
+        )
         .unwrap();
 }
 
 pub(super) struct Reply {
     pub(super) status: u16,
-    head: String,
-    body: String,
+    pub(super) head: String,
+    pub(super) body: String,
 }
 
 impl Reply {
@@ -761,7 +769,12 @@ async fn a_restart_applies_the_limits_and_a_role_change_ends_the_session() {
 
     Index::open(site.config.database_path())
         .unwrap()
-        .set_user_role(&Username::parse("alice").unwrap(), Role::Viewer)
+        .change_user(
+            &HOST,
+            &UserRef::Name(Username::parse("alice").unwrap()),
+            &UserChange::Role(Role::Viewer),
+            UnixMs::new(1_700_000_000_000).unwrap(),
+        )
         .unwrap();
     let svc = site.start::<Fake>(Vec::new(), quick()).await;
     assert_eq!(get(svc.addr).await.status, 401);

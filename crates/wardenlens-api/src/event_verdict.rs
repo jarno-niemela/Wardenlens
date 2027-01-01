@@ -115,7 +115,7 @@ fn parse_body(body: &[u8]) -> Option<UserVerdictDto> {
         (status = 200, description = "Stored; the event as it is now", body = VerdictResponse),
         (status = 400, description = "Any other body, one over 1 KiB, or a malformed id", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
-        (status = 403, description = "`forbidden` (not an admin), `csrf_failed` or `origin_not_allowed`", body = ErrorBody),
+        (status = 403, description = "`forbidden` (not an admin), `csrf_failed` or `origin_not_allowed`; or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 404, description = "No such event", body = ErrorBody),
         (status = 409, description = "`not_motion`: only `motion` events are judged", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),

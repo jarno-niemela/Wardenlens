@@ -19,8 +19,8 @@ use wardenlens_core::session::SessionId;
 use wardenlens_core::token_store::{TokenId, TokenStore, TokenStoreError};
 use wardenlens_core::user::{Role, UserId};
 
-use crate::access::{Access, Csrf, Resolved, Row, is_unsafe, permits, resolve};
-use crate::error::error_response;
+use crate::access::{Access, Csrf, Resolved, Row, WhileMustChange, is_unsafe, permits, resolve};
+use crate::error::{coded_response, error_response};
 use crate::revalidation::{CheckError, Credential, LookupStart, Revalidate, Verdict};
 use crate::sessions::{Authed, Refusal};
 use crate::token::{MAX_TOKEN_LEN, Token};
@@ -121,8 +121,8 @@ pub(crate) struct CookieChecks {
 /// session service; absent when the router was built without sessions, in which case a cookie is
 /// not a credential at all.
 pub(crate) trait SessionAuth: Send + Sync {
-    /// Authenticates from the session cookie. A refusal is the whole response: `401` (clearing
-    /// the cookie only for a genuine session that has ended) or `503`.
+    /// Authenticates from the session cookie. A refusal is the whole response: `401` (which never
+    /// clears the cookie, ADR 0020 section 2) or `503`.
     fn authenticate<'a>(&'a self, headers: &'a HeaderMap)
     -> BoxFuture<'a, Result<Authed, Refusal>>;
 
@@ -133,6 +133,10 @@ pub(crate) trait SessionAuth: Send + Sync {
         id: &SessionId,
         checks: CookieChecks,
     ) -> Result<(), Refusal>;
+
+    /// Whether the request carries the token of a fresh check made by this session (ADR 0020
+    /// section 5); `403 fresh_check_required` otherwise.
+    fn check_fresh(&self, headers: &HeaderMap, caller: &Authed) -> Result<(), Refusal>;
 
     /// The `Origin` rule alone, for a bearer caller: when present it must be allowed.
     fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal>;
@@ -206,7 +210,7 @@ impl Caller {
 pub(crate) fn session_of(req: &Request) -> Result<Authed, Refusal> {
     match req.extensions().get::<Caller>() {
         Some(Caller::Session(a)) => Ok(a.clone()),
-        _ => Err(Box::new(crate::sessions::unauthorized(None))),
+        _ => Err(Box::new(crate::sessions::unauthorized())),
     }
 }
 
@@ -276,7 +280,9 @@ fn not_allowed(allow: &str) -> Response {
 /// skips everything; the caller is authenticated (so an unknown path or a method that is not
 /// listed is a `401` without a credential); the route is resolved from the table (`404`, `405`);
 /// the role is checked; a cookie caller's `Sec-Fetch-Site`, `Origin` and CSRF header are checked,
-/// a bearer caller's `Origin` when present; the handler runs last. A request the table does not
+/// a bearer caller's `Origin` when present; a session whose user must change the password is
+/// refused unless the row is open to it, and a row that needs a fresh check gets it checked (ADR
+/// 0020 sections 4 and 5); the handler runs last. A request the table does not
 /// name is never forwarded.
 pub(crate) async fn authorize<S>(
     State(state): State<Arc<AuthState<S>>>,
@@ -335,6 +341,15 @@ where
                 require_csrf: unsafe_method || row.csrf == Csrf::Always,
             };
             if let Err(refusal) = sessions.check_cookie(req.headers(), &authed.id, checks) {
+                return *refusal;
+            }
+            if authed.user.must_change_password && row.while_must_change == WhileMustChange::Closed
+            {
+                return coded_response(StatusCode::FORBIDDEN, "password_change_required");
+            }
+            if row.fresh
+                && let Err(refusal) = sessions.check_fresh(req.headers(), authed)
+            {
                 return *refusal;
             }
             if row.touches {

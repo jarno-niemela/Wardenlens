@@ -141,7 +141,7 @@ fn run(
             // Before anything is generated or stored: a token that cannot be delivered is
             // never made.
             stdout_is_writable()?;
-            Parsed::Create(name, Role::from(*role))
+            Parsed::Create(name, *role)
         }
         TokenCommand::List => Parsed::List,
         TokenCommand::Revoke { id } => {

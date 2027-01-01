@@ -21,7 +21,11 @@ use wardenlens_core::session::{
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, UserId, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
 use wardenlens_index::{Index, OldSessions};
+
+/// The command line with `--force`: these tests are not about the last admin.
+const HOST: Actor = Actor::CommandLine(LastAdmin::MayGo);
 
 const T0: i64 = 1_700_000_000_000;
 const MIN: i64 = 60_000;
@@ -62,12 +66,16 @@ fn db() -> Db {
     let users = NAMES
         .iter()
         .map(|n| {
-            idx.add_user(&NewUser {
-                name: name(n),
-                role: Role::Viewer,
-                password_hash: PasswordHash::new(HASH).unwrap(),
-                now: at(T0 - DAY),
-            })
+            idx.add_user(
+                &HOST,
+                &NewUser {
+                    name: name(n),
+                    role: Role::Viewer,
+                    password_hash: PasswordHash::new(HASH).unwrap(),
+                    now: at(T0 - DAY),
+                    password_origin: PasswordOrigin::Chosen,
+                },
+            )
             .unwrap()
         })
         .collect();
@@ -379,9 +387,13 @@ impl World {
             Op::Password(u) => {
                 self.db
                     .idx
-                    .set_user_password(
-                        &name(NAMES[u]),
-                        &PasswordHash::new(HASH).unwrap(),
+                    .change_user(
+                        &HOST,
+                        &UserRef::Name(name(NAMES[u])),
+                        &UserChange::Password {
+                            hash: PasswordHash::new(HASH).unwrap(),
+                            origin: PasswordOrigin::Chosen,
+                        },
                         at(self.now),
                     )
                     .unwrap();
@@ -389,7 +401,15 @@ impl World {
             }
             Op::Role(u, admin) => {
                 let role = if admin { Role::Admin } else { Role::Viewer };
-                self.db.idx.set_user_role(&name(NAMES[u]), role).unwrap();
+                self.db
+                    .idx
+                    .change_user(
+                        &HOST,
+                        &UserRef::Name(name(NAMES[u])),
+                        &UserChange::Role(role),
+                        at(T0),
+                    )
+                    .unwrap();
                 if role != self.roles[u] {
                     self.rows.retain(|r| r.user != u);
                     self.roles[u] = role;

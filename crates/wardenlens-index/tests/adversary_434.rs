@@ -14,7 +14,11 @@ use std::time::Duration;
 use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin};
 use wardenlens_index::{Index, IndexError};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 #[expect(dead_code, reason = "this test does not use `own_lines_union`")]
 mod common;
@@ -39,12 +43,16 @@ fn fixture() -> Fx {
 }
 
 fn add(idx: &mut Index, name: &str) {
-    idx.add_user(&NewUser {
-        name: Username::parse(name).unwrap(),
-        role: Role::Viewer,
-        password_hash: PasswordHash::new(HASH).unwrap(),
-        now: UnixMs::new(T0).unwrap(),
-    })
+    idx.add_user(
+        &HOST,
+        &NewUser {
+            name: Username::parse(name).unwrap(),
+            role: Role::Viewer,
+            password_hash: PasswordHash::new(HASH).unwrap(),
+            now: UnixMs::new(T0).unwrap(),
+            password_origin: PasswordOrigin::Chosen,
+        },
+    )
     .unwrap();
 }
 

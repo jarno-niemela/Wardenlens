@@ -145,7 +145,7 @@ pub(crate) fn document(
     responses(
         (status = 200, description = "The capabilities document: this client's class, this connection's TLS and HTTP version, the transports it may use, the recommended one (`http` only on an h2 connection from a `local` client, `ws` otherwise), the stream and mode names, and the effective limits", body = LiveCapabilities),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
-        (status = 403, description = "A cookie-authenticated request without the CSRF header (`csrf_failed`)", body = ErrorBody),
+        (status = 403, description = "A cookie-authenticated request without the CSRF header (`csrf_failed`); or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 503, description = "Live video or the clip caps are not configured, so the effective limits are unknown", body = ErrorBody)
     )
 )]

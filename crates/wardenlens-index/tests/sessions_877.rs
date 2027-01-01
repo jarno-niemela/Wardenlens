@@ -16,7 +16,11 @@ use wardenlens_core::session::{
 };
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, UserId, Username};
+use wardenlens_core::user_change::{Actor, LastAdmin, PasswordOrigin, UserChange, UserRef};
 use wardenlens_index::{Index, OldSessions};
+
+/// The command line without `--force`.
+const HOST: Actor = Actor::CommandLine(LastAdmin::Keep);
 
 const T0: i64 = 1_700_000_000_000;
 const HOUR: i64 = 3_600_000;
@@ -62,12 +66,16 @@ fn store() -> Store {
 }
 
 fn add(idx: &mut Index, user: &str) -> UserId {
-    idx.add_user(&wardenlens_core::auth_store::NewUser {
-        name: name(user),
-        role: Role::Viewer,
-        password_hash: PasswordHash::new(HASH).unwrap(),
-        now: at(T0),
-    })
+    idx.add_user(
+        &HOST,
+        &wardenlens_core::auth_store::NewUser {
+            name: name(user),
+            role: Role::Viewer,
+            password_hash: PasswordHash::new(HASH).unwrap(),
+            now: at(T0),
+            password_origin: PasswordOrigin::Chosen,
+        },
+    )
     .unwrap()
 }
 
@@ -202,17 +210,46 @@ fn a_use_in_flight_never_brings_an_ended_session_back() {
         }),
         ("password change", |s| {
             s.idx
-                .set_user_password(&name("alice"), &PasswordHash::new(HASH).unwrap(), at(T0))
+                .change_user(
+                    &HOST,
+                    &UserRef::Name(name("alice")),
+                    &UserChange::Password {
+                        hash: PasswordHash::new(HASH).unwrap(),
+                        origin: PasswordOrigin::Chosen,
+                    },
+                    at(T0),
+                )
                 .unwrap();
         }),
         ("role change", |s| {
-            s.idx.set_user_role(&name("alice"), Role::Admin).unwrap();
+            s.idx
+                .change_user(
+                    &HOST,
+                    &UserRef::Name(name("alice")),
+                    &UserChange::Role(Role::Admin),
+                    at(T0),
+                )
+                .unwrap();
         }),
         ("disable", |s| {
-            s.idx.disable_user(&name("alice")).unwrap();
+            s.idx
+                .change_user(
+                    &HOST,
+                    &UserRef::Name(name("alice")),
+                    &UserChange::Disable,
+                    at(T0),
+                )
+                .unwrap();
         }),
         ("delete", |s| {
-            s.idx.delete_user(&name("alice")).unwrap();
+            s.idx
+                .change_user(
+                    &HOST,
+                    &UserRef::Name(name("alice")),
+                    &UserChange::Delete,
+                    at(T0),
+                )
+                .unwrap();
         }),
         ("eviction", |s| {
             let user = s.user;

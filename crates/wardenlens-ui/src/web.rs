@@ -672,3 +672,20 @@ pub fn near_viewport(element: &web_sys::Element) -> bool {
     let rect = element.get_bounding_client_rect();
     rect.bottom() >= 0.0 && rect.top() <= height + NEAR_MARGIN_PX
 }
+
+/// Copies `text` to the clipboard and says whether the browser did it. A browser has no clipboard for a page without HTTPS,
+/// and may ask or refuse. Call it in the click itself: Safari refuses a later one.
+pub fn copy_text(text: &str, then: impl FnOnce(bool) + 'static) {
+    let clipboard = web_sys::window().map(|w| w.navigator().clipboard());
+    // Typed as always there, but missing outside HTTPS.
+    let Some(clipboard) =
+        clipboard.filter(|c| !AsRef::<wasm_bindgen::JsValue>::as_ref(c).is_undefined())
+    else {
+        then(false);
+        return;
+    };
+    let copied = clipboard.write_text(text);
+    wasm_bindgen_futures::spawn_local(async move {
+        then(wasm_bindgen_futures::JsFuture::from(copied).await.is_ok());
+    });
+}

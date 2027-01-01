@@ -45,6 +45,7 @@ mod rows;
 mod session_start;
 mod sql;
 mod tokens;
+mod user_changes;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ use crate::registry::Held;
 use crate::sql::Db;
 use wardenlens_fsutil::FileLock;
 
-pub use auth::{RoleChange, store_error};
+pub use auth::{add_user_error, store_error, user_change_error};
 pub use cameras::{CameraRecord, MAX_CAMERAS, MaskFate, Registration, StoredCamera};
 pub use crash::CrashWindow;
 pub use error::{CursorFault, IndexError};

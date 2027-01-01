@@ -8,8 +8,10 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use wardenlens_core::entry::EntryKind;
+use wardenlens_core::user::Role;
 
 /// Wardenlens command line.
 #[derive(Debug, Parser)]
@@ -62,7 +64,8 @@ pub(crate) enum Command {
     /// Exit codes: 0 success; 1 an unknown user or an invalid config; 2 anything else (a usage
     /// error, the user limit, the index or the input could not be used); 3 the user already
     /// exists (`add`); 4 an invalid user name or password (including a prompt that was not
-    /// repeated identically).
+    /// repeated identically); 5 refused, because no active admin would be left (`disable`,
+    /// `delete` and `role` do it with `--force`).
     #[command(subcommand)]
     User(UserCommand),
     /// Run the service: record every registered camera, run the storage loop and serve the API
@@ -185,8 +188,8 @@ pub(crate) enum TokenCommand {
         #[arg(long)]
         name: String,
         /// What the token may do: `viewer` reads, `admin` also changes cameras.
-        #[arg(long, value_enum, default_value_t = RoleArg::Viewer)]
-        role: RoleArg,
+        #[arg(long, value_parser = role_parser(), default_value_t = Role::Viewer)]
+        role: Role,
     },
     /// List the tokens: id, name, created, last used, revoked, role. Never a secret or a hash.
     List,
@@ -198,22 +201,15 @@ pub(crate) enum TokenCommand {
     },
 }
 
-/// A role on the command line (ADR 0009 section 1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum RoleArg {
-    /// Reads cameras, recordings, storage, events and live video.
-    Viewer,
-    /// Everything a viewer can, and changes cameras and vendor accounts.
-    Admin,
-}
-
-impl From<RoleArg> for wardenlens_core::user::Role {
-    fn from(r: RoleArg) -> Self {
-        match r {
-            RoleArg::Viewer => Self::Viewer,
-            RoleArg::Admin => Self::Admin,
-        }
-    }
+/// A role on the command line (ADR 0009 section 1): the names and the check are core's.
+fn role_parser() -> impl TypedValueParser<Value = Role> {
+    PossibleValuesParser::new(Role::ALL.map(|role| {
+        PossibleValue::new(role.as_str()).help(match role {
+            Role::Viewer => "Reads cameras, recordings, storage, events and live video",
+            Role::Admin => "Everything a viewer can, and changes cameras and vendor accounts",
+        })
+    }))
+    .try_map(|name| Role::parse(&name))
 }
 
 /// `wardenlens user ...`
@@ -226,8 +222,8 @@ pub(crate) enum UserCommand {
         /// 1 to 32 bytes of `a-z 0-9 . _ -`, the first of `a-z 0-9`. Uppercase is refused.
         name: String,
         /// The user's role.
-        #[arg(long, value_enum)]
-        role: RoleArg,
+        #[arg(long, value_parser = role_parser())]
+        role: Role,
     },
     /// List the users: name, role, disabled, created. Never a password or a hash.
     List,
@@ -236,8 +232,16 @@ pub(crate) enum UserCommand {
         /// The user.
         name: String,
     },
-    /// Disable a user and end their sessions. There is no `enable`: `delete` the user and `add` again.
+    /// Disable a user and end their sessions. `enable` undoes it.
     Disable {
+        /// The user.
+        name: String,
+        /// Do it even if no active admin is left.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Let a disabled user log in again, with the password they had.
+    Enable {
         /// The user.
         name: String,
     },
@@ -245,14 +249,20 @@ pub(crate) enum UserCommand {
     Delete {
         /// The user.
         name: String,
+        /// Do it even if no active admin is left.
+        #[arg(long)]
+        force: bool,
     },
     /// Change a user's role. A change to another role ends their sessions (ADR 0020 section 2).
     Role {
         /// The user.
         name: String,
         /// The new role.
-        #[arg(value_enum)]
-        role: RoleArg,
+        #[arg(value_parser = role_parser())]
+        role: Role,
+        /// Do it even if no active admin is left.
+        #[arg(long)]
+        force: bool,
     },
 }
 

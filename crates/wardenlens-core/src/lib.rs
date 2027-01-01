@@ -26,6 +26,7 @@ pub mod throttle;
 pub mod time;
 pub mod token_store;
 pub mod user;
+pub mod user_change;
 pub mod video;
 
 /// Crate version, taken from `Cargo.toml` at compile time.

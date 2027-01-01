@@ -3,7 +3,9 @@
 use axum::http::Method;
 use wardenlens_core::user::Role;
 
-use super::{Access, Csrf, Head, ROUTES, Resolved, Row, is_unsafe, permits, resolve};
+use super::{
+    Access, Csrf, Head, ROUTES, Resolved, Row, WhileMustChange, is_unsafe, permits, resolve,
+};
 
 fn row(method: Method, path: &'static str, head: Head) -> Row {
     Row {
@@ -13,6 +15,8 @@ fn row(method: Method, path: &'static str, head: Head) -> Row {
         csrf: Csrf::Never,
         head,
         touches: true,
+        while_must_change: super::WhileMustChange::Closed,
+        fresh: false,
     }
 }
 
@@ -85,6 +89,10 @@ fn permission_table() {
         (Access::SessionViewer, Role::Viewer, true, true),
         (Access::SessionViewer, Role::Admin, false, false),
         (Access::SessionViewer, Role::Viewer, false, false),
+        (Access::SessionAdmin, Role::Admin, true, true),
+        (Access::SessionAdmin, Role::Admin, false, false),
+        (Access::SessionAdmin, Role::Viewer, true, false),
+        (Access::SessionAdmin, Role::Viewer, false, false),
     ];
     for (access, role, session, expected) in cases {
         assert_eq!(
@@ -117,6 +125,58 @@ fn every_state_changing_row_requires_the_csrf_header() {
             assert_eq!(r.csrf, Csrf::Always, "{} {}", r.method, r.path);
         }
     }
+}
+
+/// ADR 0020 section 4: what a session reaches while its user must change a generated password.
+#[test]
+fn only_what_changes_the_password_is_open_while_it_must_be_changed() {
+    let open: Vec<_> = ROUTES
+        .iter()
+        .filter(|r| r.while_must_change == super::WhileMustChange::Open)
+        .map(|r| (r.method.as_str(), r.path))
+        .collect();
+    assert_eq!(
+        open,
+        [
+            ("GET", "/api/v1/health"),
+            ("POST", "/api/v1/session"),
+            ("GET", "/api/v1/session"),
+            ("DELETE", "/api/v1/session"),
+            ("POST", "/api/v1/session/verify"),
+            ("POST", "/api/v1/me/password"),
+            ("GET", "/api/v1/me/keys"),
+            ("GET", "/api/v1/me/passkeys"),
+        ]
+    );
+}
+
+/// ADR 0020 sections 4 and 5: every user route needs an admin's session, every change of a user
+/// also a fresh check, and nothing else does.
+#[test]
+fn the_user_routes_need_an_admins_session_and_their_changes_a_fresh_check() {
+    let of = |keep: fn(&&Row) -> bool| -> Vec<(&str, &str)> {
+        let rows = ROUTES.iter().filter(keep);
+        rows.map(|r| (r.method.as_str(), r.path)).collect()
+    };
+    let changes = [
+        ("POST", "/api/v1/users"),
+        ("PATCH", "/api/v1/users/{id}"),
+        ("DELETE", "/api/v1/users/{id}"),
+        ("POST", "/api/v1/users/{id}/password"),
+    ];
+    let reads = [
+        ("GET", "/api/v1/users"),
+        ("GET", "/api/v1/users/{id}/access"),
+    ];
+    assert_eq!(of(|r| r.fresh), changes);
+    assert_eq!(
+        of(|r| r.access == Access::SessionAdmin),
+        [&reads[..], &changes[..]].concat()
+    );
+    assert_eq!(
+        of(|r| r.path.starts_with("/api/v1/users")),
+        [&reads[..], &changes[..]].concat()
+    );
 }
 
 #[test]
@@ -242,4 +302,31 @@ fn head_of_the_download_is_its_get_row_and_head_of_the_media_routes_is_refused()
             "{media}"
         );
     }
+}
+
+/// The document says for each route what the table says about a password that must be changed and
+/// about the fresh check, and has no route besides the table.
+#[test]
+fn the_document_says_what_the_table_refuses() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
+    let text = std::fs::read_to_string(file).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let paths = doc["paths"].as_object().unwrap();
+    for r in ROUTES {
+        let method = r.method.as_str().to_ascii_lowercase();
+        let op = &paths[r.path][method.as_str()];
+        assert!(op.is_object(), "{method} {} is not in the document", r.path);
+        let refusal = op["responses"]["403"]["description"].as_str();
+        let says = |code: &str| refusal.is_some_and(|text| text.contains(code));
+        let closed = r.while_must_change == WhileMustChange::Closed;
+        assert_eq!(
+            says("password_change_required"),
+            closed,
+            "{method} {}",
+            r.path
+        );
+        assert_eq!(says("fresh_check_required"), r.fresh, "{method} {}", r.path);
+    }
+    let documented: usize = paths.values().map(|p| p.as_object().unwrap().len()).sum();
+    assert_eq!(documented, ROUTES.len());
 }

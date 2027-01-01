@@ -12,8 +12,11 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
 use wardenlens_core::preferences::{PREFERENCES_MAX_BYTES, UiPreferences};
+use wardenlens_core::time::UnixMs;
 
-use super::{SessionService, is_json, no_store, read_failure, unauthorized, unavailable};
+use super::{
+    SessionService, is_json, no_store, parse_object, read_failure, unauthorized, unavailable,
+};
 use crate::auth::session_of;
 use crate::error::{ErrorBody, coded_response, error_response};
 
@@ -58,7 +61,7 @@ fn json_prefs(p: UiPreferences) -> Response {
     responses(
         (status = 200, description = "The preferences", body = Preferences),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)", body = ErrorBody),
+        (status = 403, description = "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`); or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
     ),
     security(("session_cookie" = []))
@@ -87,7 +90,7 @@ where
         (status = 200, description = "Saved; the stored preferences", body = Preferences),
         (status = 400, description = "Not JSON of the right shape (unknown or duplicate key, wrong type)", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
-        (status = 403, description = "`csrf_failed` or `origin_not_allowed`", body = ErrorBody),
+        (status = 403, description = "`csrf_failed` or `origin_not_allowed`; or `password_change_required` (the session's user must change a generated password first)", body = ErrorBody),
         (status = 413, description = "Body over 2 KiB", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),
         (status = 422, description = "A value is out of range, not an integer that fits `i64`, or JSON `null` (`invalid_preferences`)", body = ErrorBody),
@@ -116,20 +119,21 @@ where
     };
     // A wrong shape or type is a `400`; a number core refuses (or that does not fit the field's
     // type) is a `422`. Validation is core's `UiPreferences::new`, not a copy of its ranges.
-    // serde would also accept a positional array for a struct; only an object is preferences.
-    let object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
-    let wire = object
-        .then(|| serde_json::from_slice::<Wire>(&bytes).ok())
-        .flatten();
-    let Some(wire) = wire else {
+    let Some(wire) = parse_object::<Wire>(&bytes) else {
         return error_response(StatusCode::BAD_REQUEST);
     };
     let Some(prefs) = wire.validate() else {
         return coded_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_preferences");
     };
-    match svc.users.set_preferences(a.user.id, &prefs).await {
+    let Ok(now) = UnixMs::new(svc.now().as_unix_millis()) else {
+        return unavailable();
+    };
+    let saved = svc
+        .users
+        .set_preferences(&a.session.digest, a.user.id, &prefs, now);
+    match saved.await {
         Ok(ChangeOutcome::Changed) => json_prefs(prefs),
-        Ok(ChangeOutcome::NotFound) => unauthorized(Some(svc.clearing())),
+        Ok(ChangeOutcome::NotFound) => unauthorized(),
         Err(e) => {
             tracing::error!(cause = %e, "preferences could not be saved");
             unavailable()

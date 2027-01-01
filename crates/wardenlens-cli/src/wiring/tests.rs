@@ -78,6 +78,7 @@ mod tls_295;
 mod tls_295_adv;
 mod tls_pq;
 mod ui_289;
+mod users_879;
 mod verdict_841;
 
 const SPS: [u8; 7] = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
