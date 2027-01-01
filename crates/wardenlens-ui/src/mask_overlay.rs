@@ -234,8 +234,7 @@ fn MaskPicture(session: RwSignal<SessionState>, camera: String, known: Known) ->
                         .then(|| view! { <Grid areas place /> })
                 }}
                 {move || {
-                    is_edited
-                        .get()
+                    (is_edited.get() && is_admin.get())
                         .then(|| surface(page, place))
                 }}
             </div>

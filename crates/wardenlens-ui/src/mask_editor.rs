@@ -97,6 +97,11 @@ fn key(page: RwSignal<Page>, ev: &web_sys::KeyboardEvent) {
     change(page, |editor| editor.step(steps, ev.shift_key()));
 }
 
+/// Whether the left button, or the finger, is down.
+fn is_pressed(ev: &web_sys::PointerEvent) -> bool {
+    ev.buttons() & 1 != 0
+}
+
 /// The squares over the picture while they are edited: takes the pointer and the keys, and shows the selection and the frame.
 pub(crate) fn surface(page: RwSignal<Page>, place: Memo<Place>) -> impl IntoView {
     view! { <Surface page place /> }
@@ -128,6 +133,15 @@ fn Surface(page: RwSignal<Page>, place: Memo<Place>) -> impl IntoView {
         if !ev.is_primary() {
             return;
         }
+        if !is_pressed(&ev) {
+            // It was let go where nobody told this page.
+            page.maybe_update(|page| {
+                let is_dragging = page.editor().is_some_and(Editor::is_dragging);
+                page.change_areas(Editor::release);
+                is_dragging
+            });
+            return;
+        }
         let Some(cell) = cell(&ev, true) else {
             return;
         };
@@ -136,6 +150,12 @@ fn Surface(page: RwSignal<Page>, place: Memo<Place>) -> impl IntoView {
             page.change_areas(|editor| has_changed = editor.drag_to(cell));
             has_changed
         });
+    };
+    // Another finger ends nothing.
+    let end = move |ev: &web_sys::PointerEvent, how: fn(&mut Editor)| {
+        if ev.is_primary() {
+            change(page, how);
+        }
     };
     let drawn = move |of: fn(&Editor) -> CellSet| {
         move || {
@@ -154,8 +174,8 @@ fn Surface(page: RwSignal<Page>, place: Memo<Place>) -> impl IntoView {
             aria-describedby=format!("filter-editor-help {}", hooks::PLACE)
             on:pointerdown=on_down
             on:pointermove=on_move
-            on:pointerup=move |_| change(page, Editor::release)
-            on:pointercancel=move |_| change(page, Editor::cancel_drag)
+            on:pointerup=move |ev| end(&ev, Editor::release)
+            on:pointercancel=move |ev| end(&ev, Editor::cancel_drag)
             on:contextmenu=|ev| ev.prevent_default()
             on:keydown=move |ev| key(page, &ev)
         >
@@ -225,6 +245,7 @@ fn Controls(page: RwSignal<Page>, save: Callback<()>) -> impl IntoView {
     let warning = said(page, Editor::warning);
     let is_dirty = said(page, Editor::is_dirty);
     let has_conflict = said(page, Editor::has_conflict);
+    let can_go_on = said(page, Editor::can_go_on);
     let (can_edit, can_mark) = (said(page, Editor::can_edit), said(page, Editor::can_mark));
     let (can_undo, can_save) = (said(page, Editor::can_undo), said(page, Editor::can_save));
     let step = move |name: &'static str, sign: &'static str, by: [i32; 2]| {
@@ -309,7 +330,7 @@ fn Controls(page: RwSignal<Page>, save: Callback<()>) -> impl IntoView {
                 "Select squares of the picture, then choose below what holds for them. With a mouse: click, or drag. With a finger: drag over them. A tap only moves the frame there; for a single square use the arrows above, then \"Select or deselect\". With a keyboard: the arrow keys on the picture, with Shift to select, and the space bar for one square."
             </p>
             <p class="filter-hint">
-                "Everything here is about which events are shown. Recording goes on in any case."
+                "Everything here is about which events are shown. Recording goes on in any case. What you choose counts by day and at night."
             </p>
             <ul class="mask-tools" aria-label="What holds for the selected squares">
                 {tools.into_iter().collect_view()}
@@ -338,12 +359,19 @@ fn Controls(page: RwSignal<Page>, save: Callback<()>) -> impl IntoView {
                                     has_conflict,
                                     Editor::load_newer,
                                 )}
-                                {button(
-                                    hooks::GO_ON,
-                                    "Go on with my changes on top of them",
-                                    has_conflict,
-                                    Editor::go_on,
-                                )}
+                                // Not for another view of the camera, for which they were not drawn.
+                                {move || {
+                                    can_go_on
+                                        .get()
+                                        .then(|| {
+                                            button(
+                                                hooks::GO_ON,
+                                                "Go on with my changes on top of them",
+                                                can_go_on,
+                                                Editor::go_on,
+                                            )
+                                        })
+                                }}
                             </div>
                         }
                     })
@@ -396,6 +424,8 @@ fn Leave(page: RwSignal<Page>, here: String, has_left: StoredValue<bool>) -> imp
     let guard = StoredValue::new_local(use_context::<Steps>().and_then(|steps| {
         let has_unsaved = move || page.try_with_untracked(Page::has_unsaved_areas) == Some(true);
         let ask = move |to| {
+            // An earlier answer to go has led nowhere.
+            let _ = has_left.try_set_value(false);
             let _ = wish.try_set_value(Some(to));
             if let Some(dialog) = node.try_get_untracked().flatten()
                 && !dialog.open()

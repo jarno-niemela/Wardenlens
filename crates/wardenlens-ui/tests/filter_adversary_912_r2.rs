@@ -31,6 +31,7 @@ fn mask(is_loading: bool, revision: u32, is_on: bool) -> MotionMaskDto {
         },
         cause: None,
         revision: known.then(|| format!("1-{revision}")),
+        view: known.then(|| "1".to_owned()),
         read_in_block: known.then_some(4),
         filter: known.then_some(is_on),
         added: known.then(Vec::new),

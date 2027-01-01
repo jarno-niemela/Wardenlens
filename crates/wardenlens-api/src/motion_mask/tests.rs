@@ -98,6 +98,7 @@ pub(crate) fn view() -> MaskView {
     };
     let user = Box::new(EditableAreas {
         revision: "4-8".to_owned(),
+        view: "4".to_owned(),
         read_in_block: 91,
         areas: mask.areas().clone(),
     });
@@ -192,7 +193,7 @@ async fn a_viewer_reads_the_whole_mask() {
             "day": [{"cells": [[1, 2], [2, 2]], "new": true}, {"cells": [[9, 9]], "new": false}],
             "infrared": [{"cells": [[3, 4]], "new": false}],
         },
-        "revision": "4-8", "read_in_block": 91, "filter": false,
+        "revision": "4-8", "view": "4", "read_in_block": 91, "filter": false,
         "added": [[0, 0], [31, 23]], "removed": [[5, 6]], "locked": [[7, 8]],
         "counts": {"since": 1_768_478_400_123_i64, "real": 1, "none": 2, "filtered": {"usual_motion": 3, "streak": 4, "light_change": 5}},
         "progress": {
@@ -259,6 +260,7 @@ async fn without_known_areas_there_is_nothing_to_send_back() {
     let body = json_of(&get(&app, &viewer).await);
     for name in [
         "revision",
+        "view",
         "read_in_block",
         "filter",
         "added",

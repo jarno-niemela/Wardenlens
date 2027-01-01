@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use crate::api::client::{ApiError, CallFailure, TransportError};
 use crate::api::ops::{GET_CAMERA, GET_MOTION_MASK, Op, PUT_MOTION_MASK};
 use crate::api::types::{CameraDto, MotionMaskDto};
+use crate::app::Leaving;
 use crate::cameras_page::CamerasReady;
 use crate::event_filter::{
     ANSWER_TIMEOUT_MS, CAMERA_RETRY_MS, LOOK_MS, NAME, Next, POLL_MS, Page, ReadFailure, StateText,
@@ -215,18 +216,26 @@ fn keep_edit(ctx: Ctx, has_left: StoredValue<bool>) {
     let Some(KeptEdit(kept)) = use_context::<KeptEdit>() else {
         return;
     };
-    let (camera, user) = (
-        ctx.camera.get_value(),
-        ctx.session.with_untracked(|session| match session {
-            SessionState::Active(info) => info.user.clone(),
-            _ => String::new(),
-        }),
-    );
-    // Of another camera or user it is of no use any more.
+    let camera = ctx.camera.get_value();
+    let (user, may_edit) = ctx.session.with_untracked(|session| match session {
+        SessionState::Active(info) => (info.user.clone(), may_switch(&info.role)),
+        _ => (String::new(), false),
+    });
+    // Of another camera or user it is of no use any more, nor for who may not save it.
     let earlier = kept.try_update_untracked(Option::take).flatten();
-    if let Some(earlier) = earlier.filter(|e| e.user == user && e.camera == camera) {
+    if let Some(earlier) = earlier.filter(|e| may_edit && e.user == user && e.camera == camera) {
         ctx.page
             .update_untracked(|page| page.resume_editor(earlier.editor));
+    }
+    // The answer was to go by signing out, and that has failed: the page stays, and its changes count again. After one that has
+    // worked there is no session any more.
+    if let Some(Leaving(leaving)) = use_context::<Leaving>() {
+        Effect::new(move |_| {
+            let is_active = |session: &SessionState| matches!(session, SessionState::Active(_));
+            if !leaving.get() && ctx.session.with_untracked(is_active) {
+                has_left.set_value(false);
+            }
+        });
     }
     on_cleanup(move || {
         let editor = ctx.page.try_update_untracked(Page::keep_editor).flatten();

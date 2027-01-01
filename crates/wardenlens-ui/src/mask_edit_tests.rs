@@ -43,6 +43,7 @@ fn stored(revision: &str, marks: &Marks) -> MotionMaskDto {
         state: MaskState::Active,
         cause: None,
         revision: Some(revision.to_owned()),
+        view: Some("1".to_owned()),
         read_in_block: Some(7),
         filter: Some(true),
         counts: CountsDto {
@@ -63,6 +64,7 @@ fn without_marks(state: MaskState) -> MotionMaskDto {
     MotionMaskDto {
         state,
         revision: None,
+        view: None,
         read_in_block: None,
         filter: None,
         added: None,
@@ -122,8 +124,9 @@ fn it_does_not_open_if_it_is_not_known_what_is_stored() {
         let mask = without_marks(state);
         assert_eq!(Editor::new(&mask, CellSet::default()), None, "{state:?}");
     }
-    let forget: [fn(&mut MotionMaskDto); 7] = [
+    let forget: [fn(&mut MotionMaskDto); 8] = [
         |m| m.revision = None,
+        |m| m.view = None,
         |m| m.read_in_block = None,
         |m| m.filter = None,
         |m| m.added = None,
@@ -212,6 +215,131 @@ fn the_keys_move_the_frame_to_the_edge_and_select_with_shift() {
     let both =
         CellSet::rectangle([31, 22], [31, 23]).union(&CellSet::rectangle([25, 22], [26, 22]));
     assert_eq!(*e.selection(), both);
+}
+
+/// Found in review: Shift and an arrow key left a drag behind, so a mouse that only passed over the picture selected on.
+#[test]
+fn the_pointer_and_the_keys_do_not_go_on_with_each_others_selection() {
+    let chosen = CellSet::rectangle([4, 4], [5, 4]);
+    let with_keys = || {
+        let mut e = editor();
+        e.press([4, 4], false);
+        e.release();
+        e.step([1, 0], true);
+        assert_eq!(*e.selection(), chosen);
+        e
+    };
+    let mut e = with_keys();
+    assert!(!e.drag_to([20, 23]), "no button was pressed");
+    assert_eq!((*e.selection(), e.cursor()), (chosen, [5, 4]));
+    for end in [Editor::release, Editor::cancel_drag] {
+        // A pointer that comes and goes ends nothing of the keys.
+        let mut e = with_keys();
+        end(&mut e);
+        assert_eq!(*e.selection(), chosen);
+        e.step([1, 1], true);
+        assert_eq!(*e.selection(), CellSet::rectangle([4, 4], [6, 5]));
+    }
+    // A press begins anew, and so do the keys after it.
+    let mut e = with_keys();
+    e.press([10, 10], false);
+    e.drag_to([11, 10]);
+    e.step([0, 1], true);
+    assert!(!e.drag_to([20, 20]), "the keys have taken over");
+    // From the square in the frame, not from where the pointer began.
+    let both = chosen.union(&set(&[[10, 10], [11, 10], [11, 11]]));
+    assert_eq!(*e.selection(), both);
+    e.press([1, 1], true);
+    e.release();
+    e.step([1, 0], true);
+    let after = both.union(&CellSet::rectangle([1, 1], [2, 1]));
+    assert_eq!(*e.selection(), after);
+}
+
+/// Something that uses up the selection.
+type Use<'a> = &'a dyn Fn(&mut Editor);
+
+/// A selection that was under way ends with what is done with it: the next one begins with nothing of it.
+#[test]
+fn nothing_goes_on_with_a_selection_that_was_used() {
+    let other_view = MotionMaskDto {
+        view: Some("2".to_owned()),
+        ..stored("2-0", &old())
+    };
+    let uses: [(&str, Use<'_>); 3] = [
+        ("marked", &|e| e.mark(Some(Mark::Locked))),
+        ("saved", &|e| {
+            let _ = e.save().unwrap();
+            e.save_failed(&failure(ApiError::Status(503), Some("unavailable")));
+            e.selection = CellSet::default();
+        }),
+        ("another view", &|e| {
+            let _ = e.see(&other_view);
+            e.load_newer();
+        }),
+    ];
+    for (name, used) in uses {
+        for with_keys in [false, true] {
+            let mut e = added(&[[1, 1]]);
+            e.press([4, 4], false);
+            if with_keys {
+                e.release();
+                e.step([1, 0], true);
+            }
+            used(&mut e);
+            assert!(!e.drag_to([9, 9]) && e.selection().is_empty(), "{name}");
+            let from = e.cursor();
+            e.step([1, 0], true);
+            let [column, row] = from;
+            let next = CellSet::rectangle(from, [column + 1, row]);
+            assert_eq!(*e.selection(), next, "{name}, {with_keys}");
+        }
+    }
+}
+
+/// What was drawn for the old view of a camera never gets onto the new one (ADR 0017 section 4, "A mask belongs to one view").
+#[test]
+fn changes_for_another_view_of_the_camera_cannot_be_kept() {
+    let other = |marks: &Marks| MotionMaskDto {
+        view: Some("2".to_owned()),
+        ..stored("2-0", marks)
+    };
+    let refused = |code| {
+        let (mut e, _) = saving();
+        e.save_failed(&failure(ApiError::Status(code), None));
+        e
+    };
+    let mut conflict = refused(409);
+    assert!(!conflict.see(&stored("1-9", &Marks::default())) && conflict.can_go_on());
+    for (why, mut e) in [
+        ("nobody has saved yet", added(&[[11, 10]])),
+        ("refused", refused(409)),
+        ("without an answer", refused(500)),
+        ("before the choice", conflict),
+    ] {
+        // Equal marks are no sign that the save has come through.
+        let mine = *e.areas().marks();
+        assert!(!e.see(&other(&mine)), "{why}");
+        assert!(!e.see(&other(&Marks::default())), "{why}");
+        assert!(
+            e.has_conflict() && !e.can_go_on() && !e.can_save() && !e.can_edit(),
+            "{why}"
+        );
+        assert!(e.note().contains("another view"), "{why}: {}", e.note());
+        assert!(!e.note().contains("somewhere else"), "{why}: {}", e.note());
+        let before = e.clone();
+        e.go_on();
+        assert_eq!(e, before, "{why}");
+        e.load_newer();
+        assert_eq!(*e.areas().marks(), Marks::default());
+        assert!(e.can_edit() && !e.is_dirty() && !e.can_undo(), "{why}");
+        e.selection = set(&[[1, 1]]);
+        e.mark(Some(Mark::Added));
+        assert_eq!(e.save().unwrap().revision, "2-0", "{why}");
+    }
+    // An edit without changes is not carried over either.
+    let mut idle = editor();
+    assert!(!idle.see(&other(&Marks::default())) && idle.has_conflict());
 }
 
 #[test]
@@ -391,7 +519,19 @@ fn a_lost_answer_is_not_known_until_the_reads_tell() {
         assert!(late.see(&stored("1-5", &mine)), "it is stored");
         // Somebody else has saved something else, before it or after it.
         assert!(!late.see(&stored("1-6", &old())));
-        assert!(late.has_conflict());
+        assert!(late.has_conflict() && late.can_go_on());
+        // It may have been saved before theirs, so nothing is claimed.
+        assert!(
+            late.note().contains("Nobody knows whether"),
+            "{}",
+            late.note()
+        );
+        assert!(!late.note().contains("Not saved"), "{}", late.note());
+        let said = late.note().to_owned();
+        assert!(!late.see(&stored("1-7", &Marks::default())));
+        assert_eq!(late.note(), said, "newer still");
+        late.load_newer();
+        assert_eq!(*late.areas().marks(), Marks::default());
     }
     let (mut e, _) = saving();
     e.save_failed(&failure(ApiError::Status(500), None));
@@ -416,7 +556,10 @@ fn a_conflict_ends_with_the_choice_of_the_user() {
         assert!(e.is_outdated());
         assert!(!e.see(&without_marks(MaskState::Loading)) && e.is_outdated());
         assert!(!e.see(&stored("1-9", &newer)));
-        assert!(e.has_conflict() && e.is_dirty() && !e.is_outdated());
+        assert!(e.has_conflict() && e.can_go_on() && e.is_dirty() && !e.is_outdated());
+        assert!(
+            e.note().starts_with("Not saved: ") && e.note().contains("Nothing was overwritten")
+        );
         e
     };
     let mut load = conflict();
@@ -602,6 +745,12 @@ fn each_tool_has_its_own_words() {
         tool(Some(Mark::Removed))
             .meaning
             .contains("14 days of video")
+    );
+    // A square beside an area is ignored too, also without a mark of its own.
+    assert!(
+        tool(None)
+            .meaning
+            .contains("Beside an ignored area it is still ignored")
     );
 }
 

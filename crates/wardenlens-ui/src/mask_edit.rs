@@ -28,6 +28,8 @@ const MOST_STEPS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Base {
     revision: String,
+    /// The view of the camera for which the marks are.
+    view: String,
     read_in_block: u32,
     filter: bool,
     marks: Marks,
@@ -43,6 +45,7 @@ impl Base {
         );
         Some(Self {
             revision: mask.revision.clone()?,
+            view: mask.view.clone()?,
             read_in_block: mask.read_in_block?,
             filter: mask.filter?,
             marks: *areas.marks(),
@@ -50,7 +53,7 @@ impl Base {
     }
 }
 
-/// A selection that is under way, with the pointer or with Shift and the arrow keys.
+/// A selection that is under way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Drag {
     from: [u32; 2],
@@ -58,8 +61,18 @@ struct Drag {
     before: CellSet,
     /// Whether it selects or takes back.
     selects: bool,
-    /// Begun with a finger, which hides several squares: it selects only once it has moved.
-    waits: bool,
+}
+
+impl Drag {
+    /// What is selected once it has come to `cell`.
+    fn to(&self, cell: [u32; 2]) -> CellSet {
+        let cells = CellSet::rectangle(self.from, cell);
+        if self.selects {
+            self.before.union(&cells)
+        } else {
+            self.before.difference(&cells)
+        }
+    }
 }
 
 /// How the save has come along.
@@ -77,6 +90,8 @@ enum Save {
     },
     /// Somebody else has saved something: the user chooses.
     Conflict(Box<Base>),
+    /// The camera shows another view now, for which the changes were not drawn: they cannot be kept.
+    OtherView(Box<Base>),
 }
 
 /// The edit of one camera's areas.
@@ -89,7 +104,10 @@ pub struct Editor {
     /// The marks before each step, the last one at the end.
     steps: Vec<Marks>,
     cursor: [u32; 2],
+    /// With the pointer, from its press to its release.
     drag: Option<Drag>,
+    /// With Shift and the arrow keys. Apart from `drag`: nothing says when it is over, so no pointer may go on with it.
+    range: Option<Drag>,
     save: Save,
     /// What came of the last thing the user did.
     note: String,
@@ -112,6 +130,7 @@ impl Editor {
             steps: Vec::new(),
             cursor: first.unwrap_or([COLUMNS / 2, ROWS / 2]),
             drag: None,
+            range: None,
             save: Save::Idle,
             note: String::new(),
             has_failed: false,
@@ -166,9 +185,15 @@ impl Editor {
         matches!(self.save, Save::Saving)
     }
 
-    /// Whether the user has to choose between the newer areas and the own changes.
+    /// Whether the user has to decide about the newer areas.
     #[must_use]
     pub const fn has_conflict(&self) -> bool {
+        matches!(self.save, Save::Conflict(_) | Save::OtherView(_))
+    }
+
+    /// Whether the own changes can be put on top of them.
+    #[must_use]
+    pub const fn can_go_on(&self) -> bool {
         matches!(self.save, Save::Conflict(_))
     }
 
@@ -179,25 +204,30 @@ impl Editor {
         if !self.can_edit() {
             return;
         }
-        self.cursor = cell;
-        self.drag = Some(Drag {
+        let drag = Drag {
             from: cell,
             before: self.selection,
             selects: !self.selection.contains(cell),
-            waits: coarse,
-        });
+        };
+        (self.cursor, self.drag, self.range) = (cell, Some(drag), None);
         if !coarse {
-            self.select_to(cell);
+            self.selection = drag.to(cell);
         }
     }
 
-    /// The pointer is over `cell` now. Returns whether that changes anything.
+    /// The pointer is over `cell` now. Returns whether that changes anything: only between its press and its release.
     pub fn drag_to(&mut self, cell: [u32; 2]) -> bool {
-        if self.drag.is_none() || cell == self.cursor {
+        let Some(drag) = self.drag.filter(|_| cell != self.cursor) else {
             return false;
-        }
-        self.select_to(cell);
+        };
+        (self.cursor, self.selection) = (cell, drag.to(cell));
         true
+    }
+
+    /// Whether the pointer is selecting.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// The pointer is up.
@@ -212,18 +242,9 @@ impl Editor {
         }
     }
 
-    fn select_to(&mut self, cell: [u32; 2]) {
-        self.cursor = cell;
-        let Some(drag) = &mut self.drag else {
-            return;
-        };
-        drag.waits = false;
-        let cells = CellSet::rectangle(drag.from, cell);
-        self.selection = if drag.selects {
-            drag.before.union(&cells)
-        } else {
-            drag.before.difference(&cells)
-        };
+    /// Nothing goes on with a selection any more.
+    const fn end_selecting(&mut self) {
+        (self.drag, self.range) = (None, None);
     }
 
     /// Moves the frame by so many squares, to the edge at most. With `selects` all squares from where that began are selected.
@@ -236,20 +257,17 @@ impl Editor {
             column.saturating_add_signed(right).min(COLUMNS - 1),
             row.saturating_add_signed(down).min(ROWS - 1),
         ];
-        if !selects {
-            self.drag = None;
-            self.cursor = to;
-            return;
-        }
-        if self.drag.is_none() {
-            self.drag = Some(Drag {
+        let range = self.range;
+        self.end_selecting();
+        if selects {
+            let range = range.unwrap_or(Drag {
                 from: self.cursor,
                 before: self.selection,
                 selects: true,
-                waits: false,
             });
+            (self.selection, self.range) = (range.to(to), Some(range));
         }
-        self.select_to(to);
+        self.cursor = to;
     }
 
     /// Selects the square in the frame, or takes that back.
@@ -261,7 +279,8 @@ impl Editor {
     /// Selects nothing.
     pub fn clear_selection(&mut self) {
         if self.can_edit() {
-            (self.selection, self.drag) = (CellSet::default(), None);
+            self.selection = CellSet::default();
+            self.end_selecting();
         }
     }
 
@@ -280,7 +299,8 @@ impl Editor {
         }
         let (before, count) = (*self.areas.marks(), squares(self.selection.len()));
         let after = before.with(&self.selection, mark);
-        (self.selection, self.drag, self.has_failed) = (CellSet::default(), None, false);
+        (self.selection, self.has_failed) = (CellSet::default(), false);
+        self.end_selecting();
         if after == before {
             self.note = format!("{count}: nothing to change.");
             return;
@@ -329,7 +349,8 @@ impl Editor {
         if !self.can_save() {
             return None;
         }
-        (self.save, self.drag, self.has_failed) = (Save::Saving, None, false);
+        (self.save, self.has_failed) = (Save::Saving, false);
+        self.end_selecting();
         "Saving\u{2026}".clone_into(&mut self.note);
         let marks = self.areas.marks();
         Some(MotionMaskRequest {
@@ -385,7 +406,7 @@ impl Editor {
 
     /// The page was left and is back. An answer that was still to come did not reach it.
     pub fn resume(&mut self) {
-        self.drag = None;
+        self.end_selecting();
         if self.is_saving() {
             self.wait();
         } else if self.can_edit() {
@@ -417,8 +438,17 @@ impl Editor {
             return false;
         };
         let is_old = found.revision == self.base.revision;
+        let (is_unconfirmed, had_conflict) = (self.is_unconfirmed(), self.can_go_on());
         match &mut self.save {
-            Save::Idle | Save::Saving => return false,
+            Save::Saving => return false,
+            // Before all else: nothing that was drawn for one view may get onto another, and equal marks say nothing.
+            _ if found.view != self.base.view => {
+                (self.save, self.has_failed) = (Save::OtherView(Box::new(found)), false);
+                self.end_selecting();
+                "This camera shows another view since you began, or was told to learn again. Your changes were drawn for the view before, so they cannot be saved. Load the areas as they are now."
+                    .clone_into(&mut self.note);
+            }
+            Save::Idle => return false,
             _ if found.marks == marks => return true,
             Save::Unconfirmed { looks } if is_old => {
                 *looks = looks.saturating_add(1);
@@ -429,7 +459,15 @@ impl Editor {
             _ if is_old => self.refused("the server was not ready. Save again."),
             _ => {
                 self.save = Save::Conflict(Box::new(found));
-                "Not saved: the areas or the switch of the filter have been changed somewhere else since you began. Nothing was overwritten. What do you want to do?".clone_into(&mut self.note);
+                if had_conflict {
+                    return false; // what was said of it still holds
+                }
+                if is_unconfirmed {
+                    "Nobody knows whether your changes were saved: after that, the areas or the switch of the filter were changed somewhere else. What do you want to do?"
+                } else {
+                    "Not saved: the areas or the switch of the filter have been changed somewhere else since you began. Nothing was overwritten. What do you want to do?"
+                }
+                .clone_into(&mut self.note);
             }
         }
         false
@@ -437,9 +475,11 @@ impl Editor {
 
     /// After a conflict: the newer areas, without the own changes.
     pub fn load_newer(&mut self) {
-        let Save::Conflict(newer) = std::mem::replace(&mut self.save, Save::Idle) else {
+        let (Save::Conflict(newer) | Save::OtherView(newer)) = &self.save else {
             return;
         };
+        let newer = newer.clone();
+        self.save = Save::Idle;
         self.areas = self.areas.with_marks(newer.marks);
         (self.base, self.selection) = (*newer, CellSet::default());
         self.steps.clear();
@@ -448,9 +488,11 @@ impl Editor {
 
     /// After a conflict: the own changes on top of the newer areas. They still have to be saved.
     pub fn go_on(&mut self) {
-        let Save::Conflict(newer) = std::mem::replace(&mut self.save, Save::Idle) else {
+        let Save::Conflict(newer) = &self.save else {
             return;
         };
+        let newer = newer.clone();
+        self.save = Save::Idle;
         let (mine, old) = (*self.areas.marks(), self.base.marks);
         let both = mine.changed(&old).intersection(&newer.marks.changed(&old));
         let both = both.intersection(&mine.changed(&newer.marks)).len();
@@ -568,7 +610,7 @@ pub const fn tool(mark: Option<Mark>) -> Tool {
         None => Tool {
             name: "none",
             label: "Leave it to the filter",
-            meaning: "Takes your own mark away. Only what the filter has learned counts here.",
+            meaning: "Takes your own mark away. Then the filter goes by what it has learned here. Beside an ignored area it is still ignored; to prevent that, choose \"Always watch here\".",
             done: "left to the filter",
         },
     }

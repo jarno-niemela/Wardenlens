@@ -544,7 +544,7 @@ pub(crate) struct ArchiveMemory(pub(crate) RwSignal<Option<Return>>);
 
 /// Set while the user signs out ([`sign_in_ended`]).
 #[derive(Clone, Copy)]
-struct Leaving(RwSignal<bool>);
+pub(crate) struct Leaving(pub(crate) RwSignal<bool>);
 
 #[component]
 fn Shell(

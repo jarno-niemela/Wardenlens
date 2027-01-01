@@ -30,6 +30,7 @@ pub(super) fn mask() -> MotionMaskDto {
             infrared: Vec::new(),
         },
         revision: Some("4-7".to_owned()),
+        view: Some("4".to_owned()),
         read_in_block: Some(3),
         filter: Some(true),
         added: Some(vec![Cell([0, 0]), Cell([31, 23])]),
@@ -69,6 +70,7 @@ fn unknown(state: MaskState) -> MotionMaskDto {
     MotionMaskDto {
         state,
         revision: None,
+        view: None,
         read_in_block: None,
         filter: None,
         added: None,

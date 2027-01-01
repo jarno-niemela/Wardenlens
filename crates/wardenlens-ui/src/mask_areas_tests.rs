@@ -46,6 +46,7 @@ fn answer() -> MotionMaskDto {
         state: MaskState::Active,
         cause: None,
         revision: None,
+        view: None,
         read_in_block: None,
         filter: Some(true),
         counts: CountsDto {

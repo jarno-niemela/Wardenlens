@@ -120,6 +120,23 @@ async fn sign_in(f: &Fixture) {
     assert_eq!(status, 200, "the login");
 }
 
+/// By the login page.
+async fn log_in(f: &Fixture) {
+    wait(f, &format!("{READY} === 'login'")).await;
+    for (id, value) in [("login-username", "user-1"), ("login-password", password())] {
+        focus(f, &format!("#{id}")).await;
+        let text = json!({ "text": value });
+        f.page().send("Input.insertText", text).await.unwrap();
+    }
+    press_enter(&f.page()).await;
+}
+
+/// The filter page by its link, without loading the application anew, which would forget what it keeps.
+async fn open_within(f: &Fixture) {
+    press(f, "a[href=\"/cameras\"]").await;
+    press(f, "[data-hook=\"camera-filter\"]").await;
+}
+
 /// The marks that the server has stored: added, removed, locked.
 async fn stored(f: &Fixture) -> Value {
     f.page()
@@ -575,6 +592,114 @@ async fn after_a_sign_out_that_failed_leaving_asks_again() {
     .await;
 }
 
+/// Found in review: the keys select, then the mouse passes over the picture on its way to the buttons, with no button down.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn a_mouse_that_only_passes_by_selects_nothing() {
+    run(Role::Admin, None, async |f| {
+        open(f, PAGE).await;
+        begin(f).await;
+        drag(f, &[[4, 4]]).await;
+        key(f, "ArrowRight", 39, true).await;
+        let chosen = "Column 6 of 32, row 5 of 24, at the top left: No area, selected. 2 squares selected.";
+        wait(f, &format!("{PLACE} === '{chosen}'")).await;
+        act(f, "window.__moves = 0; document.getElementById('filter-mask-surface').addEventListener('pointermove', () => window.__moves++)").await;
+        for cell in [[8, 8], [12, 16], [14, 22]] {
+            let [x, y] = middle(f, cell).await;
+            let params = json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0 });
+            f.page().send("Input.dispatchMouseEvent", params).await.unwrap();
+        }
+        wait(f, "window.__moves >= 3").await;
+        assert_eq!(eval(f, PLACE).await, chosen);
+        // A button that was let go outside the window is up when the mouse comes back.
+        let [x, y] = middle(f, [20, 4]).await;
+        let down = json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 });
+        f.page().send("Input.dispatchMouseEvent", down).await.unwrap();
+        for buttons in [0, 1] {
+            let [x, y] = middle(f, [24, 8]).await;
+            act(f, &format!("document.getElementById('filter-mask-surface').dispatchEvent(new PointerEvent('pointermove', {{ isPrimary: true, buttons: {buttons}, clientX: {x}, clientY: {y} }}))")).await;
+        }
+        wait(f, &format!("{PLACE} === 'Column 21 of 32, row 5 of 24, at the top: No area, selected. 3 squares selected.'")).await;
+    })
+    .await;
+}
+
+/// Another view of the camera, after a restart of the service that the page did not notice.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn changes_for_an_earlier_view_of_the_camera_cannot_be_saved() {
+    run(Role::Admin, None, async |f| {
+        open(f, PAGE).await;
+        add_one(f).await;
+        f.world().change_mask("cam-a", |m| m.view = 2).unwrap();
+        press(f, "#filter-editor-save").await;
+        wait(f, &format!("{NOTE}.startsWith('This camera shows another view')")).await;
+        assert_eq!(
+            eval(f, "['filter-editor-newer', 'filter-editor-go-on'].map((id) => document.getElementById(id) !== null)").await,
+            json!([true, false])
+        );
+        assert_eq!(eval(f, "document.getElementById('filter-editor-save').getAttribute('aria-disabled')").await, "true");
+        press(f, "#filter-editor-newer").await;
+        wait(f, &format!("{DIRTY} === 'false' && {FOCUSED} === 'filter-mask-surface'")).await;
+        assert_eq!(stored(f).await, json!([[], [], []]));
+    })
+    .await;
+}
+
+/// The answer was to go, but the sign-out failed, and later the sign-in ends: the changes are kept as if nobody had answered.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn changes_outlive_a_sign_in_that_ended_after_a_failed_sign_out() {
+    run(Role::Admin, None, async |f| {
+        open(f, PAGE).await;
+        add_one(f).await;
+        act(f, "window.__real = window.fetch; window.fetch = () => Promise.reject(new TypeError('no network'))").await;
+        act(f, "document.getElementById('logout-button').click()").await;
+        wait(f, &format!("{ASKS} === true")).await;
+        press(f, "#filter-leave-go").await;
+        wait(f, "document.getElementById('logout-error') !== null").await;
+        act(f, "window.fetch = window.__real").await;
+        f.world().end_sessions();
+        press(f, "#filter-editor-save").await;
+        log_in(f).await;
+        wait(f, &format!("{PATH} === '{PAGE}' && {DIRTY} === 'true'")).await;
+    })
+    .await;
+}
+
+/// After a sign-out that worked they are gone, and who is no admin any more does not get them back.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn kept_changes_come_back_only_to_who_may_save_them() {
+    run(Role::Admin, None, async |f| {
+        const SEEN: &str = "document.getElementById('filter-mask-grid') !== null";
+        f.world().change_mask("cam-a", a_garden).unwrap();
+        open(f, PAGE).await;
+        add_one(f).await;
+        act(f, "document.getElementById('logout-button').click()").await;
+        wait(f, &format!("{ASKS} === true")).await;
+        press(f, "#filter-leave-go").await;
+        log_in(f).await;
+        open_within(f).await;
+        wait(f, &format!("{SEEN} && document.getElementById('filter-edit') !== null")).await;
+        assert_eq!(eval(f, IS_CLOSED).await, true, "the user has given them up");
+
+        add_one(f).await;
+        f.world().set_role("user-1", Role::Viewer).unwrap();
+        f.world().end_sessions();
+        press(f, "#filter-editor-save").await;
+        log_in(f).await;
+        wait(f, &format!("{PATH} === '{PAGE}' && {SEEN}")).await;
+        assert_eq!(
+            eval(f, "['filter-edit', 'filter-editor', 'filter-mask-surface'].map((id) => document.getElementById(id))").await,
+            json!([null, null, null])
+        );
+        press(f, ".filter-back a").await;
+        wait(f, &format!("{PATH} === '/cameras'")).await;
+    })
+    .await;
+}
+
 /// Nothing can be asked then. The same user finds the changes again after signing in.
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
@@ -584,12 +709,7 @@ async fn changes_outlive_a_sign_in_that_ended() {
         add_one(f).await;
         f.world().end_sessions();
         press(f, "#filter-editor-save").await;
-        wait(f, &format!("{READY} === 'login'")).await;
-        for (id, value) in [("login-username", "user-1"), ("login-password", password())] {
-            focus(f, &format!("#{id}")).await;
-            f.page().send("Input.insertText", json!({ "text": value })).await.unwrap();
-        }
-        press_enter(&f.page()).await;
+        log_in(f).await;
         wait(f, &format!("{PATH} === '{PAGE}' && {DIRTY} === 'true'")).await;
         // The save may have reached the server, as far as the page knows: it looks.
         wait(f, "document.getElementById('filter-editor-save').getAttribute('aria-disabled') === 'false'").await;
