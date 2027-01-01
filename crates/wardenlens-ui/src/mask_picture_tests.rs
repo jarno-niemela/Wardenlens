@@ -169,3 +169,44 @@ fn a_camera_that_was_not_read_gets_no_stream() {
         assert_eq!(SubStream::of(Some(has_sub)).known(), Some(has_sub));
     }
 }
+
+/// Each pixel of a cell leads back to it, so what one points at is what is drawn there.
+#[test]
+fn a_pixel_leads_to_the_cell_that_is_drawn_there() {
+    for (width, height) in [(278, 156), (734, 413), (33, 24), (160, 90)] {
+        let place = place(7, 3, width, height);
+        for cell in [[0, 0], [31, 23], [13, 10], [1, 22]] {
+            let [left, right] = span(cell[0], cell[0] + 1, COLUMNS, width);
+            let [top, bottom] = span(cell[1], cell[1] + 1, ROWS, height);
+            for [x, y] in [[left, top], [right - 1, bottom - 1]] {
+                let pixel = [i32::try_from(x + 7).unwrap(), i32::try_from(y + 3).unwrap()];
+                for is_dragging in [false, true] {
+                    assert_eq!(
+                        cell_at(place, pixel, is_dragging),
+                        Some(cell),
+                        "{width} {pixel:?}"
+                    );
+                }
+            }
+        }
+        // In a bar: nothing begins there, and what goes on there is at the edge.
+        let (right, bottom) = (
+            i32::try_from(7 + width).unwrap(),
+            i32::try_from(3 + height).unwrap(),
+        );
+        for (pixel, nearest) in [
+            ([6, 3], [0, 0]),
+            ([7, 2], [0, 0]),
+            ([right, 3], [31, 0]),
+            ([7, bottom], [0, 23]),
+            ([i32::MAX, i32::MAX], [31, 23]),
+            ([i32::MIN, i32::MIN], [0, 0]),
+        ] {
+            assert_eq!(cell_at(place, pixel, false), None, "{pixel:?}");
+            assert_eq!(cell_at(place, pixel, true), Some(nearest), "{pixel:?}");
+        }
+    }
+    for none in [place(0, 0, 0, 90), place(0, 0, 160, 0)] {
+        assert_eq!(cell_at(none, [0, 0], true), None);
+    }
+}

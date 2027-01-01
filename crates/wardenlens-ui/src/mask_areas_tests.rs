@@ -124,7 +124,10 @@ fn the_marks_of_the_user_win_over_what_is_learned() {
         .fold(CellSet::default(), |all, of| all.union(of));
     assert_eq!(ignored, all, "the ignored part is what is shown as such");
     let sum: u32 = Kind::ALL.iter().map(|kind| areas.cells(*kind).len()).sum();
-    let distinct = all.union(&areas.removed).union(&areas.locked).len();
+    let distinct = all
+        .union(&areas.marks.removed)
+        .union(&areas.marks.locked)
+        .len();
     assert_eq!(sum, distinct, "no cell has two kinds");
 }
 
@@ -465,4 +468,37 @@ fn an_unreadable_mask_is_not_called_too_large() {
     };
     let [day, _] = both(&areas(&large));
     assert!(!day.contains("quarter"), "{day}");
+}
+
+#[test]
+fn a_rectangle_has_any_two_corners_and_ends_at_the_edge() {
+    let all = CellSet::rectangle([2, 5], [4, 6]);
+    assert_eq!(all, set(&block(2..5, 5..7)));
+    assert_eq!(CellSet::rectangle([4, 5], [2, 6]), all);
+    assert_eq!(CellSet::rectangle([2, 6], [4, 5]), all);
+    assert_eq!(
+        CellSet::rectangle([30, 22], [99, 99]),
+        set(&block(30..32, 22..24))
+    );
+    assert!(all.contains([2, 5]) && !all.contains([1, 5]) && !all.contains([2, 4]));
+    assert!(!all.contains([99, 5]) && !all.contains([2, 99]));
+    assert_eq!(all.intersection(&set(&[[2, 5], [9, 9]])), set(&[[2, 5]]));
+    assert_eq!(all.list(), list(&block(2..5, 5..7)));
+}
+
+#[test]
+fn a_cell_is_told_as_it_is_drawn() {
+    let shown = areas(&answer());
+    for (cell, kind) in [
+        ([2, 2], Some(Kind::Learned)),
+        ([1, 1], Some(Kind::Around)),
+        ([10, 10], Some(Kind::Added)),
+        ([11, 10], Some(Kind::Removed)),
+        ([3, 2], Some(Kind::Locked)),
+        ([20, 2], None),
+    ] {
+        assert_eq!(shown.kind_at(cell), kind, "{cell:?}");
+    }
+    assert_eq!(place_of([0, 0]), "at the top left");
+    assert_eq!(place_of([31, 23]), "at the bottom right");
 }

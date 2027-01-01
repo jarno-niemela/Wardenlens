@@ -21,6 +21,7 @@ use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::cameras_page::{CamerasReady, cameras_page};
 use crate::filter_page::filter_page;
+use crate::leave_guard::KeptEdit;
 use crate::live::{LiveReady, live_page};
 use crate::own_password::MAYBE_CHANGED_AT_LOGIN;
 use crate::own_password_page::{first_password, own_password_page};
@@ -181,6 +182,7 @@ fn Root() -> impl IntoView {
     provide_context(SignedOut(signed_out));
     let doubt = RwSignal::new(false);
     provide_context(PasswordDoubt(doubt));
+    provide_context(KeptEdit(RwSignal::new(None)));
     // The value is the token of the session the page is signed in with.
     Effect::new(move |last: Option<Option<String>>| {
         let current = state.get();

@@ -65,6 +65,38 @@ impl CellSet {
         self.with(other, |a, b| a & !b)
     }
 
+    /// The cells of both sets.
+    #[must_use]
+    pub fn intersection(&self, other: &Self) -> Self {
+        self.with(other, |a, b| a & b)
+    }
+
+    /// The cells of the rectangle with these two corners.
+    #[must_use]
+    pub fn rectangle([from, top]: [u32; 2], [to, bottom]: [u32; 2]) -> Self {
+        let (columns, rows) = (
+            from.min(to)..=from.max(to),
+            top.min(bottom)..=top.max(bottom),
+        );
+        let cells = rows.flat_map(|row| columns.clone().map(move |column| Cell([column, row])));
+        // None lies outside: what does is left out.
+        let inside = cells.filter(|Cell([column, row])| *column < COLUMNS && *row < ROWS);
+        Self::of(&inside.collect::<Vec<_>>()).unwrap_or_default()
+    }
+
+    /// Whether the cell is one of them.
+    #[must_use]
+    pub fn contains(&self, [column, row]: [u32; 2]) -> bool {
+        let row = usize::try_from(row).ok().and_then(|row| self.0.get(row));
+        row.is_some_and(|bits| bits.checked_shr(column).unwrap_or(0) & 1 == 1)
+    }
+
+    /// As the server lists them.
+    #[must_use]
+    pub fn list(&self) -> Vec<Cell> {
+        self.cells().map(Cell).collect()
+    }
+
     /// The cells and their neighbours, also the diagonal ones, inside the picture.
     #[must_use]
     pub fn grown(&self) -> Self {
@@ -118,6 +150,90 @@ impl CellSet {
             }
         }
         runs
+    }
+}
+
+/// What a user can say about a cell, for both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Ignored at once.
+    Added,
+    /// What was learned is forgotten, and nothing is learned for 14 days of video.
+    Removed,
+    /// Never ignored.
+    Locked,
+}
+
+/// All that users have said about the cells. A cell has one mark at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Marks {
+    /// The cells of [`Mark::Added`].
+    pub added: CellSet,
+    /// Those of [`Mark::Removed`].
+    pub removed: CellSet,
+    /// Those of [`Mark::Locked`].
+    pub locked: CellSet,
+}
+
+impl Marks {
+    /// Those that the server tells; `None` if a cell lies outside the grid. A list that it does not tell is empty.
+    fn of(mask: &MotionMaskDto) -> Option<Self> {
+        let set = |cells: &Option<Vec<Cell>>| CellSet::of(cells.as_deref().unwrap_or_default());
+        Some(Self {
+            added: set(&mask.added)?,
+            removed: set(&mask.removed)?,
+            locked: set(&mask.locked)?,
+        })
+    }
+
+    fn map(&self, of: impl Fn(&CellSet) -> CellSet) -> Self {
+        Self {
+            added: of(&self.added),
+            removed: of(&self.removed),
+            locked: of(&self.locked),
+        }
+    }
+
+    /// With `cells` marked like this, or not at all.
+    #[must_use]
+    pub fn with(&self, cells: &CellSet, mark: Option<Mark>) -> Self {
+        let mut marks = self.map(|set| set.difference(cells));
+        let set = match mark {
+            None => return marks,
+            Some(Mark::Added) => &mut marks.added,
+            Some(Mark::Removed) => &mut marks.removed,
+            Some(Mark::Locked) => &mut marks.locked,
+        };
+        *set = set.union(cells);
+        marks
+    }
+
+    /// The cells with another mark than in `other`.
+    #[must_use]
+    pub fn changed(&self, other: &Self) -> CellSet {
+        let pairs = [
+            (&self.added, &other.added),
+            (&self.removed, &other.removed),
+            (&self.locked, &other.locked),
+        ];
+        pairs.iter().fold(CellSet::default(), |all, (a, b)| {
+            all.union(&a.difference(b)).union(&b.difference(a))
+        })
+    }
+
+    /// `newer` with what was changed here since `base`.
+    #[must_use]
+    pub fn onto(&self, base: &Self, newer: &Self) -> Self {
+        let mine = self.changed(base);
+        let (kept, mine) = (
+            newer.map(|set| set.difference(&mine)),
+            self.map(|set| set.intersection(&mine)),
+        );
+        Self {
+            added: kept.added.union(&mine.added),
+            removed: kept.removed.union(&mine.removed),
+            locked: kept.locked.union(&mine.locked),
+        }
     }
 }
 
@@ -193,10 +309,8 @@ pub struct Areas {
     mode: Option<MaskMode>,
     by_day: CellSet,
     in_infrared: CellSet,
-    added: CellSet,
-    removed: CellSet,
-    locked: CellSet,
-    /// Whether the server could read the marks; if not, the three sets above are empty.
+    marks: Marks,
+    /// Whether the server could read the marks; if not, there are none above.
     are_marks_known: bool,
 }
 
@@ -246,16 +360,52 @@ impl Areas {
                 Some(all.union(&CellSet::of(&area.cells)?))
             })
         };
-        let marked = |cells: &Option<Vec<Cell>>| CellSet::of(cells.as_deref().unwrap_or_default());
         Some(Self {
             mode: mask.mode,
             by_day: learned(&mask.learned.day)?,
             in_infrared: learned(&mask.learned.infrared)?,
-            added: marked(&mask.added)?,
-            removed: marked(&mask.removed)?,
-            locked: marked(&mask.locked)?,
+            marks: Marks::of(mask)?,
             are_marks_known: mask.state != MaskState::AreasUnreadable,
         })
+    }
+
+    /// What users have said.
+    #[must_use]
+    pub const fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
+    /// The same with other marks.
+    #[must_use]
+    pub fn with_marks(&self, marks: Marks) -> Self {
+        Self {
+            marks,
+            ..self.clone()
+        }
+    }
+
+    /// The same with marks that are known, whatever the server could read.
+    #[must_use]
+    pub fn with_known_marks(&self, marks: Marks) -> Self {
+        Self {
+            are_marks_known: true,
+            ..self.with_marks(marks)
+        }
+    }
+
+    /// The modes in which too much is ignored, so that the filter does not use it.
+    #[must_use]
+    pub fn too_large(&self) -> Vec<MaskMode> {
+        let mut modes = vec![MaskMode::Day, MaskMode::Infrared];
+        modes.retain(|mode| self.ignored(*mode).len() > MOST_IGNORED);
+        modes
+    }
+
+    /// What the cell is shown as, if it is of any kind.
+    #[must_use]
+    pub fn kind_at(&self, cell: [u32; 2]) -> Option<Kind> {
+        let mut kinds = Kind::ALL.into_iter();
+        kinds.find(|kind| self.cells(*kind).contains(cell))
     }
 
     /// The mode whose learned cells are shown: the one in use, or the day before the first picture.
@@ -274,14 +424,21 @@ impl Areas {
     /// The cells in which usual movement is ignored in this mode, if the filter works.
     #[must_use]
     pub fn ignored(&self, mode: MaskMode) -> CellSet {
-        let grown = self.learned(mode).union(&self.added).grown();
-        grown.difference(&self.removed).difference(&self.locked)
+        let grown = self.learned(mode).union(&self.marks.added).grown();
+        grown
+            .difference(&self.marks.removed)
+            .difference(&self.marks.locked)
     }
 
     /// The cells that are shown as `kind`. Each cell is of one kind at most.
     #[must_use]
     pub fn cells(&self, kind: Kind) -> CellSet {
-        let marked = self.added.union(&self.removed).union(&self.locked);
+        let Marks {
+            added,
+            removed,
+            locked,
+        } = self.marks;
+        let marked = added.union(&removed).union(&locked);
         let learned = self.learned(self.mode()).difference(&marked);
         match kind {
             Kind::Learned => learned,
@@ -289,9 +446,9 @@ impl Areas {
                 let ignored = self.ignored(self.mode());
                 ignored.difference(&marked).difference(&learned)
             }
-            Kind::Added => self.added,
-            Kind::Removed => self.removed,
-            Kind::Locked => self.locked,
+            Kind::Added => added,
+            Kind::Removed => removed,
+            Kind::Locked => locked,
         }
     }
 
@@ -301,9 +458,9 @@ impl Areas {
         let sets = [
             self.by_day,
             self.in_infrared,
-            self.added,
-            self.removed,
-            self.locked,
+            self.marks.added,
+            self.marks.removed,
+            self.marks.locked,
         ];
         if self.are_marks_known && sets.iter().all(CellSet::is_empty) {
             return Words {
@@ -453,16 +610,27 @@ const PARTS: [&str; 9] = [
     "at the bottom right",
 ];
 
+/// The part of the picture in which the cell lies.
+fn part_of([column, row]: [u32; 2]) -> usize {
+    let third = |at: u32, count: u32| at.saturating_mul(3).checked_div(count).unwrap_or(0);
+    let part = third(row, ROWS)
+        .saturating_mul(3)
+        .saturating_add(third(column, COLUMNS));
+    usize::try_from(part).unwrap_or(usize::MAX)
+}
+
+/// Where the cell is, in words.
+#[must_use]
+pub fn place_of(cell: [u32; 2]) -> &'static str {
+    PARTS.get(part_of(cell)).copied().unwrap_or_default()
+}
+
 /// Roughly where the cells are: up to three parts that hold at least four fifths of them or, with "mostly", over half; else
 /// that they are in many places.
 fn place(cells: &CellSet) -> String {
     let mut parts: Vec<(u32, &str)> = PARTS.iter().map(|name| (0, *name)).collect();
-    for [column, row] in cells.cells() {
-        let third = |at: u32, count: u32| at.saturating_mul(3).checked_div(count).unwrap_or(0);
-        let part = third(row, ROWS)
-            .saturating_mul(3)
-            .saturating_add(third(column, COLUMNS));
-        if let Some((count, _)) = usize::try_from(part).ok().and_then(|n| parts.get_mut(n)) {
+    for cell in cells.cells() {
+        if let Some((count, _)) = parts.get_mut(part_of(cell)) {
             *count = count.saturating_add(1);
         }
     }

@@ -15,6 +15,8 @@
 
 use crate::api::client::{ApiError, CallFailure};
 use crate::api::types::{MaskState, MotionMaskDto, MotionMaskRequest, NotAnalysed};
+use crate::mask_areas::{CellSet, View};
+use crate::mask_edit::Editor;
 use crate::recent::start_text;
 
 mod words;
@@ -43,6 +45,34 @@ pub mod hooks {
     pub const MASK_GRID: &str = "filter-mask-grid";
     /// The switch that shows and hides them, a `<button role="switch">`.
     pub const MASK_SWITCH: &str = "filter-mask-switch";
+    /// The button that begins the editing of the areas: only for an admin.
+    pub const EDIT: &str = "filter-edit";
+    /// The squares over the picture while they are edited: takes the pointer and the keys.
+    pub const SURFACE: &str = "filter-mask-surface";
+    /// The controls of the editing.
+    pub const EDITOR: &str = "filter-editor";
+    /// The square in the frame and how many are selected, in words.
+    pub const PLACE: &str = "filter-editor-place";
+    /// What came of the last step or of the save. Carries `data-dirty`, whether something is not saved.
+    pub const NOTE: &str = "filter-editor-note";
+    /// That too much of the picture would be ignored: always present while editing, `hidden` while it is not so.
+    pub const WARNING: &str = "filter-editor-warning";
+    /// Takes the last step back.
+    pub const UNDO: &str = "filter-editor-undo";
+    /// Saves.
+    pub const SAVE: &str = "filter-editor-save";
+    /// Ends the editing without a save.
+    pub const CLOSE: &str = "filter-editor-close";
+    /// After a conflict: the newer areas instead of the own changes.
+    pub const NEWER: &str = "filter-editor-newer";
+    /// After a conflict: the own changes on top of the newer areas.
+    pub const GO_ON: &str = "filter-editor-go-on";
+    /// The question before changes are lost, a `<dialog>`.
+    pub const LEAVE: &str = "filter-leave";
+    /// Its answer that loses nothing.
+    pub const STAY: &str = "filter-leave-stay";
+    /// The other one.
+    pub const GO: &str = "filter-leave-go";
     /// How far the learning is.
     pub const PROGRESS: &str = "filter-progress";
     /// The counts of the events.
@@ -193,6 +223,10 @@ pub struct Page {
     is_retrying: bool,
     /// The wait that ended while the page was hidden.
     held: Option<Ticket>,
+    /// The edit of the areas that is under way.
+    editor: Option<Editor>,
+    /// Whether the latest edit ended with a save.
+    has_saved_areas: bool,
 }
 
 impl Page {
@@ -226,6 +260,113 @@ impl Page {
         self.request().is_some()
     }
 
+    /// The edit of the areas that is under way.
+    #[must_use]
+    pub const fn editor(&self) -> Option<&Editor> {
+        self.editor.as_ref()
+    }
+
+    /// Whether changes of the areas would be lost if the page went now.
+    #[must_use]
+    pub fn has_unsaved_areas(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::is_dirty)
+    }
+
+    /// Whether the latest edit of the areas ended with a save.
+    #[must_use]
+    pub const fn has_saved_areas(&self) -> bool {
+        self.has_saved_areas
+    }
+
+    fn new_editor(&self, selection: CellSet) -> Option<Editor> {
+        // The switch writes the same record, so one of them at a time.
+        if self.is_pending() || self.editor.is_some() {
+            return None;
+        }
+        Editor::new(self.mask.as_ref()?, selection)
+    }
+
+    /// Whether the areas can be edited now.
+    #[must_use]
+    pub fn can_edit_areas(&self) -> bool {
+        self.new_editor(CellSet::default()).is_some()
+    }
+
+    /// The editing begins, with a selection if somebody has suggested one. Nothing happens if it cannot begin now.
+    pub fn edit_areas(&mut self, selection: CellSet) {
+        if let Some(editor) = self.new_editor(selection) {
+            (self.editor, self.has_saved_areas) = (Some(editor), false);
+        }
+    }
+
+    /// The user does something in the editor.
+    pub fn change_areas(&mut self, change: impl FnOnce(&mut Editor)) {
+        if let Some(editor) = &mut self.editor {
+            change(editor);
+        }
+    }
+
+    /// The editing ends without a save. Not while one is under way, which could still come.
+    pub fn close_editor(&mut self) {
+        if self.editor.as_ref().is_some_and(Editor::can_edit) {
+            self.editor = None;
+        }
+    }
+
+    /// Takes the edit out of a page that goes away without having asked, if there is something to lose.
+    pub fn keep_editor(&mut self) -> Option<Editor> {
+        self.editor.take_if(|editor| editor.is_dirty())
+    }
+
+    /// Goes on with the edit of an earlier page.
+    pub fn resume_editor(&mut self, mut editor: Editor) {
+        editor.resume();
+        self.editor = Some(editor);
+    }
+
+    /// The user saves the areas. What to send; `None` if there is nothing to save, or it cannot be saved now.
+    #[must_use]
+    pub fn save_areas(&mut self) -> Option<MotionMaskRequest> {
+        let request = self.editor.as_mut()?.save()?;
+        let _ = self.ticket(); // a read on its way does not count any more
+        self.is_retrying = false;
+        Some(request)
+    }
+
+    /// The save of the areas has ended, at the time `now_ms`.
+    pub fn areas_ended(&mut self, result: Result<MotionMaskDto, CallFailure>, now_ms: i64) {
+        let Some(editor) = self.editor.as_mut().filter(|editor| editor.is_saving()) else {
+            return;
+        };
+        match result {
+            Ok(mask) => {
+                (self.editor, self.has_saved_areas) = (None, true);
+                self.show(mask, now_ms);
+            }
+            Err(failure) if failure.error == ApiError::Status(404) => {
+                self.fail(ReadFailure::UnknownCamera);
+            }
+            Err(failure) => editor.save_failed(&failure),
+        }
+    }
+
+    /// What the picture shows: the areas as they are edited, or as they were read. And whether they are edited.
+    #[must_use]
+    pub fn areas(&self) -> Option<(View, MaskState, bool)> {
+        let mask = self.mask.as_ref()?;
+        let edited = self.editor.as_ref().map(Editor::areas);
+        let view = edited.map_or_else(
+            || View::of(mask),
+            |areas| View::Areas(Box::new(areas.clone())),
+        );
+        Some((view, mask.state, edited.is_some()))
+    }
+
+    fn is_saving(&self) -> bool {
+        matches!(self.change, Change::Saving(_))
+            || self.editor.as_ref().is_some_and(Editor::is_saving)
+    }
+
     const fn is_pending(&self) -> bool {
         matches!(
             self.change,
@@ -240,16 +381,16 @@ impl Page {
 
     /// A read begins. Not while a change is on its way, whose answer tells more.
     #[must_use]
-    pub const fn read_started(&mut self) -> Option<Ticket> {
-        if matches!(self.change, Change::Saving(_)) {
+    pub fn read_started(&mut self) -> Option<Ticket> {
+        if self.is_saving() {
             return None;
         }
         Some(self.ticket())
     }
 
     /// The user asks to read again. The read itself is begun like any other.
-    pub const fn retry(&mut self) {
-        self.is_retrying = !matches!(self.change, Change::Saving(_));
+    pub fn retry(&mut self) {
+        self.is_retrying = !self.is_saving();
     }
 
     /// The pause that began with `ticket` is over. Whether to read now: not if something newer has begun, and not while nobody
@@ -333,6 +474,9 @@ impl Page {
         self.is_on = mask.filter.or(self.is_on);
         self.loading_since =
             (mask.state == MaskState::Loading).then(|| self.loading_since.unwrap_or(now_ms));
+        if self.editor.as_mut().is_some_and(|editor| editor.see(&mask)) {
+            (self.editor, self.has_saved_areas) = (None, true);
+        }
         self.mask = Some(mask);
         self.read_at = now_ms;
     }
@@ -342,12 +486,15 @@ impl Page {
         self.loading_since = None; // nobody knows what the server did meanwhile
         if !failure.can_retry() {
             (self.mask, self.is_on, self.change) = (None, None, Change::None);
+            // They are of a view of the camera that is gone.
+            self.editor = None;
         }
     }
 
     /// The other position of the switch, with everything else as it was read; `None` while that cannot be asked for.
     fn request(&self) -> Option<MotionMaskRequest> {
-        if self.is_pending() {
+        // The editor saves the switch with the areas: it would overwrite this change, or be refused because of it.
+        if self.is_pending() || self.editor.is_some() {
             return None;
         }
         let mask = self.mask.as_ref()?;
@@ -400,12 +547,14 @@ impl Page {
         };
         let is_under_way =
             mask.state == MaskState::Loading || mask.cause == Some(NotAnalysed::WarmingUp);
+        let editor = self.editor.as_ref();
+        // After a read that failed it waits like the others.
+        let can_read = self.failure.is_none() && mask.state != MaskState::Loading;
         match self.change {
-            Change::Saving(_) => Next::Nothing,
-            // After a read that failed it waits like the others.
-            Change::Outdated(_) if self.failure.is_none() && mask.state != MaskState::Loading => {
-                Next::Read
-            }
+            _ if self.is_saving() => Next::Nothing,
+            Change::Outdated(_) if can_read => Next::Read,
+            _ if can_read && editor.is_some_and(Editor::is_outdated) => Next::Read,
+            _ if editor.is_some_and(|e| e.is_outdated() || e.is_unconfirmed()) => Next::ReadLater,
             Change::Outdated(_) | Change::Unconfirmed { .. } => Next::ReadLater,
             _ if is_under_way => Next::ReadLater,
             _ => Next::Nothing,
@@ -489,15 +638,18 @@ impl Page {
         )
     }
 
-    /// When what is shown was read.
+    /// When what is shown was read, and what brings something newer.
     #[must_use]
-    pub fn as_of(&self) -> String {
+    pub fn as_of(&self, has_picture: bool) -> String {
         let time = start_text(self.read_at);
-        if self.next() == Next::Nothing {
-            format!("As of {time}. Reload the page to update.")
-        } else {
-            format!("As of {time}. This page updates by itself.")
-        }
+        let how = match self.next() {
+            Next::Nothing if has_picture => {
+                "This page looks again every few minutes while it shows the live picture."
+            }
+            Next::Nothing => "Reload the page to update.",
+            Next::Read | Next::ReadLater => "This page updates by itself.",
+        };
+        format!("As of {time}. {how}")
     }
 }
 

@@ -377,7 +377,7 @@ pub fn after_frames(frames: u32, then: impl FnOnce() + 'static) {
 }
 
 /// The address bar's full path: pathname, search and hash (empty when there is no window).
-fn shown_full_path() -> String {
+pub(crate) fn shown_full_path() -> String {
     let Some(location) = web_sys::window().map(|w| w.location()) else {
         return String::new();
     };

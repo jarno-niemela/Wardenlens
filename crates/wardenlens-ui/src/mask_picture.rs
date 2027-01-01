@@ -76,6 +76,25 @@ fn span(from: u32, to: u32, count: u32, length: u32) -> [u32; 2] {
     [begin, end]
 }
 
+/// The cell at the pixel `x`, `y` of the box. Outside the picture, in a bar or beyond the box, it is the nearest one if
+/// `is_dragging`, else none.
+#[must_use]
+pub fn cell_at(place: Place, [x, y]: [i32; 2], is_dragging: bool) -> Option<[u32; 2]> {
+    let along = |at: i32, begin: u32, length: u32, count: u32| {
+        let inside = i64::from(at).saturating_sub(begin.into());
+        let last = i64::from(length).checked_sub(1).filter(|last| *last >= 0)?;
+        if !is_dragging && !(0..=last).contains(&inside) {
+            return None;
+        }
+        let pixel = u32::try_from(inside.clamp(0, last)).ok()?;
+        (0..count).find(|cell| span(*cell, cell.saturating_add(1), count, length)[1] > pixel)
+    };
+    Some([
+        along(x, place.left, place.width, COLUMNS)?,
+        along(y, place.top, place.height, ROWS)?,
+    ])
+}
+
 /// The `d` of an SVG path that covers `cells` on a picture of this size; empty if there are none.
 #[must_use]
 pub fn path(cells: &CellSet, place: Place) -> String {
