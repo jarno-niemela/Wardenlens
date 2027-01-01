@@ -297,7 +297,7 @@ impl Kind {
             Self::Around => {
                 "Belongs to the ignored areas too, since things move a little further at times."
             }
-            Self::Added => "An administrator wants movement ignored here.",
+            Self::Added => "An administrator wants swaying things ignored here.",
             Self::Removed => {
                 "Not ignored. What was learned here is forgotten, and nothing is learned here for 14 days of video."
             }
