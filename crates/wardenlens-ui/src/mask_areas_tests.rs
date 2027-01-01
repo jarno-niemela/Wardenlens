@@ -147,6 +147,7 @@ fn what_is_not_watched_is_a_kind_of_its_own() {
         ..answer()
     };
     mask.learned.day.truncate(1); // at [2, 2] and [3, 2], in the road
+    mask.learned.day[0].cells.push(Cell([2, 3])); // and at its edge
     let areas = areas(&mask);
     assert_eq!(areas.cells(Kind::NotWatched), set(&road));
     assert_eq!(areas.cells(Kind::Learned), CellSet::default());

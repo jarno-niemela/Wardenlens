@@ -128,7 +128,7 @@ fn it_does_not_open_if_it_is_not_known_what_is_stored() {
         let mask = without_marks(state);
         assert_eq!(Editor::new(&mask, CellSet::default()), None, "{state:?}");
     }
-    let forget: [fn(&mut MotionMaskDto); 8] = [
+    let forget: [fn(&mut MotionMaskDto); 9] = [
         |m| m.revision = None,
         |m| m.view = None,
         |m| m.read_in_block = None,
@@ -136,6 +136,7 @@ fn it_does_not_open_if_it_is_not_known_what_is_stored() {
         |m| m.added = None,
         |m| m.removed = None,
         |m| m.locked = None,
+        |m| m.not_watched = None,
         |m| m.columns = 64,
     ];
     for (n, forget) in forget.into_iter().enumerate() {
@@ -742,8 +743,8 @@ fn what_is_not_watched_has_two_limits() {
     let more = more.unwrap();
     assert!(more.contains("More than half") && more.contains("people neither"));
     assert!(can_save, "it is allowed");
-    let (_, can_save, mut most) = with([31, 20], 19); // 691 squares
-    assert!(can_save);
+    let (fewest, can_save, mut most) = with([31, 20], 19); // 691 squares
+    assert!(can_save && fewest.unwrap().starts_with("More than half"));
     assert_eq!(most.save().unwrap().not_watched.len(), 691);
     let (too_few, can_save, mut e) = with([31, 20], 20);
     let too_few = too_few.unwrap();
