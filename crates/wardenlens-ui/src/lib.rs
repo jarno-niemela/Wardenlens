@@ -12,6 +12,8 @@ pub mod event_filter;
 pub mod event_share;
 pub mod event_stream;
 pub mod layout;
+pub mod mask_areas;
+pub mod mask_picture;
 pub mod motion;
 pub mod own_password;
 pub mod preferences;
@@ -43,6 +45,8 @@ mod event_link;
 mod filter_page;
 #[cfg(target_arch = "wasm32")]
 mod live;
+#[cfg(target_arch = "wasm32")]
+mod mask_overlay;
 #[cfg(target_arch = "wasm32")]
 mod own_password_page;
 #[cfg(target_arch = "wasm32")]

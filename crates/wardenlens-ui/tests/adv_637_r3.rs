@@ -25,9 +25,9 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// The scan still sees the three videos of the tree (sanity: the module is wired).
+/// The scan still sees the videos of the tree (sanity: the module is wired): three on the Live page, one on the filter page (#832).
 #[test]
-fn the_scan_still_sees_the_three_videos_of_the_tree() {
+fn the_scan_still_sees_the_four_videos_of_the_tree() {
     let n: usize = pin637::view_sources()
         .iter()
         .map(|(_, t)| {
@@ -36,7 +36,7 @@ fn the_scan_still_sees_the_three_videos_of_the_tree() {
                 .sum::<usize>()
         })
         .sum();
-    assert_eq!(n, 3);
+    assert_eq!(n, 4);
 }
 
 /// A module declared `#[cfg(not(test))] #[path = "x_tests.rs"]` is production code (it is compiled only *outside* tests):

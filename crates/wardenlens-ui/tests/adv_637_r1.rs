@@ -75,7 +75,8 @@ fn the_shared_scan_agrees_with_the_adversarys_own_list_on_the_tree() {
     assert_eq!(shared, own, "the two scans disagree");
 }
 
-/// The three videos the PR marks (two in the tile's `.tile-media`, one in `.live-full-media`), all in `src/live.rs`, and no
+/// The three videos the PR marks (two in the tile's `.tile-media`, one in `.live-full-media`), all in `src/live.rs`, the one
+/// under the ignored areas (`.mask-live` in `src/mask_overlay.rs`, #832), and no
 /// other picture element anywhere under `src/`, at any depth.
 #[test]
 fn every_picture_element_under_src_at_any_depth_is_one_the_mask_pin_knows() {
@@ -84,6 +85,7 @@ fn every_picture_element_under_src_at_any_depth_is_one_the_mask_pin_knows() {
         ("src/live.rs".to_owned(), "<video"),
         ("src/live.rs".to_owned(), "<video"),
         ("src/live.rs".to_owned(), "<video"),
+        ("src/mask_overlay.rs".to_owned(), "<video"),
     ];
     assert_eq!(
         found, want,

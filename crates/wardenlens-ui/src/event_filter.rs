@@ -35,6 +35,14 @@ pub mod hooks {
     pub const SWITCH: &str = "filter-switch";
     /// How the latest change went: always present for an admin, with `data-change`.
     pub const CHANGE: &str = "filter-change";
+    /// The part with the ignored areas over the picture.
+    pub const MASK: &str = "filter-mask";
+    /// The box of the picture. Carries `data-picture`, what there is of it.
+    pub const MASK_BOX: &str = "filter-mask-box";
+    /// The areas over the picture, an `<svg>`: only while they are shown.
+    pub const MASK_GRID: &str = "filter-mask-grid";
+    /// The switch that shows and hides them, a `<button role="switch">`.
+    pub const MASK_SWITCH: &str = "filter-mask-switch";
     /// How far the learning is.
     pub const PROGRESS: &str = "filter-progress";
     /// The counts of the events.
@@ -49,6 +57,15 @@ pub const POLL_MS: i32 = 3_000;
 
 /// How long the page waits for an answer. The server answers a change after 5 s at the latest, also if it has no result.
 pub const ANSWER_TIMEOUT_MS: i32 = 15_000;
+
+/// The pause before the page asks again for a camera that could not be read.
+pub const CAMERA_RETRY_MS: i32 = 10_000;
+
+/// How often the page looks whether its picture is newer than its areas by some minutes.
+pub const LOOK_MS: i32 = 30_000;
+
+/// So old the areas may get under a live picture: at dusk the camera changes its mode, and other areas belong to its picture.
+const REFRESH_MS: u64 = 180_000;
 
 /// So long the server may take to find out what is saved before the page says what to do.
 const LONG_LOADING_MS: i64 = 180_000;
@@ -100,7 +117,7 @@ impl ReadFailure {
                 "There is no camera at this address. The Cameras page lists them all."
             }
             Self::NeedsRestart => {
-                "This camera was added or changed while Wardenlens was running. Restart the service on the server to see its filter."
+                "This camera was added, changed or removed while Wardenlens was running. Restart the service on the server; if the camera still exists, its filter is shown then."
             }
             Self::NoConnection => {
                 "No connection to the server. Check the network of this device and try again."
@@ -249,9 +266,38 @@ impl Page {
     /// The page is seen again. Whether to read now, which is so once if a pause ended meanwhile.
     #[must_use]
     pub fn shown(&mut self) -> bool {
-        self.held
+        let reads = self
+            .held
             .take()
-            .is_some_and(|ticket| self.is_latest(ticket))
+            .is_some_and(|ticket| self.is_latest(ticket));
+        if reads {
+            // Nobody looked in between, so a server that is loading now need not have been loading all the time.
+            self.loading_since = None;
+        }
+        reads
+    }
+
+    /// Whether to read again when the page is seen again: only if nothing is under way, which goes on by itself.
+    #[must_use]
+    pub fn may_refresh(&self) -> bool {
+        self.mask.is_some() && self.next() == Next::Nothing
+    }
+
+    /// Whether what is shown has become too old at `now_ms` for the live picture. Without a picture, or while nobody sees the
+    /// page, it may get as old as it likes.
+    #[must_use]
+    pub fn is_due(&self, now_ms: i64, has_picture: bool, is_visible: bool) -> bool {
+        // Either way: the clock of the device may have been set back.
+        has_picture
+            && is_visible
+            && self.may_refresh()
+            && now_ms.abs_diff(self.read_at) >= REFRESH_MS
+    }
+
+    /// When what is shown was read.
+    #[must_use]
+    pub const fn read_at(&self) -> i64 {
+        self.read_at
     }
 
     /// Whether nothing newer has begun since `ticket`.
@@ -293,6 +339,7 @@ impl Page {
 
     fn fail(&mut self, failure: ReadFailure) {
         self.failure = Some(failure);
+        self.loading_since = None; // nobody knows what the server did meanwhile
         if !failure.can_retry() {
             (self.mask, self.is_on, self.change) = (None, None, Change::None);
         }

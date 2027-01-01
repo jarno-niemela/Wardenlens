@@ -237,8 +237,9 @@ async fn a_viewer_reads_everything_and_has_no_switch() {
             json!(["1,204", "87", "12", "3", "31"])
         );
         assert_eq!(
-            eval(f, "[document.querySelectorAll('[role=\"switch\"]').length, document.getElementById('filter-change')]").await,
-            json!([0, null])
+            eval(f, "[[...document.querySelectorAll('[role=\"switch\"]')].map((s) => s.id), document.getElementById('filter-change')]").await,
+            json!([["filter-mask-switch"], null]),
+            "only the one that shows and hides the areas (#832)"
         );
         let document = eval(f, "document.documentElement.outerHTML").await;
         assert!(!document.as_str().unwrap().contains(HOST), "the address of the camera is on the page");
@@ -266,7 +267,13 @@ async fn an_admin_switches_the_filter_off_and_on() {
             .filter(|n| n["role"]["value"] == "switch")
             .map(|n| n["name"]["value"].clone())
             .collect();
-        assert_eq!(switches, [json!("Hide false alarms")]);
+        assert_eq!(
+            switches,
+            [
+                json!("Hide false alarms"),
+                json!("Show the areas on the picture")
+            ]
+        );
 
         focus(f, "#filter-switch").await;
         press_enter(&page).await;
@@ -513,6 +520,8 @@ async fn an_unknown_camera_and_a_lost_connection_have_their_own_texts() {
 async fn an_expired_login_says_so_and_a_sign_out_does_not() {
     with_user("admin-1", async |f| {
         open(f, PAGE).await;
+        // The live picture (#832) would find out first: a hidden page asks for none, so it is the press that does.
+        eval(f, "(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); return true; })()").await;
         f.world().end_sessions();
         press_switch(f).await;
         ready(f, "login").await;
@@ -535,11 +544,13 @@ async fn an_expired_login_says_so_and_a_sign_out_does_not() {
 
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
-async fn the_filter_page_matches_its_ten_baselines() {
+async fn the_filter_page_matches_its_baselines_at_two_places() {
     with_user("admin-1", async |f| {
         open(f, PAGE).await;
         let baselines = f.baselines().unwrap();
         f.matrix("filter", &baselines, async |f, width, _theme| {
+            // This world has no live video, and the text about that comes with the first failure (#832).
+            f.wait_for("document.getElementById('filter-mask-box').dataset.picture === 'lost'").await?;
             // Read from the DOM so a baseline blessed with the wrong layout cannot pass quietly.
             let layout = f
                 .page()
@@ -547,9 +558,20 @@ async fn the_filter_page_matches_its_ten_baselines() {
                 .await?;
             assert_eq!(
                 layout,
-                json!({ "width": width, "overflow": false, "parts": 3, "controls": 2 }),
+                json!({ "width": width, "overflow": false, "parts": 4, "controls": 2 }),
                 "the page at {width} px"
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // The picture takes the window: what was learned and the counts lie below it.
+        f.matrix("filter-learned", &baselines, async |f, _width, _theme| {
+            let seen = f
+                .page()
+                .evaluate("(() => { document.getElementById('filter-progress').scrollIntoView({ block: 'start' }); return ['filter-progress', 'filter-counts'].map((id) => { const r = document.getElementById(id).getBoundingClientRect(); return r.top >= -0.5 && r.bottom <= innerHeight + 0.5; }); })()")
+                .await?;
+            assert_eq!(seen, json!([true, true]), "both are in the picture");
             Ok(())
         })
         .await

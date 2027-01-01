@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::api::client::TransportError;
-use crate::api::types::{Cell, CountsDto, FilteredDto, ModeProgressDto, ProgressDto};
+use crate::api::types::{
+    Cell, CountsDto, FilteredDto, LearnedDto, MaskMode, ModeProgressDto, ProgressDto,
+};
 
 const NOW: i64 = 1_768_478_400_000;
 
@@ -18,8 +20,15 @@ pub(super) fn mask() -> MotionMaskDto {
         most_hours,
     };
     MotionMaskDto {
+        columns: 32,
+        rows: 24,
         state: MaskState::Active,
         cause: None,
+        mode: Some(MaskMode::Day),
+        learned: LearnedDto {
+            day: Vec::new(),
+            infrared: Vec::new(),
+        },
         revision: Some("4-7".to_owned()),
         read_in_block: Some(3),
         filter: Some(true),
@@ -596,10 +605,67 @@ fn loading_that_lasts_says_what_to_do() {
     assert_eq!(at(loading, NOW), None, "the clock was set back");
 }
 
+/// What was not looked at is not known to have gone on.
+#[test]
+fn the_time_in_which_the_page_was_hidden_or_offline_does_not_count_as_loading() {
+    const LONG: i64 = 180_000;
+    fn look(page: &mut Page, now: i64) -> bool {
+        let ticket = page.read_started().unwrap();
+        page.read_ended(ticket, Ok(unknown(MaskState::Loading)), now);
+        page.long_loading().is_some()
+    }
+    let mut page = Page::default();
+    assert!(!look(&mut page, NOW));
+    let wait = page.read_started().unwrap();
+    assert!(!page.wait_ended(wait, false));
+    assert!(page.shown());
+    assert!(!look(&mut page, NOW + LONG), "the first look since");
+    assert!(!look(&mut page, NOW + 2 * LONG - 1));
+    // Hidden and seen again within one pause: the page has looked all the time.
+    assert!(!page.shown());
+    assert!(look(&mut page, NOW + 2 * LONG));
+    // Nor does the time without a connection.
+    read(&mut page, Err(ReadFailure::NoConnection));
+    assert_eq!(page.long_loading(), None);
+    assert!(!look(&mut page, NOW + 3 * LONG));
+    assert!(look(&mut page, NOW + 4 * LONG));
+}
+
 #[test]
 fn only_an_admin_gets_the_switch() {
     assert!(may_switch("admin"));
     for role in ["viewer", "", "Admin", "admin ", "root"] {
         assert!(!may_switch(role), "{role:?}");
     }
+}
+
+/// Ruling 2 of #832: the areas belong to the live picture over which they lie, also after dusk.
+#[test]
+fn an_idle_page_reads_again_under_a_live_picture_and_when_it_is_seen_again() {
+    const AGE: i64 = 180_000;
+    let mut page = page();
+    assert_eq!(page.read_at(), NOW);
+    assert!(page.may_refresh());
+    for (age, has_picture, is_visible, is_due) in [
+        (AGE, true, true, true),
+        (AGE - 1, true, true, false),
+        (AGE, false, true, false),
+        (AGE, true, false, false),
+        // The clock was set back.
+        (-AGE, true, true, true),
+        (1 - AGE, true, true, false),
+    ] {
+        let is = page.is_due(NOW + age, has_picture, is_visible);
+        assert_eq!(is, is_due, "{age} {has_picture} {is_visible}");
+    }
+    // A failure does not end it.
+    read(&mut page, Err(ReadFailure::NoConnection));
+    assert!(page.is_due(NOW + AGE, true, true));
+    // What is under way goes on by itself.
+    read(&mut page, Ok(unknown(MaskState::Loading)));
+    assert!(!page.may_refresh() && !page.is_due(NOW + AGE, true, true));
+    // Nothing is known, or there is no such camera.
+    assert!(!Page::default().may_refresh());
+    read(&mut page, Err(ReadFailure::UnknownCamera));
+    assert!(!page.may_refresh() && !page.is_due(NOW + AGE, true, true));
 }

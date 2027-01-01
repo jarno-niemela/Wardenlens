@@ -2,8 +2,9 @@
 //! its switch for an admin, how far the learning is, and how many events it has hidden.
 //!
 //! Everything that is a decision lives in the pure [`crate::event_filter`] and is tested natively; this file fetches and draws.
-//! The page reads the filter once, and again by itself only while something is under way ([`Page::next`]). Of the camera it
-//! keeps the name alone: its address and its streams are not stored.
+//! The page reads the filter again by itself while something is under way ([`Page::next`]), when it is seen again, and now and
+//! then under a live picture ([`Page::is_due`]). Of the camera it keeps the name and whether there is a sub stream: its address
+//! is not stored. The picture is in [`crate::mask_overlay`].
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -12,17 +13,21 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::api::client::{ApiError, CallFailure, TransportError};
 use crate::api::ops::{GET_CAMERA, GET_MOTION_MASK, Op, PUT_MOTION_MASK};
 use crate::api::types::{CameraDto, MotionMaskDto};
 use crate::cameras_page::CamerasReady;
 use crate::event_filter::{
-    ANSWER_TIMEOUT_MS, NAME, Next, POLL_MS, Page, ReadFailure, StateText, also_off, count_facts,
-    hooks, may_switch, progress_lines, since_text, state_text,
+    ANSWER_TIMEOUT_MS, CAMERA_RETRY_MS, LOOK_MS, NAME, Next, POLL_MS, Page, ReadFailure, StateText,
+    also_off, count_facts, hooks, may_switch, progress_lines, since_text, state_text,
 };
+use crate::mask_areas::View;
+use crate::mask_overlay::{self, mask_picture};
+use crate::mask_picture::SubStream;
 use crate::routes::Section;
-use crate::session::{SessionState, authed_client, authed_client_abortable};
+use crate::session::{SessionState, authed_client_abortable};
 use crate::settings::Fact;
 use crate::tiles::{Load, flag};
 use crate::web::{VisibilityWatch, focus_on_page, now_ms, page_visible, sleep_ms};
@@ -33,16 +38,20 @@ struct Ctx {
     session: RwSignal<SessionState>,
     camera: StoredValue<String>,
     page: RwSignal<Page>,
+    /// Which picture the filter watches.
+    sub: RwSignal<SubStream>,
+    /// Whether the live picture is there.
+    has_picture: RwSignal<bool>,
 }
 
 impl Ctx {
     /// Calls `op` for the camera of the page; `done` gets the answer, or a failure after [`ANSWER_TIMEOUT_MS`], once. The page may
     /// be gone by then, so `done` uses `try_*` forms only.
-    fn call<B: Serialize + 'static>(
+    fn call<B: Serialize + 'static, R: DeserializeOwned + 'static>(
         self,
         op: &'static Op,
         body: Option<B>,
-        done: impl FnOnce(Result<MotionMaskDto, CallFailure>) + 'static,
+        done: impl FnOnce(Result<R, CallFailure>) + 'static,
     ) {
         let Some(camera) = self.camera.try_get_value() else {
             return;
@@ -83,16 +92,20 @@ impl Ctx {
         let Some(Some(ticket)) = self.page.try_update(Page::read_started) else {
             return;
         };
-        self.call(&GET_MOTION_MASK, None::<()>, move |result| {
-            let result = result.map_err(|failure| ReadFailure::from(&failure.error));
-            let now = now_ms();
-            let counts = self
-                .page
-                .try_update(|page| page.read_ended(ticket, result, now));
-            if counts == Some(true) {
-                self.go_on();
-            }
-        });
+        self.call(
+            &GET_MOTION_MASK,
+            None::<()>,
+            move |result: Result<MotionMaskDto, _>| {
+                let result = result.map_err(|failure| ReadFailure::from(&failure.error));
+                let now = now_ms();
+                let counts = self
+                    .page
+                    .try_update(|page| page.read_ended(ticket, result, now));
+                if counts == Some(true) {
+                    self.go_on();
+                }
+            },
+        );
     }
 
     fn press(self) {
@@ -129,26 +142,57 @@ impl Ctx {
             }
         }
     }
-}
 
-/// Reads the name of the camera into `name`, and nothing else of it. Without one the page shows the id.
-fn read_name(ctx: Ctx, name: RwSignal<Option<String>>, load: RwSignal<Load>) {
-    spawn_local(async move {
-        let Some(id) = ctx.camera.try_get_value() else {
-            return;
-        };
-        let result = authed_client(ctx.session)
-            .get::<CameraDto>(&GET_CAMERA, &[("id", &id)], &[])
-            .await;
-        let read = result.map(|camera| camera.display_name).ok();
-        let next = if read.is_some() {
-            Load::Ready
-        } else {
-            Load::Failed
-        };
-        let _ = name.try_set(read);
-        let _ = load.try_set(next);
-    });
+    /// Reads the name of the camera into `name` and whether it has a sub stream, and nothing else of it. Without a name the page
+    /// shows the id, and without the other no picture; so it asks until it knows.
+    fn read_camera(self, name: RwSignal<Option<String>>, load: RwSignal<Load>) {
+        self.call(
+            &GET_CAMERA,
+            None::<()>,
+            move |result: Result<CameraDto, _>| {
+                let camera = result.ok();
+                let has_sub = camera.as_ref().map(|c| c.streams.sub.is_some());
+                let is_read = camera.is_some();
+                let _ = self.sub.try_set(SubStream::of(has_sub));
+                let _ = load.try_set(if is_read { Load::Ready } else { Load::Failed });
+                if let Some(camera) = camera {
+                    let _ = name.try_set(Some(camera.display_name));
+                    return;
+                }
+                spawn_local(async move {
+                    loop {
+                        sleep_ms(CAMERA_RETRY_MS).await;
+                        // Without a mask there is no picture either: the camera may not exist.
+                        match self.page.try_with_untracked(|page| page.mask().is_some()) {
+                            None => return,
+                            Some(has_mask) if has_mask && page_visible() => break,
+                            Some(_) => {}
+                        }
+                    }
+                    self.read_camera(name, load);
+                });
+            },
+        );
+    }
+
+    /// Reads again now and then, so that the areas belong to the live picture over which they lie. Ends with the page.
+    fn keep_up(self) {
+        spawn_local(async move {
+            loop {
+                sleep_ms(LOOK_MS).await;
+                let Some(has_picture) = self.has_picture.try_get_untracked() else {
+                    return;
+                };
+                let (now, is_visible) = (now_ms(), page_visible());
+                let is_due = |page: &Page| page.is_due(now, has_picture, is_visible);
+                match self.page.try_with_untracked(is_due) {
+                    None => return,
+                    Some(true) => self.read(),
+                    Some(false) => {}
+                }
+            }
+        });
+    }
 }
 
 /// The page of `camera`, for the router.
@@ -162,11 +206,14 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
         session,
         camera: StoredValue::new(camera.clone()),
         page: RwSignal::new(Page::default()),
+        sub: RwSignal::new(SubStream::default()),
+        has_picture: RwSignal::new(false),
     };
     let page = ctx.page;
     let (name, name_load) = (RwSignal::new(None), RwSignal::new(Load::Loading));
     ctx.read();
-    read_name(ctx, name, name_load);
+    ctx.read_camera(name, name_load);
+    ctx.keep_up();
     if let Some(CamerasReady(shown)) = use_context::<CamerasReady>() {
         Effect::new(move |_| {
             let is_loading = page.with(Page::is_loading) || name_load.get() == Load::Loading;
@@ -189,24 +236,27 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
     let can_retry =
         Memo::new(move |_| page.with(Page::failure).is_some_and(ReadFailure::can_retry));
     let watch = StoredValue::new_local(VisibilityWatch::new(move || {
-        if page_visible() && page.try_update_untracked(Page::shown) == Some(true) {
+        // Seen again after hours perhaps, and the picture begins anew as well.
+        let reads = |page: &mut Page| page.shown() || page.may_refresh();
+        if page_visible() && page.try_update_untracked(reads) == Some(true) {
             ctx.read();
         }
     }));
     on_cleanup(move || {
         let _ = watch.try_update_value(|watch| *watch = None);
     });
-    // The retry button goes when a read succeeds, and the keyboard's place with it: then it goes on at the heading.
+    // The retry button goes when a read succeeds, also one of the page itself, and the keyboard's place with it: then it goes
+    // on at the heading.
     let heading = NodeRef::<leptos::html::H1>::new();
-    let has_retried = StoredValue::new(false);
+    let was_at_retry = StoredValue::new(false);
     let retry = move |_| {
-        has_retried.set_value(true);
+        was_at_retry.set_value(true);
         page.update(Page::retry);
         ctx.read();
     };
     Effect::new(move |_| {
         if !can_retry.get()
-            && has_retried.try_update_value(std::mem::take) == Some(true)
+            && was_at_retry.try_update_value(std::mem::take) == Some(true)
             && focus_on_page()
             && let Some(heading) = heading.get_untracked()
         {
@@ -234,7 +284,12 @@ fn FilterPage(session: RwSignal<SessionState>, camera: String) -> impl IntoView 
                     .get()
                     .then(|| {
                         view! {
-                            <button id=hooks::RETRY type="button" on:click=retry>
+                            <button
+                                id=hooks::RETRY
+                                type="button"
+                                on:click=retry
+                                on:focus=move |_| was_at_retry.set_value(true)
+                            >
                                 "Try again"
                             </button>
                         }
@@ -261,6 +316,13 @@ fn Known(ctx: Ctx) -> impl IntoView {
                 .map(|m| (since_text(&m.counts), count_facts(&m.counts)))
         })
     });
+    let areas = Memo::new(move |_| page.with(|p| p.mask().map(|m| (View::of(m), m.state))));
+    let picture = mask_overlay::Known {
+        sub: ctx.sub,
+        mask: areas,
+        read_at: Memo::new(move |_| page.with(Page::read_at)),
+        has_picture: ctx.has_picture,
+    };
     let is_admin = Memo::new(move |_| {
         ctx.session
             .with(|s| matches!(s, SessionState::Active(user) if may_switch(&user.role)))
@@ -282,7 +344,8 @@ fn Known(ctx: Ctx) -> impl IntoView {
             }}
             <p class="filter-hint">"Recording goes on whether the filter is on or off."</p>
         </div>
-        // The picture with the ignored areas (#832) and its editing (#833) come here.
+        // Its editing (#833) comes here.
+        {mask_picture(ctx.session, ctx.camera.get_value(), picture)}
         <div class="filter-part" id=hooks::PROGRESS>
             <h2>"What it has learned"</h2>
             <p class="filter-hint">

@@ -9,7 +9,7 @@
 
 use wardenlens_ui::api::client::{ApiError, CallFailure, TransportError};
 use wardenlens_ui::api::types::{
-    CountsDto, FilteredDto, MaskState, ModeProgressDto, MotionMaskDto, ProgressDto,
+    CountsDto, FilteredDto, LearnedDto, MaskState, ModeProgressDto, MotionMaskDto, ProgressDto,
 };
 use wardenlens_ui::event_filter::{Next, Page, ReadFailure, progress_lines, state_text};
 
@@ -33,8 +33,15 @@ fn progress(day: u32, infrared: u32) -> ProgressDto {
 fn mask(state: MaskState, revision: u32, is_on: bool) -> MotionMaskDto {
     let is_known = state != MaskState::Loading;
     MotionMaskDto {
+        columns: 32,
+        rows: 24,
         state,
         cause: None,
+        mode: None,
+        learned: LearnedDto {
+            day: Vec::new(),
+            infrared: Vec::new(),
+        },
         revision: is_known.then(|| format!("1-{revision}")),
         read_in_block: is_known.then_some(4),
         filter: is_known.then_some(is_on),

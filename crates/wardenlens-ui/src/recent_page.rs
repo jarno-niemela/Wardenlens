@@ -947,7 +947,7 @@ fn Review(now: Memo<EventDto>, ctx: Ctx, link: NodeRef<leptos::html::A>) -> impl
                 {mask_link(&camera)
                     .map(|href| {
                         view! {
-                            <a class="event-mask" href=href>
+                            <a class="event-mask" href=href aria-describedby=text_id(id)>
                                 "What is usual motion here"
                             </a>
                         }
