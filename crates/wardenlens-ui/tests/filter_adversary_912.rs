@@ -43,6 +43,7 @@ fn mask(state: MaskState, revision: u32, is_on: bool) -> MotionMaskDto {
             infrared: Vec::new(),
         },
         revision: is_known.then(|| format!("1-{revision}")),
+        view: is_known.then(|| "1".to_owned()),
         read_in_block: is_known.then_some(4),
         filter: is_known.then_some(is_on),
         added: is_known.then(Vec::new),

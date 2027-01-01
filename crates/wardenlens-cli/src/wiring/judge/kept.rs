@@ -322,9 +322,11 @@ impl Kept {
             Permission::Unused(Why::OtherView) => return Err(MaskError::OtherView),
             Permission::Used => {
                 let areas = self.mask.areas().clone();
-                let revision = self.place.as_ref().map(|place| place.revision(&areas));
+                let place = self.place.as_ref();
+                let revision = place.map(|place| place.revision(&areas));
                 let user = EditableAreas {
                     revision: revision.unwrap_or_default(),
+                    view: place.map_or_default(Place::view),
                     read_in_block: self.mask.progress().blocks,
                     areas,
                 };

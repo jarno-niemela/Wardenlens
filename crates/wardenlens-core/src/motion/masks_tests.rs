@@ -28,6 +28,7 @@ fn edited(marks: &[(AreaMark, CellSet)], filter: FilterSwitch) -> MotionMask {
 fn user(mask: &MotionMask) -> Box<EditableAreas> {
     Box::new(EditableAreas {
         revision: "1-1".to_owned(),
+        view: "1".to_owned(),
         read_in_block: 0,
         areas: mask.areas().clone(),
     })

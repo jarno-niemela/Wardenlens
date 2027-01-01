@@ -986,6 +986,13 @@
           },
           "state": {
             "$ref": "#/components/schemas/MaskStateDto"
+          },
+          "view": {
+            "description": "Names the view of the camera for which the areas are. If it is another one than before, the camera was changed or told to\nlearn again, and areas that were drawn for the earlier view do not fit any more.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -996,6 +1003,7 @@
           "mode",
           "learned",
           "revision",
+          "view",
           "read_in_block",
           "filter",
           "added",

@@ -73,6 +73,9 @@ pub struct EditableAreas {
     /// What an edit must name. It changes only with an edit, and when the camera comes to show
     /// another view.
     pub revision: String,
+    /// Names the view of the camera for which the areas are. Areas drawn for another view do not fit: a page must not
+    /// offer to keep them.
+    pub view: String,
     /// The block of analysed time in which this was read ([`AreasEdit::read_in`]).
     pub read_in_block: u32,
     /// The areas and the switch.

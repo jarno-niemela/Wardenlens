@@ -30,6 +30,7 @@ pub(super) fn mask() -> MotionMaskDto {
             infrared: Vec::new(),
         },
         revision: Some("4-7".to_owned()),
+        view: Some("4".to_owned()),
         read_in_block: Some(3),
         filter: Some(true),
         added: Some(vec![Cell([0, 0]), Cell([31, 23])]),
@@ -69,6 +70,7 @@ fn unknown(state: MaskState) -> MotionMaskDto {
     MotionMaskDto {
         state,
         revision: None,
+        view: None,
         read_in_block: None,
         filter: None,
         added: None,
@@ -193,7 +195,8 @@ fn a_press_sends_the_other_position_and_everything_else_as_it_was_read() {
     assert_eq!(page.change_text(), "Saved: the filter is off.");
     assert!(!page.has_failed());
     assert_eq!(page.next(), Next::Nothing);
-    assert!(page.as_of().contains("12:00:01"), "{}", page.as_of());
+    let as_of = page.as_of(false);
+    assert!(as_of.contains("12:00:01"), "{as_of}");
 
     let back = page.press().expect("the other way");
     assert_eq!((back.filter, back.revision.as_str()), (true, "4-8"));
@@ -493,7 +496,7 @@ fn the_page_looks_again_only_while_something_is_under_way() {
         };
         assert_eq!(page.next(), next, "{state:?}");
         assert_eq!(
-            page.as_of(),
+            page.as_of(false),
             format!("As of 2026-01-15 12:00:00 UTC. {tells}")
         );
     }
@@ -668,4 +671,158 @@ fn an_idle_page_reads_again_under_a_live_picture_and_when_it_is_seen_again() {
     assert!(!Page::default().may_refresh());
     read(&mut page, Err(ReadFailure::UnknownCamera));
     assert!(!page.may_refresh() && !page.is_due(NOW + AGE, true, true));
+}
+
+mod areas {
+    //! The editor in the page: what it stops, and what follows from each answer.
+
+    use super::*;
+    use crate::mask_areas::{CellSet, Mark};
+    use crate::mask_edit::Editor;
+
+    fn edited() -> Page {
+        let mut page = page();
+        page.edit_areas(CellSet::rectangle([1, 1], [2, 1]));
+        page.change_areas(|e| e.mark(Some(Mark::Added)));
+        assert!(page.has_unsaved_areas());
+        page
+    }
+
+    fn refused(status: u16) -> CallFailure {
+        CallFailure {
+            error: ApiError::Status(status),
+            code: None,
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn the_switch_and_the_editor_take_turns() {
+        let mut page = page();
+        assert!(page.can_edit_areas() && page.can_press());
+        page.edit_areas(CellSet::default());
+        assert!(!page.can_press() && page.press().is_none());
+        assert!(!page.can_edit_areas());
+        page.change_areas(Editor::toggle);
+        page.edit_areas(CellSet::default());
+        let selected = page.editor().map(|e| e.selection().len());
+        assert_eq!(selected, Some(1), "it does not begin anew");
+        page.close_editor();
+        assert!(page.can_press() && page.editor().is_none());
+        let _ = page.press().unwrap();
+        assert!(!page.can_edit_areas());
+        page.edit_areas(CellSet::default());
+        assert!(page.editor().is_none());
+        assert!(!Page::default().can_edit_areas());
+    }
+
+    /// Ruling 5: what the page reads by itself changes no mark.
+    #[test]
+    fn a_read_changes_nothing_of_what_is_edited() {
+        let mut page = edited();
+        let before = *page.editor().unwrap().areas().marks();
+        assert!(page.may_refresh(), "it goes on reading");
+        let mut newer = mask();
+        newer.revision = Some("9-9".to_owned());
+        newer.added = Some(Vec::new());
+        read(&mut page, Ok(newer));
+        assert_eq!(*page.editor().unwrap().areas().marks(), before);
+        let (_, _, is_edited) = page.areas().unwrap();
+        assert!(is_edited);
+        read(&mut page, Ok(unknown(MaskState::Loading)));
+        assert!(matches!(
+            page.areas(),
+            Some((View::Areas(_), MaskState::Loading, true))
+        ));
+        read(&mut page, Err(ReadFailure::NoConnection));
+        assert!(page.has_unsaved_areas());
+        // The camera is another one now.
+        read(&mut page, Err(ReadFailure::NeedsRestart));
+        assert!(page.editor().is_none() && !page.has_unsaved_areas());
+    }
+
+    #[test]
+    fn a_save_overtakes_a_read_and_ends_the_editing() {
+        let mut page = edited();
+        let slow = page.read_started().unwrap();
+        let sent = page.save_areas().unwrap();
+        assert!(!page.read_ended(slow, Ok(mask()), NOW), "it is from before");
+        assert_eq!(page.read_started(), None);
+        page.retry();
+        assert_eq!(page.notice(), "");
+        assert_eq!(page.next(), Next::Nothing);
+        page.close_editor();
+        assert!(page.editor().is_some(), "it may still come");
+        let mut stored = mask();
+        (stored.added, stored.revision) = (Some(sent.added), Some("4-8".to_owned()));
+        assert!(!page.has_saved_areas());
+        page.areas_ended(Ok(stored.clone()), NOW + 1);
+        assert!(page.editor().is_none() && page.has_saved_areas());
+        assert_eq!((page.mask(), page.read_at()), (Some(&stored), NOW + 1));
+        // An answer without a save means nothing.
+        page.areas_ended(Err(refused(404)), NOW);
+        assert!(page.mask().is_some());
+        page.edit_areas(CellSet::default());
+        assert!(!page.has_saved_areas());
+        page.areas_ended(Err(refused(404)), NOW);
+        assert!(page.editor().is_some());
+    }
+
+    #[test]
+    fn a_conflict_is_read_at_once_and_a_lost_answer_after_a_pause() {
+        let mut page = edited();
+        let _ = page.save_areas().unwrap();
+        page.areas_ended(Err(refused(409)), NOW);
+        assert_eq!(page.next(), Next::Read);
+        assert!(!page.may_refresh());
+        read(&mut page, Err(ReadFailure::NoConnection));
+        assert_eq!(page.next(), Next::ReadLater);
+        read(&mut page, Ok(unknown(MaskState::Loading)));
+        assert_eq!(page.next(), Next::ReadLater);
+        let mut newer = mask();
+        newer.revision = Some("9-9".to_owned());
+        read(&mut page, Ok(newer));
+        assert!(page.editor().unwrap().has_conflict());
+        assert_eq!(page.next(), Next::Nothing);
+
+        let mut page = edited();
+        let sent = page.save_areas().unwrap();
+        page.areas_ended(Err(refused(500)), NOW);
+        assert_eq!(page.next(), Next::ReadLater);
+        let mut stored = mask();
+        (stored.added, stored.revision) = (Some(sent.added), Some("4-8".to_owned()));
+        read(&mut page, Ok(stored));
+        assert!(page.editor().is_none() && page.has_saved_areas());
+
+        let mut page = edited();
+        let _ = page.save_areas().unwrap();
+        page.areas_ended(Err(refused(404)), NOW);
+        assert_eq!(page.failure(), Some(ReadFailure::UnknownCamera));
+        assert!(page.editor().is_none());
+    }
+
+    #[test]
+    fn only_changes_are_kept_for_a_page_that_comes_back() {
+        let mut page = page();
+        page.edit_areas(CellSet::rectangle([1, 1], [1, 1]));
+        assert_eq!(page.keep_editor(), None, "a selection is no change");
+        let kept = edited().keep_editor().unwrap();
+        let mut back = Page::default();
+        back.resume_editor(kept);
+        assert!(back.has_unsaved_areas());
+        read(&mut back, Ok(mask()));
+        assert!(back.has_unsaved_areas() && back.save_areas().is_some());
+    }
+
+    #[test]
+    fn the_time_of_the_read_says_what_brings_something_newer() {
+        let mut page = page();
+        assert!(page.as_of(false).ends_with("Reload the page to update."));
+        assert!(
+            page.as_of(true)
+                .ends_with("every few minutes while it shows the live picture.")
+        );
+        read(&mut page, Ok(unknown(MaskState::Loading)));
+        assert!(page.as_of(true).ends_with("This page updates by itself."));
+    }
 }

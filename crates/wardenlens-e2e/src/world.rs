@@ -618,6 +618,19 @@ impl World {
         n
     }
 
+    /// Another admin has given the user another role. The sessions stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] if there is no such user.
+    pub fn set_role(&self, name: &str, role: Role) -> Result<(), Error> {
+        let mut db = lock(&self.db);
+        let user = db.users.iter_mut().find(|u| u.name.as_str() == name);
+        let user = user.ok_or_else(|| Error::World(format!("there is no user {name:?}")))?;
+        user.role = role;
+        Ok(())
+    }
+
     /// From now on the server answers `401` to every request for exactly `path` (no query, no prefix), whatever the
     /// session, so a test can end one call of a page and leave the others alone (#640). The session stays valid.
     pub fn answer_401_on(&self, path: &str) {

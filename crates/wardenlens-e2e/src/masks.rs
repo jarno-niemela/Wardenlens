@@ -27,6 +27,8 @@ pub enum NextWrite {
 #[derive(Debug, Clone)]
 pub struct SeededMask {
     mask: MotionMask,
+    /// The view of the camera: another number after it was changed or told to learn again.
+    pub view: u32,
     /// What is learned by day, instead of 24 hours of video that teach it to the real mask.
     pub learned_by_day: CellSet,
     /// The same in infrared.
@@ -55,6 +57,7 @@ impl SeededMask {
         Self {
             progress: Some(mask.progress()),
             mask,
+            view: 1,
             learned_by_day: CellSet::default(),
             learned_in_infrared: CellSet::default(),
             mode: Some(Mode::Day),
@@ -81,7 +84,7 @@ impl SeededMask {
     }
 
     fn revision(&self) -> String {
-        format!("1-{}", self.mask.areas().revision())
+        format!("{}-{}", self.view, self.mask.areas().revision())
     }
 
     /// What the filter does with the seeded learned cells: the rule of ADR 0017 section 5, which the real mask cannot apply to
@@ -119,6 +122,7 @@ impl SeededMask {
                 self.effect(),
                 Box::new(EditableAreas {
                     revision: self.revision(),
+                    view: self.view.to_string(),
                     read_in_block: 0,
                     areas: self.mask.areas().clone(),
                 }),

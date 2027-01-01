@@ -154,6 +154,10 @@ struct MotionMaskDto {
     /// What the next `PUT` must send. Only a `PUT` changes it, or another view of the camera.
     #[schema(required = true)]
     revision: Option<String>,
+    /// Names the view of the camera for which the areas are. If it is another one than before, the camera was changed or told to
+    /// learn again, and areas that were drawn for the earlier view do not fit any more.
+    #[schema(required = true)]
+    view: Option<String>,
     /// To be sent back by a `PUT`, so that a page that was left open does not begin a removal anew that has ended.
     #[schema(required = true)]
     read_in_block: Option<u32>,
@@ -286,6 +290,7 @@ impl From<MaskView> for MotionMaskDto {
                 infrared: learned(&view.learned_in_infrared),
             },
             revision: user.map(|user| user.revision.clone()),
+            view: user.map(|user| user.view.clone()),
             read_in_block: user.map(|user| user.read_in_block),
             filter: user.map(|user| user.areas.filter() == FilterSwitch::On),
             added: marked(AreaMark::Added),

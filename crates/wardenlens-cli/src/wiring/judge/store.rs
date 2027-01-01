@@ -324,7 +324,12 @@ impl Place {
     /// What a page has to name when it changes areas with so many edits. It is never the same again after
     /// `learn-again`, or for another camera under the id.
     pub(super) fn revision(&self, areas: &UserAreas) -> String {
-        format!("{:016x}-{}", self.of.number(), areas.revision())
+        format!("{}-{}", self.view(), areas.revision())
+    }
+
+    /// The name of the view of the camera. Another one after `learn-again`, and for another camera under the id.
+    pub(super) fn view(&self) -> String {
+        format!("{:016x}", self.of.number())
     }
 
     /// Whether the last write of the areas left it open what is stored. Not while one is under way.
