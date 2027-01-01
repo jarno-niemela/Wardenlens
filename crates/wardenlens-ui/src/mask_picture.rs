@@ -91,7 +91,7 @@ pub fn path(cells: &CellSet, place: Place) -> String {
     path
 }
 
-/// The `patternTransform` of the patterns on a picture of this size. Their tiles are 6 pixels, smaller than a cell on the
+/// The `patternTransform` of the patterns on a picture of this size. Their tiles are about 6 pixels, like a cell on the
 /// narrowest phone (8.7 x 6.5 pixels at 360), so that each cell shows what it is; where a cell is 9 pixels high they are 9.
 #[must_use]
 pub const fn pattern_scale(place: Place) -> &'static str {

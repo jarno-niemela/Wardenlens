@@ -376,9 +376,10 @@ fn the_legend_names_the_kinds_that_there_are() {
 fn nothing_is_said_to_be_missing_that_is_there_or_not_known() {
     const NOTHING: &str = "There are no areas yet: nothing is learned, and none was set by hand.";
     let modes = [None, Some(MaskMode::Day), Some(MaskMode::Infrared)];
-    for case in 0..48_usize {
+    for case in 0..144_usize {
+        let which = case / 48;
         let [day, night, marked, unreadable] = [1, 2, 4, 8].map(|bit| case & bit != 0);
-        let mode = modes[case >> 4];
+        let mode = modes[(case >> 4) % 3];
         let marks =
             |is_there: bool| (!unreadable).then(|| list(if is_there { &[[20, 20]] } else { &[] }));
         let of = |is_there: bool, cell| Vec::from_iter(is_there.then(|| area(&[cell])));
@@ -393,9 +394,9 @@ fn nothing_is_said_to_be_missing_that_is_there_or_not_known() {
                 day: of(day, [2, 2]),
                 infrared: of(night, [30, 20]),
             },
-            added: marks(false),
-            removed: marks(false),
-            locked: marks(marked),
+            added: marks(marked && which == 0),
+            removed: marks(marked && which == 1),
+            locked: marks(marked && which == 2),
             ..answer()
         })
         .words();
@@ -420,6 +421,7 @@ fn nothing_is_said_to_be_missing_that_is_there_or_not_known() {
             (at_night, "In infrared, at night", night),
         ] {
             let is = match (unreadable, is_learned) {
+                (false, _) if has_marks && which == 0 => ": the ignored areas cover about ",
                 (false, false) => ": no ignored areas.",
                 (false, true) => ": the ignored areas cover about 1 % of the picture, ",
                 (true, false) => ": nothing is learned yet.",

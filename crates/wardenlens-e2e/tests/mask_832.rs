@@ -510,6 +510,14 @@ async fn the_areas_follow_the_live_picture_and_a_page_that_is_seen_again() {
         eval(f, &set_visibility("visible")).await;
         wait(f, &films("by day")).await;
         assert_eq!(mask_reads(f), before + 1);
+
+        // One of these reads fails, and a later one takes the retry button away again: the keyboard goes on at the heading.
+        eval(f, "(() => { const real = window.fetch; window.__broken = true; window.fetch = (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; return window.__broken && url.endsWith('/motion-mask') ? Promise.reject(new TypeError('gone')) : real(...a); }; window.__later = 720000; return true; })()").await;
+        wait(f, "document.getElementById('filter-retry') !== null").await;
+        assert_eq!(eval(f, "document.getElementById('filter-mask-grid') !== null").await, true, "the last ones stay");
+        focus(f, "#filter-retry").await;
+        eval(f, "(() => { window.__broken = false; return true; })()").await;
+        wait(f, "document.getElementById('filter-retry') === null && document.activeElement?.tagName === 'H1'").await;
     })
     .await;
 }
@@ -521,7 +529,7 @@ async fn the_areas_follow_the_live_picture_and_a_page_that_is_seen_again() {
 async fn a_camera_that_cannot_be_read_gets_no_picture_until_it_can() {
     let hub = LiveHub::endless().unwrap();
     run(Some(&hub), async |f| {
-        before_the_page(f, "(() => { const wait = window.setTimeout; window.setTimeout = (run, ms, ...rest) => wait.call(window, run, ms === 10000 || ms === 15000 ? 200 : ms, ...rest); const real = window.fetch; window.__asked = 0; window.__mode = sessionStorage.getItem('mode'); window.fetch = (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; if (!url.endsWith('/cameras/cam-a') || window.__mode === 'real') return real(...a); window.__asked += 1; return window.__mode === 'hangs' ? new Promise(() => {}) : Promise.resolve(new Response('', { status: 503 })); }; })();").await;
+        before_the_page(f, "(() => { const wait = window.setTimeout; window.__pauses = 0; window.setTimeout = (run, ms, ...rest) => wait.call(window, (...a) => { if (ms === 10000) window.__pauses += 1; run(...a); }, ms === 10000 || ms === 15000 ? 200 : ms, ...rest); const real = window.fetch; window.__asked = 0; window.__mode = sessionStorage.getItem('mode'); window.fetch = (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; if (!/[/]cameras[/]cam-[ax]$/.test(url) || window.__mode === 'real') return real(...a); window.__asked += 1; return window.__mode === 'hangs' ? new Promise(() => {}) : Promise.resolve(new Response('', { status: 503 })); }; })();").await;
         for (round, mode) in ["fails", "hangs"].into_iter().enumerate() {
             eval(f, &format!("(() => {{ sessionStorage.setItem('mode', '{mode}'); return true; }})()")).await;
             open(f, PAGE).await;
@@ -541,24 +549,27 @@ async fn a_camera_that_cannot_be_read_gets_no_picture_until_it_can() {
             assert_eq!(eval(f, "document.querySelector('#filter-page h1').textContent").await, "False-alarm filter: Garden path");
             assert_eq!([Stream::Main, Stream::Sub].map(|s| hub.snapshot().asked("cam-a", s)), [0, round + 1], "{mode}");
         }
+        // There is no such camera, so there is nothing to show a picture for.
+        open(f, "/cameras/cam-x/filter").await;
+        wait(f, "window.__pauses >= 3").await;
+        assert_eq!(eval(f, "window.__asked").await, 1, "it is asked for once");
     })
     .await;
 }
 
-/// The sign-in ends while only the live picture asks the server for something.
+/// The sign-in ends while the page waits for its live picture, and nothing else asks the server for something.
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn an_expired_login_that_the_live_picture_finds_leads_to_the_login_page() {
     let hub = LiveHub::endless().unwrap();
     run(Some(&hub), async |f| {
+        // The first request for live video is what the server offers; it waits for the test.
+        before_the_page(f, "(() => { const real = window.fetch; window.fetch = async (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; if (url.includes('capabilities')) await new Promise((go) => { window.__go = () => { go(); return true; }; }); return real(...a); }; })();").await;
         open(f, PAGE).await;
-        picture(f, "shown").await;
-        eval(f, &set_visibility("hidden")).await;
-        streams(&hub, "a hidden page", [0, 0]).await;
+        wait(f, &format!("window.__go !== undefined && {PICTURE} === 'waiting' && document.getElementById('filter-mask-grid') !== null")).await;
+        let before = f.world().requests().len();
         f.world().end_sessions();
-        // The read of the areas, which begins with it, gets no answer.
-        eval(f, "(() => { const real = window.fetch; window.fetch = (...a) => { const url = typeof a[0] === 'string' ? a[0] : a[0].url; return url.endsWith('/motion-mask') ? new Promise(() => {}) : real(...a); }; return true; })()").await;
-        eval(f, &set_visibility("visible")).await;
+        eval(f, "window.__go()").await;
         wait(f, &format!("{READY} === 'login'")).await;
         assert_eq!(
             eval(f, "[document.getElementById('login-ended')?.textContent, location.pathname + location.search]").await,
@@ -567,6 +578,8 @@ async fn an_expired_login_that_the_live_picture_finds_leads_to_the_login_page() 
                 "/login?next=%2Fcameras%2Fcam-a%2Ffilter"
             ])
         );
+        let first = f.world().requests().into_iter().nth(before);
+        assert!(first.is_some_and(|r| r.contains("capabilities")), "the live picture found it");
     })
     .await;
 }

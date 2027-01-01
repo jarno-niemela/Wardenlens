@@ -28,8 +28,9 @@ const fn pattern(kind: Kind) -> (&'static str, &'static str) {
         Kind::Learned => ("6", "M-1 1L1 -1M-1 7L7 -1M5 7L7 5"),
         Kind::Around => ("5", "M2.5 2.5h0.01"),
         Kind::Added => ("6", "M3 1V5M1 3H5"),
-        Kind::Removed => ("6", "M1 3H5"),
-        Kind::Locked => ("6", "M0 0L6 6M0 6L6 0"),
+        Kind::Removed => ("6", "M1.75 3H4.25"),
+        // Two lines cover more of the picture than one, so they are further apart.
+        Kind::Locked => ("8", "M0 0L8 8M0 8L8 0"),
     }
 }
 
