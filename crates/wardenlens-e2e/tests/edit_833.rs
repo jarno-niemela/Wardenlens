@@ -352,7 +352,7 @@ async fn a_finger_hits_a_single_square_on_a_phone_and_the_page_still_scrolls() {
         assert_eq!(eval(f, scroll).await, before, "the picture takes the touch");
         let small = "[...document.querySelectorAll('#filter-editor button')].map((b) => [b.textContent, b.getBoundingClientRect()]).filter(([, b]) => b.width < 44 || b.height < 44 || b.left < 0 || b.right > innerWidth).map(([name]) => name)";
         assert_eq!(eval(f, small).await, json!([]), "each button is large enough for a finger");
-        assert_eq!(eval(f, "document.querySelectorAll('#filter-editor button').length").await, 13);
+        assert_eq!(eval(f, "document.querySelectorAll('#filter-editor button').length").await, 14);
     })
     .await;
 }
@@ -733,6 +733,8 @@ async fn the_editor_matches_its_ten_baselines() {
         open(f, PAGE).await;
         wait(f, SHOWN).await;
         begin(f).await;
+        drag(f, &[[0, 21], [31, 23]]).await;
+        press(f, "[data-tool=\"not_watched\"]").await;
         drag(f, &[[24, 14], [28, 20]]).await;
         press(f, "[data-tool=\"added\"]").await;
         drag(f, &[[8, 14], [13, 18]]).await;

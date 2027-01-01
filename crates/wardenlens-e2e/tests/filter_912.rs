@@ -234,7 +234,7 @@ async fn a_viewer_reads_everything_and_has_no_switch() {
         }
         assert_eq!(
             eval(f, "[...document.querySelectorAll('#filter-counts dd')].map((d) => d.textContent)").await,
-            json!(["1,204", "87", "12", "3", "31"])
+            json!(["1,204", "87", "12", "3", "0", "31"])
         );
         assert_eq!(
             eval(f, "[[...document.querySelectorAll('[role=\"switch\"]')].map((s) => s.id), document.getElementById('filter-change')]").await,
