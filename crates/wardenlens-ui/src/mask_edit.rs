@@ -419,7 +419,7 @@ impl Editor {
         let is_old = found.revision == self.base.revision;
         match &mut self.save {
             Save::Idle | Save::Saving => return false,
-            _ if !is_old && found.marks == marks => return true,
+            _ if found.marks == marks => return true,
             Save::Unconfirmed { looks } if is_old => {
                 *looks = looks.saturating_add(1);
                 if *looks >= OLD_LOOKS {

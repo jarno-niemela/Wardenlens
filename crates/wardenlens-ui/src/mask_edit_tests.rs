@@ -349,9 +349,18 @@ fn a_refused_save_keeps_the_changes_and_says_why() {
         );
         assert!(e.note().ends_with("Your changes are still here."));
         // The next step begins without the failure.
+        let mut marked = e.clone();
+        marked.selection = set(&[[1, 1]]);
+        marked.mark(Some(Mark::Locked));
         e.undo();
-        assert!(!e.has_failed());
+        assert!(!e.has_failed() && !marked.has_failed());
     }
+}
+
+/// The server begins a change within 5 s or drops it. One look can come early, when the page is seen again.
+#[test]
+fn the_old_state_counts_only_after_the_server_has_given_up() {
+    assert!(i32::from(OLD_LOOKS - 1) * crate::event_filter::POLL_MS > 5000);
 }
 
 /// Ruling 6: read again and compare.
@@ -401,6 +410,7 @@ fn a_conflict_ends_with_the_choice_of_the_user() {
         e.mark(None);
         e.selection = set(&[[11, 10]]);
         e.mark(Some(Mark::Removed));
+        e.toggle();
         let _ = e.save().unwrap();
         e.save_failed(&failure(ApiError::Status(409), Some("outdated")));
         assert!(e.is_outdated());
@@ -413,6 +423,7 @@ fn a_conflict_ends_with_the_choice_of_the_user() {
     load.load_newer();
     assert_eq!(*load.areas().marks(), newer);
     assert!(!load.is_dirty() && !load.can_undo() && load.can_edit());
+    assert!(load.selection().is_empty());
 
     let mut go_on = conflict();
     go_on.go_on();
@@ -435,6 +446,20 @@ fn a_conflict_ends_with_the_choice_of_the_user() {
     go_on.undo();
     assert_eq!(*go_on.areas().marks(), newer);
     assert!(!go_on.is_dirty() && !go_on.can_undo());
+
+    // What both did alike is no quarrel.
+    let (mut alike, _) = saving();
+    alike.save_failed(&failure(ApiError::Status(409), None));
+    assert!(!alike.see(&stored(
+        "1-9",
+        &marks(&[[10, 10], [11, 10], [1, 1]], &[], &[])
+    )));
+    alike.go_on();
+    assert!(
+        !alike.note().contains("changed by both"),
+        "{}",
+        alike.note()
+    );
 
     // Newer still, before the choice.
     let mut later = conflict();

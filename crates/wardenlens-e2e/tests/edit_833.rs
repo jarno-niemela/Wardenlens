@@ -527,6 +527,54 @@ async fn leaving_with_changes_asks_first() {
     .await;
 }
 
+/// A second finger is no second corner, and the right button opens the menu of the browser.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn a_second_finger_and_the_right_button_select_nothing() {
+    run(Role::Admin, None, async |f| {
+        open(f, PAGE).await;
+        begin(f).await;
+        let [[x, y], [x2, y2]] = [middle(f, [3, 3]).await, middle(f, [20, 15]).await];
+        for kind in ["mousePressed", "mouseReleased"] {
+            let params = json!({ "type": kind, "x": x2, "y": y2, "button": "right", "buttons": 2, "clickCount": 1 });
+            f.page().send("Input.dispatchMouseEvent", params).await.unwrap();
+        }
+        let first = json!({ "x": x, "y": y, "id": 1 });
+        for (kind, points) in [
+            ("touchStart", json!([first])),
+            ("touchStart", json!([first, { "x": x2, "y": y2, "id": 2 }])),
+            ("touchMove", json!([first, { "x": x2 + 40.0, "y": y2 + 40.0, "id": 2 }])),
+            ("touchEnd", json!([])),
+        ] {
+            let params = json!({ "type": kind, "touchPoints": points });
+            f.page().send("Input.dispatchTouchEvent", params).await.unwrap();
+        }
+        wait(f, &format!("{PLACE}.startsWith('Column 4 of 32, row 4 of 24')")).await;
+        let place = eval(f, PLACE).await;
+        assert!(place.as_str().unwrap().ends_with("Nothing is selected."), "{place}");
+    })
+    .await;
+}
+
+/// The answer was to go, but the page stays: the next way out asks again.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn after_a_sign_out_that_failed_leaving_asks_again() {
+    run(Role::Admin, None, async |f| {
+        open(f, PAGE).await;
+        add_one(f).await;
+        act(f, "window.__real = window.fetch; window.fetch = () => Promise.reject(new TypeError('no network'))").await;
+        act(f, "document.getElementById('logout-button').click()").await;
+        wait(f, &format!("{ASKS} === true")).await;
+        press(f, "#filter-leave-go").await;
+        wait(f, "document.getElementById('logout-error') !== null").await;
+        act(f, "window.fetch = window.__real").await;
+        press(f, ".filter-back a").await;
+        wait(f, &format!("{ASKS} === true && {PATH} === '{PAGE}' && {DIRTY} === 'true'")).await;
+    })
+    .await;
+}
+
 /// Nothing can be asked then. The same user finds the changes again after signing in.
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
