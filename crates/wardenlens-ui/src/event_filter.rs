@@ -61,7 +61,7 @@ pub const ANSWER_TIMEOUT_MS: i32 = 15_000;
 /// The pause before the page asks again for a camera that could not be read.
 pub const CAMERA_RETRY_MS: i32 = 10_000;
 
-/// How often the page looks whether its picture is newer than its areas by [`REFRESH_MS`].
+/// How often the page looks whether its picture is newer than its areas by some minutes.
 pub const LOOK_MS: i32 = 30_000;
 
 /// So old the areas may get under a live picture: at dusk the camera changes its mode, and other areas belong to its picture.
