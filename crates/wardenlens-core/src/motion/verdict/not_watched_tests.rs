@@ -751,6 +751,47 @@ fn a_step_on_the_ground_between_does_not_hide_him() {
     }
 }
 
+/// What only the other method saw on the road is nothing to an event of the camera.
+#[test]
+fn a_trail_of_the_detector_counts_only_for_an_event_of_the_analysis() {
+    for (raised_by, expected) in [(CAMERA, USUAL), (BOTH, NONE)] {
+        let mut stage = Stage::ready(mask());
+        let at = at_once(MonoMs::from_millis(stage.now));
+        stage.judge.open(id(1), at, raised_by, &mut stage.out);
+        let (on_road, calm) = (by_detector(block(6, 14, 2, 3)), by_detector(QUIET));
+        for (k, report) in (0_u8..10).zip([&on_road, &calm].into_iter().chain([&calm; 8])) {
+            let plant = Shot::Cells(block(5 + k / 2 % 2, 11, 3, 3));
+            let shot = if k == 0 { Shot::Cells(QUIET) } else { plant };
+            stage.show_with(shot, Some((report, Sensitivity::High)));
+        }
+        assert_eq!(stage.verdict(1), expected, "{raised_by:?}");
+    }
+}
+
+/// Once the user watches the road again, a car that was there before makes no wind doubtful, for either method.
+#[test]
+fn a_trail_does_not_count_once_everything_is_watched() {
+    for raised_by in [CAMERA, BOTH] {
+        let mut stage = Stage::ready(mask());
+        let calm = by_detector(QUIET);
+        let detector = (raised_by == BOTH).then_some((&calm, Sensitivity::High));
+        let car = by_detector(block(5, 14, 6, 4));
+        let seen = detector.map(|(_, sensitivity)| (&car, sensitivity));
+        stage.show_with(Shot::Cells(block(5, 14, 6, 4)), seen);
+        edit(&mut stage.mask, &[]);
+        for _ in 0..30 {
+            stage.show_with(Shot::Cells(QUIET), detector);
+        }
+        let at = at_once(MonoMs::from_millis(stage.now));
+        stage.judge.open(id(1), at, raised_by, &mut stage.out);
+        for k in 0..10 {
+            // Down to its border beside the road.
+            stage.show_with(Shot::Cells(block(5 + k / 2 % 2, 11, 3, 3)), detector);
+        }
+        assert_eq!(stage.verdict(1), USUAL, "{raised_by:?}");
+    }
+}
+
 /// One of the two methods sees him on the road and the other one in the plant. That is doubt about an event of the analysis.
 #[test]
 fn the_two_methods_see_him_together() {
@@ -768,6 +809,7 @@ fn the_two_methods_see_him_together() {
             (QUIET, road.union(&plant), true),
             (QUIET, road.union(&block(6, 11, 2, 2)), false), // a free row
             (QUIET, block(6, 13, 1, 2), true),
+            (QUIET, block(2, 14, 24, 6).union(&plant), true), // 150 cells
         ] {
             let mut stage = Stage::ready(mask());
             let report = by_detector(seen);
