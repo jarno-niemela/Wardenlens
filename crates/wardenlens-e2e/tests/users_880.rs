@@ -825,6 +825,118 @@ async fn the_page_has_names_and_works_by_keyboard() {
     .await;
 }
 
+/// Holds the animation frames back while `act` is done, until the dialog is at `step`. So the page is as it is in the moment
+/// before the next frame, which a fast user can hit.
+async fn before_the_frame(f: &Fixture, act: &str, step: &str) {
+    let script = format!(
+        r"(async () => {{
+            const real = window.requestAnimationFrame;
+            window.__held = [];
+            window.requestAnimationFrame = (then) => window.__held.push(then);
+            const turn = () => new Promise((ok) => {{ const c = new MessageChannel(); c.port1.onmessage = ok; c.port2.postMessage(0); }});
+            const end = performance.now() + 15000;
+            const d = document.getElementById('users-dialog');
+            {act};
+            while (!(d.dataset.step === '{step}' && d.open === {open}) && performance.now() < end) {{ await turn(); }}
+            await turn();
+            window.requestAnimationFrame = real;
+            return d.dataset.step === '{step}' && window.__held.length > 0;
+        }})()",
+        open = step != "idle"
+    );
+    let is_there = f.page().evaluate_awaited(&script).await.unwrap();
+    assert_eq!(is_there, true, "{step}");
+}
+
+/// Runs the frames that were held back.
+async fn the_frame(f: &Fixture) {
+    eval(
+        f,
+        "window.__held.splice(0).map((then) => then(performance.now())).length",
+    )
+    .await;
+}
+
+/// The page puts the keyboard where the dialog wants it in the next frame: a user who has moved it by then is left there,
+/// and one who has not is not forgotten (#991).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_dialog_leaves_the_keyboard_where_a_fast_user_has_moved_it() {
+    const ACTIVE: &str = "document.activeElement.id";
+    with(world(), async |f| {
+        open_page(f).await;
+        for is_fast in [true, false] {
+            // Loaded again, so that the password is asked.
+            f.open(PAGE).await.unwrap();
+            f.wait_for("document.querySelectorAll('#users-list > li').length > 0")
+                .await
+                .unwrap();
+            let page = f.page();
+            let ask = format!(
+                "document.querySelector({}).click()",
+                json!(button("ben", "Disable"))
+            );
+            before_the_frame(f, &ask, "asking").await;
+            if is_fast {
+                assert_eq!(eval(f, ACTIVE).await, "users-cancel");
+                press(&page, "Tab", 9, false).await;
+                assert_eq!(eval(f, ACTIVE).await, "users-confirm");
+            }
+            the_frame(f).await;
+            let id = if is_fast {
+                "users-confirm"
+            } else {
+                "users-cancel"
+            };
+            assert_eq!(eval(f, ACTIVE).await, id);
+
+            // The next step of an open dialog.
+            before_the_frame(
+                f,
+                "document.getElementById('users-confirm').click()",
+                "confirming",
+            )
+            .await;
+            if is_fast {
+                eval(
+                    f,
+                    "document.getElementById('users-password-reveal').focus()",
+                )
+                .await;
+            }
+            the_frame(f).await;
+            let id = if is_fast {
+                "users-password-reveal"
+            } else {
+                "users-password"
+            };
+            assert_eq!(eval(f, ACTIVE).await, id);
+
+            // The dialog is gone, and what was done is said.
+            fill(f, "users-password", password()).await;
+            before_the_frame(
+                f,
+                "document.getElementById('users-confirm').click()",
+                "idle",
+            )
+            .await;
+            if is_fast {
+                eval(f, "document.getElementById('users-add-name').focus()").await;
+            }
+            the_frame(f).await;
+            let id = if is_fast {
+                "users-add-name"
+            } else {
+                "users-done"
+            };
+            assert_eq!(eval(f, ACTIVE).await, id);
+            assert_eq!(text(f, "#users-done").await, "ben is disabled.");
+            assert!(f.world().set_disabled("ben", false));
+        }
+    })
+    .await;
+}
+
 /// The list with every kind of user, and the three dialogs that a person reads.
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]

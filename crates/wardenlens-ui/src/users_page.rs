@@ -30,7 +30,7 @@ use crate::users::{
     Action, Call, Failure, Flow, Job, LIST_AGAIN_MS, Question, Reads, Row, Step, hooks, new_name,
     password_text, role_text, rows,
 };
-use crate::web::{after_frames, copy_text, sleep_ms};
+use crate::web::{after_frames, copy_text, focus_on_page, sleep_ms};
 
 /// What the page holds. All signals, so the struct is `Copy`.
 #[derive(Clone, Copy)]
@@ -452,8 +452,12 @@ fn Dialog(page: Page) -> impl IntoView {
             let _ = dialog.show_modal();
         }
         // The step is drawn by the next frame. `data-focus` marks where the keyboard goes; after the dialog it goes to what
-        // was done, or stays where the browser put it back, unless that is gone.
+        // was done, or stays where the browser put it back, unless that is gone. A user who has moved it by then is left alone.
+        let before = document().active_element();
         after_frames(1, move || {
+            if !focus_on_page() && document().active_element() != before {
+                return;
+            }
             let target = if idle {
                 let done = flow.try_with_untracked(|f| f.done.is_some());
                 match done {
