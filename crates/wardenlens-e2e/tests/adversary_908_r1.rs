@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::net::Ipv4Addr;
 
 use common::{GUARD, done, evaluate_promise, failure, fixture};
@@ -111,7 +112,8 @@ async fn an_overtaken_navigation_leaves_nothing_in_flight() {
     .unwrap();
 }
 
-/// A new document has no root element for a moment. The harness waits for it, and so does a change of the view (#991).
+/// A new document has no root element for a moment. The harness waits for it: with its style sheet, and when it changes the
+/// view or waits for the page to settle (#991).
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn a_document_that_has_no_root_element_yet_is_waited_for() {
@@ -119,26 +121,40 @@ async fn a_document_that_has_no_root_element_yet_is_waited_for() {
         let f = fixture(BODY, READY).await;
         let page = f.page();
         f.open("/").await.unwrap();
-        for width in [900, 700] {
+        f.set_view(900, Theme::Light).await.unwrap();
+        for case in ["sheet", "other view", "same view"] {
             let take = "(() => { const r = document.documentElement; r.remove(); window.__back = () => { document.append(r); return 1; }; return document.documentElement === null; })()";
             assert_eq!(page.evaluate(take).await.unwrap(), true);
-            let is_view = width == 700;
+            let is_back = Cell::new(false);
             // The first command of the harness is sent before the root element is put back.
             let wait = async {
-                if is_view {
-                    f.set_view(width, Theme::Light).await
-                } else {
-                    page.install_sheet().await
-                }
+                let done = match case {
+                    "sheet" => page.install_sheet().await,
+                    _ => f.set_view(700, Theme::Light).await,
+                };
+                done.map(|()| is_back.get())
             };
             let back = async {
-                for _ in 0..3 {
-                    page.evaluate("1").await.unwrap();
+                match case {
+                    // More round trips than it takes to make a style sheet.
+                    "sheet" => {
+                        for _ in 0..12 {
+                            page.evaluate("1").await.unwrap();
+                        }
+                    }
+                    // The page answers the change of its size when the element is there.
+                    "other view" => {}
+                    // The first look at the page is made in a frame.
+                    _ => {
+                        let frame = "new Promise((ok) => { requestAnimationFrame(() => ok(1)); })";
+                        page.evaluate_awaited(frame).await.unwrap();
+                    }
                 }
-                page.evaluate("window.__back()").await.unwrap()
+                page.evaluate("window.__back()").await.unwrap();
+                is_back.set(true);
             };
-            let (waited, _) = tokio::join!(wait, back);
-            assert!(waited.is_ok(), "{width}: {waited:?}");
+            let (waited, ()) = tokio::join!(wait, back);
+            assert!(matches!(waited, Ok(true)), "{case}: {waited:?}");
             page.install_sheet().await.unwrap();
             let sheet = "getComputedStyle(document.documentElement).getPropertyValue('--wl-e2e-sheet').trim()";
             assert_eq!(page.evaluate(sheet).await.unwrap(), "1");

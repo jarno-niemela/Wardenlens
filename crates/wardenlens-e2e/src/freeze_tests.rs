@@ -210,6 +210,8 @@ async fn a_document_that_never_has_a_root_element_ends_the_wait_with_its_guard()
         matches!(&err, Error::WaitTimeout { what, .. } if what == "the root element of the document"),
         "{err}"
     );
+    // At once, after 50 ms, and at most once more when the guard ends.
+    assert!(peer.commands_of("Runtime.evaluate").len() <= 3);
     assert!(peer.commands_of("CSS.createStyleSheet").is_empty());
     peer.finish(&cdp);
 }
