@@ -713,7 +713,8 @@ The harness sets all of the following before each shot; M2 measures each.
    **the UI's stylesheet must contain** `@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important;
    transition: none !important; } }` (a requirement on #283/#285, also correct for users); (b) after every navigation the harness
    creates an **inspector style sheet** (`CSS.createStyleSheet` + `CSS.setStyleSheetText`) with the same rule plus `caret-color:
-   transparent` (a blinking caret is a timer); (c) **immediately before every screenshot** (and once after the readiness wait) the
+   transparent` (a blinking caret is a timer), once the document has a root element, which a new one lacks for a moment (#991);
+   (c) **immediately before every screenshot** (and once after the readiness wait) the
    harness freezes the **Web Animations**: `Animation.enable` and `Animation.setPlaybackRate { playbackRate: 0 }` once, then for every
    animation in `document.getAnimations()`: **`finish()` when its end time is finite, `pause()` and `currentTime = 0` when it is
    infinite** (`finish()` throws on an infinite animation; M12, M17). Measured (M12, M17): with (a) and (b) only, `element.animate()`

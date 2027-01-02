@@ -83,16 +83,17 @@ pub(crate) fn wait_source(condition: &str, guard: Duration) -> String {
         .replacen(COND_MARKER, condition, 1)
 }
 
-/// The expression that removes the readiness attribute (step 1 of the re-wait).
+/// The expression that removes the readiness attribute (step 1 of the re-wait). A new document without a root element yet
+/// (`?.`) has none.
 fn remove_ready_source() -> String {
-    format!("document.documentElement.removeAttribute('{READY_ATTRIBUTE}')")
+    format!("document.documentElement?.removeAttribute('{READY_ATTRIBUTE}')")
 }
 
 /// One iteration's probe: a promise of the readiness attribute and the font state, answered **in** an animation
 /// frame.
 fn probe_source() -> String {
     format!(
-        "new Promise(function (r) {{ requestAnimationFrame(function () {{ r({{ ready: document.documentElement.hasAttribute('{READY_ATTRIBUTE}'), fonts: document.fonts.status === 'loaded' }}); }}); }})"
+        "new Promise(function (r) {{ requestAnimationFrame(function () {{ r({{ ready: !!document.documentElement?.hasAttribute('{READY_ATTRIBUTE}'), fonts: document.fonts.status === 'loaded' }}); }}); }})"
     )
 }
 
@@ -217,7 +218,7 @@ impl Session {
     }
 
     /// The timeout error, with the requests in flight listed.
-    fn timeout(&self, what: String, guard: Duration, observed: &str) -> Error {
+    pub(crate) fn timeout(&self, what: String, guard: Duration, observed: &str) -> Error {
         let flight = self
             .layers()
             .map_or_else(Vec::new, |l| l.in_flight().summary());

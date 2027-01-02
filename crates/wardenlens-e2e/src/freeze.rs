@@ -13,13 +13,16 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::POLL;
 use crate::b64;
 use crate::error::{Error, escape_controls};
 use crate::report::peer_text;
 use crate::session::Session;
+use crate::waits::WAIT_GUARD;
 
 const FREEZE: &str = include_str!("freeze.js");
 const NODES_MARKER: &str = "/*NODES*/200000/*END*/";
@@ -52,9 +55,12 @@ pub(crate) const SHEET_TEXT: &str = ":root { --wl-e2e-sheet: 1; }\n\
 [data-wl-live] { background: #000 !important; }\n\
 [data-wl-live]::before, [data-wl-live]::after, [data-wl-live] *::before, [data-wl-live] *::after { visibility: hidden !important; }\n";
 
+/// What the page answers while its document has no root element: a new document is there before its first byte is parsed.
+const NO_ROOT: &str = "no root element";
+
 fn sheet_present_source() -> String {
     format!(
-        "getComputedStyle(document.documentElement).getPropertyValue('{SHEET_MARKER}').trim() === '1'"
+        "document.documentElement ? getComputedStyle(document.documentElement).getPropertyValue('{SHEET_MARKER}').trim() === '1' : '{NO_ROOT}'"
     )
 }
 
@@ -67,13 +73,19 @@ pub(crate) fn frames_source(n: u32) -> String {
 
 impl Session {
     /// Creates the inspector style sheet in the current document unless it is there already (layer (b)). Call
-    /// after every navigation; [`Fixture::open`](crate::Fixture::open) does.
+    /// after every navigation; [`Fixture::open`](crate::Fixture::open) does. A document without a root element is not ready
+    /// yet and is waited for.
     ///
     /// # Errors
     ///
-    /// A command error; [`Error::Protocol`] when Chrome answers no frame or no style sheet id.
+    /// A command error; [`Error::WaitTimeout`] when the document has no root element within the 20 s guard;
+    /// [`Error::Protocol`] when Chrome answers no frame or no style sheet id.
     pub async fn install_sheet(&self) -> Result<(), Error> {
-        if self.evaluate(&sheet_present_source()).await? == Value::Bool(true) {
+        self.install_sheet_within(WAIT_GUARD).await
+    }
+
+    async fn install_sheet_within(&self, guard: Duration) -> Result<(), Error> {
+        if self.has_sheet(guard).await? {
             return Ok(());
         }
         self.send("DOM.enable", json!({})).await?;
@@ -104,6 +116,28 @@ impl Session {
         )
         .await?;
         Ok(())
+    }
+
+    /// Whether the sheet is in the document, asked again until there is a root element.
+    async fn has_sheet(&self, guard: Duration) -> Result<bool, Error> {
+        let source = sheet_present_source();
+        let mut answer = self.evaluate(&source).await?;
+        if answer == NO_ROOT {
+            let root = async {
+                while answer == NO_ROOT {
+                    tokio::time::sleep(POLL).await;
+                    answer = self.evaluate(&source).await?;
+                }
+                Ok(())
+            };
+            tokio::time::timeout(guard, root)
+                .await
+                .unwrap_or_else(|_elapsed| {
+                    let what = "the root element of the document".to_owned();
+                    Err(self.timeout(what, guard, ""))
+                })?;
+        }
+        Ok(answer == Value::Bool(true))
     }
 
     /// Layer (c): stops the playback of the Web Animations, brings each to rest and asserts what must hold at

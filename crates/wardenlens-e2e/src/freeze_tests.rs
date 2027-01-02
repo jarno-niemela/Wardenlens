@@ -167,6 +167,53 @@ async fn an_answer_without_a_frame_or_a_sheet_id_is_a_protocol_error() {
     peer.finish(&cdp);
 }
 
+/// A page whose document has no root element for the first `rootless` questions.
+fn rootless_rig(rootless: usize) -> (Cdp, Peer, Session) {
+    let mut asked = 0;
+    let (cdp, peer) = scripted_peer(move |cmd| {
+        let answer = match cmd["method"].as_str().unwrap_or("") {
+            "Runtime.evaluate" => {
+                asked += 1;
+                let value = if asked > rootless {
+                    json!(false)
+                } else {
+                    json!(NO_ROOT)
+                };
+                json!({"result": {"value": value}})
+            }
+            "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "F1"}}}),
+            "CSS.createStyleSheet" => json!({"styleSheetId": "SS1"}),
+            _ => json!({}),
+        };
+        vec![ok(cmd, &answer)]
+    });
+    let session = Session::for_page(cdp.clone(), "S1".to_owned(), Layers::new());
+    (cdp, peer, session)
+}
+
+/// A new document has no root element for a moment (#991): it gets its sheet when the element is there.
+#[tokio::test]
+async fn a_document_without_a_root_element_is_asked_again_and_then_gets_the_sheet() {
+    let (cdp, peer, page) = rootless_rig(3);
+    page.install_sheet().await.unwrap();
+    assert_eq!(peer.commands_of("Runtime.evaluate").len(), 4);
+    assert_eq!(peer.commands_of("CSS.setStyleSheetText").len(), 1);
+    peer.finish(&cdp);
+}
+
+#[tokio::test]
+async fn a_document_that_never_has_a_root_element_ends_the_wait_with_its_guard() {
+    let (cdp, peer, page) = rootless_rig(usize::MAX);
+    let guard = std::time::Duration::from_millis(100);
+    let err = page.install_sheet_within(guard).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::WaitTimeout { what, .. } if what == "the root element of the document"),
+        "{err}"
+    );
+    assert!(peer.commands_of("CSS.createStyleSheet").is_empty());
+    peer.finish(&cdp);
+}
+
 // ---- layer (c): the freeze ----
 
 #[tokio::test]

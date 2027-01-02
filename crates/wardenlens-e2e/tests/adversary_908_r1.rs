@@ -111,6 +111,44 @@ async fn an_overtaken_navigation_leaves_nothing_in_flight() {
     .unwrap();
 }
 
+/// A new document has no root element for a moment. The harness waits for it, and so does a change of the view (#991).
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_document_that_has_no_root_element_yet_is_waited_for() {
+    tokio::time::timeout(GUARD, async {
+        let f = fixture(BODY, READY).await;
+        let page = f.page();
+        f.open("/").await.unwrap();
+        for width in [900, 700] {
+            let take = "(() => { const r = document.documentElement; r.remove(); window.__back = () => { document.append(r); return 1; }; return document.documentElement === null; })()";
+            assert_eq!(page.evaluate(take).await.unwrap(), true);
+            let is_view = width == 700;
+            // The first command of the harness is sent before the root element is put back.
+            let wait = async {
+                if is_view {
+                    f.set_view(width, Theme::Light).await
+                } else {
+                    page.install_sheet().await
+                }
+            };
+            let back = async {
+                for _ in 0..3 {
+                    page.evaluate("1").await.unwrap();
+                }
+                page.evaluate("window.__back()").await.unwrap()
+            };
+            let (waited, _) = tokio::join!(wait, back);
+            assert!(waited.is_ok(), "{width}: {waited:?}");
+            page.install_sheet().await.unwrap();
+            let sheet = "getComputedStyle(document.documentElement).getPropertyValue('--wl-e2e-sheet').trim()";
+            assert_eq!(page.evaluate(sheet).await.unwrap(), "1");
+        }
+        f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// Back to a document that was left with an open request, whether Chrome kept it or loads it again.
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
