@@ -41,6 +41,29 @@ pub(crate) fn read_cmdline_capped(pid: u32, cap: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The first answer of `read` that is not empty, asked every `poll` for at most `guard`; the empty one after that.
+///
+/// A new process runs before the kernel has noted where its arguments are, and `cmdline` is empty until then (#991). That of
+/// a process that has ended stays empty: the caller has to take it for a wrong one.
+///
+/// # Errors
+///
+/// The error of `read`.
+pub(crate) async fn read_when_started(
+    mut read: impl FnMut() -> io::Result<Vec<u8>>,
+    guard: Duration,
+    poll: Duration,
+) -> io::Result<Vec<u8>> {
+    let begin = tokio::time::Instant::now();
+    loop {
+        let raw = read()?;
+        if !raw.is_empty() || begin.elapsed() >= guard {
+            return Ok(raw);
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 /// Splits a `cmdline` on NUL and drops the final empty element the trailing NUL produces.
 pub(crate) fn split_cmdline(raw: &[u8]) -> Vec<&[u8]> {
     let mut parts: Vec<&[u8]> = raw.split(|b| *b == 0).collect();

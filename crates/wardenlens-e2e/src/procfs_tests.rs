@@ -257,3 +257,39 @@ async fn a_scan_error_ends_the_polling_with_that_error() {
             .is_err()
     );
 }
+
+// ---- a process that has only just started (#991) ----
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_command_line_is_read_again_until_it_is_filled_or_the_guard_ends() {
+    let (guard, poll) = (Duration::from_secs(1), Duration::from_millis(100));
+    for (empty, reads, found) in [(0, 1, true), (1, 2, true), (10, 11, true), (11, 11, false)] {
+        let mut done = 0;
+        let begin = tokio::time::Instant::now();
+        let raw = read_when_started(
+            || {
+                done += 1;
+                Ok(if done > empty {
+                    b"c\0".to_vec()
+                } else {
+                    Vec::new()
+                })
+            },
+            guard,
+            poll,
+        )
+        .await
+        .unwrap();
+        assert_eq!((done, !raw.is_empty()), (reads, found), "{empty}");
+        assert_eq!(begin.elapsed(), poll * (reads - 1), "{empty}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_process_that_goes_away_between_two_reads_is_an_error() {
+    let mut answers = vec![Err(io::ErrorKind::NotFound.into()), Ok(Vec::new())];
+    let read = || answers.pop().unwrap();
+    let guard = Duration::from_secs(1);
+    let err = read_when_started(read, guard, guard).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}

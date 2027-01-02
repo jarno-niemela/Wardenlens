@@ -25,7 +25,7 @@ use crate::layers::Layers;
 use crate::layout::{
     BrowserDir, DIR_PREFIX, FALLBACK_BASE, RANDOM_LEN, choose_base, cleanup_stale_now,
 };
-use crate::procfs::{CMDLINE_CAP, read_cmdline_capped, wait_until_unnamed};
+use crate::procfs::{CMDLINE_CAP, read_cmdline_capped, read_when_started, wait_until_unnamed};
 use crate::session::Session;
 use crate::targets::{adopt, wait_for_the_starting_page};
 
@@ -47,6 +47,9 @@ pub(crate) const TEARDOWN_GUARD: Duration = Duration::from_secs(30);
 
 /// How long the end-of-test check waits for a refused target's session to answer its round trip.
 const REFUSED_FENCE: Duration = Duration::from_secs(2);
+
+/// How long the command line of the started process may be empty. The kernel needs less than a millisecond (#991).
+const EMPTY_CMDLINE_GUARD: Duration = Duration::from_secs(5);
 
 /// The bounds of the waits of one browser. Production uses [`TEARDOWN_GUARD`] for each teardown
 /// bound, [`LAUNCH_GUARD`] for the launch, [`VERSION_GUARD`] for the `--version` run, [`STDERR_GRACE`]
@@ -370,6 +373,7 @@ impl Browser {
     /// First answer, runtime command-line check, adoption of the starting page.
     async fn bring_up(&mut self) -> Result<(), Error> {
         let guard = self.guards.launch;
+        let begin = tokio::time::Instant::now();
         // Not `send`: its own guard is shorter and names a command, not the launch.
         self.cdp
             .send_with_timeout(None, "Browser.getVersion", json!({}), guard)
@@ -381,7 +385,8 @@ impl Browser {
                 },
                 other => other,
             })?;
-        self.check_command_line()?;
+        self.check_command_line(empty_cmdline_guard(guard, begin.elapsed()))
+            .await?;
         let target_id = wait_for_the_starting_page(&self.cdp, guard).await?;
         // The layers are enabled on the page's session by the handlers (`Page.enable` among them: page
         // events, `Page.windowOpen` included, only flow once it is on, section 3 item 7 (c)).
@@ -404,13 +409,16 @@ impl Browser {
     /// interpreter, not Chrome, so only the command line is checked; and a wrapper that forks instead of
     /// `exec`ing shows its own command line and fails the check, which is the safe direction. A forking
     /// ELF wrapper whose own command line equals the list cannot be told from Chrome here.
-    fn check_command_line(&self) -> Result<(), Error> {
-        self.check_command_line_with(CMDLINE_CAP)
+    ///
+    /// An empty command line is read again for at most `guard` ([`read_when_started`]); then it is a mismatch.
+    async fn check_command_line(&self, guard: Duration) -> Result<(), Error> {
+        self.check_command_line_with(CMDLINE_CAP, guard).await
     }
 
-    fn check_command_line_with(&self, cap: u64) -> Result<(), Error> {
+    async fn check_command_line_with(&self, cap: u64, guard: Duration) -> Result<(), Error> {
         let pid = self.pid;
-        let outcome = read_cmdline_capped(pid, cap)
+        let outcome = read_when_started(|| read_cmdline_capped(pid, cap), guard, POLL)
+            .await
             .map_err(|source| Error::ProcRead { pid, source })
             .and_then(|raw| {
                 let expected = chrome_args(&self.dir.profile)?;
@@ -739,6 +747,12 @@ fn spawn_thread(
         .name(name.to_owned())
         .spawn(f)
         .map_err(|source| Error::Thread { name, source })
+}
+
+/// How long an empty command line is read again: a moment, and never longer than what the first answer has left of the guard of
+/// the launch.
+fn empty_cmdline_guard(launch: Duration, used: Duration) -> Duration {
+    launch.saturating_sub(used).min(EMPTY_CMDLINE_GUARD)
 }
 
 /// The pure part of the command-line check: the raw bytes must be shorter than `cap` (a longer one was

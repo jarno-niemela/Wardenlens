@@ -302,7 +302,9 @@ about:blank
   the wrapper**: `/bin/sh` `exec`s the wrapper, which `exec`s the binary, so the pid keeps its identity and its `cmdline` is the real
   Chrome's (M15: true for both the wrapper and the binary); a wrapper that forked instead would show its own command line and fail the
   check, which is the safe direction. It runs **after** Chrome started, so it detects and kills; it cannot prevent a first request,
-  which is why the list is also tested before launch.
+  which is why the list is also tested before launch. (#991: a process that has only just started has an empty `cmdline` until the
+  kernel has noted its arguments, so an empty one is read again for at most 5 s, within the guard of the launch; one that stays empty
+  is a mismatch like any other.)
 - **Profile and temp path: one pinned layout, and the Unix socket arithmetic.** A fresh directory per browser under a short base
   `<base>`, named `wl-e2e-<pid>-<random>` (`<pid>` up to 7 digits, the kernel's `pid_max` ceiling of 4 194 304; `<random>` exactly 8
   characters), `<dir> = <base>/wl-e2e-<pid>-<random>`, holding `profile/`, `tmp/`, `fonts.conf` and `harness.pid`, with `HOME` and

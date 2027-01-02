@@ -511,7 +511,7 @@ async fn a_command_line_mismatch_kills_chrome_at_once_without_a_teardown() {
     let chrome = write_script(tmp.path(), "chrome", "read x <&3");
     let b = started(tmp.path(), &chrome, Duration::from_secs(30));
     // The script's own path leads its /proc cmdline, so this is a mismatch.
-    let err = b.check_command_line().unwrap_err();
+    let err = b.check_command_line(GENEROUS).await.unwrap_err();
     assert!(matches!(err, Error::CommandLineMismatch { .. }), "{err}");
     // A hang guard only: the waiter reports the status as soon as the kill lands.
     let status = b.diag.wait_exit(Duration::from_secs(30)).unwrap();
@@ -578,7 +578,7 @@ async fn reading_the_command_line_of_a_process_that_is_gone_is_a_proc_read_error
     let chrome = write_script(tmp.path(), "chrome", "exit 0");
     let b = started(tmp.path(), &chrome, Duration::from_secs(30));
     b.diag.wait_exit(Duration::from_secs(30)).unwrap(); // reaped: /proc/<pid> is gone
-    let err = b.check_command_line().unwrap_err();
+    let err = b.check_command_line(GENEROUS).await.unwrap_err();
     assert!(
         matches!(&err, Error::ProcRead { pid, source } if *pid == b.pid() && source.kind() == std::io::ErrorKind::NotFound),
         "{err}"
@@ -828,7 +828,7 @@ async fn an_over_long_command_line_kills_chrome_like_a_mismatch() {
     let tmp = tempfile::tempdir().unwrap();
     let chrome = write_script(tmp.path(), "chrome", "read x <&3");
     let b = started(tmp.path(), &chrome, GENEROUS);
-    let err = b.check_command_line_with(10).unwrap_err();
+    let err = b.check_command_line_with(10, GENEROUS).await.unwrap_err();
     assert!(
         matches!(err, Error::CmdlineTooLong { cap: 10, .. }),
         "{err}"
@@ -836,6 +836,57 @@ async fn an_over_long_command_line_kills_chrome_like_a_mismatch() {
     let status = b.diag.wait_exit(GENEROUS).unwrap();
     assert!(status.contains("signal: 9"), "{status}");
     let _ = b.teardown().await;
+}
+
+/// A process that has ended and was not waited for has an empty command line for good (#991).
+#[tokio::test]
+async fn a_command_line_that_stays_empty_is_a_mismatch_and_kills_chrome() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chrome = write_script(tmp.path(), "chrome", "read x <&3");
+    let mut b = started(tmp.path(), &chrome, GENEROUS);
+    let mut ended = std::process::Command::new("/bin/sh")
+        .args(["-c", "read x"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(ended.stdin.take());
+    let chrome_pid = std::mem::replace(&mut b.pid, ended.id());
+    let stat = format!("/proc/{}/stat", ended.id());
+    tokio::time::timeout(GENEROUS, async {
+        while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let guard = Duration::from_millis(50);
+    let begin = std::time::Instant::now();
+    let err = b.check_command_line(guard).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::CommandLineMismatch {
+                index: 0,
+                found: None,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert!(begin.elapsed() >= guard);
+    let status = b.diag.wait_exit(GENEROUS).unwrap();
+    assert!(status.contains("signal: 9"), "{status}");
+    b.pid = chrome_pid;
+    ended.wait().unwrap();
+    let _ = b.teardown().await;
+}
+
+#[test]
+fn an_empty_command_line_is_read_again_within_the_guard_of_the_launch() {
+    let s = Duration::from_secs;
+    for (used, left) in [(0, 5), (55, 5), (57, 3), (60, 0), (61, 0)] {
+        assert_eq!(empty_cmdline_guard(s(60), s(used)), s(left), "{used}");
+    }
 }
 
 #[test]
