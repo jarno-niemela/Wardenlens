@@ -5,6 +5,7 @@
 - Ticket: #876 (epic #875). The owner accepted the plan and its recommendations on 2026-12-29. The passkey code (section 8) was approved by the owner on 2026-12-29: own checks on `aws-lc-rs`.
 - Replaces in ADR 0009: section 1 "no API to mint tokens", "only through the CLI" and the principal key of a token; 2.6 "CLI-only", "no API that creates a user"; 3.3 `Max-Age`; 3.4 lifetimes and what `expires_at_ms`
   means; 3.5 which session is evicted; 3.6 what ends a session and the clearing cookie of a `401`; 6.2 what a bearer token may reach; 7 the statement that writes `last_seen_ms`; 8.2 the defaults of the two session keys; "Tokens still never expire" (Consequences). The rest of ADR 0009 stands.
+- Amended by ADR 0022 (#948): sections 4, 6, 9 and 11 (the right `control_cameras` for a user and a key, and the bound of the log); ADR 0022 section 4.
 - Amends: ADR 0004 section 9 (tokens), ADR 0005 section 5 (`api_tokens`: rows can be deleted), ADR 0007 section 9 and ADR 0008 sections 6 and 7 (principal of a key, early re-validation), ADR 0012 section 10 and ADR 0014 section 5 (which routes a
   key may use), ADR 0013 (follow-up #569: which commands take the lock; new tables in `state diff`)
 
@@ -130,6 +131,8 @@ Command line: `user logout <name>` and `user logout --all`.
 
 ## 4. Users over the API (#879, #880, #881)
 
+> Amended by ADR 0022 (#948): `PATCH /users/{id}` also takes `control_cameras`, and the command line gets `user control` (ADR 0022 section 4).
+
 All routes need an admin's **session**, CSRF `Always` on unsafe methods, `no-store`, a body of at most 1 KiB and no unknown keys. All changes need a fresh check, except ending logins (section 5).
 
 | route | body | answer |
@@ -197,6 +200,8 @@ New errors: `409 last_admin`, `409 own_account`, `409 name_taken`, `409 user_lim
 The epic asks for it only for admin keys. Here it covers every key and passkey, because both outlive the login that made them. What only takes access away must be quick in an emergency.
 
 ## 6. API keys (#882, #883)
+
+> Amended by ADR 0022 (#948): one more permission, `control_cameras` (ADR 0022 section 4).
 
 A key is today's token (`wl_<id>_<secret>`, only the SHA-256 stored, dummy comparison for unknown ids), plus:
 
@@ -351,6 +356,8 @@ The library that was not chosen: webauthn-rs, with an MPL-2.0 exception and its 
 
 ## 9. Change log (#886)
 
+> Amended by ADR 0022 (#948): two more actions, "right given" and "right taken"; the bound per user and day becomes 1021 rows (ADR 0022 section 4).
+
 - **Table `auth_log`:** time, who (user id and name, or `host`), action, whom (id and name), object, and for merged rows a count and the time of the last one. Names are copied, because users can be deleted.
   Object is a key id and name, a passkey name or the new role. Never a secret, hash, credential id or address.
 - **Actions that give access:** user added, enabled, promoted; key created; passkey added. **All others:** user disabled, demoted, deleted; password set by an admin or `host`, changed by the user, switched off; key revoked; passkey
@@ -387,6 +394,8 @@ route, the two passkey login routes, health and the pages.
 | Restored old index | the restore deletes sessions and lists what comes back (section 11) | what the operator confirms |
 
 ## 11. Index changes
+
+> Amended by ADR 0022 (#948): a column `users.control_cameras`; permission bit 32, so the CHECK goes up to 63; `state diff` also lists who gets the right back from a snapshot (ADR 0022 section 4).
 
 ADR 0005's scheme; numbers are given at merge. Each ticket brings its own step. All new tables are `STRICT`.
 Triggers on `auth_generation`: insert and delete of `passkeys`, but no update of it, or each passkey login (counter, last use) would wake all streams; none on `auth_log`. The rebuild of `api_tokens` drops its three triggers and

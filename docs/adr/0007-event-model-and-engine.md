@@ -4,6 +4,7 @@
 - Date: 2026-11-29
 - Ticket: #273 (epic #17); amended by #390 and #408 (see "Review history")
 - Amended by ADR 0017 (#813): sections 1, 4, 5, 8, 9 and 12 (a `motion` event carries a verdict; new engine inputs, columns, retention rule, socket and list fields; ADR 0017 sections 6 to 8).
+- Amended by ADR 0022 (#948): section 7 (messages 600 and 696; person, vehicle and animal are emitted); ADR 0022 section 8.
 - Amended by ADR 0020 (#876): section 9 (all API keys of one user are one principal; a change of a credential wakes the re-validation, about 2 s; events are filtered by the cameras of a key).
 - Amended by ADR 0019 (#845): sections 1, 2 and 3 (source `analysis`, code 8; its `Lost` can wait up to 120 s while the hourly limit is used up; its signals carry the wall time of the frame; ADR 0019 section 3).
 
@@ -627,6 +628,8 @@ get a 404 for a few milliseconds, or longer while the store is down. This is doc
 and its snapshot are the authority for live state.
 
 ### 7. Driver mapping (how vendor messages become `RawSignal`)
+
+> Amended by ADR 0022 (#948): messages 600 and 696 as a second source of `person`, `vehicle` and `animal`, and `#78` is answered by #975 (ADR 0022 section 8).
 
 The mapping belongs to the adapter ticket; it is fixed here so engine and adapters agree on meaning. "Observed" means
 seen live in ADR 0002; everything else is as documented there, unverified.

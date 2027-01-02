@@ -5,6 +5,7 @@
 - Ticket: #888 (epic #887). The owner accepted the plan and its recommendations on 2026-12-29: one maximum per disk, not per camera.
 - Amends: ADR 0005 sections 5, 6 and 9 (one table; the maximum in the planner; counting quarantined files), ADR 0004 sections 8 and 9 (a settings port in core; new routes), ADR 0013 section 7
   (`storage.hot_max_bytes` is allowed **with** an archive too, has other bounds and gets a sibling `storage.archive_max_bytes`; `hot_retention_secs` and the optional archive stay as written there)
+- Amended by ADR 0022 (#948): section 7 (the bound of `auth_log` per user and day); ADR 0022 section 4.
 - Builds on: ADR 0020 (#876, in review: fresh check, `auth_log`, session-only routes), ADR 0014 section 5 (mode ceiling), ADR 0019 section 6 (settings per camera)
 
 0018 stays reserved, 0020 is in review. Code facts are from `origin/main` 44dd0270. Nothing was measured on the live system. Sources read on 2026-12-29: Docker, "Start containers automatically"; the manual pages `systemd.service` and `systemd.exec`.
@@ -312,6 +313,8 @@ host. A disk that fails between check and start cannot be excluded.
 10 s of stop plus start, walk and camera connections; **not measured**, #895 does that on a test install.
 
 ## 7. API
+
+> Amended by ADR 0022 (#948): with the two new actions of ADR 0020 section 9 the bound is 1043 rows per user and day, not 880 (ADR 0022 section 4).
 
 All under `/api/v1`, sessions only (API keys never, ADR 0020 section 6), `no-store`, CSRF `Always` on unsafe methods, bodies at most 8 KiB, unknown fields refused. In ADR 0020's route table: `key: Never`, `cameras: None`.
 

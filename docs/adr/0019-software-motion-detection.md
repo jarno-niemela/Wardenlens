@@ -4,6 +4,7 @@
 - Date: 2026-12-28
 - Ticket: #845 (epic #844)
 - Builds on: ADR 0017 (pictures, cells, mask, verdict), ADR 0007 (engine), ADR 0003 (GPU)
+- Amended by ADR 0022 (#948): sections 3 and 4 (no statement while the camera turns); ADR 0022 section 6.
 - Amends: ADR 0017 sections 1, 5, 6 and 9 (the analysis can raise events, R4, lost video and the crash window, settings: sections 3, 4 and 6 here), ADR 0007 sections 1, 2 and 3 (source `analysis`, a `Lost` that can wait, its times: section 3),
   ADR 0003 "Decision" (where the unsafe code runs, `auto`: section 5), ADR 0004 section 8 (crate `motion-gpu`: section 5), ADR 0014 section 4.7 (one more pinned child process: section 5)
 
@@ -142,6 +143,8 @@ checked**, and our mixture works per pixel. For difference, average, block match
 
 ## 3. From cells to events
 
+> Amended by ADR 0022 (#948): one more row: while the camera turns there is no statement, and a warm-up follows (ADR 0022 section 6).
+
 A pure rule set in core, one per camera, fed with every report. A valid frame is **moving** if one blob has at least `s` cells or the change is wide: `s` is 4, 2 or 1 for sensitivity low, medium or
 high. Cells with at most one empty cell between them are one blob. The tracks of ADR 0017 join only cells that touch, so R4 can find no track in what started an event; it is then shown. **Counted** are valid frames and further light steps (below). **Quiet** is a
 valid frame that neither moves nor is blind (spread below 5, or below 6 while the state is blind).
@@ -203,6 +206,8 @@ catalogue says what a camera sends. The kind is always `motion`. The task sends 
 These rules are a prototype in `spikes/software-motion/rules`, tested against the real engine (the frozen picture and the snapshot of the feed are not in it): the scenarios of both reviews and 1,000 random runs with wind, calm, light steps, lost video, dark pictures and a late feed, each with an engine that latches, frees or replaces after `max_open`.
 
 ## 4. One set of pictures as source and judge
+
+> Amended by ADR 0022 (#948): `complete` is not sent when a turn is the reason for the `Lost` (ADR 0022 section 6).
 
 **Who judges.** The judge and the mask always use the running average, whatever method raises the event. With the default they are the same model, run once. Another method runs beside it (0.3 % of a core more).
 
