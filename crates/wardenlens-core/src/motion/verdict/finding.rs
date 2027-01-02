@@ -18,7 +18,8 @@ pub enum Finding {
     /// somebody at the lens.
     LightSeries,
     /// Doubt, only for an event of the analysis: the method that raises events saw
-    /// something move outside the mask, and the judge did not.
+    /// something move outside the mask, and the judge did not; or the two together saw
+    /// something come from cells that are not watched into the mask.
     OnlyDetector,
     /// Doubt: the light or the mode of the camera changed.
     LightChange,

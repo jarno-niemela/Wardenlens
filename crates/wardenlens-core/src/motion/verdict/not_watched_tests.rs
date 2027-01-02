@@ -803,7 +803,6 @@ fn the_two_methods_see_him_together() {
         (CAMERA, false),
     ] {
         for (by_average, seen, is_doubt) in [
-            (road, QUIET, false), // it is gone when the other method sees him, and is joined with the plant by time
             (road, plant, true),
             (plant, road, true),
             (QUIET, road.union(&plant), true),
@@ -813,7 +812,6 @@ fn the_two_methods_see_him_together() {
         ] {
             let mut stage = Stage::ready(mask());
             let report = by_detector(seen);
-            let is_mixed = by_average != QUIET && seen == QUIET;
             stage.show_with(
                 Shot::Cells(by_average),
                 Some((&report, Sensitivity::Medium)),
@@ -821,15 +819,13 @@ fn the_two_methods_see_him_together() {
             let at = at_once(MonoMs::from_millis(stage.now));
             stage.judge.open(id(1), at, raised_by, &mut stage.out);
             stage.play(&usual);
-            if !is_mixed {
-                let is = stage.last(1) == Some(Finding::OnlyDetector);
-                assert_eq!(
-                    is,
-                    is_doubt && doubt,
-                    "{raised_by:?}, {seen:?}: {:?}",
-                    stage.last(1)
-                );
-            }
+            let is = stage.last(1) == Some(Finding::OnlyDetector);
+            assert_eq!(
+                is,
+                is_doubt && doubt,
+                "{raised_by:?}, {seen:?}: {:?}",
+                stage.last(1)
+            );
         }
     }
     // What is too small for the sensitivity is nothing that the method calls motion.
@@ -929,7 +925,10 @@ proptest! {
         let border = Border(&added, &cut);
         let is_crossed = frames.iter().any(|cells| border.is_crossed(cells));
         prop_assert!(!is_crossed || whole.verdict().filter_reason().is_none(), "{whole:?}");
-        if whole == Finding::SeenOutside && reference != whole {
+        if reference == Finding::NoEvidence && whole.verdict() == Verdict::None {
+            // What moved on these cells may have hidden the event first. Then any later doubt shows it, where the other one still
+            // waited for evidence until it was too late.
+        } else if whole == Finding::SeenOutside && reference != whole {
             // Over the border in one frame, or first here and then there.
             let first = |set: &CellSet| frames.iter().position(|cells| cells.intersects(set));
             let last = |set: &CellSet| frames.iter().rposition(|cells| cells.intersects(set));
